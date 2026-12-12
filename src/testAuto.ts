@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { CameraRig } from './cameraRig';
 import type { WorldOrigin } from './world';
-import { moonPositionAtAngle } from './moonOrbit';
+import { moonPositionAtAngle, MOON_PHASE0 } from './moonOrbit';
 import { EARTH, MOON, localToAbsolute, eastAt } from './frames';
 import { terrainHeight } from './terrain';
 
@@ -323,7 +323,7 @@ export class AutoPilot {
     // ?moonangle. The moon's absolute center comes from the MOON frame
     // (M9.6) — the same registry entry the renderer and physics use.
     if (q.get('body') === 'moon') {
-      const ang = this.moonAngle ?? 0;
+      const ang = this.moonAngle ?? MOON_PHASE0;
       moonPositionAtAngle(ang, MOON.center);
       const lat2 = num(q, 'lat', 0);
       const lon2 = num(q, 'lon', 0);

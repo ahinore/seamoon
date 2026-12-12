@@ -949,6 +949,15 @@ let probe: ProbeFn | null = null;
 
 let last = performance.now();
 
+// Seed MOON.center before frame 1 so the Moon co-moving frame delta is exact from frame 0.
+if (MOON.center.lengthSq() === 0) {
+  moonPosition(0, MOON.center);
+}
+const _prevMoonCenter = MOON.center.clone();
+const _dMoon = new THREE.Vector3();
+const MOON_LOCK_R = 12_000_000; // <= 12,000 km from Moon center: 100% locked to Moon orbital frame
+const MOON_SOI_R  = 66_000_000; // 66,000 km: Moon Hill/SOI boundary (smooth co-moving capture)
+
 // Test hook: run N simulation sub-steps per rendered frame so background
 // (rAF-throttled) tabs still advance the simulation at test speed.
 const speedup = Math.min(
@@ -968,9 +977,35 @@ let lastChuteEvents = 0;
 // M11j: moonshot stage-separation events
 let lastMsStageEvents = 0;
 for (let i = 0; i < speedup; i++) {
-  // Keep the absolute camera position in sync with the frame-relative one
-  // (the rig moves the camera; the autopilot may also teleport it).
+  // Advance live Moon orbit BEFORE camera/rig update and co-move the free-cam
+  // floating origin inside the Moon's SOI so hovering near the lunar surface
+  // stays 100% stationary instead of drifting at the Moon's ~1,023 m/s orbital
+  // velocity.
+  _prevMoonCenter.copy(MOON.center);
+  if (auto.moonAngle === null && !flight.moonshotActive && !flight.returnMission) {
+    moonPosition(performance.now() / 1000 - t0Sim, MOON.center);
+    _dMoon.copy(MOON.center).sub(_prevMoonCenter);
+    const dLenSq = _dMoon.lengthSq();
+    // Ignore large non-orbital jumps (> 50 km/step) and let flight/autopilot own their frames.
+    if (dLenSq > 0 && dLenSq < 2.5e9 && !rig.stickMode && !auto.active) {
+      world.abs(rig.camera.position, absCam);
+      const distMoon = absCam.distanceTo(_prevMoonCenter);
+      let wMoon = 0;
+      if (distMoon <= MOON_LOCK_R) {
+        wMoon = 1;
+      } else if (distMoon < MOON_SOI_R) {
+        const t = (MOON_SOI_R - distMoon) / (MOON_SOI_R - MOON_LOCK_R);
+        wMoon = t * t * (3 - 2 * t);
+      }
+      if (wMoon > 0) {
+        world.origin.addScaledVector(_dMoon, wMoon);
+      }
+    }
+  }
+
+  // Keep the absolute camera position & nearest-body frame in sync before rig/autopilot.
   world.abs(rig.camera.position, absCam);
+  nearBody = nearestFrame(absCam);
 
   if (rig.stickMode) {
     rig.update(dt);
@@ -1022,32 +1057,12 @@ for (let i = 0; i < speedup; i++) {
     moonView.forceReposition(world.origin); // M11c: the moon tiles went stale too
   }
 
-  // M11w20i: the moon's absolute position MUST be finalized BEFORE the LOD
-  // updates below place tiles — a tile mesh bakes node.center + bodyCenter -
-  // origin at show/reposition time. This block used to run AFTER
-  // moonView.update, so while the moon was moving (tour orbit sweep, live
-  // clock, ?moonangle) the tiles were placed at LAST frame's moon center
-  // while the fallback and the HUD arrows used the current one — two moon
-  // images offset by one frame of the moon's motion (86-1400 km/frame during
-  // the sweep = a 3-5 px "double moon", reported during the fast crossing).
-  // Moon orbit: the absolute position is written into the MOON frame center
-  // (M9.6: the registry entry is the single source of truth — PlanetView,
-  // flight physics and the nearest-body rule all read this one vector).
-  // ?moonangle=<deg> (test hook) freezes the orbit at a fixed angle.
-  // M11j: the moonshot demo OWNS the moon's position (placed at the TLI
-  // antipode by the flight model at spawn) — the live clock must not
-  // overwrite it or the transfer misses the moon by the drift.
+  // M11w20i: finalize scripted/mission Moon center overrides BEFORE LOD update
+  // so tour sweeps & moonshot placements stay 0-frame-lagged with tiles/fallback.
   if (auto.moonAngle !== null) {
     moonPositionAtAngle(auto.moonAngle, MOON.center);
   } else if (flight.moonshotActive || flight.returnMission) {
-    // M11j/M11w: the moonshot AND the return mission own the moon's
-    // placement (the flight model freezes it at spawn — return uses the
-    // anti-solar phase so the splashdown antipode is in daylight); the
-    // live clock must not overwrite it or the parked craft drifts off
-    // the rendered moon.
     MOON.center.copy(flight.moonCenter);
-  } else {
-    moonPosition(performance.now() / 1000 - t0Sim, MOON.center);
   }
   moonView.bodyCenter.copy(MOON.center);
   // M11w13: root stays at (0,0,0) — the tile meshes already carry the
