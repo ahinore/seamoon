@@ -253,9 +253,9 @@ export class AutoPilot {
     if ((q.get('ground') === '1' || bare) && q.get('body') !== 'moon') {
       if (!q.get('demo')) q.set('demo', 'hover');
       if (lookUpAtMoon) {
-        // Default start: scenic golden-hour coastal fjord looking up at the Moon (+28 deg elev)
-        q.set('lat', '61.35');
-        q.set('lon', '189.95');
+        // Default start: scenic golden-hour forested coastal fjord looking up at the Moon (+28 deg elev)
+        q.set('lat', '61.70');
+        q.set('lon', '190.65');
         q.set('agl', '1');
         q.set('alt', '85');
       } else {
