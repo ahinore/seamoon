@@ -10,7 +10,8 @@ import { FlightModel } from './flight';
 import { WorldOrigin } from './world';
 import { makeMoonMaterial } from './moonMaterial';
 import { buildMoonFallbackGeometry } from './moon';
-import { moonPosition, moonPositionAtAngle, MOON_ORBIT_R, INCLINATION } from './moonOrbit';
+import { moonPosition, moonPositionAtAngle } from './moonOrbit';
+import { NavMap } from './navMap';
 import { MOON_BODY } from './moonBody';
 import { EARTH, MOON, nearestFrame } from './frames';
 import { FlightAudio, updateFlightAudio } from './audio';
@@ -298,70 +299,14 @@ const hud = new Hud('hud');
 // center along the shortest on-screen direction — never on the body itself
 // (it overlapped the planet) and never lost when the body goes off-screen.
 const mapDiv = document.getElementById('map3d') as HTMLDivElement | null;
-const mapCanvas = document.getElementById('map3dgl') as HTMLCanvasElement | null;
 const radarCanvas = document.getElementById('radar') as HTMLCanvasElement | null;
-const radarCtx = radarCanvas ? radarCanvas.getContext('2d') : null;
 const dirsCanvas = document.getElementById('dirs') as HTMLCanvasElement | null;
 const dirsCtx = dirsCanvas ? dirsCanvas.getContext('2d') : null;
 const radarEnabled = urlParams.get('radar') !== '0';
-let radarAcc = 1; // draw on the first frame
 const _radarEarth = new THREE.Vector3(0, 0, 0); // Earth center, absolute
-
-const MAP_S = 200; // css px square
-const mapRenderer = mapCanvas && radarCtx
-  ? new THREE.WebGLRenderer({ canvas: mapCanvas, alpha: true, antialias: true })
-  : null;
-let mapScene: THREE.Scene | null = null;
-let mapCam: THREE.PerspectiveCamera | null = null;
-let mapEarth: THREE.Mesh | null = null;
-let mapMoon: THREE.Mesh | null = null;
-let mapRing: THREE.LineLoop | null = null;
-let mapShip: THREE.Group | null = null;
-let mapShipRay: THREE.Line | null = null;
-let mapU = 1 / 2.1e8;              // meters -> map units (lerped)
-let mapUT = mapU;                  // 10 Hz zoom target
-const mapUp = new THREE.Vector3(0, 0, -1); // persistent screen-up (world XZ)
-const _mapF = new THREE.Vector3();
-const _mapUp = new THREE.Vector3();
-const _mapV = new THREE.Vector3();
 const _dirsQ = new THREE.Quaternion();
 const _dirsD = new THREE.Vector3();
-
-if (mapRenderer) {
-  mapRenderer.setSize(MAP_S, MAP_S, false); // CSS size comes from #map3d
-  mapRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-  mapRenderer.setClearColor(0x000000, 0);
-  mapScene = new THREE.Scene();
-  mapCam = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
-  const sun = new THREE.DirectionalLight(0xffffff, 1.1);
-  sun.position.set(0.3, 1, 0.4); // near-vertical: the map is viewed top-down
-  mapScene.add(sun, new THREE.AmbientLight(0xffffff, 0.5));
-  const eMat = new THREE.MeshLambertMaterial(); eMat.color.setHex(0x4d8fdb);
-  const mMat = new THREE.MeshLambertMaterial(); mMat.color.setHex(0xc9c9d6);
-  mapEarth = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), eMat);
-  mapMoon = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), mMat);
-  mapScene.add(mapEarth, mapMoon);
-  // the moon's true orbit ring (radius MOON_ORBIT_R, XZ circle inclined
-  // around X exactly like moonPositionAtAngle) — the map's reference plane
-  const rp: number[] = [];
-  const ci = Math.cos(INCLINATION), si = Math.sin(INCLINATION);
-  for (let k = 0; k < 128; k++) {
-    const a = (k / 128) * Math.PI * 2;
-    rp.push(Math.cos(a), Math.sin(a) * si, Math.sin(a) * ci);
-  }
-  const rg = new THREE.BufferGeometry();
-  rg.setAttribute('position', new THREE.Float32BufferAttribute(rp, 3));
-  mapRing = new THREE.LineLoop(rg, new THREE.LineBasicMaterial({ color: 0x88aadd, transparent: true, opacity: 0.3 }));
-  mapScene.add(mapRing);
-  // ship: octahedron marker + a ray along the camera's forward (-Z)
-  mapShip = new THREE.Group();
-  mapShip.add(new THREE.Mesh(new THREE.OctahedronGeometry(1), new THREE.MeshBasicMaterial({ color: 0xffd27f })));
-  mapShipRay = new THREE.Line(
-    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)]),
-    new THREE.LineBasicMaterial({ color: 0xffd27f, transparent: true, opacity: 0.9 }));
-  mapShip.add(mapShipRay);
-  mapScene.add(mapShip);
-}
+const navMap = (mapDiv && radarCanvas) ? new NavMap(mapDiv, radarCanvas) : null;
 
 // M11w16 fullscreen HUD bearing arrows (drawn under the map panel)
 function drawDirs(show: boolean): void {
@@ -538,87 +483,9 @@ let _dirsPlaced: DirPlaced[] = [];
 export function dirsDebugLines(): string[] | null { return _dirsDbg; }
 
 function drawRadar(dt: number): void {
-  if (!mapRenderer || !mapScene || !mapCam || !mapDiv || !mapShip || !mapEarth ||
-      !mapMoon || !mapRing || !mapShipRay || !radarCtx || !radarCanvas || !radarEnabled) return;
-  const alt = nearBody === 'moon'
-    ? absCam.distanceTo(MOON.center) - R_MOON
-    : absCam.length() - R;
-  const show = alt > 40000;
-  mapDiv.style.display = show ? 'block' : 'none';
-  drawDirs(show);
-  if (!show) return;
-  // 10 Hz: re-zoom around the SHIP (the map is ship-centered)
-  radarAcc += dt;
-  if (radarAcc >= 0.1) {
-    radarAcc = 0;
-    const dE = absCam.length();
-    const dM = absCam.distanceTo(MOON.center);
-    // zoom keys to the farther body (held at the panel rim): near a body
-    // its dot starts at the center under you and slides outward as you
-    // leave, while the other body stays visible at the far edge
-    const rmax = THREE.MathUtils.clamp(0.85 * Math.max(dE, dM), 3e7, 3.5e8);
-    mapUT = 1 / rmax;
-  }
-  // smooth the zoom/rotation so warp bursts don't jump-cut the map
-  const kf = 1 - Math.exp(-dt * 4);
-  mapU += (mapUT - mapU) * kf;
-  const place = (obj: THREE.Object3D, abs: THREE.Vector3) =>
-    obj.position.copy(abs).sub(absCam).multiplyScalar(mapU);
-  mapShip.position.set(0, 0, 0); // ship always at the map center
-  place(mapEarth, _radarEarth);
-  place(mapMoon, MOON.center);
-  mapEarth.scale.setScalar(Math.min(R * 15 * mapU, 0.45));  // radii x15, capped
-  mapMoon.scale.setScalar(Math.min(R_MOON * 15 * mapU, 0.45));
-  mapRing.scale.setScalar(MOON_ORBIT_R * mapU);
-  mapRing.position.copy(mapEarth.position);
-  const marker = mapShip.children[0];
-  if (marker) marker.scale.setScalar(0.05);   // map units: framed sphere is r=1
-  mapShipRay.scale.setScalar(0.25);           // forward ray, map units
-  mapShip.quaternion.copy(rig.camera.quaternion); // ray = camera forward
-  // top-down: the mini camera sits directly above the ship looking down on
-  // the world XZ plane; screen up = camera forward projected on that plane,
-  // so the map rotates as you turn ("what you face" is always up)
-  _mapF.set(0, 0, -1).applyQuaternion(rig.camera.quaternion);
-  if (Math.hypot(_mapF.x, _mapF.z) > 0.05) {
-    _mapUp.set(_mapF.x, 0, _mapF.z).normalize();
-  }
-  mapUp.lerp(_mapUp, kf).normalize();
-  mapCam.position.set(0, 2.9, 0);
-  mapCam.up.copy(mapUp);
-  mapCam.lookAt(0, 0, 0);
-  mapRenderer.render(mapScene, mapCam);
-  // label overlay: fixed slots + leader lines to the projected positions
-  const W = radarCanvas.width, H = radarCanvas.height;
-  const ctx = radarCtx;
-  ctx.clearRect(0, 0, W, H);
-  const proj = (abs: THREE.Vector3): [number, number] => {
-    _mapV.copy(abs).sub(absCam).multiplyScalar(mapU).project(mapCam);
-    return [(_mapV.x * 0.5 + 0.5) * W, (-_mapV.y * 0.5 + 0.5) * H];
-  };
-  const [ex, ey] = proj(_radarEarth);
-  const [mx, my] = proj(MOON.center);
-  const distE = Math.max(absCam.length() - R, 0);
-  const distM = Math.max(absCam.distanceTo(MOON.center) - R_MOON, 0);
-  ctx.font = '9px ui-monospace,Consolas,monospace';
-  const slot = (lx: number, ly: number, px: number, py: number, color: string, label: string, dist: string) => {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(30, ly - 3);
-    ctx.lineTo(px, py);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(px, py, 6, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.fillStyle = color;
-    ctx.textAlign = 'left';
-    ctx.fillText(label, 6, ly);
-    ctx.fillText(dist, 6, ly + 9);
-  };
-  slot(6, 14, ex, ey, '#6fb5ff', 'Earth', fmtDist(distE));
-  slot(6, H - 22, mx, my, '#d0d0dc', 'Moon', fmtDist(distM));
-  ctx.fillStyle = '#ffd27f';
-  ctx.fillText('YOU', W / 2 + 6, H / 2 - 6);
+  if (!navMap) return;
+  const isSpace = navMap.update(dt, absCam, rig.camera, nearBody, radarEnabled);
+  drawDirs(isSpace && radarEnabled);
 }
 
 const absCam = new THREE.Vector3(0, 0, R * 4); // absolute camera position
@@ -716,6 +583,10 @@ window.addEventListener('keydown', (e) => {
     qualityIdx = (qualityIdx + 1) % QUALITY_PRESETS.length;
     applyQualityPreset();
     hud.setNote(`quality: ${QUALITY_PRESETS[qualityIdx].name}`);
+  }
+  if (e.code === 'KeyM' && navMap) {
+    navMap.visible = !navMap.visible;
+    hud.setNote(navMap.visible ? 'map ON' : 'map OFF');
   }
 });
 
@@ -1218,10 +1089,13 @@ for (let i = 0; i < speedup; i++) {
   }
 
   const s = planet.stats;
-  // HUD altitude is relative to the NEAREST body (lunar hover shows lunar alt)
-  const alt = nearBody === 'moon'
-    ? Math.max(absCam.distanceTo(MOON.center) - R_MOON, 0)
-    : Math.max(absCam.length() - R, 0);
+  // HUD altitude is relative to the NEAREST body (shows dive depth when submerged underwater!)
+  const signedAlt = nearBody === 'moon'
+    ? absCam.distanceTo(MOON.center) - R_MOON
+    : absCam.length() - R;
+  const altStr = (nearBody === 'earth' && signedAlt < 0)
+    ? `depth ${fmtDist(-signedAlt)} (underwater)`
+    : `alt ${fmtDist(Math.max(signedAlt, 0))} (${nearBody})`;
   const look = rig.getLookAngles();
   // M11w20i: show CAMERA->moon surface distance (was Earth->moon, which sat
   // frozen at 382.66 Mm through the whole crossing and read as a bug).
@@ -1237,7 +1111,7 @@ for (let i = 0; i < speedup; i++) {
     ...(rebased > 0 ? [`rebase x${rebased} (total ${world.rebaseCount})`] : []),
     ...(probe ? [`probe ${probe()}`] : []),
     ...(dbg ?? []),
-    `alt ${fmtDist(alt)} (${nearBody})  speed ${fmtDist(rig.stickMode && !flight.frozen ? flight.tGs : rig.currentSpeed)}/s  x${rig.speedMultiplier}`,
+    `${altStr}  speed ${fmtDist(rig.stickMode && !flight.frozen ? flight.tGs : rig.currentSpeed)}/s  x${rig.speedMultiplier}`,
     `moon dist ${fmtDist(moonDist)}  tiles ${moonView.stats.visibleTiles} L${moonView.stats.maxVisibleLevel}`,
     `pitch ${look.pitch.toFixed(1)}°  bank ${look.bank.toFixed(1)}°  hdg ${look.heading.toFixed(0)}°  level ${rig.autoLevel ? 'on(R)' : 'off(R)'}`,
     `revz ${(renderer as unknown as { capabilities: { reverseDepthBuffer: boolean } }).capabilities.reverseDepthBuffer ? 'ON' : 'off'}  aa ${urlParams.get('aa') === '0' ? 'off' : 'on'}`,

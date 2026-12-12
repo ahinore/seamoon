@@ -346,9 +346,12 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           albedo = mix(albedo, colUrban, urbanMask * (0.55 + 0.45 * wMid));
         }
 
-        // ---- Procedural Riverbanks & Flowing River Water (riverFeat > 0.18) ----
-        float riverWater = smoothstep(0.42, 0.62, riverFeat + (nFine.x - 0.5) * 0.08 * wFine);
-        float riverBank  = smoothstep(0.18, 0.45, riverFeat) * (1.0 - riverWater);
+        // ---- Procedural Riverbanks & Flowing River Water (wide in flat valleys, thin streams on slopes!) ----
+        float riverSlopePinch = smoothstep(0.035, 0.14, slope);
+        float effRiverFeat = mix(riverFeat, smoothstep(0.66, 0.96, riverFeat), riverSlopePinch);
+        float riverWater = smoothstep(0.44, 0.64, effRiverFeat + (nFine.x - 0.5) * 0.08 * wFine)
+                         * (1.0 - smoothstep(0.34, 0.58, slope));
+        float riverBank  = smoothstep(0.24, 0.46, effRiverFeat) * (1.0 - riverWater) * (1.0 - riverSlopePinch * 0.65);
         if (riverBank > 0.001) {
           vec3 bankCol = mix(vec3(0.24, 0.20, 0.14), vec3(0.14, 0.135, 0.125), smoothstep(0.18, 0.42, slope));
           albedo = mix(albedo, bankCol, riverBank * 0.85);
@@ -478,6 +481,20 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec3 ambient = albedo * skyFill * snowShadowTint * hemi * microAo * (0.06 + 0.94 * dayAmt);
 
         vec3 col = direct * mix(1.0, microAo, 0.45) + ambient;
+
+        // ---- Underwater Seabed Sun Caustics (dancing turquoise light on shallow ocean floor) ----
+        if (h < 0.5 && (wMid + wFine > 0.001)) {
+          float seaDepth = max(-h, 0.0);
+          float caustFade = smoothstep(0.0, 1.0, seaDepth) * exp(-seaDepth / 26.0) * (0.45 * wMid + 0.55 * wFine);
+          if (caustFade > 0.002) {
+            vec3 cp1 = detailP * (1.0 / 6.0) + vec3(uTime * 0.35, 0.0, -uTime * 0.25);
+            vec3 cp2 = detailP * (1.0 / 4.2) + vec3(-uTime * 0.28, 0.0, uTime * 0.32);
+            float c1 = 1.0 - abs(pNoise3Grad(cp1, 512.0).x * 2.0 - 1.0);
+            float c2 = 1.0 - abs(pNoise3Grad(cp2, 512.0).x * 2.0 - 1.0);
+            float caust = pow(clamp(c1 * c2 * 1.45, 0.0, 1.0), 3.0);
+            col += vec3(0.32, 0.86, 0.94) * caust * sunIrrad * max(sunH, 0.0) * cShadow * caustFade * 1.65;
+          }
+        }
 
         // ---- Flowing River Water Shading (Fresnel Sky Reflection + Rapids Foam + Turquoise Depth) ----
         if (riverWater > 0.005 && landMask > 0.2) {
@@ -751,6 +768,27 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         float ndl = max(dot(N0, uSunDir), 0.0);
         vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunIntensity;
         float dayAmt = smoothstep(-0.14, 0.14, sunH);
+
+        // Underwater view looking UP at the ocean surface: Snell's Window + Total Internal Reflection!
+        if (!gl_FrontFacing) {
+          vec3 Ndown = -N;
+          float cosUp = max(dot(Ndown, V), 0.0);
+          float snell = smoothstep(0.56, 0.74, cosUp);
+          vec3 refrDir = normalize(-V + N * 0.24);
+          if (dot(refrDir, up) < 0.02) refrDir = normalize(refrDir + up * (0.02 - dot(refrDir, up)));
+          vec3 refrSky = (uCamAltKm < 90.0)
+            ? texture2D(uSkyViewLut, skyDirToUv(refrDir, uCamUp, uSunDir)).rgb
+            : skyMs * 0.55;
+          float sunGlow = pow(max(dot(-V, uSunDir), 0.0), 24.0) * 3.2 + pow(max(dot(-V, uSunDir), 0.0), 4.0) * 0.32;
+          vec3 windowCol = (refrSky * vec3(0.62, 0.92, 1.0) + sunIrrad * sunGlow * vec3(0.68, 0.96, 1.0) * cShadow)
+                         * (0.20 + 0.80 * dayAmt);
+          vec3 tirCol = mix(vec3(0.006, 0.045, 0.078), vec3(0.026, 0.145, 0.195), clamp(0.5 + waveCrest * 1.8, 0.0, 1.0))
+                      * (sunIrrad * max(sunH, 0.05) * 0.45 + max(skyMs * 0.35, vec3(0.002, 0.005, 0.010)) * dayAmt);
+          vec3 underSurf = mix(tirCol, windowCol, snell);
+          gl_FragColor = vec4(max(underSurf, vec3(0.0)), 1.0);
+          return;
+        }
+
         vec3 waterCol = bodyAlbedo * (sunIrrad * ndl * cShadow + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt));
 
         // Sunlit Wave-Crest Subsurface Scattering (luminous emerald-turquoise glow when backlit!)
@@ -831,6 +869,7 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
     `,
+    side: THREE.DoubleSide,
     depthWrite: true,
   });
 }

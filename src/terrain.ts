@@ -88,13 +88,15 @@ export function sampleRiverAndCanyon(
   const highlandGate = smoothstep(140, 520, baseElev);
   const canyonMask = canyonReg * highlandGate * smoothstep(0.45, 0.85, land);
 
-  // River width slightly widens in lowlands & estuaries, narrows in alpine gorges
-  const lowlandWiden = 1.0 + 0.55 * (1.0 - smoothstep(15, 280, baseElev));
-  const mainWaterW = 0.0085 * lowlandWiden;
-  const mainWater = (1.0 - smoothstep(mainWaterW * 0.45, mainWaterW, dMain)) * smoothstep(0.35, 0.72, land);
+  // Wide rivers ONLY in low, flat coastal floodplains; taper steeply to thin mountain streams on hills/slopes!
+  const lowlandT = 1.0 - smoothstep(8, 120, baseElev);
+  const uplandT  = 1.0 - smoothstep(100, 520, baseElev);
+  const mainWaterW = 0.0014 + 0.0018 * uplandT + 0.0046 * lowlandT * lowlandT;
+  const mainWater = (1.0 - smoothstep(mainWaterW * 0.35, mainWaterW, dMain)) * smoothstep(0.35, 0.72, land);
 
-  const tribGate = smoothstep(-0.10, 0.22, moisture) * (1.0 - smoothstep(600, 1400, baseElev));
-  const tribWater = (1.0 - smoothstep(0.0028, 0.0068, dTrib)) * tribGate * smoothstep(0.45, 0.80, land);
+  const tribGate = smoothstep(-0.08, 0.24, moisture) * (1.0 - smoothstep(420, 1100, baseElev));
+  const tribW = 0.0012 + 0.0022 * lowlandT;
+  const tribWater = (1.0 - smoothstep(tribW * 0.35, tribW, dTrib)) * tribGate * smoothstep(0.45, 0.80, land);
 
   // Suppress water in extreme frozen alpine summits
   const altWaterFade = 1.0 - smoothstep(1350, 1950, baseElev);
@@ -260,8 +262,15 @@ export function terrainFeatures(
     forest = clamp01(woodland * moistGate * slopeGate * altGate * clearOfCity * clearOfRiver);
   }
 
+  // Pinch rivers on any hillside/mountain slope down to a narrow stream (no wide canals climbing hills!)
+  const slopePinch = smoothstep(0.03, 0.13, slope);
+  const thinStream = smoothstep(0.68, 0.96, rc.river);
+  const riverOut = clamp01(
+    rc.river * (1.0 - slopePinch) + thinStream * slopePinch * (1.0 - smoothstep(0.30, 0.55, slope)),
+  );
+
   return {
-    river: rc.river,
+    river: riverOut,
     canyon: rc.canyon,
     urban: clamp01(urban),
     forest,

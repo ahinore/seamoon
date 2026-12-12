@@ -50,6 +50,8 @@ const HDR_COMPOSITE_FS = /* glsl */ `
   uniform float uAtmoEnabled;
   uniform float uCloudsEnabled;
   uniform vec2 uCloudTexelSize;
+  uniform float uUnderwaterDepthM;
+  uniform float uTime;
 
   ${atmosphereCommonGLSL}
 
@@ -104,7 +106,7 @@ const HDR_COMPOSITE_FS = /* glsl */ `
     // Safe planet-centered ray origin in km
     vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm);
 
-    if (uAtmoEnabled > 0.5) {
+    if (uAtmoEnabled > 0.5 && uUnderwaterDepthM < 0.45) {
       // Treat both cleared sky AND celestial bodies beyond Earth's atmosphere (e.g. daytime Moon > 500 km)
       // through the exact same Sky-View LUT + Transmittance path when viewing from inside Earth's sky.
       bool beyondAtmo = isSky || (uCamAltKm < 90.0 && tSceneKm > 500.0);
@@ -172,11 +174,31 @@ const HDR_COMPOSITE_FS = /* glsl */ `
       }
     }
 
-    // Premultiplied HDR volumetric cloud composite (depth-aware bilateral upsampling)
-    if (uCloudsEnabled > 0.5) {
+    // Premultiplied HDR volumetric cloud composite (depth-aware bilateral upsampling, skipped when submerged)
+    if (uCloudsEnabled > 0.5 && uUnderwaterDepthM < 0.45) {
       vec4 cloud = sampleCloudsBilateral(vUv, tSceneKm, rd);
       float cloudTrans = clamp(1.0 - cloud.a, 0.0, 1.0);
       col = col * cloudTrans + cloud.rgb;
+    }
+
+    // ---- Physical Underwater Optics (Beer-Lambert absorption + depth fog + sunlit god-rays) ----
+    if (uUnderwaterDepthM > 0.01) {
+      float distM = isSky ? 600.0 : min(tSceneKm * 1000.0, 600.0);
+      vec3 sigma = vec3(0.048, 0.014, 0.0072);
+      vec3 waterTrans = exp(-distM * sigma);
+      float sunDay = smoothstep(-0.12, 0.18, dot(uCamUp, uSunDir));
+      vec3 depthAtten = exp(-uUnderwaterDepthM * vec3(0.026, 0.0090, 0.0045));
+      float lookUp = smoothstep(-0.35, 0.85, dot(rd, uCamUp));
+      vec3 shallowFog = mix(vec3(0.012, 0.145, 0.215), vec3(0.065, 0.39, 0.46), lookUp);
+      vec3 deepFog    = mix(vec3(0.001, 0.006, 0.018), vec3(0.004, 0.025, 0.056), lookUp);
+      vec3 fogCol = mix(deepFog, shallowFog, depthAtten) * (0.08 + 0.92 * sunDay);
+      // Sunlit volumetric underwater light shafts looking upward toward the sun
+      float sunShaft = pow(max(dot(rd, uSunDir), 0.0), 7.0) * smoothstep(-0.05, 0.65, dot(rd, uCamUp));
+      float rayShimmer = 0.65 + 0.35 * sin(rd.x * 26.0 + uTime * 1.4) * cos(rd.z * 24.0 - uTime * 1.1);
+      vec3 godRays = vec3(0.16, 0.58, 0.66) * sunShaft * rayShimmer * exp(-uUnderwaterDepthM / 45.0) * sunDay * (1.0 - waterTrans.b);
+      float subBlend = smoothstep(0.0, 0.40, uUnderwaterDepthM);
+      vec3 uwCol = col * waterTrans + fogCol * (1.0 - waterTrans) + godRays;
+      col = mix(col, uwCol, subBlend);
     }
 
     gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -469,6 +491,8 @@ export class RendererPipeline {
             1 / Math.max(this.cloudPass.resolution.y, 1),
           ),
         },
+        uUnderwaterDepthM: { value: 0.0 },
+        uTime: { value: 0.0 },
       },
       vertexShader: FULLSCREEN_VS,
       fragmentShader: HDR_COMPOSITE_FS,
@@ -578,9 +602,11 @@ export class RendererPipeline {
     this._camUp.copy(absCam).divideScalar(Math.max(camR, 1));
     const sunZenithCos = this._camUp.dot(sunDir);
 
+    const underwaterDepthM = camAltM < 0 ? Math.max(-camAltM, 0) : 0;
+
     // 1. Update Sky-View LUT when inside/near Earth's atmosphere
     if (this.atmoEnabled) {
-      this.atmoLuts.updateSkyView(renderer, camAltM, sunZenithCos);
+      this.atmoLuts.updateSkyView(renderer, Math.max(camAltM, 1), sunZenithCos);
     }
 
     // 2. Render Opaque Scene + Stars/Sun into Linear HDR RenderTarget + DepthTexture
@@ -592,8 +618,8 @@ export class RendererPipeline {
     renderer.clear(true, true, false);
     renderer.render(scene, camera);
 
-    // 3. Render Half-Res Depth-Aware Volumetric Clouds
-    this.cloudPass.uniforms.uEnabled.value = this.cloudsEnabled ? 1.0 : 0.0;
+    // 3. Render Half-Res Depth-Aware Volumetric Clouds (skip when submerged)
+    this.cloudPass.uniforms.uEnabled.value = (this.cloudsEnabled && underwaterDepthM < 0.45) ? 1.0 : 0.0;
     const cloudTex = this.cloudPass.render(
       renderer,
       camera,
@@ -625,7 +651,9 @@ export class RendererPipeline {
     u.uReversedZ.value = isReversedZ ? 1.0 : 0.0;
     u.uSunDir.value.copy(sunDir);
     u.uAtmoEnabled.value = this.atmoEnabled ? 1.0 : 0.0;
-    u.uCloudsEnabled.value = (this.cloudsEnabled && camAltKm <= 1500.0) ? 1.0 : 0.0;
+    u.uCloudsEnabled.value = (this.cloudsEnabled && camAltKm <= 1500.0 && underwaterDepthM < 0.45) ? 1.0 : 0.0;
+    u.uUnderwaterDepthM.value = underwaterDepthM;
+    u.uTime.value = performance.now() * 0.001;
 
     const prevAutoClear = renderer.autoClear;
     renderer.autoClear = false;
