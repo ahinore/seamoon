@@ -769,6 +769,13 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunIntensity;
         float dayAmt = smoothstep(-0.14, 0.14, sunH);
 
+        // Hide vertical LOD tile skirts when viewing from underwater so no curtain walls appear below the surface
+        if (uCamAltKm < 0.002) {
+          vec3 faceN = cross(dFdx(vWorld), dFdy(vWorld));
+          float fnLen = length(faceN);
+          if (fnLen > 1e-9 && abs(dot(faceN / fnLen, up)) < 0.5) discard;
+        }
+
         // Underwater view looking UP at the ocean surface: Snell's Window + Total Internal Reflection!
         if (!gl_FrontFacing) {
           vec3 Ndown = -N;
