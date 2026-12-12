@@ -83,6 +83,75 @@ vec4 pRidged3Grad(vec3 x, float period) {
 }
 `;
 
+// Fast 1-pass NASA Blue Marble / Himawari-9 Orbital Cloud Shell (active ONLY above 140 km).
+// Renders Coriolis-warped mid-latitude cyclones, equatorial ITCZ cloud belt, clear subtropical desert belts,
+// parallax drop-shadows on land/ocean below, and warm sunset terminator scattering.
+const ORBITAL_CLOUDS_GLSL = /* glsl */ `
+float sampleOrbitalCloudDensity(vec3 upN, float cloudTime, float cover) {
+  float lat = asin(clamp(upN.y, -1.0, 1.0));
+  float absLat = abs(lat) / 1.5707963;
+  float zonalDrift = cloudTime * 0.00018 * mix(-0.7, 1.35, smoothstep(0.18, 0.55, absLat));
+  float ca = cos(zonalDrift), sa = sin(zonalDrift);
+  vec3 p = vec3(upN.x * ca - upN.z * sa, upN.y, upN.x * sa + upN.z * ca);
+
+  // Coriolis synoptic vortex warp -> authentic comma-shaped cyclone spirals
+  vec4 w1 = pNoise3Grad(p * 3.8 + vec3(1.7, 4.3, 2.9), 32.0);
+  vec4 w2 = pNoise3Grad(p * 9.5 + w1.yzw * 0.42 + vec3(6.1, 2.2, 8.4), 64.0);
+  vec3 swirl = cross(upN, w1.yzw * 0.16 + w2.yzw * 0.065);
+  vec3 q = normalize(p + swirl);
+
+  float cSyn = pNoise3Grad(q * 6.5   + vec3(3.1, 8.2, 1.4), 64.0).x;
+  float cMed = pNoise3Grad(q * 19.0  + vec3(7.4, 2.9, 5.8), 128.0).x;
+  float cFin = pNoise3Grad(q * 54.0  + vec3(2.3, 6.7, 9.1), 256.0).x;
+  float cWsp = pNoise3Grad(q * 135.0 + vec3(5.2, 1.8, 3.6), 512.0).x;
+
+  // Global climate cloud belts: ITCZ equator + dry subtropical desert belt + mid-latitude storm tracks
+  float itcz = 0.21 * exp(-pow(absLat / 0.14, 2.0));
+  float subtropClear = -0.15 * exp(-pow((absLat - 0.30) / 0.11, 2.0));
+  float midLatStorm = 0.16 * exp(-pow((absLat - 0.58) / 0.19, 2.0));
+  float beltBias = itcz + subtropClear + midLatStorm;
+
+  float base = cSyn * 0.46 + cMed * 0.30 + cFin * 0.16 + cWsp * 0.08 + beltBias;
+  float thresh = mix(0.69, 0.44, clamp(cover, 0.0, 1.0));
+  float dens = smoothstep(thresh, thresh + 0.23, base);
+  float wisps = smoothstep(0.40, 0.86, cFin * 0.55 + cWsp * 0.45);
+  return clamp(dens * (0.62 + 0.52 * wisps), 0.0, 0.95);
+}
+
+vec3 applyOrbitalClouds(
+  vec3 surfCol,
+  vec3 upN,
+  vec3 sunDir,
+  float sunH,
+  float camAltKm,
+  float cloudTime,
+  float cover,
+  vec3 sunIrrad,
+  vec3 skyFill
+) {
+  float orbW = smoothstep(140.0, 290.0, camAltKm) * smoothstep(0.01, 0.15, cover);
+  if (orbW <= 0.001) return surfCol;
+
+  float dens = sampleOrbitalCloudDensity(upN, cloudTime, cover);
+  vec3 shDir = normalize(upN + sunDir * 0.0028);
+  float shDens = sampleOrbitalCloudDensity(shDir, cloudTime, cover);
+  float shadowFactor = 1.0 - shDens * 0.58 * smoothstep(-0.02, 0.18, sunH) * orbW;
+  vec3 shadowedSurf = surfCol * shadowFactor;
+
+  if (dens <= 0.002) return shadowedSurf;
+
+  float litNdl = smoothstep(-0.09, 0.22, sunH);
+  float termWarm = exp(-pow((sunH - 0.02) / 0.09, 2.0));
+  vec3 cloudSunTint = mix(vec3(0.98, 0.99, 1.02), vec3(1.18, 0.62, 0.32), termWarm * 0.72);
+  vec3 cloudCol = cloudSunTint * (sunIrrad * (0.30 + 0.70 * max(sunH, 0.0)) * litNdl * 0.94 + skyFill * 0.28 * litNdl);
+  float edgeBoost = 1.0 + clamp((dens - shDens) * 0.48, -0.18, 0.28) * litNdl;
+  cloudCol *= edgeBoost;
+
+  float alpha = dens * orbW * 0.92;
+  return mix(shadowedSurf, cloudCol, alpha);
+}
+`;
+
 /**
  * AAA Earth Terrain PBR Material (Linear HDR output for RendererPipeline).
  *
@@ -176,6 +245,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       ${atmosphereCommonGLSL}
       ${cloudShadowMapGLSL}
       ${PERIODIC_NOISE_GLSL}
+      ${ORBITAL_CLOUDS_GLSL}
 
       void main() {
         vec3 N0 = normalize(vN);
@@ -243,20 +313,25 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
                    - moist * 0.06;
         float snowH = 3350.0 - temp * 2950.0 + macroVar * 210.0;
 
-        // Rich, filmic, NASA Blue Marble + MSFS calibrated linear albedos
+        // Rich, filmic, NASA Blue Marble Next-Gen + MSFS calibrated linear albedos
         vec3 colOceanFloor = mix(vec3(0.06, 0.20, 0.25), vec3(0.008, 0.028, 0.072), clamp(-h / 2200.0, 0.0, 1.0));
-        vec3 colSandDry    = mix(vec3(0.50, 0.41, 0.27), vec3(0.58, 0.49, 0.34), nClose.x);
-        vec3 colSandWet    = vec3(0.16, 0.13, 0.088);
-        vec3 colDesert     = mix(vec3(0.46, 0.32, 0.18), vec3(0.56, 0.42, 0.24), clamp(0.5 + orbVar + (nMid.x - 0.5) * wMid, 0.0, 1.0));
-        vec3 colSavanna    = mix(vec3(0.24, 0.26, 0.10), vec3(0.32, 0.29, 0.13), nMid.x);
-        vec3 colGrass      = mix(vec3(0.085, 0.195, 0.052), vec3(0.165, 0.245, 0.075), clamp(nMid.x * 0.65 + nClose.x * 0.35, 0.0, 1.0));
-        vec3 colForest     = mix(vec3(0.028, 0.095, 0.030), vec3(0.058, 0.140, 0.044), clamp(nFine.x * 0.6 + orbMeso * 0.4, 0.0, 1.0));
-        // Boreal dark spruce at higher latitudes
-        float borealT = smoothstep(0.48, 0.72, latNorm);
-        colForest = mix(colForest, vec3(0.022, 0.068, 0.036), borealT * 0.65);
+        vec3 colSandDry    = mix(vec3(0.48, 0.39, 0.25), vec3(0.57, 0.48, 0.33), nClose.x);
+        vec3 colSandWet    = vec3(0.15, 0.125, 0.085);
+        // Sahara erg ochre <-> terracotta iron-oxide desert basins <-> pale salt flats
+        vec3 desertOchre   = mix(vec3(0.45, 0.31, 0.17), vec3(0.58, 0.43, 0.25), clamp(0.5 + orbVar + (nMid.x - 0.5) * wMid, 0.0, 1.0));
+        vec3 desertRed     = vec3(0.42, 0.21, 0.115);
+        vec3 colDesert     = mix(desertOchre, desertRed, smoothstep(0.52, 0.85, orbMacro) * 0.55);
+        vec3 colSavanna    = mix(vec3(0.22, 0.24, 0.095), vec3(0.32, 0.28, 0.125), clamp(nMid.x * 0.6 + orbMeso * 0.4, 0.0, 1.0));
+        vec3 colGrass      = mix(vec3(0.072, 0.165, 0.044), vec3(0.145, 0.215, 0.064), clamp(nMid.x * 0.55 + nClose.x * 0.30 + orbMeso * 0.15, 0.0, 1.0));
+        // Equatorial rainforest (deep humid emerald) -> temperate mixed -> boreal spruce taiga
+        vec3 colForest     = mix(vec3(0.022, 0.082, 0.026), vec3(0.048, 0.122, 0.038), clamp(nFine.x * 0.55 + orbMeso * 0.45, 0.0, 1.0));
+        float tropT        = 1.0 - smoothstep(0.14, 0.32, latNorm);
+        float borealT      = smoothstep(0.48, 0.72, latNorm);
+        colForest = mix(colForest, vec3(0.018, 0.076, 0.022), tropT * 0.55);
+        colForest = mix(colForest, vec3(0.020, 0.060, 0.034), borealT * 0.68);
 
-        vec3 colHighland   = mix(vec3(0.10, 0.165, 0.068), vec3(0.18, 0.175, 0.092), nMid.x);
-        vec3 colTundra     = mix(vec3(0.165, 0.165, 0.125), vec3(0.135, 0.155, 0.105), moist * 0.5 + 0.5);
+        vec3 colHighland   = mix(vec3(0.095, 0.145, 0.062), vec3(0.175, 0.160, 0.088), clamp(nMid.x * 0.65 + orbMeso * 0.35, 0.0, 1.0));
+        vec3 colTundra     = mix(vec3(0.165, 0.158, 0.118), vec3(0.125, 0.142, 0.095), moist * 0.5 + 0.5);
 
         // Stratified alpine granite & basalt cliffs with crevice darkening (cool neutral slate, never purple)
         float strataPhase = h * 0.11 + nMid.x * 5.5 + nFine.x * 1.8;
@@ -318,8 +393,45 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec3 effRockCol   = mix(colRock, colCanyon, smoothstep(0.10, 0.50, canyonFeat));
         albedo = mix(albedo, effRockCol, rockMask);
 
-        // ---- Procedural Urban Street Grid & City Plazas (urbanFeat > 0.10) ----
         float urbanMask = smoothstep(0.10, 0.28, urbanFeat) * (1.0 - rockMask);
+
+        // ---- Human Agricultural Patchwork Fields in Flat Temperate Lowlands (MSFS Realism!) ----
+        // Strictly gated so it runs ONLY on flat fertile temperate plains outside forests/cities/rivers!
+        float farmZone = smoothstep(10.0, 32.0, h) * (1.0 - smoothstep(220.0, 380.0, h))
+                       * (1.0 - smoothstep(0.04, 0.12, slope))
+                       * smoothstep(-0.14, 0.08, moist)
+                       * (1.0 - smoothstep(0.50, 0.66, latNorm))
+                       * (1.0 - forestFeat) * (1.0 - rockMask) * (1.0 - urbanMask)
+                       * smoothstep(0.40, 0.66, orbMacro * 0.6 + nMacro.x * 0.4);
+        if (farmZone > 0.01 && (wMacro + wMid > 0.001)) {
+          vec3 refF = (abs(upN.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+          vec3 eF = normalize(cross(refF, upN));
+          vec3 nF = cross(upN, eF);
+          // Regional field orientation angle varies gently across valleys (never one rigid world grid!)
+          float fAng = floor(orbMacro * 6.0) * 0.52;
+          float cf = cos(fAng), sf = sin(fAng);
+          vec2 fXY = vec2(dot(detailP, eF), dot(detailP, nF));
+          vec2 rXY = vec2(fXY.x * cf - fXY.y * sf, fXY.x * sf + fXY.y * cf);
+          vec2 parcelId = floor(rXY / vec2(256.0, 192.0));
+          vec2 parcelUv = fract(rXY / vec2(256.0, 192.0));
+          float pRoll = pHash13(vec3(mod(parcelId, 16.0), 17.3));
+          float pRoll2 = pHash13(vec3(mod(parcelId, 16.0), 43.1));
+          // Hedgerow / dirt lane border between parcels
+          float border = max(1.0 - smoothstep(0.015, 0.042, min(parcelUv.x, 1.0 - parcelUv.x)),
+                             1.0 - smoothstep(0.018, 0.048, min(parcelUv.y, 1.0 - parcelUv.y)));
+          // Subtle plowed furrow stripes visible up close
+          float furrows = (wClose > 0.01) ? (0.94 + 0.06 * sin(parcelUv.x * 94.0) * wClose) : 1.0;
+          vec3 cLoam    = vec3(0.165, 0.118, 0.074);
+          vec3 cWheat   = vec3(0.35, 0.28, 0.135);
+          vec3 cPasture = vec3(0.095, 0.185, 0.052);
+          vec3 cCrop    = vec3(0.155, 0.195, 0.072);
+          vec3 fCol = (pRoll < 0.22) ? cLoam : (pRoll < 0.48) ? cWheat : (pRoll < 0.76) ? cPasture : cCrop;
+          fCol *= (0.86 + 0.28 * pRoll2) * furrows;
+          fCol = mix(fCol, vec3(0.032, 0.075, 0.025), border * 0.72); // tree-lined hedgerows
+          albedo = mix(albedo, fCol, farmZone * clamp(wMacro * 0.65 + wMid * 0.45, 0.0, 0.88));
+        }
+
+        // ---- Procedural Urban Street Grid & City Plazas (urbanFeat > 0.10) ----
         float streetMask = 0.0;
         if (urbanMask > 0.001) {
           // Local orthogonal city grid aligned to East/North tangent frame
@@ -327,21 +439,31 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           vec3 eastDir = normalize(cross(refAxis, upN));
           vec3 northDir = cross(upN, eastDir);
           vec2 cityXY = vec2(dot(detailP, eastDir), dot(detailP, northDir));
-          // 64 m city blocks (exact divisor of 4096 m) + 128 m major boulevards
+          // 64 m city blocks (exact divisor of 4096 m) + 256 m major boulevards
           vec2 blk = fract(cityXY / 64.0);
           vec2 blvd = fract(cityXY / 256.0);
-          float roadMinor = max(1.0 - smoothstep(0.05, 0.11, min(blk.x, 1.0 - blk.x)),
-                                1.0 - smoothstep(0.05, 0.11, min(blk.y, 1.0 - blk.y)));
-          float roadMajor = max(1.0 - smoothstep(0.025, 0.055, min(blvd.x, 1.0 - blvd.x)),
-                                1.0 - smoothstep(0.025, 0.055, min(blvd.y, 1.0 - blvd.y)));
-          streetMask = clamp(max(roadMinor * 0.82, roadMajor), 0.0, 1.0);
+          float dMinor = min(min(blk.x, 1.0 - blk.x), min(blk.y, 1.0 - blk.y));
+          float dMajor = min(min(blvd.x, 1.0 - blvd.x), min(blvd.y, 1.0 - blvd.y));
+          float roadMinor = 1.0 - smoothstep(0.045, 0.095, dMinor);
+          float roadMajor = 1.0 - smoothstep(0.022, 0.048, dMajor);
+          float sidewalk  = (1.0 - smoothstep(0.095, 0.135, dMinor)) * (1.0 - roadMinor);
+          streetMask = clamp(max(roadMinor * 0.85, roadMajor), 0.0, 1.0);
           // Urban green parks (~15% of city blocks stay lush green)
           float parkRoll = pNoise3Grad(detailP * (1.0 / 128.0) + vec3(5.2, 1.9, 8.3), 32.0).x;
           float isPark = smoothstep(0.68, 0.78, parkRoll) * (1.0 - smoothstep(0.65, 0.85, urbanFeat));
-          vec3 colAsphalt  = vec3(0.065, 0.068, 0.074);
-          vec3 colConcrete = mix(vec3(0.19, 0.195, 0.20), vec3(0.27, 0.26, 0.245), nFine.x);
-          vec3 colUrban = mix(colConcrete, colAsphalt, streetMask);
-          colUrban = mix(colUrban, vec3(0.075, 0.16, 0.055), isPark * (1.0 - streetMask));
+          vec3 colAsphalt  = vec3(0.058, 0.062, 0.068) * (0.90 + 0.20 * nClose.x);
+          // Crisp dashed centerlines on major boulevards at close range
+          if (wClose > 0.02 && roadMajor > 0.5) {
+            float clX = 1.0 - smoothstep(0.002, 0.0045, min(blvd.x, 1.0 - blvd.x));
+            float clY = 1.0 - smoothstep(0.002, 0.0045, min(blvd.y, 1.0 - blvd.y));
+            float dash = step(0.45, fract((blvd.x + blvd.y) * 18.0));
+            colAsphalt = mix(colAsphalt, vec3(0.55, 0.50, 0.26), max(clX, clY) * dash * wClose * 0.75);
+          }
+          vec3 colConcrete = mix(vec3(0.18, 0.185, 0.19), vec3(0.26, 0.25, 0.235), nFine.x);
+          vec3 colSidewalk = vec3(0.27, 0.27, 0.265);
+          vec3 colUrban = mix(colConcrete, colSidewalk, sidewalk * wFine * 0.75);
+          colUrban = mix(colUrban, colAsphalt, streetMask);
+          colUrban = mix(colUrban, vec3(0.065, 0.145, 0.048), isPark * (1.0 - streetMask));
           // Blend urban smoothly into terrain (stronger street detail at mid/close range)
           albedo = mix(albedo, colUrban, urbanMask * (0.55 + 0.45 * wMid));
         }
@@ -381,17 +503,22 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         rough = mix(rough, 0.06, riverWater);                      // mirror-reflective flowing river!
         rough = mix(rough, 0.30, snowMask);                        // crisp snow sparkle
 
-        // ---- High-Frequency Micro-Albedo & Crevice AO ----
+        // ---- High-Frequency Micro-Albedo & Crevice AO (crisp soil, pebbles & grass tufts up close!) ----
         float microAo = 1.0;
         if (uDetail > 0.5) {
-          float grit = (nFine.x - 0.5) * 0.22 * wFine
-                     + (nClose.x - 0.5) * 0.30 * wClose
-                     + (nMicro.x - 0.5) * 0.28 * wMicro;
+          float grit = (nFine.x - 0.5) * 0.26 * wFine
+                     + (nClose.x - 0.5) * 0.36 * wClose
+                     + (nMicro.x - 0.5) * 0.38 * wMicro;
+          // Crisp pebble / grass-tuft micro speckle within ~35 m of camera
+          if (wMicro > 0.02) {
+            float speck = pNoise3Grad(detailP * (1.0 / 0.22), 18618.0).x;
+            grit += (speck - 0.5) * 0.28 * wMicro * (1.0 - urbanMask * 0.6);
+          }
           albedo *= (1.0 + grit * (1.0 - snowMask * 0.65));
           // Crevice ambient occlusion in rock fissures & forest floor
           float rockAo = mix(1.0, mix(0.64, 1.04, rRock.x), rockMask * wFine);
-          float closeAo = mix(0.80, 1.06, nClose.x);
-          microAo = rockAo * mix(1.0, closeAo, wClose * 0.82);
+          float closeAo = mix(0.76, 1.08, nClose.x * 0.6 + nMicro.x * 0.4);
+          microAo = rockAo * mix(1.0, closeAo, clamp(wClose * 0.72 + wMicro * 0.28, 0.0, 1.0));
         }
 
         // ---- Crisp Multi-Scale Analytic Micro-Normals (tangent-projected 3D gradient) ----
@@ -544,6 +671,9 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           }
         }
 
+        // ---- Orbital NASA Blue Marble Cloud Shell + Parallax Shadows (active ONLY above 140 km!) ----
+        col = applyOrbitalClouds(col, upN, uSunDir, sunH, uCamAltKm, uCloudTime, uCloudCover, sunIrrad, skyFill);
+
         // ---- Lander Floodlight Pool ----
         if (uLampOn > 0.001) {
           vec3 toLamp = uLampPos - vWorld;
@@ -555,6 +685,9 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         }
 
         // ---- Wireframe overlay ----
+        // ---- Orbital NASA Blue Marble Cloud Shell + Parallax Shadows over Ocean (active ONLY above 140 km!) ----
+        col = applyOrbitalClouds(col, up, uSunDir, sunH, uCamAltKm, uCloudTime, uCloudCover, sunIrrad, max(skyMs * 0.55, vec3(0.003, 0.005, 0.010)));
+
         if (uWire > 0.5) {
           float fx = fwidth(vGrid.x) + 1e-6;
           float fy = fwidth(vGrid.y) + 1e-6;
@@ -654,6 +787,7 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
       ${atmosphereCommonGLSL}
       ${cloudShadowMapGLSL}
       ${PERIODIC_NOISE_GLSL}
+      ${ORBITAL_CLOUDS_GLSL}
 
       // Organic multi-scale ocean wave & wind-gust spectrum (ZERO plaid grids, ZERO Nyquist moire!)
       // Uses domain-warped non-orthogonal 3D periodic gradient noise + curved wind-modulated swells,
@@ -892,6 +1026,9 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
           vec3 foamLit = vec3(0.88, 0.92, 0.95) * (sunIrrad * max(ndl, 0.20) * cShadow + skyMs * 0.58 * dayAmt);
           col = mix(col, foamLit, clamp(foam * 0.88, 0.0, 0.90));
         }
+
+        // ---- Orbital NASA Blue Marble Cloud Shell + Parallax Shadows over Ocean (active ONLY above 140 km!) ----
+        col = applyOrbitalClouds(col, up, uSunDir, sunH, uCamAltKm, uCloudTime, uCloudCover, sunIrrad, max(skyMs * 0.55, vec3(0.003, 0.005, 0.010)));
 
         if (uWire > 0.5) {
           col = mix(col, vec3(0.5, 0.85, 1.0), 0.35);

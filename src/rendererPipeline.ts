@@ -651,7 +651,8 @@ export class RendererPipeline {
     u.uReversedZ.value = isReversedZ ? 1.0 : 0.0;
     u.uSunDir.value.copy(sunDir);
     u.uAtmoEnabled.value = this.atmoEnabled ? 1.0 : 0.0;
-    u.uCloudsEnabled.value = (this.cloudsEnabled && camAltKm <= 1500.0 && underwaterDepthM < 0.45) ? 1.0 : 0.0;
+    // Hand off seamlessly from 3D volumetric clouds (<= 320 km) to the 1-pass Analytic Orbital Cloud Shell (> 140 km)
+    u.uCloudsEnabled.value = (this.cloudsEnabled && camAltKm <= 320.0 && underwaterDepthM < 0.45) ? 1.0 : 0.0;
     u.uUnderwaterDepthM.value = underwaterDepthM;
     u.uTime.value = performance.now() * 0.001;
 
