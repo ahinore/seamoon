@@ -655,66 +655,85 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
       ${cloudShadowMapGLSL}
       ${PERIODIC_NOISE_GLSL}
 
-      // 8-wave multi-directional trochoidal/Gerstner-like wave slope & crest elevation
-      // Exact integer harmonics of 4096m -> 100% seamless across floating-origin rebases!
-      vec3 waveEval2D(vec2 p, vec4 w) {
-        const float KBASE = 6.28318530718 / 4096.0;
-        vec2 k0 = vec2(  11.0,    5.0) * KBASE;   // ~340 m primary ocean swell
-        vec2 k1 = vec2(  -7.0,   19.0) * KBASE;   // ~200 m cross swell
-        vec2 k2 = vec2(  37.0,   23.0) * KBASE;   // ~94 m wind swell
-        vec2 k3 = vec2( -67.0,   43.0) * KBASE;   // ~51 m mid wave
-        vec2 k4 = vec2( 113.0,  -97.0) * KBASE;   // ~27 m chop
-        vec2 k5 = vec2(-181.0, -149.0) * KBASE;   // ~17 m short chop
-        vec2 k6 = vec2( 317.0,  229.0) * KBASE;   // ~10.5 m ripple
-        vec2 k7 = vec2(-547.0,  389.0) * KBASE;   // ~6.1 m capillary
+      // Organic multi-scale ocean wave & wind-gust spectrum (ZERO plaid grids, ZERO Nyquist moire!)
+      // Uses domain-warped non-orthogonal 3D periodic gradient noise + curved wind-modulated swells,
+      // strictly filtered by foreshortened pixel footprint (pxFoot).
+      vec4 evalOrganicOcean(
+        vec3 N0,
+        vec3 up,
+        vec3 detailP,
+        float wMacro,
+        float wSwell,
+        float wMid,
+        float wFine,
+        float wMicro,
+        float surfCalm,
+        out float outWindPatch,
+        out float outUnresolvedVar
+      ) {
+        // Build smooth wind-aligned tangent drift so gusts form natural streaks across the sea
+        vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 east = normalize(cross(refA, up));
+        vec3 north = cross(up, east);
+        vec3 windDir = normalize(east * 0.82 + north * 0.57);
+        vec3 crossDir = normalize(cross(up, windDir));
 
-        float p0 = dot(p, k0) + uTime * 0.48;
-        float p1 = dot(p, k1) + uTime * 0.62;
-        float p2 = dot(p, k2) + uTime * 1.05;
-        float p3 = dot(p, k3) + uTime * 1.42;
-        float p4 = dot(p, k4) + uTime * 2.05;
-        float p5 = dot(p, k5) + uTime * 2.65;
-        float p6 = dot(p, k6) + uTime * 3.45;
-        float p7 = dot(p, k7) + uTime * 4.55;
+        // Macro wind-gust streaks & glassy calm slicks (180 m .. 1 km scale, always smooth)
+        vec4 gBig  = pNoise3Grad(detailP * (1.0 / 512.0) + windDir * (uTime * 0.012), 8.0);
+        vec4 gMed  = pNoise3Grad(detailP * (1.0 / 128.0) + windDir * (uTime * 0.025) + crossDir * 3.7, 32.0);
+        float gustRaw = gBig.x * 0.62 + gMed.x * 0.38;
+        float windPatch = smoothstep(0.18, 0.84, gustRaw); // 0 = glassy calm slick, 1 = wind-ruffled chop
+        outWindPatch = windPatch;
 
-        // Sharpened trochoidal wave slopes (exp(sin-1) peaks look far more realistic than plain sine!)
-        vec2 s = vec2(0.0);
+        // Domain-warped organic coordinates so waves curve naturally instead of forming ruler-straight lines
+        vec3 warp = (gBig.yzw * 18.0 + gMed.yzw * 7.5);
+        warp -= up * dot(warp, up);
+        vec3 wp = detailP + warp;
+
+        vec3 g = vec3(0.0);
         float crest = 0.0;
+        float gustAmp = mix(0.28, 1.22, windPatch) * surfCalm;
 
-        float e0 = exp(sin(p0) - 1.0); s += k0 * (cos(p0) * e0 * 3.4 * w.x); crest += e0 * 0.28 * w.x;
-        float e1 = exp(sin(p1) - 1.0); s += k1 * (cos(p1) * e1 * 2.2 * w.x); crest += e1 * 0.20 * w.x;
-        float e2 = exp(sin(p2) - 1.0); s += k2 * (cos(p2) * e2 * 1.5 * w.y); crest += e2 * 0.20 * w.y;
-        float e3 = exp(sin(p3) - 1.0); s += k3 * (cos(p3) * e3 * 0.95 * w.y); crest += e3 * 0.16 * w.y;
-        float e4 = exp(sin(p4) - 1.0); s += k4 * (cos(p4) * e4 * 0.52 * w.z); crest += e4 * 0.12 * w.z;
-        float e5 = exp(sin(p5) - 1.0); s += k5 * (cos(p5) * e5 * 0.30 * w.z); crest += e5 * 0.09 * w.z;
-        s += k6 * (cos(p6) * 0.16 * w.w);
-        s += k7 * (cos(p7) * 0.09 * w.w);
-
-        return vec3(s, crest);
-      }
-
-      // Spherical triplanar wave normal + wave crest factor
-      vec4 sphericalWaveNormal(vec3 N0, vec3 detailP, vec4 w, float noiseW) {
-        vec3 bw = pow(abs(N0), vec3(4.0));
-        bw /= max(bw.x + bw.y + bw.z, 1e-4);
-
-        vec3 eXY = waveEval2D(detailP.xy, w);
-        vec3 eXZ = waveEval2D(detailP.xz, w);
-        vec3 eYZ = waveEval2D(detailP.yz, w);
-
-        vec3 g = vec3(eXY.x, eXY.y, 0.0) * bw.z
-               + vec3(eXZ.x, 0.0, eXZ.y) * bw.y
-               + vec3(0.0, eYZ.x, eYZ.y) * bw.x;
-        float crest = eXY.z * bw.z + eXZ.z * bw.y + eYZ.z * bw.x;
-
-        if (noiseW > 0.001) {
-          vec4 j1 = pNoise3Grad(detailP * (1.0 / 32.0) + vec3(uTime * 0.045, 0.0, -uTime * 0.032), 128.0);
-          vec4 j2 = pNoise3Grad(detailP * (1.0 / 8.0)  + vec3(-uTime * 0.075, uTime * 0.03, 0.0), 512.0);
-          g += (j1.yzw * 0.42 + j2.yzw * 0.34) * noiseW;
+        // 1. Long curved ocean swells (~160..280 m) - directional but organically warped
+        if (wMacro > 0.001) {
+          float sw1 = dot(wp, windDir) * (6.2831853 / 220.0) - uTime * 0.55 + gBig.x * 2.8;
+          float sw2 = dot(wp, normalize(windDir * 0.65 - crossDir * 0.76)) * (6.2831853 / 145.0) - uTime * 0.72 + gMed.x * 2.4;
+          float e1 = exp(sin(sw1) - 1.0);
+          float e2 = exp(sin(sw2) - 1.0);
+          g += windDir * (cos(sw1) * e1 * 0.14 * wMacro * (0.55 + 0.45 * gustAmp));
+          g += normalize(windDir * 0.65 - crossDir * 0.76) * (cos(sw2) * e2 * 0.10 * wMacro * (0.55 + 0.45 * gustAmp));
+          crest += (e1 * 0.34 + e2 * 0.24) * wMacro * gustAmp;
         }
 
+        // 2. Non-orthogonal 3D periodic gradient octaves (completely isotropic & organic, zero grid!)
+        if (wSwell > 0.001) {
+          vec4 o1 = pNoise3Grad(wp * (1.0 / 64.0) + windDir * (uTime * 0.09) + vec3(1.3, 4.7, 2.1), 64.0);
+          g += o1.yzw * (0.28 * wSwell * gustAmp);
+          crest += smoothstep(0.45, 0.85, o1.x) * 0.24 * wSwell * gustAmp;
+        }
+        if (wMid > 0.001) {
+          vec4 o2 = pNoise3Grad(wp * (1.0 / 24.0) - windDir * (uTime * 0.15) + crossDir * (uTime * 0.06) + vec3(7.1, 2.3, 5.9), 170.0);
+          g += o2.yzw * (0.26 * wMid * gustAmp);
+          crest += smoothstep(0.48, 0.88, o2.x) * 0.18 * wMid * gustAmp;
+        }
+        if (wFine > 0.001) {
+          vec4 o3 = pNoise3Grad(detailP * (1.0 / 8.0) + windDir * (uTime * 0.24) - crossDir * (uTime * 0.14) + vec3(3.9, 8.2, 1.4), 512.0);
+          g += o3.yzw * (0.22 * wFine * gustAmp);
+          crest += smoothstep(0.52, 0.90, o3.x) * 0.12 * wFine * gustAmp;
+        }
+        if (wMicro > 0.001) {
+          vec4 o4 = pNoise3Grad(detailP * (1.0 / 2.5) - windDir * (uTime * 0.42) + crossDir * (uTime * 0.28) + vec3(9.4, 5.1, 6.8), 1638.0);
+          g += o4.yzw * (0.15 * wMicro * gustAmp);
+        }
+
+        // Unresolved sub-pixel wave slope variance -> folded cleanly into PBR roughness (Toksvig filtering)
+        outUnresolvedVar = ((1.0 - wMid) * 0.28 + (1.0 - wFine) * 0.42 + (1.0 - wMicro) * 0.30) * gustAmp;
+
+        // Tangent-project and softly clamp slope magnitude so grazing waves never invert or turn patchy
         g -= N0 * dot(g, N0);
-        return vec4(normalize(N0 - g * 0.62), crest);
+        float gLen = length(g);
+        if (gLen > 0.48) g *= (0.48 / gLen);
+        return vec4(normalize(N0 - g * 0.68), crest);
       }
 
       void main() {
@@ -726,23 +745,23 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         vec3 up = roKm / max(rKm, 1e-4);
         vec3 detailP = vWorld + uOriginMod;
 
-        // Per-octave LOD weights by screen pixel footprint (kills distant moire/aliasing!)
-        float pxPerPatch = 1024.0 / max(vPxPerM, 1e-4);
-        float nearW = smoothstep(14.0, 140.0, pxPerPatch);
-        float midW  = smoothstep(2.0,  38.0,  pxPerPatch);
-        float farW  = smoothstep(0.45, 8.5,   pxPerPatch);
+        // Strict foreshortened pixel footprint on the ocean plane (meters/pixel) -> kills all grazing moire!
+        float viewCos = max(abs(dot(N0, V)), 0.12);
+        float pxFoot = vPxPerM / viewCos;
+        float wMacro = 1.0 - smoothstep(140.0, 480.0, pxFoot);
+        float wSwell = 1.0 - smoothstep(22.0,  78.0,  pxFoot);
+        float wMid   = 1.0 - smoothstep(7.5,   26.0,  pxFoot);
+        float wFine  = 1.0 - smoothstep(2.2,   8.0,   pxFoot);
+        float wMicro = 1.0 - smoothstep(0.65,  2.4,   pxFoot);
+        float farW = wMacro;
+        float midW = wMid;
+        float nearW = wFine;
 
-        float surfCalm = clamp(vDepth / 14.0, 0.22, 1.0);
-        vec4 wamp = vec4(
-          farW * 0.90,
-          farW * 0.72 + midW * 0.55,
-          midW * 0.90,
-          nearW * 1.00
-        ) * surfCalm;
-
-        float noiseW = (0.14 * farW + 0.20 * midW + 0.16 * nearW) * surfCalm;
-        vec4 waveRes = (dot(wamp, vec4(1.0)) + noiseW > 0.001)
-          ? sphericalWaveNormal(N0, detailP, wamp, noiseW)
+        float surfCalm = clamp(vDepth / 16.0, 0.22, 1.0);
+        float windPatch = 0.5;
+        float unresolvedVar = 0.0;
+        vec4 waveRes = (wMacro > 0.001)
+          ? evalOrganicOcean(N0, up, detailP, wMacro, wSwell, wMid, wFine, wMicro, surfCalm, windPatch, unresolvedVar)
           : vec4(N0, 0.0);
         vec3 N = waveRes.xyz;
         float waveCrest = waveRes.w;
@@ -757,10 +776,11 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
           ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
           : 1.0;
 
-        // Rich Beer-Lambert Depth Absorption: crystal turquoise cove -> emerald shelf -> deep sapphire ocean
-        vec3 ultraShallow = vec3(0.11, 0.40, 0.36);
-        vec3 midTeal      = vec3(0.018, 0.115, 0.155);
-        vec3 deepSapphire = vec3(0.003, 0.017, 0.052);
+        // Rich Beer-Lambert Depth Absorption + subtle natural ocean-current color variation
+        float currVar = pNoise3Grad(up * 28.0 + vec3(2.1, 6.4, 3.8), 128.0).x;
+        vec3 ultraShallow = vec3(0.085, 0.36, 0.35);
+        vec3 midTeal      = mix(vec3(0.014, 0.105, 0.155), vec3(0.022, 0.135, 0.165), currVar);
+        vec3 deepSapphire = mix(vec3(0.0025, 0.015, 0.052), vec3(0.0055, 0.026, 0.068), currVar * 0.65 + windPatch * 0.35);
         float t1 = 1.0 - exp(-vDepth / 10.0);
         float t2 = 1.0 - exp(-vDepth / 58.0);
         vec3 bodyAlbedo = mix(mix(ultraShallow, midTeal, t1), deepSapphire, t2);
@@ -825,34 +845,38 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         }
         skyRef *= (0.48 + 0.52 * cShadow);
 
-        // Sparkling Dual-Lobe GGX HDR Sun Glitter (sharp sparkle core + warm broad sheen -> triggers Bloom!)
+        // Sparkling Dual-Lobe GGX HDR Sun Glitter with Toksvig sub-pixel roughness filtering
+        // Calm slicks (low windPatch) mirror the sky; windy patches scatter crisp sunlit chop!
         vec3 H = normalize(V + uSunDir);
         float ndh = max(dot(N, H), 0.0);
         float sunVis = smoothstep(-0.02, 0.10, sunH);
 
-        float roughSharp = mix(0.18, 0.038, nearW * 0.7 + midW * 0.3);
+        float roughSharp = clamp(0.032 + unresolvedVar * 0.16 + windPatch * 0.045, 0.030, 0.24);
         float a1 = roughSharp * roughSharp; float a1_2 = a1 * a1;
         float d1 = ndh * ndh * (a1_2 - 1.0) + 1.0;
         float D1 = a1_2 / (ATMO_PI * d1 * d1 + 1e-5);
 
-        float roughBroad = mix(0.32, 0.14, nearW * 0.5 + midW * 0.5);
+        float roughBroad = clamp(0.12 + unresolvedVar * 0.22 + windPatch * 0.08, 0.11, 0.38);
         float a2 = roughBroad * roughBroad; float a2_2 = a2 * a2;
         float d2 = ndh * ndh * (a2_2 - 1.0) + 1.0;
         float D2 = a2_2 / (ATMO_PI * d2 * d2 + 1e-5);
 
-        float glint = min(D1 * fres * 0.26 + D2 * fres * 0.06, 18.0);
+        float glint = min(D1 * fres * 0.28 + D2 * fres * 0.07, 18.0);
         vec3 specCol = sunIrrad * glint * cShadow * sunVis;
 
-        vec3 col = mix(waterCol, skyRef, clamp(fres * 0.90, 0.0, 0.92)) + specCol;
+        // Calm glassy slicks reflect slightly brighter sky; wind-chop patches show richer deep-water tint
+        float reflWeight = clamp(fres * mix(0.95, 0.78, windPatch), 0.0, 0.94);
+        vec3 col = mix(waterCol, skyRef, reflWeight) + specCol;
 
-        // Wind-Driven Open-Ocean Whitecaps on Steep Wave Crests
-        if (midW + nearW > 0.01 && vDepth > 3.0) {
+        // Wind-Driven Open-Ocean Whitecaps strictly inside stronger wind-gust crests (organic scattered foam)
+        if ((midW + nearW > 0.01) && vDepth > 3.0 && windPatch > 0.42) {
           float slopeMag = length(N - N0);
-          float foamN = pNoise3Grad(detailP * (1.0 / 6.0) + vec3(uTime * 0.16, 0.0, -uTime * 0.12), 512.0).x;
-          float wc = smoothstep(0.24, 0.42, slopeMag + waveCrest * 0.35 + (foamN - 0.5) * 0.18)
-                   * (0.45 * midW + 0.55 * nearW) * surfCalm;
+          float foamN = pNoise3Grad(detailP * (1.0 / 7.0) + vec3(uTime * 0.16, 0.0, -uTime * 0.12), 512.0).x;
+          float gustFoam = smoothstep(0.42, 0.88, windPatch);
+          float wc = smoothstep(0.28, 0.48, slopeMag + waveCrest * 0.34 + (foamN - 0.5) * 0.22)
+                   * gustFoam * (0.45 * midW + 0.55 * nearW) * surfCalm;
           vec3 wcLit = vec3(0.86, 0.91, 0.94) * (sunIrrad * max(ndl, 0.18) * cShadow + skyMs * 0.55 * dayAmt);
-          col = mix(col, wcLit, clamp(wc * 0.72, 0.0, 0.75));
+          col = mix(col, wcLit, clamp(wc * 0.68, 0.0, 0.70));
         }
 
         // Multi-Band Animated Breaking Shoreline Surf & Lacy Coastal Foam (depth < 6.5 m)
