@@ -1,4 +1,4 @@
-import { fbm3, ridged3 } from './noise';
+import { gradFbm3, gradRidged3 } from './noise';
 
 /**
  * Terrain height function — the single source of truth for the planet surface
@@ -9,15 +9,23 @@ import { fbm3, ridged3 } from './noise';
  * Input: unit direction on the sphere (double).
  * Output: elevation above the sphere in meters.
  *
- * Frequency design (value-noise lattice on the unit sphere, ground wavelength
- * ~= R / freq): real mountain ranges carry 2-4 km of relief over 10-50 km
- * wavelengths, so the visible-slope energy must live around freq 130-1300.
- * Continents stay low-frequency (mask only); the octaves that dominate what
- * the eye sees from 1-100 km altitude are the ridge + hill layers.
+ * Noise: 3D GRADIENT (Perlin-style) noise on the unit sphere. The old value
+ * noise showed its lattice as axis-aligned creases and blocky plateaus at
+ * close range; gradient noise is C2-continuous and its crests are smooth
+ * curves, so mountain flanks and coasts no longer carry grid artefacts.
  *
- * Precision note: at freq 1600*2^3 the hash lattice coords reach ~13k — well
- * inside exact int32 hashing. The finest detail octave (~600 m) sits far
- * above the L20 vertex spacing (0.15 m), so LOD sampling never starves.
+ * Frequency design (ground wavelength ~= R / freq): real mountain ranges
+ * carry 2-4 km of relief over 10-50 km wavelengths, so the visible-slope
+ * energy lives around freq 130-1300. Continents stay low-frequency (mask
+ * only); the octaves that dominate what the eye sees from 1-100 km altitude
+ * are the ridge + hill layers. Fine octaves (crags ~130 m, micro ~16 m)
+ * give genuine relief during low-altitude flight and landing.
+ *
+ * Precision note: at freq 48000*2^3 the hash lattice coords reach ~2.7M —
+ * still inside exact int32 hashing. Every octave fades out as its
+ * wavelength approaches the mesh Nyquist limit (per-octave anti-aliasing),
+ * so LOD sampling never starves and coarse tiles never alias into false
+ * lakes.
  */
 export const SEED = 1337;
 
@@ -26,20 +34,10 @@ export const MAX_ELEV = 9200;
 
 const R_E = 6_371_000; // planet radius (m) — for wavelength math only
 
-/**
- * Octave visibility for a mesh whose vertices are `spacing` meters apart.
- * A noise octave with ground wavelength R/freq sampled every `spacing`
- * meters ALIASES when the wavelength approaches 2 samples (Nyquist): the
- * coarse mesh then oscillates around the true terrain and dips below sea
- * level over land — "false lakes" that change pattern at every tile
- * boundary (LOD seams). Fading such octaves out keeps coarse meshes smooth
- * and consistent. spacing 0 = full detail (physics / close-up LOD).
- */
-function octaveFade(freq: number, spacing: number): number {
-  if (spacing <= 0) return 1;
-  const wl = R_E / freq; // ground wavelength in meters
-  return smoothstep(2 * spacing, 4 * spacing, wl);
-}
+const smoothstep = (e0: number, e1: number, x: number): number => {
+  const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1);
+  return t * t * (3 - 2 * t);
+};
 
 export function terrainHeight(x: number, y: number, z: number, spacing = 0): number {
   // continent mask: very low frequency, sharp-ish land/ocean split.
@@ -47,70 +45,81 @@ export function terrainHeight(x: number, y: number, z: number, spacing = 0): num
   // smoothstep used to flood whole continental interiors — the composite
   // sank every land<1 region toward the ocean floor and the sea shell
   // rendered it as pale shallow "sunken lowlands".
-  const c = fbm3(x * 1.2, y * 1.2, z * 1.2, SEED, 4);
-  const land = smoothstep(-0.02, 0.06, c);
+  const c = gradFbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, 2, 0.5, R_E / 1.4, spacing);
+  const land = smoothstep(0.05, 0.13, c);
 
   // Domain warping: bend the input of the ridge/hill layers by a mid-frequency
   // noise field. Breaks up the radial symmetry of plain fBm and gives ranges
   // their curved, tectonic-looking sweep. Warp magnitude ~ 0.02 rad keeps
   // features inside their continent without smearing the coast mask itself.
-  const wx = fbm3(x * 6 + 11.3, y * 6, z * 6, SEED + 901, 3);
-  const wy = fbm3(x * 6, y * 6 + 7.7, z * 6, SEED + 902, 3);
-  const wz = fbm3(x * 6, y * 6, z * 6 + 3.1, SEED + 903, 3);
+  const wx = gradFbm3(x * 5.5 + 11.3, y * 5.5, z * 5.5, SEED + 901, 3, 2, 0.5, R_E / 5.5, spacing);
+  const wy = gradFbm3(x * 5.5, y * 5.5 + 7.7, z * 5.5, SEED + 902, 3, 2, 0.5, R_E / 5.5, spacing);
+  const wz = gradFbm3(x * 5.5, y * 5.5, z * 5.5 + 3.1, SEED + 903, 3, 2, 0.5, R_E / 5.5, spacing);
   const W = 0.02;
   const px = x + wx * W;
   const py = y + wy * W;
   const pz = z + wz * W;
 
-  // mountain ranges: ridged noise, 320 km -> 10 km wavelengths.
+  // mountain ranges: ridged noise, 354 km -> 11 km wavelengths.
   // Ridged noise is already crest-sharpening; squaring the ridge term
   // narrows the crests further (Himalaya-like spine-and-valley profile)
   // so a taller amplitude doesn't just look like inflated hills.
-  const mRaw = ridged3(px * 20, py * 20, pz * 20, SEED + 77, 6);
+  const mRaw = gradRidged3(px * 18, py * 18, pz * 18, SEED + 77, 6, 2, 0.5, R_E / 18, spacing);
   const m = mRaw * mRaw;
   const mountainMask = land * smoothstep(0.06, 0.38, c);
 
-  // rolling hills: 40 km -> 2.5 km wavelengths, everywhere on land
-  const d = fbm3(px * 160, py * 160, pz * 160, SEED + 191, 5);
+  // rolling hills: 45 km -> 2.8 km wavelengths, everywhere on land
+  const d = gradFbm3(px * 140, py * 140, pz * 140, SEED + 191, 5, 2, 0.5, R_E / 140, spacing);
 
-  // medium relief: 6 km -> 780 m wavelengths — the "foothill" band. Real
-  // ranges are mostly foothills, not bare peaks; this octave carries most
-  // of the visual texture seen from 1-20 km altitude.
-  const g = fbm3(px * 1050, py * 1050, pz * 1050, SEED + 417, 4);
+  // foothills & ridges: 7 km -> 440 m wavelengths — real ranges are mostly
+  // foothills, not bare peaks; this band carries most of the visual texture
+  // seen from 1-20 km altitude.
+  const g = gradFbm3(px * 900, py * 900, pz * 900, SEED + 417, 5, 2, 0.5, R_E / 900, spacing);
 
-  // fine detail: 2.5 km -> 310 m wavelengths (matters below ~30 km altitude).
-  // Slope/erosion damping: ridges are steep, and steep young relief carries
-  // less fine sediment — attenuate the fine octave on high ridges. Cheap
+  // local crags & gullies: 1 km -> 130 m wavelengths (matters below ~5 km
+  // altitude). Slope/erosion damping: ridges are steep, and steep young
+  // relief carries less fine sediment — attenuate on high ridges. Cheap
   // stand-in for real erosion until Phase 10.
-  const f = fbm3(px * 2560, py * 2560, pz * 2560, SEED + 313, 4);
+  const f = gradFbm3(px * 6000, py * 6000, pz * 6000, SEED + 313, 4, 2, 0.5, R_E / 6000, spacing);
   const erosion = 1 - 0.75 * mountainMask * m;
 
-  // LOD octave fading (anti-alias): octaves whose wavelength approaches the
-  // mesh's Nyquist limit fade out so coarse tiles stay smooth and continuous
-  // across boundaries. spacing 0 keeps every octave (physics ground truth).
-  const dF = octaveFade(160, spacing);   // hills (hills have 4 inner octaves)
-  const gF = octaveFade(1050, spacing);  // foothills
-  const fF = octaveFade(2560, spacing);  // fine detail
+  // micro-terrain undulation: 133 m -> 16 m wavelengths, a few metres of
+  // relief for low-altitude flight and landing. Damped on flat beaches.
+  const u = gradFbm3(px * 48000, py * 48000, pz * 48000, SEED + 733, 4, 2, 0.5, R_E / 48000, spacing);
 
   // ocean floor: gentle negative relief, with hadal trenches in the deep
   // basins (ridged noise carves long narrow trenches ~10 km deep)
-  const trench = ridged3(px * 14, py * 14, pz * 14, SEED + 611, 4);
+  const trench = gradRidged3(px * 14, py * 14, pz * 14, SEED + 611, 4, 2, 0.5, R_E / 14, spacing);
   const ocean = -900 - 2600 * smoothstep(0.0, -0.6, c) - 6500 * smoothstep(0.55, 0.95, trench);
 
-  const landElev =
-    180 * land +                        // coastal plains baseline (keeps lowlands above sea level)
-    8200 * mountainMask * m +           // mountain ranges (Everest-class)
-    700 * (d * 0.5 + 0.5) * land * dF + // hills: UNIPOLAR 0..700 so inland terrain never dips below sea level
-    420 * (g * 0.5 + 0.5) * land * gF + // foothills: unipolar 0..420
-    160 * f * land * erosion * fF;      // fine roughness (small amplitude, sign is fine), damped on ridges
+  const baseElev =
+    180 * land +                          // coastal plains baseline (keeps lowlands above sea level)
+    9200 * mountainMask * m +             // mountain ranges (Everest-class)
+    700 * (d * 0.5 + 0.5) * land +        // hills: UNIPOLAR 0..700 so inland terrain never dips below sea level
+    420 * (g * 0.5 + 0.5) * land;         // foothills: unipolar 0..420
+
+  // crags are boosted on steep/high terrain (bare rock faces) and muted on
+  // low coastal plains; sign is free (±45 m) but the amplitude stays small.
+  const cragBoost = 0.3 + 0.7 * smoothstep(200, 2500, baseElev);
+  const crags = 45 * f * land * erosion * cragBoost;
+
+  const rawElev = baseElev + crags;
+  // micro undulation is damped on flat beaches (rawElev < ~60 m)
+  const micro = 6 * u * land * smoothstep(5, 60, rawElev);
+  const landElev = rawElev + micro;
 
   return land * landElev + (1 - land) * ocean;
 }
 
-const smoothstep = (e0: number, e1: number, x: number): number => {
-  const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1);
-  return t * t * (3 - 2 * t);
-};
+/**
+ * Biome moisture field in [-1, 1] (dry <-> wet). Shared by the vertex color
+ * path and the per-vertex `aBiome` attribute consumed by fragment shaders.
+ */
+export function terrainMoisture(x: number, y: number, z: number): number {
+  return gradFbm3(x * 6, y * 6, z * 6, SEED + 555, 3);
+}
+
+type RGB = [number, number, number];
 
 /**
  * Biome color: latitude (temperature) + elevation + slope + moisture noise,
@@ -124,6 +133,12 @@ const smoothstep = (e0: number, e1: number, x: number): number => {
  *  - ocean: shallow -> deep gradient, waterline exactly at h=0 (Phase 7 will
  *    replace the ocean floor rendering with a real sea surface)
  *
+ * Every band boundary is a smoothstep blend, not a hard `if` threshold:
+ * adjacent vertices differ by centimetres of height, and a hard cut turned
+ * each biome boundary into a jagged staircase of triangles. The layers are
+ * composed by successive lerps (lowland -> highland -> tundra -> rock ->
+ * snow -> beach) so each transition is C1-smooth in h and slope.
+ *
  * `slope` arrives precomputed by the tile builder from the same height field
  * the mesh was displaced with, so shading and geometry can never disagree.
  */
@@ -131,23 +146,20 @@ export function terrainColor(
   x: number, y: number, z: number,
   h: number,
   slope = 0,
-): [number, number, number] {
-  const m = fbm3(x * 8, y * 8, z * 8, SEED + 555, 2); // moisture-ish [-1,1]
+): RGB {
+  const m = terrainMoisture(x, y, z);
 
   if (h < 0) {
-    // ocean: shallow -> deep
-    const t = Math.min(-h / 3000, 1);
+    // ocean: shallow -> deep (smooth)
+    const t = smoothstep(0, 3000, -h);
     return lerp3([0.12, 0.32, 0.42], [0.015, 0.06, 0.15], t);
   }
 
   // temperature: 0 at tropics/sea level, 1 at poles or high altitude.
-  // M10.5 retune: the old model ((|lat|/90)^0.62 * 1.3) put the snowline at
-  // ~500 m already at lat 38 — most temperate land turned snow/rock, and the
-  // scatter biome gate then refused to grow trees on exactly the near-camera
-  // tiles (forests only survived in distant lowlands). Real-world snowlines
-  // sit at ~2.3 km (lat 38), ~1.4 km (lat 60) and reach sea level near the
-  // poles, so the latitude term is now a steeper power curve scaled to hit
-  // those marks: snowH = 3400 - (|lat|/90)^1.35 * 3400 - h * 0.55.
+  // M10.5 retune: real-world snowlines sit at ~2.3 km (lat 38), ~1.4 km
+  // (lat 60) and reach sea level near the poles, so the latitude term is a
+  // power curve scaled to hit those marks:
+  // snowH = 3400 - (|lat|/90)^1.35 * 3400 - h * 0.55.
   const latRad = Math.asin(Math.min(Math.max(y, -1), 1));
   const temp =
     Math.pow(Math.abs(latRad) / (Math.PI / 2), 1.35) * (3400 / 3000) + // latitude term
@@ -155,24 +167,33 @@ export function terrainColor(
     m * 0.06;                                                          // weather wobble
   const snowH = 3400 - temp * 3000;                           // snowline (m)
 
-  if (h > snowH) return [0.93, 0.94, 0.96];     // snow / ice caps
-  if (slope > 0.55 || h > snowH * 0.72) return [0.45, 0.42, 0.4]; // bare rock
+  // lowland base: desert -> grass -> forest by moisture (two smooth blends)
+  const tGrass = smoothstep(-0.35, 0.0, m);
+  const tForest = smoothstep(0.0, 0.35, m);
+  let col = lerp3([0.72, 0.62, 0.36], [0.5, 0.5, 0.28], tGrass);
+  col = lerp3(col, [0.16, 0.36, 0.14], tForest);
+
+  // highland: green-brown blend (single muted tone keeps the band smooth)
+  col = lerp3(col, [0.38, 0.43, 0.22], smoothstep(400, 1000, h));
 
   // tundra band just under the snowline
-  if (h > snowH * 0.55) return lerp3([0.5, 0.48, 0.34], [0.38, 0.44, 0.3], m * 0.5 + 0.5);
+  col = lerp3(col, [0.44, 0.46, 0.32], smoothstep(snowH * 0.35, snowH * 0.62, h));
 
-  const dry = m < -0.15;
-  if (h < 12) return dry ? [0.72, 0.62, 0.36] : [0.76, 0.7, 0.5]; // beach
-  if (h > 600) {
-    // highland: green-brown blend by moisture
-    return lerp3([0.3, 0.42, 0.2], [0.48, 0.45, 0.24], m * 0.5 + 0.5);
-  }
-  // lowland: desert -> grass -> forest by moisture
-  if (dry) return lerp3([0.72, 0.62, 0.36], [0.55, 0.55, 0.3], m + 0.5);
-  return lerp3([0.28, 0.5, 0.22], [0.16, 0.36, 0.14], m * 0.5 + 0.5);
+  // bare rock: steep slopes anywhere, or the band right below the snowline
+  const rockW = Math.max(
+    smoothstep(0.45, 0.65, slope),
+    smoothstep(snowH * 0.7, snowH * 0.9, h),
+  );
+  col = lerp3(col, [0.45, 0.42, 0.4], rockW);
+
+  // snow / ice caps
+  col = lerp3(col, [0.93, 0.94, 0.96], smoothstep(snowH - 250, snowH + 250, h));
+
+  // beach: sand at the waterline, blending into the inland palette
+  return lerp3([0.76, 0.7, 0.5], col, smoothstep(2, 40, h));
 }
 
-const lerp3 = (a: [number, number, number], b: [number, number, number], t: number): [number, number, number] => {
+const lerp3 = (a: RGB, b: RGB, t: number): RGB => {
   const k = Math.min(Math.max(t, 0), 1);
   return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
 };

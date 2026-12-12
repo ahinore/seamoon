@@ -172,6 +172,7 @@ interface WorkerResp {
   center: Float32Array;
   aGrid: Float32Array;
   color: Float32Array;
+  biome: Float32Array;
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
