@@ -16,6 +16,7 @@ export interface TransferredTile {
   aGrid: Float32Array;
   color: Float32Array;
   biome: Float32Array;
+  feature: Float32Array;
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
@@ -78,6 +79,7 @@ export class TileMesh {
     geometry.setAttribute('aGrid', new THREE.BufferAttribute(t.aGrid, 3));
     geometry.setAttribute('color', new THREE.BufferAttribute(t.color, 3));
     geometry.setAttribute('aBiome', new THREE.BufferAttribute(t.biome, 4));
+    geometry.setAttribute('aFeature', new THREE.BufferAttribute(t.feature, 4));
     geometry.setIndex(new THREE.BufferAttribute(t.index, 1));
     geometry.computeBoundingSphere();
     const center = new THREE.Vector3(t.centerAbs[0], t.centerAbs[1], t.centerAbs[2]);

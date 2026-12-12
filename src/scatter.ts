@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { hash3a, gradFbm3 } from './noise';
-import { terrainHeight, terrainMoisture, SEED } from './terrain';
+import { terrainHeight, terrainMoisture, terrainFeatures, SEED } from './terrain';
 import { cubeToSphereDir } from './tileGeometry';
 
 /**
@@ -46,18 +46,19 @@ import { cubeToSphereDir } from './tileGeometry';
 const KIND_PINE = 0;
 const KIND_BROADLEAF = 1;
 const KIND_ROCK = 2;
+const KIND_TOWER = 3;
+const KIND_BLOCK = 4;
 
-/** Default placement cell size (meters of face arc). */
-const DEFAULT_CELL_M = 16;
-/** Deepest levels below this evaluate a strided subset of the global lattice.
- *  From level 14 down a tile spans <= 48 lattice cells per axis, so the
- *  stride is 1 there anyway — the cap only ever thins coarse tiles. */
+/** Default placement cell size (meters of face arc).
+ *  22 m keeps forests lush while cutting total instance count by ~45% vs 16 m,
+ *  and trees now ONLY grow inside true forest patches (`forest > 0.20`). */
+const DEFAULT_CELL_M = 22;
 const STRIDE_MAX_LEVEL = 14;
-/** Cap on evaluated lattice cells per tile axis for coarse tiles. */
-const MAX_CELLS_PER_AXIS = 48;
+/** Cap on evaluated lattice cells per tile axis for coarse tiles (keeps worker builds < 5 ms). */
+const MAX_CELLS_PER_AXIS = 36;
 /** Instance world-size multipliers (geometry is ~1 unit tall). */
 const TREE_M = 16;
-const ROCK_M = 8;
+const ROCK_M = 7;
 /** Fallback planet radius when a caller passes a zero center. */
 const PLANET_R = 6_371_000;
 
@@ -93,22 +94,25 @@ const smoothstep01 = (e0: number, e1: number, x: number): number => {
   return t * t * (3 - 2 * t);
 };
 
+export interface SurfaceSample {
+  h: number;
+  slope: number;
+  moisture?: number;
+  river?: number;
+  canyon?: number;
+  urban?: number;
+  forest?: number;
+}
+
 export interface ScatterOptions {
   /** Min quadtree level at which scattering appears. */
   minLevel?: number;
   /** Placement cell size in meters. */
   cellM?: number;
-  /** Tile vertex-grid resolution (kept for API compatibility; scatter now
-   *  samples full detail so heights are LOD-invariant). */
+  /** Tile vertex-grid resolution (kept for API compatibility). */
   res?: number;
-  /**
-   * Optional worker-friendly surface sampler. Receives the point's position
-   * inside the tile as normalized tile uv (0..1 on both axes) and returns the
-   * terrain height (meters) plus a 0..1 slope. When provided it replaces the
-   * three `terrainHeight` calls, letting a worker sample from a prebuilt
-   * height lattice instead of hitting the noise field per tree.
-   */
-  sampleSurface?: (uNorm: number, vNorm: number) => { h: number; slope: number };
+  /** Worker-friendly bilinear sampler over the tile's aBiome + aFeature lattice. */
+  sampleSurface?: (uNorm: number, vNorm: number) => SurfaceSample;
 }
 
 /** Flat, transferable instance buffer for one species. */
@@ -120,11 +124,13 @@ export interface ScatterBucket {
   count: number;
 }
 
-/** One tile's scatter, split by species, ready for postMessage transfer. */
+/** One tile's scatter, split by species & city buildings, ready for postMessage transfer. */
 export interface ScatterTransfer {
   pines: ScatterBucket;
   broadleaves: ScatterBucket;
   rocks: ScatterBucket;
+  towers: ScatterBucket;
+  blocks: ScatterBucket;
 }
 
 /** Backward-compatible result shape consumed by cubeSphereLod.ts today. */
@@ -167,7 +173,7 @@ function computeScatter(
   edgeM: number,
   opts: ScatterOptions,
 ): Placed[] {
-  const minLevel = opts.minLevel ?? 8;
+  const minLevel = opts.minLevel ?? 10;
   const cellM = opts.cellM ?? DEFAULT_CELL_M;
   const out: Placed[] = [];
   const R = center.length() > 0 ? center.length() : PLANET_R;
@@ -218,49 +224,122 @@ function computeScatter(
 
       let h: number;
       let slope: number;
+      let m: number;
+      let riverF: number;
+      let canyonF: number;
+      let urbanF: number;
+      let forestF: number;
       if (sampler) {
         const s = sampler(clamp01((u - u0) / scale), clamp01((v - v0) / scale));
         h = s.h;
         slope = s.slope;
+        if (h <= 0.5) continue;
+        m = s.moisture ?? terrainMoisture(_n.x, _n.y, _n.z);
+        if (s.forest !== undefined && s.urban !== undefined && s.river !== undefined && s.canyon !== undefined) {
+          riverF = s.river;
+          canyonF = s.canyon;
+          urbanF = s.urban;
+          forestF = s.forest;
+        } else {
+          const ft = terrainFeatures(_n.x, _n.y, _n.z, h, slope, m);
+          riverF = ft.river; canyonF = ft.canyon; urbanF = ft.urban; forestF = ft.forest;
+        }
       } else {
         h = terrainHeight(_n.x, _n.y, _n.z, 0);
-        if (h <= 0) continue; // ocean / lake bottoms
-        // Finite-difference slope one cell away, in uv space (level-invariant).
+        if (h <= 0.5) continue;
         cubeToSphereDir(face, u + du, v, _pU);
         cubeToSphereDir(face, u, v + du, _pV);
         const hU = terrainHeight(_pU.x, _pU.y, _pU.z, 0);
         const hV = terrainHeight(_pV.x, _pV.y, _pV.z, 0);
         slope = Math.min((Math.abs(hU - h) + Math.abs(hV - h)) / (2 * cellM), 1);
+        m = terrainMoisture(_n.x, _n.y, _n.z);
+        const ft = terrainFeatures(_n.x, _n.y, _n.z, h, slope, m);
+        riverF = ft.river; canyonF = ft.canyon; urbanF = ft.urban; forestF = ft.forest;
       }
-      if (h <= 0) continue;
+      if (h <= 0.5) continue;
 
-      // Biome gate — exact shared terrainMoisture() from terrain.ts
-      const m = terrainMoisture(_n.x, _n.y, _n.z);
       const latRad = Math.asin(Math.min(Math.max(_n.y, -1), 1));
       const temp =
         Math.pow(Math.abs(latRad) / (Math.PI / 2), 1.35) * (3400 / 3000) +
         h / 6000 * 0.55 -
         m * 0.06;
       const snowH = 3400 - temp * 3000;
-      if (h > snowH) continue; // snow: nothing grows
+      if (h > snowH) continue;
 
-      // Medium-scale clustering: organic groves and clearings (avalanche gradient fbm).
-      const cluster = gradFbm3(_n.x * 1800, _n.y * 1800, _n.z * 1800, SEED + 777, 2);
-      const grove = smoothstep01(0.30, 0.72, cluster * 0.5 + 0.5);
-
-      const rocky = h > snowH * 0.72 || slope > 0.55;
-      const dry = m < -0.15;
+      const rocky = h > snowH * 0.72 || slope > 0.52 || canyonF > 0.45;
       const wet = clamp01((m + 0.25) / 0.6);
       const cold = clamp01((temp - 0.25) / 0.55);
 
       const rDensity = roll(gu, gv, face, SALT.density);
       const rKind = roll(gu, gv, face, SALT.kind);
       const rAux = roll(gu, gv, face, SALT.aux);
+      const rScale = roll(gu, gv, face, SALT.scale);
+      const rScaleY = roll(gu, gv, face, SALT.scaleY);
+      const rYaw = roll(gu, gv, face, SALT.yaw);
+      const rTilt = roll(gu, gv, face, SALT.tilt);
 
-      // Per-instance linear RGB tint, species-specific natural palettes:
-      //  - conifers: deep blue-spruce through vivid emerald pine
-      //  - broadleaves: sunlit olive / lime / rich green, with ~8% warm
-      //    golden-olive accent trees so woodland reads as mixed, not cloned
+      // ---- 1. Procedural 3D City Buildings (aligned to local orthogonal street grid!) ----
+      if (urbanF > 0.16 && riverF < 0.25 && canyonF < 0.20 && slope < 0.18) {
+        // Leave clean avenues along every 3rd lattice cell so buildings form crisp city blocks!
+        if ((gu % 3 === 0) || (gv % 3 === 0)) continue;
+        const bldgProb = smoothstep01(0.16, 0.65, urbanF) * 0.88;
+        if (rDensity < bldgProb) {
+          const isTower = urbanF > 0.48 && rKind < smoothstep01(0.45, 0.85, urbanF) * 0.72;
+          const kind = isTower ? KIND_TOWER : KIND_BLOCK;
+
+          // Align building orthogonally to local East/North on the sphere (0/90/180/270 deg)
+          _q.setFromUnitVectors(_up, _n);
+          const q90 = Math.floor(rYaw * 4) * (Math.PI * 0.5);
+          _qYaw.setFromAxisAngle(_up, q90);
+          _qOut.copy(_q).multiply(_qYaw);
+
+          const r = R + h;
+          _pos.set(_n.x * r - center.x, _n.y * r - center.y, _n.z * r - center.z);
+
+          let sx: number, sy: number, sz: number;
+          if (isTower) {
+            const coreBoost = smoothstep01(0.48, 0.92, urbanF);
+            sx = 16 + 14 * rScale;
+            sz = 16 + 14 * rAux;
+            sy = (34 + 115 * Math.pow(rScaleY, 1.35) * (0.45 + 0.55 * coreBoost));
+          } else {
+            sx = 13 + 12 * rScale;
+            sz = 12 + 11 * rAux;
+            sy = 8 + 26 * rScaleY * (0.45 + 0.55 * smoothstep01(0.16, 0.65, urbanF));
+          }
+          _scl.set(sx, sy, sz);
+
+          // Realistic architectural facade palette (blue-glass steel, warm limestone, slate concrete, brick)
+          const cR = roll(gu, gv, face, SALT.colorR);
+          const cG = roll(gu, gv, face, SALT.colorG);
+          let br: number, bg: number, bb: number;
+          if (isTower) {
+            // Sleek glass & steel towers (cool blue-grey / silver / dark charcoal)
+            const t = 0.65 + 0.45 * cR;
+            br = t * (0.86 + 0.14 * cG);
+            bg = t * (0.93 + 0.08 * cG);
+            bb = t * (1.06 - 0.08 * cG);
+          } else {
+            // Mid-rise concrete / warm limestone / muted terracotta brick
+            const tone = 0.72 + 0.42 * cR;
+            if (cG < 0.25) {
+              br = tone * 1.12; bg = tone * 0.92; bb = tone * 0.80; // warm brick/sandstone
+            } else {
+              br = tone * 1.02; bg = tone * 1.00; bb = tone * 0.97; // limestone/concrete
+            }
+          }
+          out.push({
+            kind,
+            matrix: new THREE.Matrix4().compose(_pos, _qOut, _scl),
+            color: [br, bg, bb],
+          });
+        }
+        continue;
+      }
+
+      // Keep river channels completely clear of trees & boulders
+      if (riverF > 0.25) continue;
+
       const tintOf = (kind: number): [number, number, number] => {
         const cR = roll(gu, gv, face, SALT.colorR);
         const cG = roll(gu, gv, face, SALT.colorG);
@@ -269,45 +348,35 @@ function computeScatter(
         let tg = 0.74 + 0.46 * cG;
         let tb = 0.74 + 0.46 * cB;
         if (kind === KIND_PINE) {
-          // spruce..emerald axis: cool/blue at one end, vivid green at the other
           const spruce = roll(gu, gv, face, SALT.aux);
           tr *= 0.84 + 0.18 * (1 - spruce);
           tg *= 0.90 + 0.18 * spruce;
           tb *= 0.98 + 0.24 * spruce;
-          tg *= 0.94 + 0.12 * wet; // moisture deepens the needles
+          tg *= 0.94 + 0.12 * wet;
         } else if (kind === KIND_BROADLEAF) {
           if (rAux < 0.08) {
-            // warm golden-olive accent tree
             tr *= 1.30; tg *= 1.10; tb *= 0.72;
           } else {
-            // sunlit olive -> lime -> rich green
             tr *= 1.00 + 0.18 * cG;
             tg *= 1.02 + 0.16 * cR;
             tb *= 0.82 + 0.16 * cB;
             tg *= 0.92 + 0.18 * wet;
           }
         } else {
-          // boulders: realistic correlated granite / slate / warm-stone tone (never pink/magenta!)
+          // boulders: realistic correlated granite / slate / warm canyon stone (never pink!)
           const stone = 0.72 + 0.44 * cR;
-          const warm = (cG - 0.5) * 0.08;
+          const warm = (cG - 0.5) * 0.08 + canyonF * 0.14;
           tr = stone * (1.02 + warm);
-          tg = stone * (1.00 + warm * 0.4);
-          tb = stone * (0.96 - warm * 0.8);
+          tg = stone * (1.00 + warm * 0.35);
+          tb = stone * (0.95 - warm * 0.85);
         }
-        tr *= 1 - 0.12 * cold; // cold latitudes go duller/darker
+        tr *= 1 - 0.12 * cold;
         tg *= 1 - 0.08 * cold;
         const cc = (x: number): number => Math.min(Math.max(x, 0.6), 1.35);
         return [cc(tr), cc(tg), cc(tb)];
       };
 
-      const rScale = roll(gu, gv, face, SALT.scale);
-      const rScaleY = roll(gu, gv, face, SALT.scaleY);
-      const rYaw = roll(gu, gv, face, SALT.yaw);
-      const rTilt = roll(gu, gv, face, SALT.tilt);
-
       const emit = (kind: number, tint: [number, number, number]): void => {
-        // Full 0..2PI yaw about the local up, then align up -> surface normal,
-        // then a slight (<= 4 deg) tilt about a tangent axis.
         _qYaw.setFromAxisAngle(_up, 2 * Math.PI * rYaw);
         _q.setFromUnitVectors(_up, _n);
         _axis.set(1, 0, 0);
@@ -328,8 +397,6 @@ function computeScatter(
           s = (0.55 + 0.75 * rScale) * ROCK_M;
           sy = s * (0.70 + 0.50 * rScaleY);
         } else {
-          // Trees ~13..28 m tall: readable as individual trunks at 50 m and as
-          // a continuous canopy at 2,000 m.
           s = (0.80 + 0.75 * rScale) * TREE_M;
           sy = s * (0.98 + 0.14 * rScaleY);
         }
@@ -342,38 +409,34 @@ function computeScatter(
       };
 
       if (rocky) {
-        // Alpine scree / cliff band: boulders only, denser on the highest,
-        // craggiest ground so cliffs read as broken rock instead of a wall.
-        const scree = h > snowH * 0.60 || slope > 0.50;
-        const rockP = scree
-          ? 0.24 * (0.45 + 0.55 * grove)
-          : 0.10 * (0.35 + 0.65 * grove);
+        // Sparse alpine scree & canyon talus boulders
+        const rockP = 0.10 + 0.08 * canyonF;
         if (rDensity < rockP) emit(KIND_ROCK, tintOf(KIND_ROCK));
         continue;
       }
 
-      // Rocky shoreline boulder clusters: craggy coast right at the surf line
-      // and the low cliffs above it (h 0.8..14 m, slope > 0.22). ~30% of such
-      // cells, grove-modulated, so shores read as boulder fields, not walls.
-      if (h >= 0.8 && h < 14 && slope > 0.22 && rAux < 0.30) {
+      // Coastal rocky shoreline boulders
+      if (h >= 0.8 && h < 12 && slope > 0.22 && rAux < 0.20) {
         emit(KIND_ROCK, tintOf(KIND_ROCK));
         continue;
       }
 
-      if (h < 3.5) continue; // beach / dune line: trees start behind the sand
+      if (h < 4.0) continue;
 
-      // Vegetated band: forest density by moisture x grove cluster.
-      const forestness = (0.18 + 0.62 * wet) * (0.25 + 0.75 * grove);
-      if (rDensity < forestness) {
-        // Cooler / higher / drier ground favours conifers; warm wet lowlands
-        // get a mixed broadleaf-dominant stand. Never all-or-nothing so the
-        // transition reads as a gradient, not a hard biome line.
-        const alt = clamp01(h / (snowH * 0.72 + 1));
-        const pineBias = clamp01(0.35 + 0.45 * cold + 0.20 * alt - 0.10 * wet);
-        const kind = rKind < pineBias ? KIND_PINE : KIND_BROADLEAF;
-        emit(kind, tintOf(kind));
-      } else if (rDensity < forestness + (dry ? 0.10 : 0.035)) {
-        // Occasional boulder in the meadow; dry areas carry more.
+      // ---- 2. STRICT FOREST-ONLY TREES (zero trees in open meadows, plains, deserts, or cities!) ----
+      // Trees ONLY spawn where the shared terrain forest mask is genuinely forested (> 0.20).
+      if (forestF > 0.20) {
+        const forestProb = smoothstep01(0.20, 0.78, forestF) * 0.76;
+        if (rDensity < forestProb) {
+          const alt = clamp01(h / (snowH * 0.72 + 1));
+          const pineBias = clamp01(0.35 + 0.45 * cold + 0.20 * alt - 0.10 * wet);
+          const kind = rKind < pineBias ? KIND_PINE : KIND_BROADLEAF;
+          emit(kind, tintOf(kind));
+        } else if (rDensity < forestProb + 0.02) {
+          emit(KIND_ROCK, tintOf(KIND_ROCK));
+        }
+      } else if (rDensity < 0.015) {
+        // Rare isolated boulder in open meadows / plateaus
         emit(KIND_ROCK, tintOf(KIND_ROCK));
       }
     }
@@ -389,25 +452,30 @@ function allocBucket(count: number): ScatterBucket {
   };
 }
 
-/** Split placed instances into per-species flat buffers. */
+/** Split placed instances into per-species & building flat buffers. */
 function makeBuckets(placed: Placed[]): ScatterTransfer {
-  let np = 0;
-  let nb = 0;
-  let nr = 0;
+  let np = 0, nb = 0, nr = 0, nt = 0, nk = 0;
   for (const p of placed) {
     if (p.kind === KIND_PINE) np++;
     else if (p.kind === KIND_BROADLEAF) nb++;
-    else nr++;
+    else if (p.kind === KIND_ROCK) nr++;
+    else if (p.kind === KIND_TOWER) nt++;
+    else nk++;
   }
   const pines = allocBucket(np);
   const broadleaves = allocBucket(nb);
   const rocks = allocBucket(nr);
-  let ip = 0;
-  let ib = 0;
-  let ir = 0;
+  const towers = allocBucket(nt);
+  const blocks = allocBucket(nk);
+  let ip = 0, ib = 0, ir = 0, it = 0, ik = 0;
   for (const p of placed) {
-    const bucket = p.kind === KIND_PINE ? pines : p.kind === KIND_BROADLEAF ? broadleaves : rocks;
-    const idx = p.kind === KIND_PINE ? ip++ : p.kind === KIND_BROADLEAF ? ib++ : ir++;
+    let bucket: ScatterBucket;
+    let idx: number;
+    if (p.kind === KIND_PINE) { bucket = pines; idx = ip++; }
+    else if (p.kind === KIND_BROADLEAF) { bucket = broadleaves; idx = ib++; }
+    else if (p.kind === KIND_ROCK) { bucket = rocks; idx = ir++; }
+    else if (p.kind === KIND_TOWER) { bucket = towers; idx = it++; }
+    else { bucket = blocks; idx = ik++; }
     const e = p.matrix.elements;
     const mo = idx * 16;
     for (let k = 0; k < 16; k++) bucket.matrices[mo + k] = e[k];
@@ -415,7 +483,7 @@ function makeBuckets(placed: Placed[]): ScatterTransfer {
     bucket.colors[idx * 3 + 1] = p.color[1];
     bucket.colors[idx * 3 + 2] = p.color[2];
   }
-  return { pines, broadleaves, rocks };
+  return { pines, broadleaves, rocks, towers, blocks };
 }
 
 /**
@@ -799,6 +867,75 @@ export function makeRockGeometry(): THREE.BufferGeometry {
   g.setAttribute('aCol', new THREE.BufferAttribute(col, 3));
   g.computeBoundingSphere();
   return g;
+}
+
+/**
+ * Procedural Skyscraper Tower: grounded foundation (-0.08), main glass-steel shaft,
+ * stepped architectural setback crown, mechanical penthouse & slim antenna spire.
+ * Unit height ~1.0; instanced at 34..150 m tall.
+ */
+export function makeTowerGeometry(): THREE.BufferGeometry {
+  const TOP = 1.0;
+  const parts: THREE.BufferGeometry[] = [];
+
+  // Main shaft (extended -0.08 below ground so foundations never float on slight slopes)
+  const shaft = new THREE.BoxGeometry(0.96, 0.78, 0.96).toNonIndexed();
+  shaft.translate(0, 0.31, 0);
+  shaft.computeVertexNormals();
+  setVegAttrs(shaft, (_x, y) => {
+    const k = 0.78 + 0.26 * clamp01(y / 0.72);
+    return [0.22 * k, 0.25 * k, 0.29 * k];
+  }, TOP);
+  parts.push(shaft);
+
+  // Setback upper tier
+  const upper = new THREE.BoxGeometry(0.72, 0.18, 0.72).toNonIndexed();
+  upper.translate(0, 0.79, 0);
+  upper.computeVertexNormals();
+  setVegAttrs(upper, () => [0.26, 0.29, 0.34], TOP);
+  parts.push(upper);
+
+  // Rooftop mechanical penthouse
+  const pent = new THREE.BoxGeometry(0.38, 0.06, 0.38).toNonIndexed();
+  pent.translate(0, 0.91, 0);
+  pent.computeVertexNormals();
+  setVegAttrs(pent, () => [0.20, 0.21, 0.22], TOP);
+  parts.push(pent);
+
+  // Slender aviation spire
+  const spire = new THREE.CylinderGeometry(0.012, 0.032, 0.12, 5, 1, false).toNonIndexed();
+  spire.translate(0, 0.98, 0);
+  spire.computeVertexNormals();
+  setVegAttrs(spire, () => [0.36, 0.38, 0.40], TOP);
+  parts.push(spire);
+
+  return mergeParts(parts);
+}
+
+/**
+ * Procedural Urban Mid-Rise / Residential Block: grounded foundation (-0.12),
+ * crisp architectural body + rooftop HVAC unit. Unit height ~1.0; instanced at 8..34 m.
+ */
+export function makeBlockGeometry(): THREE.BufferGeometry {
+  const TOP = 1.0;
+  const parts: THREE.BufferGeometry[] = [];
+
+  const body = new THREE.BoxGeometry(0.96, 1.02, 0.84).toNonIndexed();
+  body.translate(0, 0.39, 0);
+  body.computeVertexNormals();
+  setVegAttrs(body, (_x, y) => {
+    const k = 0.80 + 0.24 * clamp01(y / 0.90);
+    return [0.28 * k, 0.27 * k, 0.25 * k];
+  }, TOP);
+  parts.push(body);
+
+  const hvac = new THREE.BoxGeometry(0.34, 0.10, 0.28).toNonIndexed();
+  hvac.translate(0.14, 0.95, -0.10);
+  hvac.computeVertexNormals();
+  setVegAttrs(hvac, () => [0.19, 0.20, 0.21], TOP);
+  parts.push(hvac);
+
+  return mergeParts(parts);
 }
 
 /**

@@ -205,13 +205,17 @@ if (urlParams.has('abshot')) {
 }
 let __flightExposed = false;
 
-// Vegetation lighting shares the same sun-direction / origin objects
+// Vegetation & city building lighting share the same sun-direction / origin objects
 planet.vegMaterial.uniforms.uSunDir = atmoUniforms.uSunDir;
 if (planet.vegMaterial.uniforms.uOrigin) {
   planet.vegMaterial.uniforms.uOrigin = atmoUniforms.uOrigin;
 }
 if (planet.vegMaterial.uniforms.uLinearOutput) {
   planet.vegMaterial.uniforms.uLinearOutput.value = 1;
+}
+planet.buildingMaterial.uniforms.uSunDir = atmoUniforms.uSunDir;
+if (planet.buildingMaterial.uniforms.uOrigin) {
+  planet.buildingMaterial.uniforms.uOrigin = atmoUniforms.uOrigin;
 }
 
 // ---- Phase 9: the moon -------------------------------------------------
@@ -1125,13 +1129,17 @@ for (let i = 0; i < speedup; i++) {
       lamEarth.uLampPos.value.copy(_bodyUp);
     }
   }
-  // sea & vegetation materials share the terrain's uniform objects; tick animation & viewport uniforms.
+  // terrain (rivers), sea, vegetation & city building materials share env uniforms; tick time.
   const nowSec = performance.now() / 1000;
+  material.uniforms.uTime.value = nowSec;
   seaMaterial.uniforms.uTime.value = nowSec;
   seaMaterial.uniforms.uFovTan.value = Math.tan(THREE.MathUtils.degToRad(rig.camera.fov) * 0.5);
   seaMaterial.uniforms.uViewportH.value = window.innerHeight;
   if (planet.vegMaterial.uniforms.uTime) {
     planet.vegMaterial.uniforms.uTime.value = nowSec;
+  }
+  if (planet.buildingMaterial.uniforms.uTime) {
+    planet.buildingMaterial.uniforms.uTime.value = nowSec;
   }
 
   pipeline.render(renderer, scene, rig.camera, absCam, atmoUniforms.uSunDir.value, isReversedZ);

@@ -114,6 +114,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       uCloudTime: env.uCloudTime,
       uCloudCover: env.uCloudCover,
       uCloudShadow: env.uCloudShadow,
+      uTime: { value: 0 },
       uWire: { value: 0 },
       uDetail: { value: 1 },
       uLampPos: { value: new THREE.Vector3() },
@@ -125,16 +126,19 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       attribute vec3 aGrid;
       attribute vec3 color;
       attribute vec4 aBiome;
+      attribute vec4 aFeature;
       varying vec3 vN;
       varying vec3 vGrid;
       varying vec3 vCol;
       varying vec3 vWorld;
       varying vec4 vBiome;
+      varying vec4 vFeature;
       void main() {
         vN = normalize(mat3(modelMatrix) * normal);
         vGrid = aGrid;
         vCol = color;
         vBiome = aBiome;
+        vFeature = aFeature;
         vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
@@ -156,6 +160,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       uniform float uCloudTime;
       uniform float uCloudCover;
       uniform float uCloudShadow;
+      uniform float uTime;
       uniform float uWire;
       uniform float uDetail;
       uniform vec3 uLampPos;
@@ -166,6 +171,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       varying vec3 vCol;
       varying vec3 vWorld;
       varying vec4 vBiome;
+      varying vec4 vFeature;
 
       ${atmosphereCommonGLSL}
       ${cloudShadowMapGLSL}
@@ -181,11 +187,15 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         float rKm = length(roKm);
         vec3 upN = roKm / max(rKm, 1e-4);
 
-        // Smooth per-vertex biome payload
+        // Smooth per-vertex biome & procedural world feature payloads
         float h = vBiome.x;
         float vSlope = vBiome.y;
         float moist = vBiome.z;
         float latRad = vBiome.w;
+        float riverFeat  = clamp(vFeature.x, 0.0, 1.0);
+        float canyonFeat = clamp(vFeature.y, 0.0, 1.0);
+        float urbanFeat  = clamp(vFeature.z, 0.0, 1.0);
+        float forestFeat = clamp(vFeature.w, 0.0, 1.0);
         float gSlope = clamp(1.0 - max(dot(N0, upN), 0.0), 0.0, 1.0);
         float slope = max(vSlope, sqrt(gSlope) * 1.18);
 
@@ -254,12 +264,24 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         float ledgeMoss = smoothstep(-0.1, 0.35, moist) * (1.0 - smoothstep(0.55, 0.85, slope)) * (1.0 - smoothstep(1400.0, 2200.0, h));
         colRock = mix(colRock, vec3(0.068, 0.125, 0.048), ledgeMoss * 0.38);
 
+        // Grand Canyon / Gorge layered geological sandstone & red-ochre strata (warm in arid plateaus, cool granite in wet highlands)
+        float canBand1 = 0.5 + 0.5 * sin(h * 0.16 + nMid.x * 3.2);
+        float canBand2 = 0.5 + 0.5 * sin(h * 0.44 + nFine.x * 2.1);
+        vec3 colSandstone = mix(
+          mix(vec3(0.38, 0.17, 0.095), vec3(0.54, 0.29, 0.15), canBand1),
+          vec3(0.62, 0.45, 0.28),
+          canBand2 * 0.55
+        ) * mix(0.68, 1.12, rRock.x);
+        float aridCanyon = 1.0 - smoothstep(-0.12, 0.28, moist);
+        vec3 colCanyon = mix(colRock * 0.92, colSandstone, aridCanyon * 0.88);
+
         vec3 colSnow = vec3(0.84, 0.89, 0.96);
 
-        // Lowland biome blend: desert <-> savanna <-> lush meadow <-> deep forest
+        // Lowland biome blend: desert <-> savanna <-> open sunlit meadow <-> distinct dense forest!
         float savT    = smoothstep(-0.42, -0.14, moist + macroVar * 0.18);
         float grassT  = smoothstep(-0.18,  0.08, moist + macroVar * 0.16);
-        float forestT = smoothstep( 0.00,  0.34, moist + macroVar * 0.18);
+        // Align dark woodland floor strictly with forestFeat so forest patches match 3D trees 1:1
+        float forestT = clamp(max(forestFeat, smoothstep(0.14, 0.45, moist) * (1.0 - wMacro) * 0.75), 0.0, 1.0);
         vec3 colLow = mix(colDesert, colSavanna, savT);
         colLow = mix(colLow, colGrass, grassT);
         colLow = mix(colLow, colForest, forestT);
@@ -282,15 +304,53 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         albedo = mix(albedo, colBeach, beachMask);
         albedo = mix(albedo, colRock * 0.55, wetCliffMask);
 
-        // Steep cliffs & alpine scree rock band
+        // Steep cliffs, canyon walls & alpine scree rock band
         float rockBySlope = smoothstep(0.30, 0.56, slope + macroVar * 0.10);
         float rockByAlt   = smoothstep(snowH * 0.66, snowH * 0.88, h);
-        float rockMask    = clamp(max(rockBySlope, rockByAlt), 0.0, 1.0);
-        albedo = mix(albedo, colRock, rockMask);
+        float canyonMask  = smoothstep(0.12, 0.55, canyonFeat) * smoothstep(0.14, 0.34, slope + canyonFeat * 0.35);
+        float rockMask    = clamp(max(max(rockBySlope, rockByAlt), canyonMask), 0.0, 1.0);
+        vec3 effRockCol   = mix(colRock, colCanyon, smoothstep(0.10, 0.50, canyonFeat));
+        albedo = mix(albedo, effRockCol, rockMask);
+
+        // ---- Procedural Urban Street Grid & City Plazas (urbanFeat > 0.10) ----
+        float urbanMask = smoothstep(0.10, 0.28, urbanFeat) * (1.0 - rockMask) * (1.0 - snowMask);
+        float streetMask = 0.0;
+        if (urbanMask > 0.001) {
+          // Local orthogonal city grid aligned to East/North tangent frame
+          vec3 refAxis = (abs(upN.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+          vec3 eastDir = normalize(cross(refAxis, upN));
+          vec3 northDir = cross(upN, eastDir);
+          vec2 cityXY = vec2(dot(detailP, eastDir), dot(detailP, northDir));
+          // 64 m city blocks (exact divisor of 4096 m) + 128 m major boulevards
+          vec2 blk = fract(cityXY / 64.0);
+          vec2 blvd = fract(cityXY / 256.0);
+          float roadMinor = max(1.0 - smoothstep(0.05, 0.11, min(blk.x, 1.0 - blk.x)),
+                                1.0 - smoothstep(0.05, 0.11, min(blk.y, 1.0 - blk.y)));
+          float roadMajor = max(1.0 - smoothstep(0.025, 0.055, min(blvd.x, 1.0 - blvd.x)),
+                                1.0 - smoothstep(0.025, 0.055, min(blvd.y, 1.0 - blvd.y)));
+          streetMask = clamp(max(roadMinor * 0.82, roadMajor), 0.0, 1.0);
+          // Urban green parks (~15% of city blocks stay lush green)
+          float parkRoll = pNoise3Grad(detailP * (1.0 / 128.0) + vec3(5.2, 1.9, 8.3), 32.0).x;
+          float isPark = smoothstep(0.68, 0.78, parkRoll) * (1.0 - smoothstep(0.65, 0.85, urbanFeat));
+          vec3 colAsphalt  = vec3(0.065, 0.068, 0.074);
+          vec3 colConcrete = mix(vec3(0.19, 0.195, 0.20), vec3(0.27, 0.26, 0.245), nFine.x);
+          vec3 colUrban = mix(colConcrete, colAsphalt, streetMask);
+          colUrban = mix(colUrban, vec3(0.075, 0.16, 0.055), isPark * (1.0 - streetMask));
+          // Blend urban smoothly into terrain (stronger street detail at mid/close range)
+          albedo = mix(albedo, colUrban, urbanMask * (0.55 + 0.45 * wMid));
+        }
+
+        // ---- Procedural Riverbanks & Flowing River Water (riverFeat > 0.18) ----
+        float riverWater = smoothstep(0.42, 0.62, riverFeat + (nFine.x - 0.5) * 0.08 * wFine);
+        float riverBank  = smoothstep(0.18, 0.45, riverFeat) * (1.0 - riverWater);
+        if (riverBank > 0.001) {
+          vec3 bankCol = mix(vec3(0.24, 0.20, 0.14), vec3(0.14, 0.135, 0.125), smoothstep(0.18, 0.42, slope));
+          albedo = mix(albedo, bankCol, riverBank * 0.85);
+        }
 
         // Alpine snow & polar ice caps (wind-drifted onto gentler ledges, stripped off sheer cliffs)
         float snowSlopeAllow = 1.0 - smoothstep(0.42, 0.74, slope);
-        float snowMask = smoothstep(snowH - 160.0, snowH + 180.0, h) * snowSlopeAllow;
+        float snowMask = smoothstep(snowH - 160.0, snowH + 180.0, h) * snowSlopeAllow * (1.0 - riverWater);
         snowMask = max(snowMask, smoothstep(0.84, 0.94, latNorm));
         albedo = mix(albedo, colSnow, snowMask);
 
@@ -299,7 +359,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         albedo = mix(colOceanFloor, albedo, landMask);
 
         // Forest undergrowth dark micro-dapple (grounds 3D trees & adds tactile woodland texture!)
-        float forestPresence = forestT * (1.0 - highMask * 0.8) * (1.0 - rockMask) * (1.0 - beachMask) * (1.0 - snowMask) * landMask;
+        float forestPresence = forestT * (1.0 - highMask * 0.8) * (1.0 - rockMask) * (1.0 - beachMask) * (1.0 - snowMask) * (1.0 - urbanMask) * (1.0 - riverWater) * landMask;
         float canopyDapple = mix(0.56, 1.12, nFine.x * 0.45 + nClose.x * 0.35 + nMicro.x * 0.20);
         albedo *= mix(1.0, canopyDapple, forestPresence * (0.50 * wMid + 0.50 * wFine));
 
@@ -307,6 +367,9 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         float rough = mix(0.90, 0.76, rockMask);
         rough = mix(rough, mix(0.78, 0.08, wetBeachT), beachMask); // mirror-wet shoreline sand!
         rough = mix(rough, 0.22, wetCliffMask);                    // wet splash-zone fjord granite
+        rough = mix(rough, mix(0.72, 0.52, streetMask), urbanMask);
+        rough = mix(rough, 0.18, riverBank);                       // wet river stones/mud
+        rough = mix(rough, 0.06, riverWater);                      // mirror-reflective flowing river!
         rough = mix(rough, 0.30, snowMask);                        // crisp snow sparkle
 
         // ---- High-Frequency Micro-Albedo & Crevice AO ----
@@ -347,7 +410,19 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           }
 
           g -= N0 * dot(g, N0);
-          N = normalize(N0 - g * 0.78);
+          N = normalize(N0 - g * 0.78 * (1.0 - riverWater));
+        }
+
+        // Animated flowing river water normal (smooth level water plane + current ripples!)
+        if (riverWater > 0.01) {
+          vec4 rv1 = pNoise3Grad(detailP * (1.0 / 16.0) + vec3(uTime * 0.28, 0.0, -uTime * 0.19), 256.0);
+          vec4 rv2 = (wClose > 0.001)
+            ? pNoise3Grad(detailP * (1.0 / 4.0) + vec3(-uTime * 0.42, 0.0, uTime * 0.31), 1024.0)
+            : vec4(0.5, 0.0, 0.0, 0.0);
+          vec3 rg = rv1.yzw * (0.28 * wFine) + rv2.yzw * (0.22 * wClose);
+          rg -= upN * dot(rg, upN);
+          vec3 Nriver = normalize(upN - rg);
+          N = normalize(mix(N, Nriver, riverWater));
         }
 
         // ---- Physical Direct Sun + Sky Ambient + GGX Specular ----
@@ -393,9 +468,38 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
 
         vec3 col = direct * mix(1.0, microAo, 0.45) + ambient;
 
-        // ---- Night-Side Orbital City Lights (vivid golden metropolitan clusters & highways) ----
-        float night = smoothstep(0.03, -0.09, sunH);
+        // ---- Flowing River Water Shading (Fresnel Sky Reflection + Rapids Foam + Turquoise Depth) ----
+        if (riverWater > 0.005 && landMask > 0.2) {
+          vec3 rivBody = mix(vec3(0.014, 0.085, 0.115), vec3(0.045, 0.22, 0.20), smoothstep(0.05, 0.35, canyonFeat));
+          vec3 rivLit = rivBody * (sunIrrad * max(dot(N, uSunDir), 0.0) * cShadow + skyFill * (0.06 + 0.94 * dayAmt));
+          float rNdv = max(dot(N, V), 0.0);
+          float rFres = 0.02 + 0.98 * pow(1.0 - rNdv, 5.0);
+          vec3 rRefl = reflect(-V, N);
+          if (dot(rRefl, upN) < 0.02) rRefl = normalize(rRefl + upN * (0.02 - dot(rRefl, upN)));
+          vec3 rSky = (uCamAltKm < 90.0)
+            ? texture2D(uSkyViewLut, skyDirToUv(rRefl, uCamUp, uSunDir)).rgb * 0.80
+            : skyFill * 0.75;
+          rSky *= (0.48 + 0.52 * cShadow);
+          vec3 rSpec = vec3(min(D * rFres * 0.28, 12.0)) * sunIrrad * max(ndlRaw, 0.0) * cShadow;
+          vec3 riverCol = mix(rivLit, rSky, clamp(rFres * 0.88, 0.0, 0.90)) + rSpec;
+          // Whitewater rapids on steeper canyon river drops
+          float rapids = smoothstep(0.06, 0.18, slope) * smoothstep(0.45, 0.78, nClose.x) * wFine;
+          vec3 foamCol = vec3(0.85, 0.90, 0.94) * (sunIrrad * max(ndl, 0.2) * cShadow + skyFill * dayAmt);
+          riverCol = mix(riverCol, foamCol, clamp(rapids * 0.75, 0.0, 0.75));
+          col = mix(col, riverCol, riverWater);
+        }
+
+        // ---- Night-Side City Lights (100% synced to procedural urban zones + orbital glow!) ----
+        float night = smoothstep(0.05, -0.08, sunH);
         if (night > 0.001 && h > 2.0 && h < 1600.0 && slope < 0.30) {
+          // Streetlamps & plazas directly inside procedural urban cities (visible close-up & mid-range!)
+          if (urbanMask > 0.01) {
+            float lampPulse = smoothstep(0.32, 0.78, nClose.x * 0.6 + nFine.x * 0.4);
+            float streetGlow = (streetMask * 1.15 + (1.0 - streetMask) * 0.35 * lampPulse) * urbanFeat;
+            vec3 stCol = mix(vec3(2.2, 1.25, 0.45), vec3(3.1, 2.35, 1.35), smoothstep(0.45, 0.85, urbanFeat));
+            col += stCol * streetGlow * night * 1.15;
+          }
+          // Macro orbital city lights glow (visible from space when L0..L4 tiles are coarse)
           float habLat = exp(-pow((abs(latRad) - 0.50) / 0.48, 2.0));
           float habMoist = smoothstep(-0.42, -0.02, moist);
           float coastal = 0.50 + 0.85 * exp(-h / 220.0);
@@ -406,9 +510,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
             float sp = pNoise3Grad(upN * 820.0 + vec3(3.7, 9.1, 1.3), 2048.0).x;
             float web = 1.0 - abs(pNoise3Grad(upN * 260.0 + vec3(1.2, 5.4, 8.8), 1024.0).x * 2.0 - 1.0);
             float roadGlow = pow(web, 7.0) * 0.55;
-            float spFine = pNoise3Grad(detailP * (1.0 / 28.0), 128.0).x;
-            float lights = pop * (smoothstep(0.48, 0.76, sp) + roadGlow) * (0.55 + 0.45 * smoothstep(0.35, 0.8, spFine));
-            // Warm sodium-vapor amber cores + bright warm-white metro centers (triggers Kawase Bloom!)
+            float lights = pop * (smoothstep(0.48, 0.76, sp) + roadGlow) * (1.0 - wMid * 0.75);
             vec3 cityCol = mix(vec3(2.2, 1.25, 0.48), vec3(3.2, 2.4, 1.4), smoothstep(0.55, 0.90, sp));
             col += cityCol * lights * night * (1.0 - snowMask);
           }

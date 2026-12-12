@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { terrainHeight, terrainColor, terrainMoisture, MAX_ELEV } from './terrain';
+import { terrainHeight, terrainColor, terrainMoisture, terrainFeatures, MAX_ELEV, type TerrainFeatures } from './terrain';
 
 /**
  * A renderable celestial body's surface: the height/color pair the tile
@@ -20,6 +20,8 @@ export interface BodySurface {
    * (the moon) omit it and the attribute defaults to 0.
    */
   moisture?(x: number, y: number, z: number): number;
+  /** Optional per-vertex world features (river, canyon, urban, forest) for shaders & scatter. */
+  features?(x: number, y: number, z: number, h: number, slope: number, moisture: number): TerrainFeatures;
 }
 
 /** The default body (Earth) — preserves the pre-Phase-9 call signature. */
@@ -28,6 +30,7 @@ export const EARTH_BODY: BodySurface = {
   color: terrainColor,
   maxElev: MAX_ELEV,
   moisture: terrainMoisture,
+  features: terrainFeatures,
 };
 
 // Cube face definitions.
@@ -158,8 +161,10 @@ export function buildTileGeometry(
   const grids = new Float32Array(nu * nu * 3);
   const colors = new Float32Array(nu * nu * 3);
   // Per-vertex biome payload for fragment shaders: (elev m, slope, moisture,
-  // latitude rad). Skirts get slope 0; moisture is 0 on bodies without one.
+  // latitude rad). Skirts get slope 1; moisture is 0 on bodies without one.
   const biomes = new Float32Array(nu * nu * 4);
+  // Per-vertex world feature payload: (river, canyon, urban, forest) in [0,1].
+  const features = new Float32Array(nu * nu * 4);
 
   const p0 = new THREE.Vector3();
   const p1 = new THREE.Vector3();
@@ -259,10 +264,18 @@ export function buildTileGeometry(
         colors[ptr + 1] = c[1];
         colors[ptr + 2] = c[2];
       }
+      const moistVal = body.moisture ? body.moisture(hx, hy, hz) : 0;
       biomes[bptr] = skirt ? Math.min(h, 120) : h;
       biomes[bptr + 1] = skirt ? 1.0 : slope;
-      biomes[bptr + 2] = body.moisture ? body.moisture(hx, hy, hz) : 0;
+      biomes[bptr + 2] = moistVal;
       biomes[bptr + 3] = Math.asin(Math.min(Math.max(hy, -1), 1));
+      if (!skirt && body.features && h > 0.5) {
+        const ft = body.features(hx, hy, hz, h, slope, moistVal);
+        features[bptr] = ft.river;
+        features[bptr + 1] = ft.canyon;
+        features[bptr + 2] = ft.urban;
+        features[bptr + 3] = ft.forest;
+      }
       ptr += 3;
       gptr += 3;
       bptr += 4;
@@ -290,6 +303,7 @@ export function buildTileGeometry(
   geometry.setAttribute('aGrid', new THREE.BufferAttribute(grids, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geometry.setAttribute('aBiome', new THREE.BufferAttribute(biomes, 4));
+  geometry.setAttribute('aFeature', new THREE.BufferAttribute(features, 4));
   geometry.setIndex(new THREE.BufferAttribute(idx, 1));
   geometry.computeBoundingSphere();
 

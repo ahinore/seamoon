@@ -36,8 +36,8 @@ export function makeVegMaterial(
       uUseEnvLut: { value: env ? 1 : 0 },
       uToneMap: { value: 1 },
       uLinearOutput: { value: env ? 1 : 0 },
-      uFadeStart: { value: 10000 },
-      uFadeEnd: { value: 26000 },
+      uFadeStart: { value: 3500 },
+      uFadeEnd: { value: 8500 },
     },
     vertexShader: /* glsl */ `
       #include <common>

@@ -4,8 +4,9 @@ import { buildTileGeometry, cubeToSphereDir, EARTH_BODY, type BodySurface } from
 import { MOON_BODY } from './moonBody';
 import { buildSeaGeometry } from './seaGeometry';
 import { TilePool } from './tilePool';
-import { buildTileScatterBuffers, makePineGeometry, makeBroadleafGeometry, makeRockGeometry, type ScatterBucket } from './scatter';
+import { buildTileScatterBuffers, makePineGeometry, makeBroadleafGeometry, makeRockGeometry, makeTowerGeometry, makeBlockGeometry, type ScatterBucket } from './scatter';
 import { makeVegMaterial } from './vegMaterial';
+import { makeBuildingMaterial } from './buildingMaterial';
 import type { SurfaceEnvUniforms } from './materials';
 
 export interface PlanetOptions {
@@ -172,11 +173,10 @@ export class PlanetView {
   private readonly pineGeo = makePineGeometry();
   private readonly broadleafGeo = makeBroadleafGeometry();
   private readonly rockGeo = makeRockGeometry();
-  // M10.5: light-free custom shader (the scene has zero THREE lights —
-  // MeshLambertMaterial rendered every tree near-black). Takes the shared
-  // uSunDir uniform object so trees agree with the ground lighting.
-  // main.ts re-points uSunDir at the atmosphere's shared uniform object.
+  private readonly towerGeo = makeTowerGeometry();
+  private readonly blockGeo = makeBlockGeometry();
   readonly vegMaterial: ReturnType<typeof makeVegMaterial>;
+  readonly buildingMaterial: ReturnType<typeof makeBuildingMaterial>;
   /** Number of tiles currently carrying scatter meshes (HUD). */
   vegTiles = 0;
   /** Shared sun-direction uniform the material must track (set by main). */
@@ -192,6 +192,7 @@ export class PlanetView {
       ...opts,
     } as Required<Omit<PlanetOptions, 'seaMode'>> & { seaMode: boolean };
     this.vegMaterial = makeVegMaterial(this.vegSunDir, opts.vegEnv);
+    this.buildingMaterial = makeBuildingMaterial(this.vegSunDir, opts.vegEnv);
     this.syncTiles = body === EARTH_BODY || body === MOON_BODY
       ? new URLSearchParams(location.search).get('noworker') === '1'
       : true; // unknown BodySurface: functions are not in the worker bundle
@@ -516,11 +517,20 @@ export class PlanetView {
     t.scatter = undefined;
     if (!scatter) {
       const bioAttr = t.mesh.geometry.getAttribute('aBiome') as THREE.BufferAttribute | undefined;
-      let sampleSurface: ((uNorm: number, vNorm: number) => { h: number; slope: number }) | undefined;
+      const feaAttr = t.mesh.geometry.getAttribute('aFeature') as THREE.BufferAttribute | undefined;
+      let sampleSurface: ((uNorm: number, vNorm: number) => {
+        h: number; slope: number; moisture?: number; river?: number; canyon?: number; urban?: number; forest?: number;
+      }) | undefined;
       if (bioAttr) {
         const bio = bioAttr.array as Float32Array;
+        const fea = feaAttr ? (feaAttr.array as Float32Array) : null;
         const n = this.o.res;
         const nu = n + 2;
+        const bilerp4 = (arr: Float32Array, ch: number, k00: number, k10: number, k01: number, k11: number, tx: number, ty: number) => {
+          const a0 = arr[k00 + ch] + (arr[k10 + ch] - arr[k00 + ch]) * tx;
+          const a1 = arr[k01 + ch] + (arr[k11 + ch] - arr[k01 + ch]) * tx;
+          return a0 + (a1 - a0) * ty;
+        };
         sampleSurface = (uNorm: number, vNorm: number) => {
           const fx = Math.min(Math.max(uNorm, 0), 1) * (n - 1);
           const fy = Math.min(Math.max(vNorm, 0), 1) * (n - 1);
@@ -532,24 +542,28 @@ export class PlanetView {
           const k10 = ((iy0 + 1) * nu + (ix0 + 2)) * 4;
           const k01 = ((iy0 + 2) * nu + (ix0 + 1)) * 4;
           const k11 = ((iy0 + 2) * nu + (ix0 + 2)) * 4;
-          const h0 = bio[k00] + (bio[k10] - bio[k00]) * tx;
-          const h1 = bio[k01] + (bio[k11] - bio[k01]) * tx;
-          const s0 = bio[k00 + 1] + (bio[k10 + 1] - bio[k00 + 1]) * tx;
-          const s1 = bio[k01 + 1] + (bio[k11 + 1] - bio[k01 + 1]) * tx;
-          return { h: h0 + (h1 - h0) * ty, slope: s0 + (s1 - s0) * ty };
+          return {
+            h: bilerp4(bio, 0, k00, k10, k01, k11, tx, ty),
+            slope: bilerp4(bio, 1, k00, k10, k01, k11, tx, ty),
+            moisture: bilerp4(bio, 2, k00, k10, k01, k11, tx, ty),
+            river: fea ? bilerp4(fea, 0, k00, k10, k01, k11, tx, ty) : undefined,
+            canyon: fea ? bilerp4(fea, 1, k00, k10, k01, k11, tx, ty) : undefined,
+            urban: fea ? bilerp4(fea, 2, k00, k10, k01, k11, tx, ty) : undefined,
+            forest: fea ? bilerp4(fea, 3, k00, k10, k01, k11, tx, ty) : undefined,
+          };
         };
       }
       scatter = buildTileScatterBuffers(
         node.face, node.level, node.ix, node.iy,
         node.center, node.edgeLen,
-        { res: this.o.res, sampleSurface },
+        { res: this.o.res, minLevel: 10, sampleSurface },
       );
     }
 
     let added = 0;
-    const placeBucket = (bucket: ScatterBucket, geo: THREE.BufferGeometry) => {
+    const placeBucket = (bucket: ScatterBucket, geo: THREE.BufferGeometry, mat: THREE.Material) => {
       if (bucket.count === 0) return;
-      const im = new THREE.InstancedMesh(geo, this.vegMaterial, bucket.count);
+      const im = new THREE.InstancedMesh(geo, mat, bucket.count);
       (im.instanceMatrix.array as Float32Array).set(bucket.matrices);
       im.instanceMatrix.needsUpdate = true;
       im.instanceColor = new THREE.InstancedBufferAttribute(bucket.colors, 3);
@@ -559,26 +573,17 @@ export class PlanetView {
       t.mesh.add(im);
       added++;
     };
-    placeBucket(scatter.pines, this.pineGeo);
-    placeBucket(scatter.broadleaves, this.broadleafGeo);
-    placeBucket(scatter.rocks, this.rockGeo);
+    placeBucket(scatter.pines, this.pineGeo, this.vegMaterial);
+    placeBucket(scatter.broadleaves, this.broadleafGeo, this.vegMaterial);
+    placeBucket(scatter.rocks, this.rockGeo, this.vegMaterial);
+    if (scatter.towers) placeBucket(scatter.towers, this.towerGeo, this.buildingMaterial);
+    if (scatter.blocks) placeBucket(scatter.blocks, this.blockGeo, this.buildingMaterial);
     if (added > 0) this.vegTiles++;
   }
 
   private show(node: QNode): void {
     const t = node.tile!;
-    // M10.2/M10.5: attach near-scene scatter when this tile first becomes
-    // visible at vegetation depth. Attached ONCE per tile instance (node
-    // .vegDone guard); the InstancedMeshes live as children of the tile mesh
-    // so repositioning and visibility follow the tile for free.
-    // M10.5 fix: the guard previously fired only on the FIRST visible tile at
-    // level>=8 along a branch — when the camera closed in and the quadtree
-    // split deeper, the parent (carrying every tree) went hidden while the
-    // fresh children had none, so nearby forests vanished. Attaching at EVERY
-    // level>=8 show (children included) keeps trees present at all LOD depths;
-    // buildTileScatter is deterministic per (face,level,ix,iy) so the forest
-    // re-generates consistently for each deeper tile.
-    if (this.vegOn && !t.vegDone && node.level >= 8) {
+    if (this.vegOn && !t.vegDone && node.level >= 10) {
       t.vegDone = true;
       this.attachScatter(node, t);
     }
