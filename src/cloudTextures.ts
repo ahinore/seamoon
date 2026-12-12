@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 
 /**
- * Procedural WebGL2 Cloud Textures (Nubis / Horizon Zero Dawn / MSFS style).
+ * Procedural WebGL2 Cloud Textures (Nubis / Horizon Forbidden West / MSFS style).
  *
  * Generated 100% procedurally on the GPU at startup (zero external assets):
- *  1. shapeTex   (128^3 RGBA Data3DTexture): R = Perlin-Worley, GBA = 3-octave tileable Worley
+ *  1. shapeTex   (128^3 RGBA Data3DTexture): R = Perlin-Worley cauliflower base, GBA = 3-octave tileable Worley
  *  2. detailTex  (32^3  RGBA Data3DTexture): RGB = 3-octave high-freq tileable Worley erosion
- *  3. weatherRT  (1024x512 RGBA RenderTarget): spherical weather fronts, ITCZ, cyclones,
- *                R = coverage, G = cloud type (stratus/cumulus/anvil), B = density, A = cirrus
+ *  3. weatherRT  (1024x512 RGBA RenderTarget): seamless spherical weather map with swirling cyclones,
+ *                frontal bands, ITCZ, and broken fair-weather cumulus fields:
+ *                R = coverage, G = cloud type (stratus/cumulus/anvil), B = optical density, A = cirrus
  */
 
 const QUAD_VS = /* glsl */ `
@@ -19,14 +20,12 @@ const QUAD_VS = /* glsl */ `
 `;
 
 const TILEABLE_NOISE_GLSL = /* glsl */ `
-  // Float-safe 3D hash returning [0, 1]^3
   vec3 hash33(vec3 p3) {
     p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
     p3 += dot(p3, p3.yxz + 33.33);
     return fract((p3.xxy + p3.yxx) * p3.zyx);
   }
 
-  // Tileable 3D Gradient (Perlin) noise with integer period
   float tilePerlin3(vec3 uvw, float freq) {
     vec3 p = uvw * freq;
     vec3 i = floor(p);
@@ -48,7 +47,7 @@ const TILEABLE_NOISE_GLSL = /* glsl */ `
         }
       }
     }
-    return clamp(res * 0.9 + 0.5, 0.0, 1.0);
+    return clamp(res * 0.95 + 0.5, 0.0, 1.0);
   }
 
   float tilePerlinFbm(vec3 uvw, float baseFreq) {
@@ -65,7 +64,6 @@ const TILEABLE_NOISE_GLSL = /* glsl */ `
     return sum / norm;
   }
 
-  // Tileable 3D Inverted Worley (cellular) noise: 1.0 at cell centers, 0.0 at edges
   float tileWorley3(vec3 uvw, float freq) {
     vec3 p = uvw * freq;
     vec3 id = floor(p);
@@ -90,7 +88,7 @@ const TILEABLE_NOISE_GLSL = /* glsl */ `
   }
 `;
 
-// Generates 128^3 base cloud shape packed into a 2048x1024 2D atlas (16x8 slices of 128x128)
+// 128^3 base cloud shape packed into 2048x1024 2D atlas (16x8 slices of 128x128)
 const SHAPE_ATLAS_FS = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
@@ -112,13 +110,13 @@ const SHAPE_ATLAS_FS = /* glsl */ `
     float w2 = tileWorley3(uvw, 16.0);
     float wFbm = w0 * 0.625 + w1 * 0.25 + w2 * 0.125;
 
-    // Classic Schneider Perlin-Worley blend for puffy cauliflower bases
-    float pw = clamp(remap(perlin, 0.0, 1.0, wFbm * 0.72, 1.0), 0.0, 1.0);
+    // Sculpted Perlin-Worley: crisp billowy cauliflower lobes with genuine empty pockets
+    float pw = clamp(mix(perlin, wFbm, 0.55) * 1.15 - 0.08, 0.0, 1.0);
     gl_FragColor = vec4(pw, w0, w1, w2);
   }
 `;
 
-// Generates 32^3 detail erosion texture packed into 256x128 2D atlas (8x4 slices of 32x32)
+// 32^3 high-frequency detail erosion volume (256x128 2D atlas, 8x4 slices)
 const DETAIL_ATLAS_FS = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
@@ -142,8 +140,9 @@ const DETAIL_ATLAS_FS = /* glsl */ `
   }
 `;
 
-// Generates seamless global spherical Weather Map (1024x512 equirectangular)
-// Evaluated in 3D sphere coordinates so there are ZERO polar seams or stretching.
+// Global spherical Weather Map (1024x512 equirectangular, 3D-evaluated -> zero polar seams)
+// Produces iconic Blue Marble synoptic cyclones & frontal bands from orbit,
+// AND lively broken cumulus fields across all habitable latitudes for surface flight.
 const WEATHER_MAP_FS = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
@@ -187,6 +186,18 @@ const WEATHER_MAP_FS = /* glsl */ `
     return s / n;
   }
 
+  // Tangential vortex rotation around a cyclone center on the unit sphere
+  vec3 applyVortex(vec3 dir, vec3 center, float radius, float strength) {
+    vec3 c = normalize(center);
+    float d = length(dir - c);
+    float falloff = exp(-(d * d) / (radius * radius));
+    float angle = falloff * strength;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    // Rodrigues rotation around center axis
+    return dir * ca + cross(c, dir) * sa + c * dot(c, dir) * (1.0 - ca);
+  }
+
   void main() {
     const float PI = 3.14159265359;
     float lon = (vUv.x - 0.5) * 2.0 * PI;
@@ -194,47 +205,56 @@ const WEATHER_MAP_FS = /* glsl */ `
     float cl = cos(lat);
     vec3 dir = vec3(cl * cos(lon), sin(lat), cl * sin(lon));
 
-    // Coriolis-like cyclonic swirl warp along latitude bands
-    vec3 warp = vec3(
-      fbm(dir * 2.4 + vec3(3.1, 1.7, 9.2)) - 0.5,
-      fbm(dir * 2.4 + vec3(8.4, 5.2, 2.1)) - 0.5,
-      fbm(dir * 2.4 + vec3(1.9, 9.6, 6.3)) - 0.5
+    // Iconic synoptic swirling cyclones (mid-latitude low-pressure spirals visible from orbit!)
+    vec3 swirled = dir;
+    swirled = applyVortex(swirled, vec3( 0.65,  0.55,  0.52), 0.36,  2.4);
+    swirled = applyVortex(swirled, vec3(-0.55,  0.60,  0.58), 0.34,  2.2);
+    swirled = applyVortex(swirled, vec3( 0.20, -0.58,  0.79), 0.38, -2.5);
+    swirled = applyVortex(swirled, vec3(-0.72, -0.45, -0.52), 0.35, -2.3);
+    swirled = applyVortex(swirled, vec3( 0.78,  0.32, -0.54), 0.32,  2.1);
+
+    // Double-domain curl warp for natural atmospheric jet-stream filaments
+    vec3 warp1 = vec3(
+      fbm(swirled * 2.2 + vec3(3.1, 1.7, 9.2)) - 0.5,
+      fbm(swirled * 2.2 + vec3(8.4, 5.2, 2.1)) - 0.5,
+      fbm(swirled * 2.2 + vec3(1.9, 9.6, 6.3)) - 0.5
     );
-    // Elongate slightly along zonal wind (east-west) for realistic frontal bands
-    vec3 q = dir + warp * 0.34;
-    vec3 qBand = vec3(q.x * 0.82, q.y * 1.45, q.z * 0.82);
+    vec3 q = swirled + warp1 * 0.42;
+    vec3 qBand = vec3(q.x * 0.78, q.y * 1.65, q.z * 0.78);
 
-    float macro = fbm(qBand * 2.6 + vec3(4.2, 1.1, 7.8));
-    float meso  = fbm(q * 7.5 + vec3(12.3, 4.5, 8.9));
-    float fine  = fbm(dir * 18.0 + warp * 1.4 + vec3(2.1, 15.7, 3.4));
+    float macro = fbm(qBand * 2.8 + vec3(4.2, 1.1, 7.8));
+    float meso  = fbm(q * 8.5 + vec3(12.3, 4.5, 8.9));
+    float fine  = fbm(dir * 22.0 + warp1 * 1.8 + vec3(2.1, 15.7, 3.4));
 
-    // Earth climate bands: ITCZ near equator, dry subtropics ~25 deg, storm tracks ~50 deg
+    // Earth climate bands: Equatorial ITCZ, mid-latitude storm tracks (gentle dry dip, never sterile!)
     float absLat = abs(lat);
-    float itcz = 0.14 * exp(-pow(absLat / 0.18, 2.0));
-    float drySub = -0.10 * exp(-pow((absLat - 0.44) / 0.20, 2.0));
-    float stormTrack = 0.14 * exp(-pow((absLat - 0.90) / 0.30, 2.0));
+    float itcz = 0.14 * exp(-pow(absLat / 0.16, 2.0));
+    float drySub = -0.045 * exp(-pow((absLat - 0.45) / 0.18, 2.0));
+    float stormTrack = 0.15 * exp(-pow((absLat - 0.88) / 0.32, 2.0));
     float climateBias = itcz + drySub + stormTrack;
 
-    // Synoptic fronts + broken cumulus fields (gnoise fbm has std ~0.08 around 0.50,
-    // so remap tightly around 0.44..0.60 for iconic Earth cloud bands + clear sky gaps)
-    float rawCov = macro * 0.58 + meso * 0.30 + fine * 0.12 + climateBias * 0.55;
-    float coverage = smoothstep(0.45, 0.61, rawCov);
-    // Scattered fair-weather cumulus islands in clearer zones so beach/flight skies stay lively
-    float fairCumulus = smoothstep(0.51, 0.64, meso * 0.55 + fine * 0.45) * 0.62;
-    coverage = clamp(max(coverage, fairCumulus), 0.0, 1.0);
+    // Synoptic frontal systems: sharp high-contrast bands & clear ocean/continent windows
+    float rawFront = macro * 0.54 + meso * 0.32 + fine * 0.14 + climateBias * 0.55;
+    float frontCov = smoothstep(0.47, 0.62, rawFront);
 
-    // Cloud type: 0 = flat stratocumulus, 0.5 = cumulus, 1.0 = towering cumulonimbus
-    float conv = fbm(dir * 5.2 + warp * 0.8 + vec3(21.4, 3.3, 14.9));
-    float cloudType = clamp(smoothstep(0.42, 0.62, conv + itcz * 0.5) * (0.45 + 0.55 * coverage), 0.18, 1.0);
+    // Broken fair-weather cumulus streets (creates photogenic 3D puffs everywhere without overcasting)
+    float cumField = meso * 0.48 + fine * 0.52;
+    float fairCumulus = smoothstep(0.46, 0.60, cumField) * 0.72;
 
-    // Optical thickness / moisture
-    float moisture = clamp(0.50 + 0.50 * smoothstep(0.38, 0.62, fbm(dir * 6.5 + vec3(9.1, 22.7, 5.4))), 0.0, 1.0);
+    float coverage = clamp(max(frontCov, fairCumulus), 0.0, 1.0);
 
-    // High-altitude wispy cirrus streams (independent stretched field)
-    vec3 qCirrus = vec3(q.x * 0.65, q.y * 1.9, q.z * 0.65);
-    float c1 = fbm(qCirrus * 4.8 + vec3(31.2, 11.4, 7.9));
-    float c2 = fbm(qCirrus * 12.0 + warp * 2.0);
-    float cirrus = smoothstep(0.50, 0.64, c1 * 0.65 + c2 * 0.35);
+    // Cloud type: 0.20 = stratocumulus, 0.55 = puffy cumulus, 1.0 = towering cumulonimbus anvil
+    float conv = fbm(dir * 5.8 + warp1 * 0.9 + vec3(21.4, 3.3, 14.9));
+    float cloudType = clamp(smoothstep(0.40, 0.63, conv + itcz * 0.45) * (0.45 + 0.55 * coverage), 0.22, 1.0);
+
+    // Optical thickness / liquid water content
+    float moisture = clamp(0.48 + 0.52 * smoothstep(0.36, 0.64, fbm(dir * 7.2 + vec3(9.1, 22.7, 5.4))), 0.0, 1.0);
+
+    // High-altitude wispy cirrus streaks
+    vec3 qCirrus = vec3(q.x * 0.55, q.y * 2.2, q.z * 0.55);
+    float c1 = fbm(qCirrus * 4.5 + vec3(31.2, 11.4, 7.9));
+    float c2 = fbm(qCirrus * 13.0 + warp1 * 2.2);
+    float cirrus = smoothstep(0.51, 0.65, c1 * 0.62 + c2 * 0.38);
 
     gl_FragColor = vec4(coverage, cloudType, moisture, cirrus);
   }
@@ -280,7 +300,6 @@ function unpackAtlasToData3D(
   const atlasPixels = new Uint8Array(atlasW * atlasH * 4);
   renderer.readRenderTargetPixels(rt, 0, 0, atlasW, atlasH, atlasPixels);
 
-  // Unpack (cols x rows) 2D slices into linear 3D voxel buffer (x, y, z)
   const volume = new Uint8Array(size * size * size * 4);
   const rowStride = atlasW * 4;
   const sliceRowBytes = size * 4;

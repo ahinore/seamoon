@@ -3,20 +3,18 @@ import { ATMO_PLANET_R_KM, atmosphereCommonGLSL, AtmosphereLUTs } from './atmosp
 import { VolumetricCloudPass } from './clouds';
 
 /**
- * Unified Linear HDR Offscreen Rendering & Post-Process Composite Pipeline.
+ * Unified Linear HDR Offscreen Rendering, Multi-Pass Kawase Bloom & AgX Filmic Pipeline.
  *
  * Render flow per frame:
  *   1. Opaque + Sky Background (stars/sun) -> HalfFloat HDR RenderTarget + Float32 DepthTexture (Reversed-Z)
  *   2. Atmosphere Sky-View LUT update (192x108, skipped in deep space)
  *   3. Half-Res Depth-Aware Volumetric Clouds + Temporal Reprojection
- *   4. Fullscreen Composite:
- *        - Physical Sky (Sky-View LUT inside atmosphere / 24-step LUT-accelerated raymarch from space)
- *        - Physical Aerial Perspective over Terrain / Sea / Vegetation / Daytime Moon
- *        - Depth-aware Bilateral Upsampled Volumetric Clouds (premultiplied HDR blend)
- *        - Single Unified ACES Filmic Tonemapping + Exposure + sRGB Encoding
+ *   4. HDR Scene Composite (Sky + Aerial Perspective + Daytime Moon + Clouds) -> HDR Composite RT
+ *   5. 5-Level Dual-Filter Kawase HDR Bloom (soft-knee threshold -> downsample -> upsample)
+ *   6. Final Filmic Grade Pass: HDR + Bloom -> AgX Punchy Tonemapping + Subtle Vignette + sRGB Output
  */
 
-const COMPOSITE_VS = /* glsl */ `
+const FULLSCREEN_VS = /* glsl */ `
   varying vec2 vUv;
   void main() {
     vUv = uv;
@@ -24,7 +22,8 @@ const COMPOSITE_VS = /* glsl */ `
   }
 `;
 
-const COMPOSITE_FS = /* glsl */ `
+// Pass 4: Composite Scene + Physical Atmosphere + Clouds into Linear HDR buffer
+const HDR_COMPOSITE_FS = /* glsl */ `
   precision highp float;
   varying vec2 vUv;
 
@@ -50,33 +49,21 @@ const COMPOSITE_FS = /* glsl */ `
   uniform float uSunIntensity;
   uniform float uAtmoEnabled;
   uniform float uCloudsEnabled;
-  uniform float uToneMap;
-  uniform float uExposure;
   uniform vec2 uCloudTexelSize;
 
   ${atmosphereCommonGLSL}
 
   float readLinearDistKm(vec2 uv, vec3 rd, out bool isSky) {
     float d = texture2D(uDepthTex, uv).r;
-    isSky = (uReversedZ > 0.5) ? (d <= 1e-7) : (d >= 1.0 - 1e-7);
+    // Exact threshold: reversed-Z clears to 0.0; even the Moon at 400,000 km with near=0.5m has d ~ 1e-9.
+    // Anything <= 1e-12 is cleared sky background.
+    isSky = (uReversedZ > 0.5) ? (d <= 1e-12) : (d >= 1.0 - 1e-7);
     if (isSky) return 1e9;
     float viewZ = (uReversedZ > 0.5)
       ? (uNear * uFar) / max(uNear + d * (uFar - uNear), 1e-7)
       : (uNear * uFar) / max(uFar - d * (uFar - uNear), 1e-7);
     float cosRay = max(dot(rd, uCamFwd), 1e-4);
     return (viewZ / cosRay) * 0.001;
-  }
-
-  // ACES Filmic Tonemapping (Narkowicz fitted curve)
-  vec3 acesFilm(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-  }
-
-  // Exact IEC 61966-2-1 linear -> sRGB transfer
-  vec3 linearToSrgb(vec3 c) {
-    vec3 lo = c * 12.92;
-    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
-    return mix(lo, hi, step(vec3(0.0031308), c));
   }
 
   // Depth-aware bilateral upsampling of half-resolution clouds (prevents halos around mountains)
@@ -95,7 +82,7 @@ const COMPOSITE_FS = /* glsl */ `
       bool sSky;
       float sDist = readLinearDistKm(suv, rd, sSky);
       float relDiff = abs(sDist - centerDistKm) / max(min(sDist, centerDistKm), 0.5);
-      float w = exp(-relDiff * 18.0) + 1e-4;
+      float w = exp(-relDiff * 16.0) + 1e-4;
       sum += texture2D(uCloudTex, suv) * w;
       wSum += w;
     }
@@ -118,25 +105,39 @@ const COMPOSITE_FS = /* glsl */ `
     vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm);
 
     if (uAtmoEnabled > 0.5) {
-      if (isSky) {
-        // Sky / deep space pixel: attenuate stars & sun disc by atmosphere transmittance,
-        // then add physical sky scattering (Sky-View LUT inside atmosphere, raymarch from space)
+      // Treat both cleared sky AND celestial bodies beyond Earth's atmosphere (e.g. daytime Moon > 500 km)
+      // through the exact same Sky-View LUT + Transmittance path when viewing from inside Earth's sky.
+      bool beyondAtmo = isSky || (uCamAltKm < 90.0 && tSceneKm > 500.0);
+
+      if (beyondAtmo) {
         vec2 tAtmo = atmoRaySphere(roKm, rd, ATMO_RA);
         if (tAtmo.y > 0.0) {
           if (uCamAltKm < 90.0) {
-            // Fast 1-tap Sky-View LUT lookup
             vec3 skyLum = texture2D(uSkyViewLut, skyDirToUv(rd, uCamUp, uSunDir)).rgb;
             vec2 tPlanet = atmoRaySphere(roKm, rd, ATMO_RE);
             vec3 trans = (tPlanet.x > 0.0)
               ? vec3(0.0)
               : sampleTransmittance(uTransmittanceLut, ATMO_RE + max(uCamAltKm, 0.002), dot(rd, uCamUp));
-            // Suppress faint background stars in bright daytime sky while preserving the HDR sun disc
-            float skyLuma = dot(skyLum, vec3(0.2126, 0.7152, 0.0722));
-            float isSunDisc = smoothstep(2.5, 5.0, max(col.r, max(col.g, col.b)));
-            float bgVis = mix(exp(-skyLuma * 24.0), 1.0, isSunDisc);
-            col = col * trans * bgVis + skyLum;
+
+            if (isSky) {
+              // Suppress faint stars in bright daytime sky while preserving HDR sun disc
+              float skyLuma = dot(skyLum, vec3(0.2126, 0.7152, 0.0722));
+              float isSunDisc = smoothstep(2.0, 4.5, max(col.r, max(col.g, col.b)));
+              float bgVis = mix(exp(-skyLuma * 22.0), 1.0, isSunDisc);
+              // Subtle physical solar Mie corona around sun disc
+              float sunCos = max(dot(rd, uSunDir), 0.0);
+              vec3 sunCorona = trans * vec3(1.0, 0.90, 0.72)
+                * (pow(sunCos, 96.0) * 0.55 + pow(sunCos, 16.0) * 0.055)
+                * smoothstep(-0.08, 0.06, dot(uCamUp, uSunDir));
+              col = col * trans * bgVis + skyLum + sunCorona;
+            } else {
+              // Distant celestial body (Moon) behind Earth's daytime sky:
+              // Unlit lunar side (col ~ 0) seamlessly equals skyLum (never a black hole!),
+              // sunlit crescent shines naturally through Earth's atmospheric transmittance.
+              col = col * trans + skyLum;
+            }
           } else {
-            // Space / high-altitude view: direct LUT-accelerated limb raymarch
+            // Space / high-altitude view: high-precision 32-step LUT limb raymarch
             vec3 trans;
             vec3 skyLum = integrateAtmosphere(
               uTransmittanceLut,
@@ -146,15 +147,15 @@ const COMPOSITE_FS = /* glsl */ `
               1e7,
               uSunDir,
               uSunIntensity,
-              24,
+              32,
               trans
             );
             col = col * trans + skyLum;
           }
         }
       } else {
-        // Scene geometry (Earth terrain/sea/trees, OR distant Moon through Earth's sky):
-        // Apply exact Aerial Perspective over [tAtmoEnter, min(tAtmoExit, tSceneKm)]
+        // Scene geometry (Earth terrain, sea, forests):
+        // Exact physical Aerial Perspective over [tAtmoEnter, min(tAtmoExit, tSceneKm)]
         vec3 atmoT;
         vec3 atmoIn = integrateAtmosphere(
           uTransmittanceLut,
@@ -164,40 +165,222 @@ const COMPOSITE_FS = /* glsl */ `
           tSceneKm,
           uSunDir,
           uSunIntensity,
-          12,
+          (uCamAltKm > 80.0) ? 16 : 12,
           atmoT
         );
         col = col * atmoT + atmoIn;
       }
     }
 
-    // Premultiplied HDR volumetric cloud composite (with depth-aware bilateral upsampling)
+    // Premultiplied HDR volumetric cloud composite (depth-aware bilateral upsampling)
     if (uCloudsEnabled > 0.5) {
       vec4 cloud = sampleCloudsBilateral(vUv, tSceneKm, rd);
       float cloudTrans = clamp(1.0 - cloud.a, 0.0, 1.0);
       col = col * cloudTrans + cloud.rgb;
     }
 
-    // Unified exposure + ACES Filmic tonemapping + sRGB output (done ONCE for the entire frame)
-    col *= uExposure;
+    gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+  }
+`;
+
+// Pass 5a: Soft-knee HDR Bloom Prefilter + First Downsample (13-tap Jimenez filter)
+const BLOOM_PREFILTER_FS = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform sampler2D uTex;
+  uniform vec2 uTexelSize;
+  uniform float uThreshold;
+  uniform float uKnee;
+
+  vec3 prefilter(vec3 c) {
+    // Clamp extreme fireflies (e.g. direct sun core) so bloom stays silky smooth
+    c = min(c, vec3(28.0));
+    float br = max(c.r, max(c.g, c.b));
+    float soft = br - uThreshold + uKnee;
+    soft = clamp(soft, 0.0, 2.0 * uKnee);
+    soft = soft * soft / max(4.0 * uKnee, 1e-5);
+    float contrib = max(soft, br - uThreshold) / max(br, 1e-5);
+    return c * contrib;
+  }
+
+  void main() {
+    vec2 t = uTexelSize;
+    vec3 a = prefilter(texture2D(uTex, vUv + vec2(-1.0, -1.0) * t).rgb);
+    vec3 b = prefilter(texture2D(uTex, vUv + vec2( 1.0, -1.0) * t).rgb);
+    vec3 c = prefilter(texture2D(uTex, vUv + vec2(-1.0,  1.0) * t).rgb);
+    vec3 d = prefilter(texture2D(uTex, vUv + vec2( 1.0,  1.0) * t).rgb);
+    vec3 e = prefilter(texture2D(uTex, vUv).rgb);
+    vec3 outCol = e * 0.5 + (a + b + c + d) * 0.125;
+    gl_FragColor = vec4(max(outCol, vec3(0.0)), 1.0);
+  }
+`;
+
+// Pass 5b: Dual-Filter Kawase Downsample
+const BLOOM_DOWN_FS = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform sampler2D uTex;
+  uniform vec2 uTexelSize;
+
+  void main() {
+    vec2 t = uTexelSize;
+    vec3 sum = texture2D(uTex, vUv).rgb * 4.0;
+    sum += texture2D(uTex, vUv + vec2(-t.x, -t.y)).rgb;
+    sum += texture2D(uTex, vUv + vec2( t.x, -t.y)).rgb;
+    sum += texture2D(uTex, vUv + vec2(-t.x,  t.y)).rgb;
+    sum += texture2D(uTex, vUv + vec2( t.x,  t.y)).rgb;
+    gl_FragColor = vec4(sum * 0.125, 1.0);
+  }
+`;
+
+// Pass 5c: Dual-Filter Kawase Upsample + Blend with finer mip
+const BLOOM_UP_FS = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform sampler2D uLowTex;
+  uniform sampler2D uHighTex;
+  uniform vec2 uTexelSize;
+  uniform float uScatter;
+
+  void main() {
+    vec2 t = uTexelSize * 1.15;
+    vec3 up = vec3(0.0);
+    up += texture2D(uLowTex, vUv + vec2(-t.x * 2.0, 0.0)).rgb;
+    up += texture2D(uLowTex, vUv + vec2( t.x * 2.0, 0.0)).rgb;
+    up += texture2D(uLowTex, vUv + vec2(0.0, -t.y * 2.0)).rgb;
+    up += texture2D(uLowTex, vUv + vec2(0.0,  t.y * 2.0)).rgb;
+    up += texture2D(uLowTex, vUv + vec2(-t.x, -t.y)).rgb * 2.0;
+    up += texture2D(uLowTex, vUv + vec2( t.x, -t.y)).rgb * 2.0;
+    up += texture2D(uLowTex, vUv + vec2(-t.x,  t.y)).rgb * 2.0;
+    up += texture2D(uLowTex, vUv + vec2( t.x,  t.y)).rgb * 2.0;
+    up *= (1.0 / 12.0);
+
+    vec3 hi = texture2D(uHighTex, vUv).rgb;
+    gl_FragColor = vec4(hi + up * uScatter, 1.0);
+  }
+`;
+
+// Pass 6: Final Filmic AgX Punchy Tonemapping + Bloom Combine + Subtle Vignette + sRGB
+const FINAL_GRADE_FS = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+
+  uniform sampler2D uHdrTex;
+  uniform sampler2D uBloomTex;
+  uniform float uExposure;
+  uniform float uBloomStrength;
+  uniform float uToneMap;
+  uniform float uCamAltKm;
+
+  // Troy Sobotka AgX Filmic Tonemapping (Benjamin Wrensch / Three.js r160+ exact fit)
+  // Preserves natural sky sapphire blues and golden sunset hues without ACES yellow-clipping.
+  vec3 agxDefaultContrastApprox(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+  }
+
+  vec3 agx(vec3 val) {
+    const mat3 agx_mat = mat3(
+      0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+      0.0784335999999992, 0.878468636469772,  0.0784336,
+      0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const float min_ev = -12.47393;
+    const float max_ev = 4.026069;
+
+    val = agx_mat * max(val, vec3(1e-6));
+    val = clamp(log2(val), min_ev, max_ev);
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = agxDefaultContrastApprox(val);
+    return val;
+  }
+
+  vec3 agxLookPunchy(vec3 val) {
+    const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+    float luma = dot(val, lw);
+    // Punchy cinematic look: deeper shadows, vibrant midtones, natural saturation
+    vec3 slope = vec3(1.0);
+    vec3 offset = vec3(0.0);
+    vec3 power = vec3(1.16);
+    float sat = 1.18;
+    val = pow(max(val * slope + offset, vec3(0.0)), power);
+    return luma + sat * (val - luma);
+  }
+
+  vec3 agxEotf(vec3 val) {
+    const mat3 agx_mat_inv = mat3(
+       1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+      -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+      -0.0990297440797205,-0.0989611768448433,  1.15107367264116
+    );
+    val = agx_mat_inv * val;
+    // Note: AgX curve already ends near sRGB-encoded perceptual space; convert back to linear
+    // before exact sRGB or return directly. Here val is already display-encoded (gamma ~2.2).
+    return clamp(val, 0.0, 1.0);
+  }
+
+  vec3 linearToSrgb(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), c));
+  }
+
+  void main() {
+    vec3 hdr = texture2D(uHdrTex, vUv).rgb;
+    vec3 bloom = texture2D(uBloomTex, vUv).rgb;
+
+    // Gentle altitude-adaptive exposure & bloom (crisp daylight/sunset glow inside atmo,
+    // razor-sharp Blue Marble continents & cyclones in orbit)
+    float spaceT = smoothstep(40.0, 600.0, uCamAltKm);
+    float autoExp = mix(1.18, 1.02, spaceT) * uExposure;
+    float effBloom = uBloomStrength * mix(1.0, 0.55, spaceT);
+
+    vec3 col = (hdr + bloom * effBloom) * autoExp;
+
     if (uToneMap > 0.5) {
-      col = acesFilm(col);
+      col = agx(col);
+      col = agxLookPunchy(col);
+      col = agxEotf(col);
     } else {
-      col = clamp(col, 0.0, 1.0);
+      col = linearToSrgb(clamp(col, 0.0, 1.0));
     }
-    col = linearToSrgb(col);
+
+    // Subtle cinematic lens vignette (barely perceptible, frames horizon & orbit nicely)
+    vec2 centered = vUv * 2.0 - 1.0;
+    float vig = 1.0 - dot(centered, centered) * 0.055;
+    col *= clamp(vig, 0.86, 1.0);
+
     gl_FragColor = vec4(col, 1.0);
   }
 `;
+
+const BLOOM_MIPS = 5;
 
 export class RendererPipeline {
   readonly atmoLuts: AtmosphereLUTs;
   readonly cloudPass: VolumetricCloudPass;
   readonly sceneRT: THREE.WebGLRenderTarget;
 
-  private readonly compositeScene: THREE.Scene;
-  private readonly compositeCam: THREE.OrthographicCamera;
-  private readonly compositeMat: THREE.ShaderMaterial;
+  private readonly hdrRT: THREE.WebGLRenderTarget;
+  private readonly bloomDownRTs: THREE.WebGLRenderTarget[] = [];
+  private readonly bloomUpRTs: THREE.WebGLRenderTarget[] = [];
+
+  private readonly quadScene: THREE.Scene;
+  private readonly quadCam: THREE.OrthographicCamera;
+  private readonly quadMesh: THREE.Mesh;
+
+  private readonly hdrCompositeMat: THREE.ShaderMaterial;
+  private readonly bloomPreMat: THREE.ShaderMaterial;
+  private readonly bloomDownMat: THREE.ShaderMaterial;
+  private readonly bloomUpMat: THREE.ShaderMaterial;
+  private readonly finalGradeMat: THREE.ShaderMaterial;
 
   private readonly _fwd = new THREE.Vector3();
   private readonly _right = new THREE.Vector3();
@@ -207,7 +390,9 @@ export class RendererPipeline {
   atmoEnabled = true;
   cloudsEnabled = true;
   toneMapEnabled = true;
+  bloomEnabled = true;
   exposure = 1.0;
+  bloomStrength = 0.16;
 
   constructor(renderer: THREE.WebGLRenderer, width: number, height: number) {
     const w = Math.max(1, width);
@@ -219,23 +404,42 @@ export class RendererPipeline {
     depthTex.minFilter = THREE.NearestFilter;
     depthTex.magFilter = THREE.NearestFilter;
 
-    this.sceneRT = new THREE.WebGLRenderTarget(w, h, {
+    const hdrOpts: THREE.RenderTargetOptions = {
       type: THREE.HalfFloatType,
       format: THREE.RGBAFormat,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
-      depthBuffer: true,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      depthBuffer: false,
       stencilBuffer: false,
+    };
+
+    this.sceneRT = new THREE.WebGLRenderTarget(w, h, {
+      ...hdrOpts,
+      depthBuffer: true,
       depthTexture: depthTex,
     });
+
+    this.hdrRT = new THREE.WebGLRenderTarget(w, h, hdrOpts);
+
+    // Build 5-level Kawase Bloom pyramid (half-res down to 1/32-res)
+    let bw = Math.max(2, Math.floor(w * 0.5));
+    let bh = Math.max(2, Math.floor(h * 0.5));
+    for (let i = 0; i < BLOOM_MIPS; i++) {
+      this.bloomDownRTs.push(new THREE.WebGLRenderTarget(bw, bh, hdrOpts));
+      this.bloomUpRTs.push(new THREE.WebGLRenderTarget(bw, bh, hdrOpts));
+      bw = Math.max(2, Math.floor(bw * 0.5));
+      bh = Math.max(2, Math.floor(bh * 0.5));
+    }
 
     this.atmoLuts = new AtmosphereLUTs(renderer);
     this.cloudPass = new VolumetricCloudPass(renderer, this.atmoLuts, w, h);
 
-    this.compositeScene = new THREE.Scene();
-    this.compositeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.quadScene = new THREE.Scene();
+    this.quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
-    this.compositeMat = new THREE.ShaderMaterial({
+    this.hdrCompositeMat = new THREE.ShaderMaterial({
       uniforms: {
         uSceneColor: { value: this.sceneRT.texture },
         uDepthTex: { value: this.sceneRT.depthTexture },
@@ -259,27 +463,87 @@ export class RendererPipeline {
         uSunIntensity: { value: this.atmoLuts.sunIntensity },
         uAtmoEnabled: { value: 1.0 },
         uCloudsEnabled: { value: 1.0 },
-        uToneMap: { value: 1.0 },
-        uExposure: { value: 1.0 },
         uCloudTexelSize: { value: new THREE.Vector2(2 / w, 2 / h) },
       },
-      vertexShader: COMPOSITE_VS,
-      fragmentShader: COMPOSITE_FS,
+      vertexShader: FULLSCREEN_VS,
+      fragmentShader: HDR_COMPOSITE_FS,
       depthTest: false,
       depthWrite: false,
     });
 
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.compositeMat);
-    mesh.frustumCulled = false;
-    this.compositeScene.add(mesh);
+    this.bloomPreMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTex: { value: this.hdrRT.texture },
+        uTexelSize: { value: new THREE.Vector2(1 / w, 1 / h) },
+        uThreshold: { value: 1.15 },
+        uKnee: { value: 0.55 },
+      },
+      vertexShader: FULLSCREEN_VS,
+      fragmentShader: BLOOM_PREFILTER_FS,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.bloomDownMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTex: { value: null },
+        uTexelSize: { value: new THREE.Vector2(1 / w, 1 / h) },
+      },
+      vertexShader: FULLSCREEN_VS,
+      fragmentShader: BLOOM_DOWN_FS,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.bloomUpMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uLowTex: { value: null },
+        uHighTex: { value: null },
+        uTexelSize: { value: new THREE.Vector2(1 / w, 1 / h) },
+        uScatter: { value: 0.72 },
+      },
+      vertexShader: FULLSCREEN_VS,
+      fragmentShader: BLOOM_UP_FS,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.finalGradeMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uHdrTex: { value: this.hdrRT.texture },
+        uBloomTex: { value: this.bloomUpRTs[0].texture },
+        uExposure: { value: 1.0 },
+        uBloomStrength: { value: this.bloomStrength },
+        uToneMap: { value: 1.0 },
+        uCamAltKm: { value: 1.0 },
+      },
+      vertexShader: FULLSCREEN_VS,
+      fragmentShader: FINAL_GRADE_FS,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.quadMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.hdrCompositeMat);
+    this.quadMesh.frustumCulled = false;
+    this.quadScene.add(this.quadMesh);
   }
 
   resize(width: number, height: number): void {
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     this.sceneRT.setSize(w, h);
+    this.hdrRT.setSize(w, h);
     this.cloudPass.resize(w, h);
-    this.compositeMat.uniforms.uCloudTexelSize.value.set(2 / w, 2 / h);
+    this.hdrCompositeMat.uniforms.uCloudTexelSize.value.set(2 / w, 2 / h);
+
+    let bw = Math.max(2, Math.floor(w * 0.5));
+    let bh = Math.max(2, Math.floor(h * 0.5));
+    for (let i = 0; i < BLOOM_MIPS; i++) {
+      this.bloomDownRTs[i].setSize(bw, bh);
+      this.bloomUpRTs[i].setSize(bw, bh);
+      bw = Math.max(2, Math.floor(bw * 0.5));
+      bh = Math.max(2, Math.floor(bh * 0.5));
+    }
   }
 
   render(
@@ -321,13 +585,13 @@ export class RendererPipeline {
       isReversedZ,
     );
 
-    // 4. Composite Sky + Aerial Perspective + Clouds + Unified ACES Tonemap -> Screen
+    // 4. Composite Sky + Aerial Perspective + Daytime Moon + Clouds -> HDR RT
     camera.getWorldDirection(this._fwd);
     this._up.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
     this._right.crossVectors(this._fwd, this._up).normalize();
     this._up.crossVectors(this._right, this._fwd).normalize();
 
-    const u = this.compositeMat.uniforms;
+    const u = this.hdrCompositeMat.uniforms;
     u.uSceneColor.value = this.sceneRT.texture;
     u.uDepthTex.value = this.sceneRT.depthTexture;
     u.uCloudTex.value = cloudTex;
@@ -344,20 +608,77 @@ export class RendererPipeline {
     u.uSunDir.value.copy(sunDir);
     u.uAtmoEnabled.value = this.atmoEnabled ? 1.0 : 0.0;
     u.uCloudsEnabled.value = this.cloudsEnabled ? 1.0 : 0.0;
-    u.uToneMap.value = this.toneMapEnabled ? 1.0 : 0.0;
-    u.uExposure.value = this.exposure;
 
-    renderer.setRenderTarget(null);
     const prevAutoClear = renderer.autoClear;
     renderer.autoClear = false;
-    renderer.render(this.compositeScene, this.compositeCam);
+
+    this.quadMesh.material = this.hdrCompositeMat;
+    renderer.setRenderTarget(this.hdrRT);
+    renderer.render(this.quadScene, this.quadCam);
+
+    // 5. 5-Level Dual-Filter Kawase HDR Bloom
+    if (this.bloomEnabled && this.bloomStrength > 0.001) {
+      // Prefilter hdrRT -> bloomDownRTs[0]
+      this.bloomPreMat.uniforms.uTex.value = this.hdrRT.texture;
+      this.bloomPreMat.uniforms.uTexelSize.value.set(1 / this.hdrRT.width, 1 / this.hdrRT.height);
+      this.quadMesh.material = this.bloomPreMat;
+      renderer.setRenderTarget(this.bloomDownRTs[0]);
+      renderer.render(this.quadScene, this.quadCam);
+
+      // Downsample chain
+      this.quadMesh.material = this.bloomDownMat;
+      for (let i = 1; i < BLOOM_MIPS; i++) {
+        const src = this.bloomDownRTs[i - 1];
+        const dst = this.bloomDownRTs[i];
+        this.bloomDownMat.uniforms.uTex.value = src.texture;
+        this.bloomDownMat.uniforms.uTexelSize.value.set(1 / src.width, 1 / src.height);
+        renderer.setRenderTarget(dst);
+        renderer.render(this.quadScene, this.quadCam);
+      }
+
+      // Upsample + accumulate chain (bottom -> top)
+      this.quadMesh.material = this.bloomUpMat;
+      let prevUp = this.bloomDownRTs[BLOOM_MIPS - 1];
+      for (let i = BLOOM_MIPS - 2; i >= 0; i--) {
+        const hi = this.bloomDownRTs[i];
+        const dst = this.bloomUpRTs[i];
+        this.bloomUpMat.uniforms.uLowTex.value = prevUp.texture;
+        this.bloomUpMat.uniforms.uHighTex.value = hi.texture;
+        this.bloomUpMat.uniforms.uTexelSize.value.set(1 / prevUp.width, 1 / prevUp.height);
+        renderer.setRenderTarget(dst);
+        renderer.render(this.quadScene, this.quadCam);
+        prevUp = dst;
+      }
+    }
+
+    // 6. Final AgX Punchy Tonemap + Bloom + Vignette -> Screen
+    const fu = this.finalGradeMat.uniforms;
+    fu.uHdrTex.value = this.hdrRT.texture;
+    fu.uBloomTex.value = this.bloomUpRTs[0].texture;
+    fu.uExposure.value = this.exposure;
+    fu.uBloomStrength.value = this.bloomEnabled ? this.bloomStrength : 0.0;
+    fu.uToneMap.value = this.toneMapEnabled ? 1.0 : 0.0;
+    fu.uCamAltKm.value = camAltKm;
+
+    this.quadMesh.material = this.finalGradeMat;
+    renderer.setRenderTarget(null);
+    renderer.render(this.quadScene, this.quadCam);
+
     renderer.autoClear = prevAutoClear;
   }
 
   dispose(): void {
     this.sceneRT.dispose();
+    this.hdrRT.dispose();
+    for (const rt of this.bloomDownRTs) rt.dispose();
+    for (const rt of this.bloomUpRTs) rt.dispose();
     this.atmoLuts.dispose();
     this.cloudPass.dispose();
-    this.compositeMat.dispose();
+    this.hdrCompositeMat.dispose();
+    this.bloomPreMat.dispose();
+    this.bloomDownMat.dispose();
+    this.bloomUpMat.dispose();
+    this.finalGradeMat.dispose();
+    this.quadMesh.geometry.dispose();
   }
 }

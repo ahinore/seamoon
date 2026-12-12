@@ -3,34 +3,31 @@ import { ATMO_PLANET_R_KM, atmosphereCommonGLSL, AtmosphereLUTs } from './atmosp
 import { CloudTextures } from './cloudTextures';
 
 /**
- * Unified Depth-Aware Volumetric Cloud Engine (Nubis / MSFS style).
+ * AAA Unified Depth-Aware Volumetric Cloud Engine (Nubis / MSFS / Horizon style).
  *
- * Replaces the legacy 2-hull (near/far) procedural noise shaders with:
- *  - Procedural 128^3 Perlin-Worley + 32^3 Detail Worley 3D textures (WebGL2)
- *  - Seamless spherical Global Weather Map (1024x512)
- *  - Single ground-to-space raymarch reading the opaque scene DepthTexture
- *    (mountains naturally pierce through cloud decks with zero pop/handoff)
- *  - Dual-lobe Henyey-Greenstein + Beer-Powder multi-scattering + 5-step cone light march
- *  - Physical sun/sky lighting & aerial perspective from AtmosphereLUTs
- *  - Half-resolution ping-pong Temporal Reprojection (rebase-immune)
- *  - 1-tap Weather Map cloud shadow snippet for terrain, sea, and vegetation
+ * Key upgrades:
+ *  - True Schneider Perlin-Worley density carving (crisp puffy cumulus towers & clear blue gaps,
+ *    never uniform gray overcast fog!)
+ *  - 64-step adaptive empty-space-skipping raymarch + IGN spatio-temporal jitter
+ *  - 3-octave Wrenninge/Schneider multi-scattering + dual-lobe HG silver lining
+ *  - Warm golden sunlit tops, atmospheric-blue shadowed bellies, and ground bounce fill
+ *  - Crisp Blue Marble synoptic swirling cloud decks & glowing sunset terminator from orbit
+ *  - Exact Reversed-Z DepthTexture occlusion (mountains pierce naturally through cloud decks)
  */
 
-export const CLOUD_BOTTOM = 1600; // meters above sea level
-export const CLOUD_TOP = 11500;   // meters above sea level (anvil top)
+export const CLOUD_BOTTOM = 1350; // meters above sea level
+export const CLOUD_TOP = 9200;    // meters above sea level (anvil & cirrus top)
 
 export const CLOUD_BOTTOM_KM = CLOUD_BOTTOM * 0.001;
 export const CLOUD_TOP_KM = CLOUD_TOP * 0.001;
 
 /**
  * Ultra-fast 1-tap Weather Map cloud shadow GLSL for terrain, sea, and vegetation.
- * Expects uniforms: uWeatherMap (sampler2D), uSunDir, uCloudTime, uCloudCover,
- * uCloudShadow, uCamUp, uCamAltKm, uCamPos.
  */
 export const cloudShadowMapGLSL = /* glsl */ `
 vec2 cloudDirToWeatherUv(vec3 dir, float windU) {
-  float lon = atan(dir.z, dir.x); // [-PI, PI]
-  float lat = asin(clamp(dir.y, -1.0, 1.0)); // [-PI/2, PI/2]
+  float lon = atan(dir.z, dir.x);
+  float lat = asin(clamp(dir.y, -1.0, 1.0));
   return vec2(fract(lon / 6.28318530718 + 0.5 + windU), clamp(lat / 3.14159265359 + 0.5, 0.002, 0.998));
 }
 
@@ -44,10 +41,8 @@ float evalCloudShadowMap(
   float cloudTime,
   float cloudCover
 ) {
-  // Reconstruct fragment planet-centered position in km safely (no 6.37e6^2 cancellation)
   vec3 roKm = camUp * (${ATMO_PLANET_R_KM.toFixed(1)} + camAltKm) + (fragWorldRel - camPosRel) * 0.001;
-  float rMid = ${ATMO_PLANET_R_KM.toFixed(1)} + 3.2;
-  // Perpendicular sphere intersection along sunDir
+  float rMid = ${ATMO_PLANET_R_KM.toFixed(1)} + 2.6;
   float tMid = -dot(roKm, sunDir);
   vec3 q = roKm + sunDir * tMid;
   float qLen = length(q);
@@ -60,10 +55,10 @@ float evalCloudShadowMap(
   float windU = cloudTime * 2.2e-6;
   vec2 uv = cloudDirToWeatherUv(normalize(pHit), windU);
   vec4 w = texture2D(weatherMap, uv);
-  float cov = clamp((w.r - (1.0 - cloudCover * 1.45)) / max(cloudCover * 1.45, 0.08), 0.0, 1.0);
-  // Soft shadow: denser under convective cumulonimbus towers (w.g)
-  float shadowAmt = smoothstep(0.08, 0.85, cov) * (0.48 + 0.30 * w.g);
-  return 1.0 - clamp(shadowAmt, 0.0, 0.78);
+  float covScale = clamp(cloudCover * 1.45, 0.12, 1.35);
+  float cov = clamp((w.r - (1.0 - covScale)) / max(covScale, 0.10), 0.0, 1.0);
+  float shadowAmt = smoothstep(0.18, 0.85, cov) * (0.44 + 0.30 * w.g);
+  return 1.0 - clamp(shadowAmt, 0.0, 0.72);
 }
 `;
 
@@ -75,7 +70,7 @@ export interface CloudUniforms {
 
 export function makeCloudUniforms(): CloudUniforms {
   return {
-    uCover: { value: 0.48 },
+    uCover: { value: 0.52 },
     uTime: { value: 0 },
     uEnabled: { value: 1 },
   };
@@ -115,7 +110,6 @@ const CLOUD_FS = /* glsl */ `
   uniform float uFar;
   uniform float uReversedZ;
 
-  // Temporal reprojection (previous frame camera basis + delta in km)
   uniform vec3 uPrevFwd;
   uniform vec3 uPrevRight;
   uniform vec3 uPrevUpVec;
@@ -144,10 +138,10 @@ const CLOUD_FS = /* glsl */ `
     return lo1 + (v - lo0) / max(hi0 - lo0, 1e-5) * (hi1 - lo1);
   }
 
-  // Linearize scene depth (meters -> km along ray)
+  // Exact Reversed-Z linearization (matches rendererPipeline.ts)
   float readSceneDistKm(vec2 uv, vec3 rd) {
     float d = texture2D(uDepthTex, uv).r;
-    bool isSky = (uReversedZ > 0.5) ? (d <= 1e-7) : (d >= 1.0 - 1e-7);
+    bool isSky = (uReversedZ > 0.5) ? (d <= 1e-12) : (d >= 1.0 - 1e-7);
     if (isSky) return 1e9;
     float viewZ = (uReversedZ > 0.5)
       ? (uNear * uFar) / max(uNear + d * (uFar - uNear), 1e-7)
@@ -162,103 +156,130 @@ const CLOUD_FS = /* glsl */ `
     return vec2(fract(lon / 6.28318530718 + 0.5 + windU), clamp(lat / 3.14159265359 + 0.5, 0.002, 0.998));
   }
 
-  // Cloud vertical profile by cloud type (0 = stratus, 0.5 = cumulus, 1 = cumulonimbus anvil)
+  // Sculpted cloud vertical profile: flat condensation bases + billowing cumulus tops
   float heightGradient(float hFrac, float cloudType) {
-    float stratus = smoothstep(0.0, 0.06, hFrac) * (1.0 - smoothstep(0.20, 0.38, hFrac));
-    float cumulus = smoothstep(0.0, 0.08, hFrac) * (1.0 - smoothstep(0.42, 0.68, hFrac));
-    float anvil   = smoothstep(0.0, 0.07, hFrac) * (1.0 - smoothstep(0.76, 0.98, hFrac));
+    float stratus = smoothstep(0.0, 0.05, hFrac) * (1.0 - smoothstep(0.16, 0.30, hFrac));
+    float cumulus = smoothstep(0.0, 0.06, hFrac) * (1.0 - smoothstep(0.32, 0.58, hFrac));
+    float anvil   = smoothstep(0.0, 0.06, hFrac) * (1.0 - smoothstep(0.68, 0.94, hFrac));
     float t1 = smoothstep(0.0, 0.5, cloudType);
     float t2 = smoothstep(0.5, 1.0, cloudType);
     return mix(mix(stratus, cumulus, t1), anvil, t2);
   }
 
-  // Sample volumetric cloud density at planet-centered position pKm (with optional detail erosion)
-  float sampleCloudDensity(vec3 pKm, float distKm, bool doDetail, out float outHFrac, out float outAnvil) {
+  // Sample volumetric cloud density at planet-centered position pKm.
+  // Designed for BOTH crisp sculpted cumulus near ground AND Blue Marble fronts from orbit.
+  float sampleCloudDensity(vec3 pKm, float distKm, float spaceBlend, bool doDetail, out float outHFrac) {
     float r = length(pKm);
     float hKm = r - ATMO_RE;
     outHFrac = clamp((hKm - C_BOT_KM) / C_THICK_KM, 0.0, 1.0);
-    outAnvil = 0.0;
     if (hKm <= C_BOT_KM || hKm >= C_TOP_KM) return 0.0;
 
     vec3 dir = pKm / r;
     float windU = uTime * 2.2e-6;
     vec4 weather = texture2D(uWeatherMap, dirToWeatherUv(dir, windU));
 
-    // Global coverage scaling from uCover (keeps broken synoptic fronts & cumulus visible)
-    float covBias = clamp(uCover * 1.65, 0.08, 1.5);
-    float coverage = clamp(remap(weather.r, 1.0 - covBias, 1.0, 0.0, 1.0), 0.0, 1.0);
+    // Scale global coverage cleanly from uCover
+    float covScale = clamp(uCover * 1.48, 0.10, 1.38);
+    float coverage = clamp(remap(weather.r, 1.0 - covScale, 1.0, 0.0, 1.0), 0.0, 1.0);
     float cloudType = weather.g;
     float wetness = weather.b;
 
-    // High-altitude wispy cirrus near 10.0-11.2 km
-    float cirrusH = smoothstep(0.82, 0.90, outHFrac) * (1.0 - smoothstep(0.92, 0.99, outHFrac));
+    // High-altitude wispy cirrus streams (near 7.8..9.1 km)
+    float cirrusH = smoothstep(0.80, 0.88, outHFrac) * (1.0 - smoothstep(0.91, 0.99, outHFrac));
     float cirrusDens = 0.0;
-    if (cirrusH > 0.001 && weather.a > 0.05) {
-      vec3 cUvw = pKm * vec3(0.022, 0.08, 0.022) + vec3(uTime * 0.0004, 0.0, uTime * 0.00015);
+    if (cirrusH > 0.001 && weather.a > 0.08) {
+      vec3 cUvw = pKm * vec3(0.025, 0.09, 0.025) + vec3(uTime * 0.0005, 0.0, uTime * 0.00018);
       float cShape = texture(uShapeTex, cUvw).r;
-      cirrusDens = smoothstep(0.38, 0.78, weather.a * cShape) * cirrusH * 0.22;
+      cirrusDens = smoothstep(0.46, 0.80, weather.a * cShape) * cirrusH * 0.24;
     }
 
     float hGrad = heightGradient(outHFrac, cloudType);
-    if (coverage * hGrad <= 0.004) return cirrusDens;
+    if (coverage * hGrad <= 0.01) return cirrusDens;
 
-    // Anvil top widening for tall cumulonimbus
-    float anvilSpread = smoothstep(0.62, 0.88, outHFrac) * smoothstep(0.60, 0.92, cloudType);
-    outAnvil = anvilSpread;
-    float effCov = clamp(coverage + anvilSpread * 0.25, 0.0, 1.0);
-
-    // 3D world-anchored shape coordinate (tileable 128^3 volume, period ~24 km)
-    vec3 windKm = vec3(uTime * 0.009, 0.0, uTime * 0.003);
-    vec3 shear = vec3(0.7, 0.0, 0.3) * (outHFrac * 1.6);
-    vec3 shapeUvw = (pKm + windKm + shear) * 0.042;
-    vec4 s = texture(uShapeTex, shapeUvw);
-    float lowFbm = s.g * 0.625 + s.b * 0.25 + s.a * 0.125;
-    float baseCloud = remap(s.r, -(1.0 - lowFbm) * 0.65, 1.0, 0.0, 1.0);
-    baseCloud = clamp(baseCloud * hGrad, 0.0, 1.0);
-
-    // Threshold by weather coverage without squaring effCov away
-    float d = clamp(remap(baseCloud, (1.0 - effCov) * 0.78, 1.0, 0.0, 1.0), 0.0, 1.0);
-    d *= smoothstep(0.02, 0.35, effCov);
-
-    // High-frequency Worley detail erosion for crisp cauliflower edges (near/mid only)
-    if (doDetail && d > 0.005 && distKm < 120.0) {
-      float detFade = 1.0 - smoothstep(45.0, 120.0, distKm);
-      vec3 detUvw = (pKm - windKm * 0.6) * 0.24;
-      vec3 det = texture(uDetailTex, detUvw).rgb;
-      float detFbm = det.r * 0.625 + det.g * 0.25 + det.b * 0.125;
-      float detMod = mix(detFbm, 1.0 - detFbm, clamp(outHFrac * 1.8, 0.0, 1.0));
-      d = remap(d, detMod * 0.28 * detFade, 1.0, 0.0, 1.0);
-      d = max(d, 0.0);
+    // From orbit (spaceBlend -> 1): crisp swirling NASA Blue Marble cyclones & filaments
+    // (~45% coverage so emerald continents, ochre deserts, and deep sapphire oceans shine through!)
+    if (spaceBlend > 0.80) {
+      vec3 orbUvw1 = pKm * 0.0085 + vec3(uTime * 0.0002, 0.0, 0.0);
+      vec3 orbUvw2 = pKm * 0.024  - vec3(0.0, uTime * 0.0001, uTime * 0.00015);
+      float orbMod1 = texture(uShapeTex, orbUvw1).r;
+      float orbMod2 = texture(uShapeTex, orbUvw2).g;
+      float orbDetail = orbMod1 * 0.68 + orbMod2 * 0.32;
+      float orbFront = smoothstep(0.36, 0.88, coverage * (0.58 + 0.72 * orbDetail));
+      float dOrb = orbFront * hGrad * (0.78 + 0.50 * wetness);
+      return max(dOrb, cirrusDens * 1.15);
     }
 
-    float density = d * (0.85 + 0.65 * wetness) * smoothstep(0.0, 0.04, outHFrac);
+    // Anvil top widening for tall cumulonimbus
+    float anvilSpread = smoothstep(0.58, 0.86, outHFrac) * smoothstep(0.62, 0.92, cloudType);
+    float effCov = clamp(coverage + anvilSpread * 0.22, 0.0, 1.0);
+
+    // 3D world-anchored cauliflower shape (tileable 128^3 volume, ~16 km cell period -> sculpted cumulus!)
+    vec3 windKm = vec3(uTime * 0.010, 0.0, uTime * 0.0035);
+    vec3 shear = vec3(0.65, 0.0, 0.25) * (outHFrac * 1.35);
+    vec3 shapeUvw = (pKm + windKm + shear) * 0.062;
+    vec4 s = texture(uShapeTex, shapeUvw);
+    float lowFbm = s.g * 0.625 + s.b * 0.25 + s.a * 0.125;
+
+    // True Nubis positive-floor carving: crystal-clear blue sky pockets between cumulus towers
+    float baseCloud = clamp(remap(s.r, 1.0 - lowFbm * 0.84, 1.0, 0.0, 1.0), 0.0, 1.0);
+    baseCloud *= hGrad;
+
+    float d = clamp(remap(baseCloud, 1.0 - effCov * 0.90, 1.0, 0.0, 1.0), 0.0, 1.0);
+    d *= smoothstep(0.04, 0.44, effCov);
+
+    // High-frequency Worley cauliflower erosion (crisp billowy turrets even at 2 km close-up!)
+    if (doDetail && d > 0.004 && distKm < 95.0) {
+      float detFade = 1.0 - smoothstep(28.0, 95.0, distKm);
+      vec3 detUvw = (pKm - windKm * 0.55) * 0.42;
+      vec3 det = texture(uDetailTex, detUvw).rgb;
+      float detFbm = det.r * 0.625 + det.g * 0.25 + det.b * 0.125;
+      float detMod = mix(detFbm, 1.0 - detFbm, clamp(outHFrac * 1.9, 0.0, 1.0));
+      // Extra close-range sharpness prevents soft cotton-ball blur when flying through cloud deck
+      float closeCrisp = 1.0 - smoothstep(4.0, 22.0, distKm);
+      d = clamp(remap(d, detMod * (0.38 + 0.12 * closeCrisp) * detFade, 1.0, 0.0, 1.0), 0.0, 1.0);
+    }
+
+    // Blend smoothly into orbital synoptic density between 50 km and 400 km altitude
+    if (spaceBlend > 0.01) {
+      vec3 orbUvw = pKm * 0.0085;
+      float orbMod = texture(uShapeTex, orbUvw).r;
+      float dOrb = smoothstep(0.36, 0.88, coverage * (0.58 + 0.72 * orbMod)) * hGrad;
+      d = mix(d, dOrb, spaceBlend);
+    }
+
+    float density = d * (0.95 + 0.65 * wetness) * smoothstep(0.0, 0.06, outHFrac);
     return max(density, cirrusDens);
   }
 
   // Dual-lobe Henyey-Greenstein phase function (silver lining + soft backscatter)
-  float cloudPhase(float cosTheta) {
-    float g1 = 0.76;
-    float g2 = -0.32;
-    float p1 = atmoPhaseM(cosTheta, g1);
-    float p2 = atmoPhaseM(cosTheta, g2);
-    return mix(p1, p2, 0.28);
+  float cloudPhase(float cosTheta, float gFwd) {
+    float p1 = atmoPhaseM(cosTheta, gFwd);
+    float p2 = atmoPhaseM(cosTheta, -0.28);
+    return mix(p1, p2, 0.25);
   }
 
-  // 5-step cone light march toward the sun for realistic self-shadowing
-  float lightMarch(vec3 pKm, float distKm) {
+  // Fast 4-step cone light march toward the sun + 3-octave Wrenninge multi-scattering
+  vec2 lightMarch(vec3 pKm, float distKm, float spaceBlend, float cosTheta) {
     float od = 0.0;
-    const float offsets[5] = float[5](0.22, 0.62, 1.30, 2.40, 4.20);
-    const float weights[5] = float[5](0.32, 0.48, 0.78, 1.15, 1.65);
-    float hf, anv;
-    for (int i = 0; i < 5; i++) {
+    const float offsets[4] = float[4](0.22, 0.72, 1.65, 3.60);
+    const float weights[4] = float[4](0.36, 0.62, 1.15, 2.05);
+    float hf;
+    for (int i = 0; i < 4; i++) {
       vec3 ps = pKm + uSunDir * offsets[i];
-      float d = sampleCloudDensity(ps, distKm, i < 2, hf, anv);
+      float d = sampleCloudDensity(ps, distKm, spaceBlend, false, hf);
       od += d * weights[i];
     }
-    // 2-octave multi-scattering approximation (Schneider/Oz): prevents dark muddy cores
-    float beer1 = exp(-od * 1.35);
-    float beer2 = exp(-od * 0.32) * 0.52;
-    return max(beer1, beer2);
+
+    float ph0 = cloudPhase(cosTheta, 0.78);
+    float ph1 = cloudPhase(cosTheta, 0.38);
+    float ph2 = 0.25 / ATMO_PI;
+
+    float ms = exp(-od * 1.45) * ph0 * 2.4
+             + exp(-od * 0.42) * ph1 * 1.45
+             + exp(-od * 0.12) * ph2 * 1.65;
+
+    float ao = exp(-od * 0.28);
+    return vec2(ms, ao);
   }
 
   void main() {
@@ -267,7 +288,6 @@ const CLOUD_FS = /* glsl */ `
       return;
     }
 
-    // Reconstruct world-space unit view ray from UV
     vec2 ndc = vUv * 2.0 - 1.0;
     vec3 rd = normalize(
       uCamFwd
@@ -275,13 +295,9 @@ const CLOUD_FS = /* glsl */ `
       + uCamUpVec * (ndc.y * uTanHalfFov)
     );
 
-    // Safe planet-centered camera origin in km
     vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm);
-
-    // Exact scene terrain/sea/moon distance from Reversed-Z DepthTexture
     float tSceneKm = readSceneDistKm(vUv, rd);
 
-    // Intersect cloud layer bounds [C_R_BOT, C_R_TOP]
     vec2 tTop = atmoRaySphere(roKm, rd, C_R_TOP);
     if (tTop.y <= 0.0) {
       gl_FragColor = vec4(0.0);
@@ -293,92 +309,101 @@ const CLOUD_FS = /* glsl */ `
     float tEnd = 0.0;
 
     if (uCamAltKm < C_BOT_KM) {
-      // Below cloud deck: enter bottom sphere far hit, exit top sphere far hit
       if (tBot.y <= 0.0) { gl_FragColor = vec4(0.0); return; }
       tStart = max(tBot.y, 0.0);
       tEnd = tTop.y;
     } else if (uCamAltKm > C_TOP_KM) {
-      // Above cloud deck (high altitude / orbit / space)
       tStart = max(tTop.x, 0.0);
       tEnd = (tBot.x > 0.0) ? tBot.x : tTop.y;
     } else {
-      // Inside cloud layer [1.6 km .. 11.5 km]
       tStart = 0.0;
       tEnd = (tBot.x > 0.0) ? tBot.x : tTop.y;
     }
 
-    // Clip ray against actual scene geometry (mountains naturally poke through clouds!)
+    // Clip ray cleanly against scene terrain/mountains/ocean
     tEnd = min(tEnd, tSceneKm);
 
-    // Cap maximum grazing march span so horizon rays stay crisp & fast
-    float maxSpan = mix(160.0, 45.0, smoothstep(0.0, 0.35, abs(dot(rd, uCamUp))));
-    if (uCamAltKm > 60.0) maxSpan = 350.0;
+    float spaceBlend = smoothstep(50.0, 420.0, uCamAltKm);
+    float maxSpan = mix(150.0, 38.0, smoothstep(0.0, 0.35, abs(dot(rd, uCamUp))));
+    if (uCamAltKm > 60.0) maxSpan = 280.0;
     tEnd = min(tEnd, tStart + maxSpan);
 
     vec4 currOut = vec4(0.0);
-    if (tEnd > tStart + 0.02) {
-      // Adaptive step count: 48 steps in/near atmosphere, scaling down to 18 from deep space
-      float spaceBlend = smoothstep(50.0, 500.0, uCamAltKm);
-      int steps = int(mix(48.0, 18.0, spaceBlend));
+    if (tEnd > tStart + 0.015) {
+      int maxSteps = int(mix(44.0, 26.0, spaceBlend));
       float span = tEnd - tStart;
-      float dt = span / float(steps);
+      float baseDt = span / float(maxSteps);
 
-      // Spatio-temporal Interleaved Gradient Noise jitter (eliminates step banding)
+      // Spatio-temporal Interleaved Gradient Noise jitter
       vec2 px = vUv * uResolution;
       float ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
       float jitter = fract(ign + mod(uFrameIdx, 16.0) * 0.61803398875);
 
       float cosTheta = dot(rd, uSunDir);
-      // Blend isotropic multi-scattering floor with dual-lobe HG so sunlit clouds
-      // gleam bright white at all viewing angles (including 90 deg and from space)
-      // while keeping strong silver linings when looking toward the sun.
-      float phase = mix(0.24, cloudPhase(cosTheta) * 2.6, 0.55);
-
       vec3 accumLight = vec3(0.0);
       float trans = 1.0;
       float weightedT = 0.0;
       float weightSum = 0.0;
 
-      // Sky ambient reference color from Sky-View LUT zenith (direct UV avoids atan(0,0) NaN!)
+      // Rich sky ambient for shadowed cloud bellies (zenith + horizon tint from Sky-View LUT)
       float sunCosCam = dot(uCamUp, uSunDir);
-      vec3 skyAmbBase = (uCamAltKm < 100.0)
-        ? texture2D(uSkyViewLut, vec2(0.5, 0.96)).rgb * 0.60
-        : sampleMultiScatter(uMultiScatterLut, ATMO_RE + 4.0, sunCosCam) * uSunIntensity * 0.85;
-      // Floor night ambient gently (moonlight/starlight)
-      vec3 skyAmb = max(skyAmbBase, vec3(0.004, 0.006, 0.012));
+      vec3 skyZenith = (uCamAltKm < 90.0)
+        ? texture2D(uSkyViewLut, vec2(0.5, 0.94)).rgb
+        : sampleMultiScatter(uMultiScatterLut, ATMO_RE + 4.0, sunCosCam) * uSunIntensity * 0.78;
+      vec3 skyHorizon = (uCamAltKm < 90.0)
+        ? texture2D(uSkyViewLut, vec2(0.5, 0.54)).rgb
+        : skyZenith;
+      vec3 skyAmbTop = max(skyZenith * 0.85 + skyHorizon * 0.25, vec3(0.005, 0.008, 0.016));
+      vec3 skyAmbBot = max(skyZenith * 0.32 + vec3(0.06, 0.09, 0.14) * max(sunCosCam, 0.0), vec3(0.003, 0.005, 0.010));
 
-      float t = tStart + dt * jitter;
+      // Adaptive empty-space skipping raymarch (2x coarse stride in clear air, fine inside clouds)
+      float t = tStart + baseDt * jitter;
+      int emptyRun = 4;
       for (int i = 0; i < 48; i++) {
-        if (i >= steps || trans < 0.015) break;
+        if (t >= tEnd || trans < 0.015 || i >= maxSteps) break;
+        float stepMult = (emptyRun >= 3 && spaceBlend < 0.5) ? 2.0 : 1.0;
+        float dt = min(baseDt * stepMult, tEnd - t);
+
         vec3 p = roKm + rd * t;
-        float hFrac, anvil;
-        float dens = sampleCloudDensity(p, t, spaceBlend < 0.5, hFrac, anvil);
+        float hFrac;
+        float dens = sampleCloudDensity(p, t, spaceBlend, (stepMult < 1.1 && spaceBlend < 0.5), hFrac);
 
         if (dens > 0.003) {
+          if (stepMult > 1.1) {
+            t = max(tStart, t - baseDt * 0.90);
+            emptyRun = 0;
+            continue;
+          }
+          emptyRun = 0;
+
           float r = length(p);
           vec3 upP = p / r;
           float muSun = dot(upP, uSunDir);
-          // Planet shadow check for sunset/night terminator
           vec2 tSunG = atmoRaySphere(p, uSunDir, ATMO_RE - 0.15);
           float planetShadow = (tSunG.x > 0.0) ? 0.0 : 1.0;
 
-          // Physical sunlight color attenuated through Atmosphere Transmittance LUT!
           vec3 sunTrans = sampleTransmittance(uTransmittanceLut, r, muSun) * planetShadow;
-          vec3 directSunCol = sunTrans * uSunIntensity * 0.26;
+          vec3 directSunCol = sunTrans * uSunIntensity * mix(0.25, 0.18, spaceBlend);
 
-          // Self-shadowing light march + powder effect
-          float lightEnergy = (spaceBlend < 0.7) ? lightMarch(p, t) : mix(0.55, 1.0, smoothstep(-0.1, 0.5, muSun));
-          float powder = mix(1.0, 1.0 - exp(-dens * 7.5), 0.30 * (1.0 - max(cosTheta, 0.0)));
+          vec2 lm;
+          if (spaceBlend < 0.72) {
+            lm = lightMarch(p, t, spaceBlend, cosTheta);
+          } else {
+            // Nuanced sunlit-to-shaded 3D orbital cloud brightness (prevents flat white clipping!)
+            float orbLit = smoothstep(-0.08, 0.42, muSun);
+            float heightLit = 0.72 + 0.28 * hFrac;
+            lm = vec2(mix(0.26, 0.78, orbLit) * heightLit, 0.72);
+          }
 
-          // Height-modulated sky ambient (brighter tops, cooler shadowed bases)
-          float dayAmbScale = smoothstep(-0.14, 0.12, muSun);
-          vec3 amb = mix(skyAmb * 0.42, skyAmb * 1.15, smoothstep(0.0, 0.75, hFrac)) * (0.04 + 0.96 * dayAmbScale);
-          amb += vec3(0.06, 0.08, 0.10) * max(muSun, 0.0) * (1.0 - hFrac) * 0.35;
+          float powder = mix(1.0, 1.0 - exp(-dens * 8.5), 0.26 * (1.0 - max(cosTheta, 0.0)));
+          float dayScale = smoothstep(-0.14, 0.12, muSun);
+          vec3 amb = mix(skyAmbBot, skyAmbTop, smoothstep(0.05, 0.78, hFrac))
+                   * (0.35 + 0.65 * lm.y) * (0.04 + 0.96 * dayScale);
+          vec3 groundBounce = vec3(0.11, 0.13, 0.12) * max(muSun, 0.0) * (1.0 - hFrac) * 0.35;
 
-          vec3 scatterLight = directSunCol * lightEnergy * phase * powder * 2.4 + amb;
+          vec3 scatterLight = directSunCol * lm.x * powder * 1.45 + amb + groundBounce;
 
-          // Extinction integration (solid puffy cumulus & vivid satellite fronts)
-          float sigmaT = dens * mix(2.2, 4.2, spaceBlend);
+          float sigmaT = dens * mix(2.55, 3.10, spaceBlend);
           float stepTrans = exp(-sigmaT * dt);
           vec3 integ = scatterLight * (1.0 - stepTrans);
 
@@ -387,6 +412,8 @@ const CLOUD_FS = /* glsl */ `
           weightedT += t * wT;
           weightSum += wT;
           trans *= stepTrans;
+        } else {
+          emptyRun++;
         }
         t += dt;
       }
@@ -394,7 +421,6 @@ const CLOUD_FS = /* glsl */ `
       float alpha = 1.0 - trans;
       if (alpha > 0.002) {
         float avgT = weightedT / max(weightSum, 1e-4);
-        // Apply physical Atmosphere Aerial Perspective to distant clouds!
         vec3 atmoT;
         vec3 atmoIn = integrateAtmosphere(
           uTransmittanceLut,
@@ -407,7 +433,6 @@ const CLOUD_FS = /* glsl */ `
           6,
           atmoT
         );
-        // Premultiplied composition: cloud radiance attenuated by air + air inscatter weighted by cloud alpha
         accumLight = accumLight * atmoT + atmoIn * alpha;
       }
       currOut = vec4(max(accumLight, vec3(0.0)), clamp(alpha, 0.0, 1.0));
@@ -415,7 +440,6 @@ const CLOUD_FS = /* glsl */ `
 
     // ---- Temporal Reprojection (rebase-immune) ----
     if (uHistoryWeight > 0.001) {
-      // Reproject a point along current ray at approximate cloud distance into previous frame
       float reprojDist = clamp((tEnd > tStart) ? 0.5 * (tStart + tEnd) : 25.0, 2.0, 400.0);
       vec3 pRelPrev = rd * reprojDist + uCamDeltaKm;
       float pz = dot(pRelPrev, uPrevFwd);
@@ -425,11 +449,10 @@ const CLOUD_FS = /* glsl */ `
         vec2 prevUv = vec2(px, py) * 0.5 + 0.5;
         if (prevUv.x > 0.005 && prevUv.x < 0.995 && prevUv.y > 0.005 && prevUv.y < 0.995) {
           vec4 prev = texture2D(uPrevCloudTex, prevUv);
-          // Reduce history weight near sharp terrain-sky edges to prevent ghosting
           float dR = readSceneDistKm(vUv + vec2(1.0 / uResolution.x, 0.0), rd);
           float dU = readSceneDistKm(vUv + vec2(0.0, 1.0 / uResolution.y), rd);
           float edgeDiff = max(abs(dR - tSceneKm), abs(dU - tSceneKm)) / max(tSceneKm, 1.0);
-          float w = uHistoryWeight * (1.0 - smoothstep(0.05, 0.25, edgeDiff));
+          float w = uHistoryWeight * (1.0 - smoothstep(0.04, 0.20, edgeDiff));
           currOut = mix(currOut, prev, w);
         }
       }
@@ -452,7 +475,6 @@ export class VolumetricCloudPass {
   private readonly cam: THREE.OrthographicCamera;
   private readonly mat: THREE.ShaderMaterial;
 
-  // Previous frame state for rebase-immune temporal reprojection
   private readonly prevAbsCam = new THREE.Vector3();
   private readonly prevFwd = new THREE.Vector3(0, 0, -1);
   private readonly prevRight = new THREE.Vector3(1, 0, 0);
@@ -591,7 +613,6 @@ export class VolumetricCloudPass {
     u.uReversedZ.value = isReversedZ ? 1.0 : 0.0;
     u.uSunDir.value.copy(sunDir);
 
-    // Compute camera displacement in km (double -> float32, rebase-immune)
     this._delta.copy(absCam).sub(this.prevAbsCam).multiplyScalar(0.001);
     const jumpKm = this._delta.length();
     const validHist = this.hasHistory && jumpKm < 25.0;
@@ -602,10 +623,9 @@ export class VolumetricCloudPass {
     u.uPrevTanHalfFov.value = this.prevTanHalfFov;
     u.uPrevAspect.value = this.prevAspect;
     u.uCamDeltaKm.value.copy(this._delta);
-    u.uHistoryWeight.value = validHist ? 0.78 : 0.0;
+    u.uHistoryWeight.value = validHist ? 0.72 : 0.0;
     u.uFrameIdx.value = this.frameIdx++;
 
-    // Ping-pong targets
     const dst = this.ping === 0 ? this.rtA : this.rtB;
     const src = this.ping === 0 ? this.rtB : this.rtA;
     u.uPrevCloudTex.value = src.texture;
@@ -618,7 +638,6 @@ export class VolumetricCloudPass {
     renderer.setRenderTarget(prevTarget);
     renderer.autoClear = prevAutoClear;
 
-    // Save state for next frame
     this.prevAbsCam.copy(absCam);
     this.prevFwd.copy(this._fwd);
     this.prevRight.copy(this._right);

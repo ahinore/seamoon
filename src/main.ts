@@ -79,9 +79,13 @@ const isReversedZ = Boolean(
 );
 if (isReversedZ) {
   const glc = renderer.getContext() as WebGL2RenderingContext;
-  const clip = glc.getExtension('EXT_clip_control');
+  const clip = glc.getExtension('EXT_clip_control') as
+    | (Record<string, number> & { clipControlEXT(origin: number, depth: number): void })
+    | null;
   if (clip) {
-    clip.clipControlEXT(clip.LOWER_LEFT, clip.ZERO_TO_ONE);
+    // WebGL2 EXT_clip_control defines LOWER_LEFT_EXT (0x8CA1) & ZERO_TO_ONE_EXT (0x935F)
+    // (NOT LOWER_LEFT / ZERO_TO_ONE — passing undefined left depth in NEGATIVE_ONE_TO_ONE [0.5, 1]!)
+    clip.clipControlEXT(clip.LOWER_LEFT_EXT ?? 0x8CA1, clip.ZERO_TO_ONE_EXT ?? 0x935F);
     // three's setReversed(true) fails to update the clear depth when its
     // tracker is still null (oldDepth === null -> setClear no-ops), so GL
     // clearDepth stays at the default 1 — which in reversed depth is the
@@ -157,9 +161,10 @@ const envUniforms: SurfaceEnvUniforms = {
 const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
   maxLevel: 20,
-  tauPx: 3,
-  res: 65,
-  cacheSize: 300,
+  tauPx: 4.5,
+  capPx: 460,
+  res: 49,
+  cacheSize: 360,
   vegEnv: envUniforms,
 });
 
@@ -167,9 +172,10 @@ const planet = new PlanetView(scene, R, material, {
 const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
   maxLevel: 19,
-  tauPx: 3,
+  tauPx: 2.2,
+  capPx: 380,
   res: 33,
-  cacheSize: 120,
+  cacheSize: 160,
   seaMode: true,
 });
 if (urlParams.get('sea') === '0') {
@@ -664,7 +670,50 @@ window.addEventListener('keydown', (e) => {
     auto.goHome(rig);
     world.abs(rig.camera.position, absCam);
   }
+  if (e.code === 'KeyT') {
+    // Cycle local sun lighting presets relative to current camera position on Earth
+    sunPresetIdx = (sunPresetIdx + 1) % SUN_PRESETS.length;
+    const preset = SUN_PRESETS[sunPresetIdx];
+    applyLocalSunAngles(preset.elevDeg, preset.azDeg);
+    hud.setNote(`sun: ${preset.label}`);
+  }
+  if (e.code === 'BracketLeft' || e.code === 'BracketRight') {
+    const step = e.code === 'BracketRight' ? 8 : -8;
+    const up = absCam.clone().normalize();
+    const axis = new THREE.Vector3(0, 1, 0).cross(up);
+    if (axis.lengthSq() < 1e-4) axis.set(1, 0, 0);
+    axis.normalize();
+    atmoUniforms.uSunDir.value.applyAxisAngle(axis, THREE.MathUtils.degToRad(step)).normalize();
+    sunDir.copy(atmoUniforms.uSunDir.value);
+    const elev = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(up.dot(sunDir), -1, 1)));
+    hud.setNote(`sun elev ${elev.toFixed(1)}°`);
+  }
 });
+
+const SUN_PRESETS = [
+  { label: 'Golden Afternoon (18°)', elevDeg: 18, azDeg: 225 },
+  { label: 'Golden Hour Sunset (6°)', elevDeg: 6, azDeg: 255 },
+  { label: 'High Noon (52°)', elevDeg: 52, azDeg: 185 },
+  { label: 'Twilight / City Lights (-5°)', elevDeg: -5, azDeg: 270 },
+];
+let sunPresetIdx = -1;
+
+function applyLocalSunAngles(elevDeg: number, azDeg: number): void {
+  const up = absCam.clone().normalize();
+  const east = new THREE.Vector3(0, 1, 0).cross(up);
+  if (east.lengthSq() < 1e-6) east.set(1, 0, 0);
+  east.normalize();
+  const north = new THREE.Vector3().crossVectors(up, east).normalize();
+  const el = THREE.MathUtils.degToRad(elevDeg);
+  const az = THREE.MathUtils.degToRad(azDeg);
+  const cosE = Math.cos(el);
+  sunDir
+    .copy(up).multiplyScalar(Math.sin(el))
+    .addScaledVector(north, cosE * Math.cos(az))
+    .addScaledVector(east, cosE * Math.sin(az))
+    .normalize();
+  atmoUniforms.uSunDir.value.copy(sunDir);
+}
 
 // test hook: force wireframe from URL for automated runs
 if (urlParams.get('wire') === '1') {
@@ -689,10 +738,24 @@ const posMod = (v: number, m: number): number => ((v % m) + m) % m;
 const fmtDist = (m: number): string =>
   m >= 1e6 ? (m / 1e6).toFixed(2) + ' Mm' : m >= 1e4 ? (m / 1e3).toFixed(1) + ' km' : m.toFixed(1) + ' m';
 
-const SIM_VERSION = 'sim v12.0-hdr-lut-nubis';
+const SIM_VERSION = 'sim v13.0-aaa-agx-bloom-nubis';
 
 const auto = new AutoPilot(rig, world);
 world.abs(rig.camera.position, absCam); // autopilot placed the camera
+
+// Optional URL sun elevation & azimuth relative to initial spawn (?sunElev=18&sunAz=225)
+if (urlParams.has('sunElev')) {
+  const el = Number(urlParams.get('sunElev'));
+  const az = Number(urlParams.get('sunAz') ?? '225');
+  if (Number.isFinite(el)) applyLocalSunAngles(el, Number.isFinite(az) ? az : 225);
+}
+if (urlParams.has('cover')) {
+  const cov = Number(urlParams.get('cover'));
+  if (Number.isFinite(cov)) pipeline.cloudPass.uniforms.uCover.value = THREE.MathUtils.clamp(cov, 0, 1);
+}
+if (urlParams.has('bloom')) {
+  pipeline.bloomEnabled = urlParams.get('bloom') !== '0';
+}
 
 // Phase 6: flight model. F toggles between the free camera and the aircraft
 // (?demo=fly starts in the aircraft with the scripted takeoff->landing
@@ -1045,11 +1108,14 @@ for (let i = 0; i < speedup; i++) {
       lamEarth.uLampPos.value.copy(_bodyUp);
     }
   }
-  // sea material shares the terrain's uniform objects (updated above); only
-  // its own time / viewport uniforms need ticking here.
-  seaMaterial.uniforms.uTime.value = performance.now() / 1000;
+  // sea & vegetation materials share the terrain's uniform objects; tick animation & viewport uniforms.
+  const nowSec = performance.now() / 1000;
+  seaMaterial.uniforms.uTime.value = nowSec;
   seaMaterial.uniforms.uFovTan.value = Math.tan(THREE.MathUtils.degToRad(rig.camera.fov) * 0.5);
   seaMaterial.uniforms.uViewportH.value = window.innerHeight;
+  if (planet.vegMaterial.uniforms.uTime) {
+    planet.vegMaterial.uniforms.uTime.value = nowSec;
+  }
 
   pipeline.render(renderer, scene, rig.camera, absCam, atmoUniforms.uSunDir.value, isReversedZ);
   hud.frame(dt);

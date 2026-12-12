@@ -67,10 +67,21 @@ export function terrainHeight(x: number, y: number, z: number, spacing = 0): num
   // while narrow tectonic spines rise into dramatic snow-capped alpine ranges
   // up to ~8,500 m.
   const mRaw = gradRidged3(px * 18, py * 18, pz * 18, SEED + 77, 6, 2, 0.5, R_E / 18, spacing);
-  const ridge = smoothstep(0.56, 0.90, mRaw);
+  const ridge = smoothstep(0.50, 0.88, mRaw);
   const m = ridge * ridge;
-  const tectonic = smoothstep(0.08, 0.42, gradFbm3(px * 4.2, py * 4.2, pz * 4.2, SEED + 223, 3, 2, 0.5, R_E / 4.2, spacing));
-  const mountainMask = land * smoothstep(0.10, 0.42, c) * tectonic;
+  const tectonic = smoothstep(0.02, 0.36, gradFbm3(px * 4.2, py * 4.2, pz * 4.2, SEED + 223, 3, 2, 0.5, R_E / 4.2, spacing));
+  // Active tectonic subduction margins rise dramatically right off the coast (Andes / Norway / Cascades / Japan),
+  // while passive margins remain broad lush plains and beaches.
+  const coastalMargin = smoothstep(0.062, 0.20, c);
+  const mountainMask = land * coastalMargin * tectonic;
+
+  // Dramatic coastal fjords & alpine massifs (65 km massif + 20 km fjord peaks)
+  // Visible already from mid-altitude L4 tiles AND soaring above forested bays!
+  const massifRaw = gradRidged3(px * 95, py * 95, pz * 95, SEED + 503, 5, 2, 0.5, R_E / 95, spacing);
+  const massif = Math.pow(smoothstep(0.42, 0.88, massifRaw), 1.6);
+  const fjordRaw = gradRidged3(px * 320, py * 320, pz * 320, SEED + 509, 5, 2, 0.5, R_E / 320, spacing);
+  const fjordRidge = Math.pow(smoothstep(0.36, 0.86, fjordRaw), 1.5);
+  const coastalAlpine = land * smoothstep(0.052, 0.12, c) * (0.25 + 0.75 * tectonic) * (0.55 * massif + 0.75 * fjordRidge);
 
   // rolling hills: 45 km -> 2.8 km wavelengths, everywhere on land
   const d = gradFbm3(px * 140, py * 140, pz * 140, SEED + 191, 5, 2, 0.5, R_E / 140, spacing);
@@ -99,8 +110,9 @@ export function terrainHeight(x: number, y: number, z: number, spacing = 0): num
   const baseElev =
     75 * land +                           // coastal plains baseline (lush lowlands, gentle beaches)
     8600 * mountainMask * m +             // dramatic tectonic alpine ranges (Everest-class)
-    480 * (d * 0.5 + 0.5) * land +        // rolling hills (0..480 m)
-    240 * (g * 0.5 + 0.5) * land;         // foothills & ridges (0..240 m)
+    3600 * coastalAlpine +                // dramatic coastal alpine fjord peaks rising near coasts
+    520 * (d * 0.5 + 0.5) * land +        // rolling hills (0..520 m)
+    280 * (g * 0.5 + 0.5) * land;         // foothills & ridges (0..280 m)
 
   // crags are boosted on steep/high terrain (bare rock faces) and muted on
   // low coastal plains; sign is free (±45 m) but the amplitude stays small.

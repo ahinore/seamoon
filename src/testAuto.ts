@@ -82,18 +82,11 @@ const TOUR: TourKey[] = [
   // flanks and behind. hdgDeg 108 puts the level view on that bearing
   // (levelView bearing = 180 - hdgDeg); 15 m sphere-relative = ~8 m above
   // the sand, so the sand, the treeline and the ocean horizon all fit.
-  { body: 'earth', latDeg: 20.0, lonDeg: 105.0, altM: 32, agl: false,
-    pitchDeg: -5, hdgDeg: 85, moonDeg: 0, holdS: 3, travelS: 0,
+  { body: 'earth', latDeg: 57.56, lonDeg: 20.48, altM: 220, agl: false,
+    pitchDeg: -5, hdgDeg: 0, moonDeg: 0, holdS: 3, travelS: 0,
     levelView: true },
-  // K0b cloud-top step (M11w20i, hold 0): the SLOW portion of the ascent now
-  // ends just above the cloud deck (CLOUD_TOP 4200 m) per feedback — 30 s to
-  // cloud height while drifting ~90 km BACKWARD along the reverse of the K0
-  // view bearing (254 deg, behind the K0 camera) with pitch only -12, so the
-  // horizon stays high in frame through the whole climb. K0b->K1 then
-  // accelerates gradually (smoothstep builds from zero) up to the
-  // whole-Earth view.
-  { body: 'earth', latDeg: 19.9, lonDeg: 104.2, altM: 5_500, agl: false,
-    pitchDeg: -12, hdgDeg: 85, moonDeg: 0, holdS: 0, travelS: 30,
+  { body: 'earth', latDeg: 57.68, lonDeg: 20.48, altM: 5_200, agl: false,
+    pitchDeg: -12, hdgDeg: 0, moonDeg: 0, holdS: 0, travelS: 30,
     levelView: true },
   { body: 'earth', latDeg: 15.8, lonDeg: 19.3, altM: 11_690_000, agl: false,
     pitchDeg: -82, hdgDeg: 80, moonDeg: 230, holdS: 3, travelS: 18 },
@@ -261,12 +254,12 @@ export class AutoPilot {
       // pitch: the URL value wins when explicitly given (ground=1 only
       // sets the default); agl=1 + alt=40 m put the camera above the beach
       // looking slightly down across the sand and out over the water.
-      if (!q.has('pitch')) q.set('pitch', '-14');
-      if (!q.has('lat')) q.set('lat', '20.0');
-      if (!q.has('lon')) q.set('lon', '105.0');
-      if (!q.has('hdg')) q.set('hdg', '85');
+      if (!q.has('pitch')) q.set('pitch', '-6');
+      if (!q.has('lat')) q.set('lat', '57.56');
+      if (!q.has('lon')) q.set('lon', '20.48');
+      if (!q.has('hdg')) q.set('hdg', '-19');
       q.set('agl', '1');
-      if (!q.has('alt')) q.set('alt', '45');
+      if (!q.has('alt')) q.set('alt', '240');
     }
     this.mode = q.get('demo') ?? '';
     this.alt0 = num(q, 'alt0', 25_000_000);

@@ -77,8 +77,8 @@ export class TilePool {
   private lastBodyKey = 'earth';
 
   constructor(opts: TilePoolOptions = {}) {
-    this.maxInFlight = opts.maxInFlight ?? 4;
-    const n = Math.max(1, opts.workers ?? 3);
+    this.maxInFlight = opts.maxInFlight ?? 6;
+    const n = Math.max(1, opts.workers ?? 4);
     for (let i = 0; i < n; i++) {
       // Vite resolves this to a bundled module worker.
       const w = new Worker(new URL('./tileWorker.ts', import.meta.url), { type: 'module' });

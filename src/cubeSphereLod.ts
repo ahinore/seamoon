@@ -156,7 +156,7 @@ export class PlanetView {
   /** M11m: camera's true up from its quaternion (stale camera.up workaround). */
   private _trueUp = new THREE.Vector3();
   // ---- M10.1: async worker pool + motion-lookahead priority ----
-  private readonly pool = new TilePool({ maxInFlight: 4 });
+  private readonly pool = new TilePool({ maxInFlight: 6, workers: 4 });
   /** ?noworker=1 forces the old synchronous path (A/B diagnosis). */
   private readonly syncTiles: boolean;
   /** Worker body selector: terrain functions live in the worker bundle. */
@@ -289,7 +289,7 @@ export class PlanetView {
   private urgentLeft = 0;
 
   update(camera: THREE.PerspectiveCamera, origin: THREE.Vector3, viewportHeightPx: number): void {
-    this.urgentLeft = 16; // M11n9h: per-frame inline-build budget
+    this.urgentLeft = 32; // fast low-altitude cascade from L0 -> L11
     camera.updateMatrixWorld();
     this.originV.copy(origin);
     // M11c: manual frustum. setFromProjectionMatrix went degenerate at the
@@ -700,7 +700,7 @@ export class PlanetView {
     // M11h: drain staged worker results first, a bounded batch per frame so
     // a burst of finished tiles never uploads all its buffers in one render
     if (this.staged.length > 0) {
-      const budget = Math.min(this.staged.length, 16);
+      const budget = Math.min(this.staged.length, 32);
       for (let i = 0; i < budget; i++) {
         const { node, tile } = this.staged.shift()!;
         if (node.dead || node.tile) {
