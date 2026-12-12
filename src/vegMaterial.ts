@@ -36,13 +36,14 @@ export function makeVegMaterial(
       uUseEnvLut: { value: env ? 1 : 0 },
       uToneMap: { value: 1 },
       uLinearOutput: { value: env ? 1 : 0 },
-      uFadeStart: { value: 3500 },
-      uFadeEnd: { value: 8500 },
+      uFadeStart: { value: 3200 },
+      uFadeEnd: { value: 7400 },
     },
     vertexShader: /* glsl */ `
       #include <common>
       attribute vec3 aCol;
       attribute float aHeightNorm;
+      attribute float aFoliage;
       uniform float uFadeStart;
       uniform float uFadeEnd;
       uniform float uTime;
@@ -51,12 +52,24 @@ export function makeVegMaterial(
       varying vec3 vWorld;
       varying float vShrink;
       varying float vHeightNorm;
+      varying float vFoliage;
+      varying float vAo;
 
       void main() {
         vec3 pos = position;
         vec3 nrm = normal;
         float shrink = 1.0;
         float hn = clamp(aHeightNorm, 0.0, 1.0);
+        // 1 = leaf canopy, 0 = bark trunk / boulder. Missing attributes read
+        // (0,0,0,1) in GLSL, so rocks (which never set aFoliage) get 0.
+        float fol = clamp(aFoliage, 0.0, 1.0);
+        // Canopy self-AO: lower/underside vertices sit in deep shade, the
+        // sunlit upper crown opens up. Foliage gets an extra interior ramp so
+        // each tree reads as a solid 3D volume instead of a flat silhouette.
+        float aoV = mix(0.32, 1.04, smoothstep(0.0, 0.78, hn));
+        aoV *= mix(1.0, mix(0.80, 1.0, smoothstep(0.05, 0.70, hn)), fol);
+        vAo = aoV;
+        vFoliage = fol;
         #ifdef USE_INSTANCING
           vec3 iTrans = instanceMatrix[3].xyz;
           mat3 iLinear = mat3(instanceMatrix);
@@ -119,6 +132,8 @@ export function makeVegMaterial(
       varying vec3 vWorld;
       varying float vShrink;
       varying float vHeightNorm;
+      varying float vFoliage;
+      varying float vAo;
 
       ${atmosphereCommonGLSL}
       ${cloudShadowMapGLSL}
@@ -203,18 +218,19 @@ export function makeVegMaterial(
         float sunH = dot(upN, uSunDir);
         float dayFade = smoothstep(-0.12, 0.08, sunH);
 
-        // Wrapped diffuse + ground/interior AO + warm sunlit canopy SSS translucency
+        // Wrapped diffuse + canopy self-AO + warm sunlit canopy SSS translucency
         // Fade SSS & leaf sheen at low sunset angles and long distance so distant
         // silhouetted hillside trees never sparkle as yellow-green fireflies!
+        // SSS / sheen are foliage-only (vFoliage = 0 on trunks and boulders).
         float ndl = clamp((dot(N, uSunDir) + 0.22) / 1.22, 0.0, 1.0);
-        float ao = mix(0.28, 1.04, smoothstep(0.0, 0.72, vHeightNorm));
         float nearSss = (1.0 - smoothstep(140.0, 1100.0, dist)) * smoothstep(0.06, 0.34, sunH);
         float backLight = pow(clamp(dot(-uSunDir, V), 0.0, 1.0), 3.0)
-          * 0.46 * smoothstep(0.24, 0.85, vHeightNorm) * nearSss;
+          * 0.46 * smoothstep(0.24, 0.85, vHeightNorm) * nearSss * vFoliage;
         // Subtle sunlit waxy leaf sheen (near range only)
         vec3 H = normalize(V + uSunDir);
         float sheen = pow(max(dot(N, H), 0.0), 20.0) * 0.08
-          * smoothstep(0.30, 0.85, vHeightNorm) * (1.0 - smoothstep(80.0, 750.0, dist)) * smoothstep(0.04, 0.25, sunH);
+          * smoothstep(0.30, 0.85, vHeightNorm) * (1.0 - smoothstep(80.0, 750.0, dist)) * smoothstep(0.04, 0.25, sunH) * vFoliage;
+        float ao = vAo;
 
         vec3 col;
         if (uUseEnvLut > 0.5) {

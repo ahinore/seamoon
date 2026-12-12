@@ -299,35 +299,62 @@ function computeScatter(
           _pos.set(_n.x * r - center.x, _n.y * r - center.y, _n.z * r - center.z);
 
           let sx: number, sy: number, sz: number;
+          const landmark = isTower && rAux > 0.94;
           if (isTower) {
             const coreBoost = smoothstep01(0.66, 0.95, urbanF);
             sx = 15 + 13 * rScale;
             sz = 15 + 13 * rAux;
-            sy = (42 + 135 * Math.pow(rScaleY, 1.55) * (0.45 + 0.55 * coreBoost));
+            // 50..195 m glass towers; downtown core pushes toward the tall end.
+            sy = 50 + 145 * Math.pow(rScaleY, 1.55) * (0.45 + 0.55 * coreBoost);
+            if (landmark) {
+              // Occasional slender landmark tower with its aviation spire.
+              sx *= 0.80;
+              sz *= 0.80;
+              sy = Math.min(sy * 1.22, 195);
+            }
           } else {
             sx = 12 + 11 * rScale;
             sz = 11 + 10 * rAux;
-            sy = 7 + 22 * Math.pow(rScaleY, 1.2) * (0.40 + 0.60 * smoothstep01(0.16, 0.70, urbanF));
+            // 8..34 m mid/low-rise blocks.
+            sy = 8 + 26 * Math.pow(rScaleY, 1.2) * (0.40 + 0.60 * smoothstep01(0.16, 0.70, urbanF));
           }
           _scl.set(sx, sy, sz);
 
-          // Realistic architectural facade palette (blue-glass steel, warm limestone, slate concrete, brick)
+          // Realistic architectural facade palette: cool blue glass / brushed
+          // steel / dark charcoal curtain walls for towers, and warm limestone,
+          // pale concrete, muted terracotta brick or dark slate for blocks.
           const cR = roll(gu, gv, face, SALT.colorR);
           const cG = roll(gu, gv, face, SALT.colorG);
           let br: number, bg: number, bb: number;
           if (isTower) {
-            // Sleek glass & steel towers (cool blue-grey / silver / dark charcoal)
-            const t = 0.65 + 0.45 * cR;
-            br = t * (0.86 + 0.14 * cG);
-            bg = t * (0.93 + 0.08 * cG);
-            bb = t * (1.06 - 0.08 * cG);
-          } else {
-            // Mid-rise concrete / warm limestone / muted terracotta brick
-            const tone = 0.72 + 0.42 * cR;
-            if (cG < 0.25) {
-              br = tone * 1.12; bg = tone * 0.92; bb = tone * 0.80; // warm brick/sandstone
+            const t = 0.60 + 0.50 * cR;
+            if (cG < 0.30) {
+              // Cool blue-green glass curtain wall
+              br = t * 0.84; bg = t * 0.94; bb = t * 1.12;
+            } else if (cG < 0.70) {
+              // Silver / brushed-steel clad
+              br = t * 0.98; bg = t * 1.00; bb = t * 1.03;
             } else {
-              br = tone * 1.02; bg = tone * 1.00; bb = tone * 0.97; // limestone/concrete
+              // Dark charcoal / smoked glass
+              br = t * 0.66; bg = t * 0.71; bb = t * 0.78;
+            }
+          } else {
+            const tone = 0.70 + 0.40 * cR;
+            if (cG < 0.22) {
+              // warm limestone / sandstone
+              br = tone * 1.14; bg = tone * 1.02; bb = tone * 0.84;
+            } else if (cG < 0.44) {
+              // pale concrete
+              br = tone * 1.00; bg = tone * 1.01; bb = tone * 0.98;
+            } else if (cG < 0.62) {
+              // muted terracotta / red brick
+              br = tone * 1.10; bg = tone * 0.80; bb = tone * 0.68;
+            } else if (cG < 0.78) {
+              // dark slate / brownstone
+              br = tone * 0.72; bg = tone * 0.76; bb = tone * 0.80;
+            } else {
+              // warm ochre render / stucco
+              br = tone * 1.06; bg = tone * 0.94; bb = tone * 0.76;
             }
           }
           out.push({
@@ -356,8 +383,9 @@ function computeScatter(
           tb *= 0.98 + 0.24 * spruce;
           tg *= 0.94 + 0.12 * wet;
         } else if (kind === KIND_BROADLEAF) {
-          if (rAux < 0.08) {
-            tr *= 1.30; tg *= 1.10; tb *= 0.72;
+          if (rAux < 0.13) {
+            // ~13% of broadleaves carry a subtle warm birch / autumn-ochre cast
+            tr *= 1.22; tg *= 1.04; tb *= 0.74;
           } else {
             tr *= 1.00 + 0.18 * cG;
             tg *= 1.02 + 0.16 * cR;
@@ -549,11 +577,13 @@ function setVegAttrs(
   geo: THREE.BufferGeometry,
   colorOf: (x: number, y: number, z: number) => [number, number, number],
   topY: number,
+  foliage = false,
 ): void {
   const p = geo.getAttribute('position') as THREE.BufferAttribute;
   const n = p.count;
   const col = new Float32Array(n * 3);
   const hn = new Float32Array(n);
+  const fo = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const x = p.getX(i);
     const y = p.getY(i);
@@ -563,9 +593,12 @@ function setVegAttrs(
     col[i * 3 + 1] = c[1];
     col[i * 3 + 2] = c[2];
     hn[i] = topY > 0 ? clamp01(y / topY) : 0;
+    fo[i] = foliage ? 1 : 0;
   }
   geo.setAttribute('aCol', new THREE.BufferAttribute(col, 3));
   geo.setAttribute('aHeightNorm', new THREE.BufferAttribute(hn, 1));
+  // 1 = leaf canopy (gets subsurface translucency + self-AO), 0 = trunk / bark.
+  geo.setAttribute('aFoliage', new THREE.BufferAttribute(fo, 1));
 }
 
 /** toNonIndexed without the "already non-indexed" warning (polyhedra are). */
@@ -573,7 +606,7 @@ function nonIndexed(g: THREE.BufferGeometry): THREE.BufferGeometry {
   return g.index ? g.toNonIndexed() : g;
 }
 
-/** Concatenate non-indexed parts (position/normal/aCol/aHeightNorm). */
+/** Concatenate non-indexed parts (position/normal/aCol/aHeightNorm/aFoliage). */
 function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   let total = 0;
   for (const g of parts) total += (g.getAttribute('position') as THREE.BufferAttribute).count;
@@ -581,6 +614,7 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   const nrm = new Float32Array(total * 3);
   const col = new Float32Array(total * 3);
   const hn = new Float32Array(total);
+  const fo = new Float32Array(total);
   let o3 = 0;
   let o1 = 0;
   for (const g of parts) {
@@ -590,6 +624,8 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
     nrm.set((g.getAttribute('normal') as THREE.BufferAttribute).array as Float32Array, o3);
     col.set((g.getAttribute('aCol') as THREE.BufferAttribute).array as Float32Array, o3);
     hn.set((g.getAttribute('aHeightNorm') as THREE.BufferAttribute).array as Float32Array, o1);
+    const fa = g.getAttribute('aFoliage') as THREE.BufferAttribute | undefined;
+    if (fa) fo.set(fa.array as Float32Array, o1);
     o3 += n * 3;
     o1 += n;
   }
@@ -598,39 +634,39 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   outGeo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
   outGeo.setAttribute('aCol', new THREE.BufferAttribute(col, 3));
   outGeo.setAttribute('aHeightNorm', new THREE.BufferAttribute(hn, 1));
+  outGeo.setAttribute('aFoliage', new THREE.BufferAttribute(fo, 1));
   outGeo.computeBoundingSphere();
   for (const g of parts) g.dispose();
   return outGeo;
 }
 
 /**
- * AAA conifer: tapered bark trunk + 5 overlapping irregular swept-down cone
- * tiers (widest drooping skirt at the bottom, slender spire tip at the top),
- * with a strong internal vertical AO ramp in aCol — deep forest shadow under
- * each tier, sunlit blue-green needle tips on the outer/upper boughs.
- * Height ~1 unit; instance matrices scale to ~13..28 m.
+ * AAA conifer: slender dark-bark trunk + 4 staggered, irregular swept-down
+ * bough tiers (widest drooping skirt at the bottom, slender spire tip at the
+ * top), with a strong internal vertical AO ramp in aCol — deep forest shadow
+ * under each tier, muted sunlit conifer needle tips on the outer/upper boughs.
+ * Height ~1 unit; instance matrices scale to ~13..28 m. 64 tris.
  */
 export function makePineGeometry(): THREE.BufferGeometry {
   const TOP = 1.0;
   const parts: THREE.BufferGeometry[] = [];
 
-  // Tapered 7-sided bark trunk, rooted -0.16 below y=0 so trunks never float on steep slopes!
-  const trunk = new THREE.CylinderGeometry(0.040, 0.115, 0.68, 7, 1, false).toNonIndexed();
-  trunk.translate(0, 0.18, 0);
+  // Slender 6-sided bark trunk, rooted -0.16 below y=0 so trunks never float on steep slopes!
+  const trunk = new THREE.CylinderGeometry(0.032, 0.098, 0.66, 6, 1, false).toNonIndexed();
+  trunk.translate(0, 0.19, 0);
   trunk.computeVertexNormals();
   setVegAttrs(trunk, (_x, y) => {
-    const k = 0.55 + 0.45 * clamp01(y / 0.52); // dark rooted base
-    return [0.155 * k, 0.082 * k, 0.052 * k];
+    const k = 0.55 + 0.45 * clamp01(y / 0.50); // dark rooted base
+    return [0.082 * k, 0.052 * k, 0.038 * k];
   }, TOP);
   parts.push(trunk);
 
-  // 5 tiers: yBase, height, radius, shade (0 = lowest/darkest tier).
+  // 4 staggered tiers: yBase, height, radius, shade (0 = lowest/darkest tier).
   const tiers: Array<[number, number, number, number]> = [
-    [0.20, 0.46, 0.40, 0.00],
-    [0.35, 0.42, 0.33, 0.25],
-    [0.50, 0.38, 0.26, 0.50],
-    [0.64, 0.34, 0.19, 0.75],
-    [0.76, 0.24, 0.12, 1.00],
+    [0.17, 0.54, 0.42, 0.00],
+    [0.34, 0.47, 0.33, 0.34],
+    [0.52, 0.40, 0.23, 0.68],
+    [0.68, 0.30, 0.13, 1.00],
   ];
   const SEG = 10;
   for (let ti = 0; ti < tiers.length; ti++) {
@@ -654,7 +690,10 @@ export function makePineGeometry(): THREE.BufferGeometry {
       // tier reads as organic layered boughs instead of a smooth cone.
       const d0 = (1 - t) * (1 - t) * hgt * (0.22 + 0.42 * hash3a(hs, ti * 53, 7, SEED + 2210));
       const droop = Math.min(d0, yb * 0.85); // never punch through the ground
-      p.setXYZ(i, x * j, y - droop, z * j);
+      // Ragged vertical perturbation per tier: uneven bough heights around the
+      // rim (zero at the tip so the spire stays crisp).
+      const yJ = (1 - t) * hgt * 0.11 * (hash3a(hs, ti * 91, 5, SEED + 2220) - 0.5);
+      p.setXYZ(i, x * j, y - droop + yJ, z * j);
     }
     cone.translate(0, yb + hgt * 0.5, 0);
     cone.computeVertexNormals();
@@ -676,105 +715,105 @@ export function makePineGeometry(): THREE.BufferGeometry {
     }
     setVegAttrs(cone, (_x, y) => {
       const t = clamp01((y - yb) / hgt);
-      const lit = (0.34 + 0.66 * t) * (0.64 + 0.36 * shade);
-      const blue = 0.25 + 0.75 * t; // tips lean blue-green (spruce)
+      const lit = (0.40 + 0.60 * t) * (0.66 + 0.34 * shade);
+      const blue = 0.20 + 0.80 * t; // tips lean slightly blue-green (spruce)
       return [
-        0.088 * lit * (1.0 - 0.12 * blue),
-        0.215 * lit,
-        0.112 * lit * (1.0 + 0.36 * blue),
+        0.078 * lit * (1.0 - 0.10 * blue),
+        0.152 * lit,
+        0.070 * lit * (1.0 + 0.18 * blue),
       ];
-    }, TOP);
+    }, TOP, true);
     parts.push(cone);
   }
   return mergeParts(parts);
 }
 
 /**
- * AAA broadleaf: tapered trunk + 2 angled main branches + 7 clustered
- * irregular foliage lobes (lower wide boughs + domed sunlit crown). Canopy
- * aCol carries a rich AO gradient: dark shaded interior/underside (0.42x)
- * to vibrant sunlit emerald upper crown (1.18x).
+ * Lean 7-sided leaf clump (14 tris): a squashed, radially jittered bipyramid
+ * with a sharp equator ring. Cheap enough that a whole broadleaf crown costs
+ * 56 tris, yet the ring + apex reads as a rounded foliage lobe once the crown
+ * normals are smoothed.
+ */
+function makeLeafLobe(seed: number): THREE.BufferGeometry {
+  const SEG = 7;
+  const ring: Array<[number, number, number]> = [];
+  for (let k = 0; k < SEG; k++) {
+    const a = (k / SEG) * Math.PI * 2;
+    const r = 1.0 + 0.34 * (hash3a(k, 11, seed, SEED + 2310) - 0.5);
+    const y = 0.22 * (hash3a(k, 23, seed, SEED + 2320) - 0.5);
+    ring.push([Math.cos(a) * r, y, Math.sin(a) * r]);
+  }
+  const apex: [number, number, number] = [0, 0.88, 0];
+  const nadir: [number, number, number] = [0, -0.94, 0];
+  const verts: number[] = [];
+  for (let k = 0; k < SEG; k++) {
+    const a = ring[k];
+    const b = ring[(k + 1) % SEG];
+    verts.push(a[0], a[1], a[2], apex[0], apex[1], apex[2], b[0], b[1], b[2]);
+    verts.push(a[0], a[1], a[2], b[0], b[1], b[2], nadir[0], nadir[1], nadir[2]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(verts), 3));
+  g.computeVertexNormals();
+  return g;
+}
+
+/**
+ * AAA broadleaf: dark bark trunk + 4 overlapping, slightly asymmetric foliage
+ * lobes (lower wide boughs + domed sunlit crown). Canopy aCol carries a rich
+ * AO gradient: deep shaded interior/underside to muted sunlit green crown.
+ * 76 tris.
  */
 export function makeBroadleafGeometry(): THREE.BufferGeometry {
-  const TOP = 1.05;
+  const TOP = 1.02;
   const parts: THREE.BufferGeometry[] = [];
 
   // Rooted -0.16 below y=0 so trunks stay firmly grounded on steep hillsides
-  const trunk = new THREE.CylinderGeometry(0.050, 0.125, 0.64, 7, 1, false).toNonIndexed();
-  trunk.translate(0, 0.16, 0);
+  const trunk = new THREE.CylinderGeometry(0.050, 0.128, 0.62, 5, 1, false).toNonIndexed();
+  trunk.translate(0, 0.17, 0);
   trunk.computeVertexNormals();
   setVegAttrs(trunk, (_x, y) => {
-    const k = 0.55 + 0.45 * clamp01(y / 0.48);
-    return [0.168 * k, 0.102 * k, 0.058 * k];
+    const k = 0.55 + 0.45 * clamp01(y / 0.46);
+    return [0.086 * k, 0.056 * k, 0.038 * k];
   }, TOP);
   parts.push(trunk);
 
-  // 2 subtle angled main branches reaching up into the canopy.
-  // tiltZ, tiltX, length, baseY
-  const branches: Array<[number, number, number, number]> = [
-    [0.44, 0.12, 0.36, 0.34],
-    [-0.38, -0.16, 0.31, 0.30],
+  // 4 clustered irregular lobes: x, y, z, radius, squashY, squashXZ, yaw.
+  const lobes: Array<[number, number, number, number, number, number, number]> = [
+    [0.00, 0.62, 0.00, 0.40, 0.88, 1.06, 0.35],
+    [0.25, 0.70, 0.10, 0.30, 0.94, 0.92, 1.15],
+    [-0.23, 0.66, -0.12, 0.29, 0.90, 1.00, 2.05],
+    [0.03, 0.89, -0.03, 0.25, 1.00, 0.90, 3.20],
   ];
-  for (const [tz, tx, len, by] of branches) {
-    const br = new THREE.CylinderGeometry(0.014, 0.034, len, 5, 1, false).toNonIndexed();
-    br.translate(0, len * 0.5, 0);
-    br.rotateZ(tz);
-    br.rotateX(tx);
-    br.translate(0, by, 0);
-    br.computeVertexNormals();
-    setVegAttrs(br, () => [0.160, 0.098, 0.058], TOP);
-    parts.push(br);
-  }
-
-  // 7 clustered irregular lobes: x, y, z, radius, squashY, squashXZ.
-  const blobs: Array<[number, number, number, number, number, number]> = [
-    [0.00, 0.60, 0.00, 0.34, 0.86, 1.06],
-    [0.27, 0.66, 0.09, 0.26, 0.92, 0.94],
-    [-0.25, 0.62, -0.12, 0.25, 0.88, 1.02],
-    [0.11, 0.79, -0.23, 0.24, 0.95, 0.92],
-    [-0.15, 0.81, 0.21, 0.23, 0.93, 0.96],
-    [0.02, 0.93, 0.02, 0.21, 1.02, 0.90],
-    [-0.21, 0.73, 0.06, 0.20, 0.90, 1.00],
-  ];
-  for (let bi = 0; bi < blobs.length; bi++) {
-    const [bx, by, bz, br, sy, sxz] = blobs[bi];
-    const g = nonIndexed(new THREE.IcosahedronGeometry(br, 1));
-    const p = g.getAttribute('position') as THREE.BufferAttribute;
-    for (let i = 0; i < p.count; i++) {
-      const x = p.getX(i);
-      const y = p.getY(i);
-      const z = p.getZ(i);
-      // Organic radial perturbation, a different salt per lobe so the 7 lobes
-      // never repeat the same silhouette.
-      const j = 0.80 + 0.34 * hash3a(
-        Math.round(x * 311), Math.round(y * 311), Math.round(z * 311), SEED + 2300 + bi * 101,
-      );
-      p.setXYZ(i, x * j * sxz, y * j * sy, z * j * sxz);
-    }
+  for (let bi = 0; bi < lobes.length; bi++) {
+    const [bx, by, bz, br, sy, sxz, yaw] = lobes[bi];
+    const g = makeLeafLobe(bi);
+    g.rotateY(yaw);
+    g.scale(br * sxz, br * sy, br * sxz);
     g.translate(bx, by, bz);
-    g.computeVertexNormals();
-    // AAA foliage normal smoothing: replace faceted low-poly icosahedron normals with
-    // smooth spherical crown normals (85% outward from whole-canopy center + 15% local lobe)
-    // so canopies shade like lush continuous leaf volumes!
+    const p = g.getAttribute('position') as THREE.BufferAttribute;
+    // AAA foliage normal smoothing: replace faceted low-poly normals with
+    // smooth spherical crown normals (outward from the whole-crown center +
+    // local lobe direction) so the crown shades as one lush leaf volume.
     {
       const np = g.getAttribute('normal') as THREE.BufferAttribute;
       for (let i = 0; i < p.count; i++) {
-        const cx = p.getX(i), cy = p.getY(i) - 0.64, cz = p.getZ(i);
+        const cx = p.getX(i), cy = p.getY(i) - 0.68, cz = p.getZ(i);
         const cLen = Math.hypot(cx, cy, cz) || 1;
         const lx = p.getX(i) - bx, ly = p.getY(i) - by, lz = p.getZ(i) - bz;
         const lLen = Math.hypot(lx, ly, lz) || 1;
-        const nx = (cx / cLen) * 0.65 + (lx / lLen) * 0.25 + np.getX(i) * 0.10;
-        const ny = (cy / cLen) * 0.65 + (ly / lLen) * 0.25 + np.getY(i) * 0.10;
-        const nz = (cz / cLen) * 0.65 + (lz / lLen) * 0.25 + np.getZ(i) * 0.10;
+        const nx = (cx / cLen) * 0.68 + (lx / lLen) * 0.22 + np.getX(i) * 0.10;
+        const ny = (cy / cLen) * 0.68 + (ly / lLen) * 0.22 + np.getY(i) * 0.10;
+        const nz = (cz / cLen) * 0.68 + (lz / lLen) * 0.22 + np.getZ(i) * 0.10;
         const nl = Math.hypot(nx, ny, nz) || 1;
         np.setXYZ(i, nx / nl, ny / nl, nz / nl);
       }
     }
     setVegAttrs(g, (_x, y) => {
-      const t = smoothstep01(0.36, 1.00, y);
-      const k = 0.36 + 0.78 * t; // deep shaded underside -> sunlit emerald crown
-      return [0.095 * k, 0.245 * k, 0.068 * k];
-    }, TOP);
+      const t = smoothstep01(0.30, 1.00, y);
+      const k = 0.42 + 0.64 * t; // deep shaded underside -> muted sunlit crown
+      return [0.092 * k, 0.198 * k, 0.066 * k];
+    }, TOP, true);
     parts.push(g);
   }
   return mergeParts(parts);
