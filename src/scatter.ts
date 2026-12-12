@@ -229,7 +229,7 @@ function computeScatter(
         slope = Math.min((Math.abs(hU - h) + Math.abs(hV - h)) / (2 * cellM), 1);
       }
       if (h <= 0) continue;
-      if (h < 12) continue; // beach
+      if (h < 7) continue; // beach
 
       // Biome gate — exact shared terrainMoisture() from terrain.ts
       const m = terrainMoisture(_n.x, _n.y, _n.z);

@@ -157,7 +157,7 @@ const envUniforms: SurfaceEnvUniforms = {
 const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
   maxLevel: 20,
-  tauPx: 2,
+  tauPx: 3,
   res: 65,
   cacheSize: 300,
   vegEnv: envUniforms,
@@ -167,7 +167,7 @@ const planet = new PlanetView(scene, R, material, {
 const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
   maxLevel: 19,
-  tauPx: 2,
+  tauPx: 3,
   res: 33,
   cacheSize: 120,
   seaMode: true,
@@ -213,7 +213,7 @@ const R_MOON = MOON.radius;
 const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, envUniforms.uOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
   maxLevel: 20,
-  tauPx: 2,
+  tauPx: 3,
   res: 65,
   // M11n3b: 300 starved the SURFACE-view horizon ring — from 2 km the
   // quadtree wants ~700 visible tiles (center L12 + the grazing horizon
