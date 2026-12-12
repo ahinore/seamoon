@@ -313,7 +313,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         albedo = mix(albedo, effRockCol, rockMask);
 
         // ---- Procedural Urban Street Grid & City Plazas (urbanFeat > 0.10) ----
-        float urbanMask = smoothstep(0.10, 0.28, urbanFeat) * (1.0 - rockMask) * (1.0 - snowMask);
+        float urbanMask = smoothstep(0.10, 0.28, urbanFeat) * (1.0 - rockMask);
         float streetMask = 0.0;
         if (urbanMask > 0.001) {
           // Local orthogonal city grid aligned to East/North tangent frame

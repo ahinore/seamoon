@@ -380,7 +380,7 @@ export function makeBuildingMaterial(
         float beaconRad = 1.0 - smoothstep(0.02, 0.10,
           length(vBldgMeters.xz) / max(min(vBldgSize.x, vBldgSize.z) * 0.5, 1.0));
         float pulse = 0.45 + 0.55 * pow(0.5 + 0.5 * sin(uTime * 2.4 + vSeed * 6.2831), 2.0);
-        vec3 beacon = vec3(7.0, 0.42, 0.16) * pulse * tall * beaconBand * beaconRadius * night;
+        vec3 beacon = vec3(7.0, 0.42, 0.16) * pulse * tall * beaconBand * beaconRad * night;
 
         vec3 col = mix(wallCol, roofCol, isRoof) + beacon * isRoof;
         col *= ao;
