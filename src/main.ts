@@ -9,9 +9,11 @@ import { AutoPilot } from './testAuto';
 import { FlightModel } from './flight';
 import { WorldOrigin } from './world';
 import { makeMoonMaterial } from './moonMaterial';
-import { buildMoonFallbackGeometry } from './moon';
+import { buildMoonFallbackGeometry, moonHeight } from './moon';
 import { moonPosition, moonPositionAtAngle } from './moonOrbit';
+import { terrainHeight } from './terrain';
 import { NavMap } from './navMap';
+import { GroundVehicle } from './vehicle';
 import { MOON_BODY } from './moonBody';
 import { EARTH, MOON, nearestFrame } from './frames';
 import { FlightAudio, updateFlightAudio } from './audio';
@@ -499,14 +501,27 @@ const rig = new CameraRig(
   renderer.domElement,
   new THREE.Vector3(0, 0, R * 4), // start frame-relative == absolute (origin 0)
   new THREE.Vector3(0, 0, 0),
-  // Altitude uses the ABSOLUTE camera position relative to the NEAREST body
-  // (origin-aware, moon-aware).
+  // True terrain AGL clearance relative to the NEAREST body so highland plateaus
+  // and lunar craters never get sliced off by the near clipping plane!
   () => {
     if (!rigRef) return Number.POSITIVE_INFINITY;
     if (nearBody === 'moon') {
-      return Math.max(absCam.distanceTo(MOON.center) - R_MOON, 0);
+      const mAlt = absCam.distanceTo(MOON.center) - R_MOON;
+      if (mAlt < 14_000) {
+        _bodyUp.copy(absCam).sub(MOON.center).normalize();
+        const gh = moonHeight(_bodyUp.x, _bodyUp.y, _bodyUp.z, 0);
+        return Math.max(mAlt - gh, 0);
+      }
+      return Math.max(mAlt, 0);
     }
-    return Math.max(absCam.length() - R, 0);
+    const eAlt = absCam.length() - R;
+    if (eAlt < 14_000) {
+      _bodyUp.copy(absCam).normalize();
+      const gh = terrainHeight(_bodyUp.x, _bodyUp.y, _bodyUp.z, 0);
+      const surf = eAlt >= 0 ? Math.max(gh, 0) : gh;
+      return Math.max(eAlt - surf, 0);
+    }
+    return Math.max(eAlt, 0);
   },
   // Local zenith: radial away from the nearest body's center. With a floating
   // origin the planet center sits at -origin (earth) or MOON.center-origin
@@ -676,6 +691,9 @@ if (urlParams.has('bloom')) {
 // (?demo=fly starts in the aircraft with the scripted takeoff->landing
 // mission). In flight mode the autopilot test driver is disabled.
 const flight = new FlightModel(rig, world);
+const vehicle = new GroundVehicle(scene, atmoUniforms.uSunDir);
+const cruiseHudEl = document.getElementById('cruisehud') as HTMLElement | null;
+
 if (flight.mode === 'fly' || flight.mode === 'lunar' || flight.mode === 'orbital') {
   rig.stickMode = true;
   flight.reset(); // aircraft owns the camera from frame 1 in flight modes
@@ -687,6 +705,11 @@ if (flight.mode === 'fly' || flight.mode === 'lunar' || flight.mode === 'orbital
  * aborts the scripted tour and hands over the free camera at the current
  * pose (no aircraft respawn — the user keeps the tour location). */
 function toggleFlight(): void {
+  if (vehicle.active) {
+    vehicle.exit();
+    rig.vehicleMode = false;
+  }
+  rig.cruiseMode = false;
   if (rig.stickMode) {
     // exit to free camera at the current pose
     rig.stickMode = false;
@@ -702,8 +725,71 @@ function toggleFlight(): void {
   }
 }
 
+/** Toggle Airplane Auto-Forward Cruise Mode right at the current spot (C key). */
+function toggleCruise(): void {
+  if (rig.stickMode) {
+    rig.stickMode = false;
+    rig.ctl.pitch = rig.ctl.roll = rig.ctl.yaw = 0;
+    auto.resume();
+  }
+  if (vehicle.active) {
+    vehicle.exit();
+    rig.vehicleMode = false;
+  }
+  auto.exitTourIfRunning();
+  rig.cruiseMode = !rig.cruiseMode;
+  if (rig.cruiseMode) {
+    rig.initCruiseSpeed();
+    hud.setNote('クルーズ飛行 ON (W加速 / S減速 / A・D・マウス旋回 / C解除)');
+  } else {
+    hud.setNote('クルーズ飛行 OFF');
+  }
+}
+
+/** Toggle Ground Buggy / Lunar Rover Mode directly on the surface below (B key). */
+function toggleVehicle(): void {
+  if (rig.stickMode) {
+    rig.stickMode = false;
+    rig.ctl.pitch = rig.ctl.roll = rig.ctl.yaw = 0;
+    auto.resume();
+  }
+  rig.cruiseMode = false;
+  auto.exitTourIfRunning();
+  if (vehicle.active) {
+    vehicle.exit();
+    rig.vehicleMode = false;
+    hud.setNote('ビークルモード OFF');
+  } else {
+    world.abs(rig.camera.position, absCam);
+    nearBody = nearestFrame(absCam);
+    vehicle.enter(absCam, rig.camera, nearBody);
+    rig.vehicleMode = true;
+    rig.clearPendingTurn();
+    hud.setNote(nearBody === 'moon'
+      ? '月面ローバー ON (WASD運転 / Spaceジャンプ / X視点 / B解除)'
+      : 'バギー走行 ON (WASD運転 / Shiftターボ / Spaceジャンプ / X視点 / B解除)');
+  }
+}
+
+// Optional URL startup mode (?mode=cruise or ?mode=vehicle)
+{
+  const mParam = (urlParams.get('mode') ?? '').toLowerCase();
+  if (mParam === 'cruise') {
+    toggleCruise();
+  } else if (mParam === 'vehicle' || mParam === 'buggy' || mParam === 'rover') {
+    if (MOON.center.lengthSq() === 0) moonPosition(0, MOON.center);
+    toggleVehicle();
+  }
+}
+
 window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyF' && !e.repeat) toggleFlight();
+  if (e.code === 'KeyC' && !e.repeat) toggleCruise();
+  if (e.code === 'KeyB' && !e.repeat) toggleVehicle();
+  if (e.code === 'KeyX' && vehicle.active && !e.repeat) {
+    const fp = vehicle.toggleView();
+    hud.setNote(fp ? 'ビークル: 一人称視点' : 'ビークル: 後方追従視点');
+  }
   if (e.code === 'KeyR' && rig.stickMode && !e.repeat) flight.reset();
   audio.resume(); // any key: browsers need a gesture to start sound
 });
@@ -898,6 +984,7 @@ for (let i = 0; i < speedup; i++) {
       }
       if (wMoon > 0) {
         world.origin.addScaledVector(_dMoon, wMoon);
+        vehicle.applyBodyDelta(_dMoon);
       }
     }
   }
@@ -928,6 +1015,10 @@ for (let i = 0; i < speedup; i++) {
       lastMsStageEvents = flight.msStageEvents;
       audio.chuteCrack();
     }
+  } else if (vehicle.active) {
+    rig.update(dt);
+    vehicle.step(dt, rig, world);
+    world.abs(rig.camera.position, absCam);
   } else {
     rig.autoLevelFrozen = auto.active; // the autopilot owns the pose — no fight
     rig.update(dt);
@@ -954,6 +1045,9 @@ for (let i = 0; i < speedup; i++) {
     planet.forceReposition(world.origin);
     sea.forceReposition(world.origin);
     moonView.forceReposition(world.origin); // M11c: the moon tiles went stale too
+    if (vehicle.active) {
+      vehicle.mesh.position.copy(vehicle.absPos).sub(world.origin);
+    }
   }
 
   // M11w20i: finalize scripted/mission Moon center overrides BEFORE LOD update
@@ -1032,13 +1126,11 @@ for (let i = 0; i < speedup; i++) {
     lamMoon.uLampOn.value = lampOn;
     lamEarth.uLampOn.value = lampOn;
     if (lampOn > 0.001) {
-      // The shaders compare uLampPos against vWorld, which is FRAME-relative
-      // (modelMatrix positions). absCam is ABSOLUTE — subtract the floating
-      // origin or the pool is displaced by |origin| (up to the 2 km rebase
-      // threshold) and its inverse-square atten collapses to zero. This was
-      // the flaky "night approach is pitch black" bug: it worked right
-      // after spawn (origin 0) and died after any rebase.
-      _bodyUp.copy(absCam).sub(world.origin);
+      if (vehicle.active) {
+        vehicle.getHeadlightRelPos(_bodyUp);
+      } else {
+        _bodyUp.copy(absCam).sub(world.origin);
+      }
       lamMoon.uLampPos.value.copy(_bodyUp);
       lamEarth.uLampPos.value.copy(_bodyUp);
     }
@@ -1101,10 +1193,23 @@ for (let i = 0; i < speedup; i++) {
   // frozen at 382.66 Mm through the whole crossing and read as a bug).
   const moonDist = Math.max(absCam.distanceTo(MOON.center) - R_MOON, 0);
   const dbg = dirsDebugLines();
+  if (cruiseHudEl) {
+    cruiseHudEl.style.display = rig.cruiseMode ? 'block' : 'none';
+    if (rig.cruiseMode) {
+      const bankDeg = THREE.MathUtils.radToDeg(rig.cruiseBank);
+      cruiseHudEl.style.transform = `translate(-50%, -50%) rotate(${(-bankDeg).toFixed(1)}deg)`;
+    }
+  }
+  const cruiseLine = rig.cruiseMode
+    ? `CRUISE FLIGHT  ${Math.round(rig.currentSpeed * 3.6)} km/h (${fmtDist(rig.currentSpeed)}/s)  bank ${THREE.MathUtils.radToDeg(rig.cruiseBank).toFixed(0)}°`
+    : null;
+
   hud.update([
     ...errors.slice(-3),
     SIM_VERSION,
     ...(autoLine ? [autoLine] : []),
+    ...(cruiseLine ? [cruiseLine] : []),
+    ...(vehicle.active ? [vehicle.statusLine()] : []),
     ...(rig.stickMode ? [flight.statusLine()] : []),
     ...flight.missionSummary(),
     ...(speedup > 1 ? [`speedup x${speedup}`] : []),

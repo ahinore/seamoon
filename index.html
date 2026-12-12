@@ -55,6 +55,14 @@
         position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
         z-index: 8; pointer-events: none; display: none;
       }
+      /* Minimal centered aviation reticle shown only during Cruise Flight (C key) */
+      #cruisehud {
+        position: fixed; top: 50%; left: 50%; z-index: 9;
+        width: 140px; height: 60px;
+        transform: translate(-50%, -50%);
+        pointer-events: none; display: none;
+        opacity: 0.78;
+      }
       canvas { display: block; }
     </style>
   </head>
@@ -63,7 +71,14 @@
     <div id="plasma"></div>
     <div id="map3d"><canvas id="radar" width="220" height="220"></canvas></div>
     <canvas id="dirs"></canvas>
-    <div id="help">クリックでマウス視点 / WASD 移動 / Q E 上下（惑星の真上方向） / Shift 加速 / 1-5 速度倍率 / G ワイヤー / H 初期位置へ / R 自動水平化切替 / F 飛行機モード（操縦桿=マウス・矢印 / W S スロットル / A D ラダー） / - / + マウス感度 / M マップ / V 画質 / T 時間帯 / [ ] 太陽 / Esc マウス解放</div>
+    <svg id="cruisehud" viewBox="0 0 140 60" fill="none" stroke="#78f0ff" stroke-width="1.6" stroke-linecap="round">
+      <line x1="20" y1="30" x2="54" y2="30" />
+      <line x1="54" y1="30" x2="54" y2="36" />
+      <line x1="86" y1="30" x2="120" y2="30" />
+      <line x1="86" y1="30" x2="86" y2="36" />
+      <circle cx="70" cy="30" r="3" />
+    </svg>
+    <div id="help">クリックでマウス視点 / WASD 移動 / Q E 上下 / Shift 加速 / 1-5 速度倍率 / C クルーズ飛行 / B ビークル走行(X視点・Spaceジャンプ) / F 飛行機モード / M マップ / V 画質 / T 時間帯 / [ ] 太陽 / - + マウス感度 / H 初期位置 / Esc マウス解放</div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

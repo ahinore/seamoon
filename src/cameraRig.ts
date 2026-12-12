@@ -37,6 +37,14 @@ export class CameraRig {
   readonly ctl = { pitch: 0, roll: 0, yaw: 0 };
   /** When true, update() drives the flight stick instead of the free camera. */
   stickMode = false;
+  /** When true, aircraft-style auto-forward cruise flight mode (C key). */
+  cruiseMode = false;
+  /** When true, ground vehicle/rover owns the camera pose (B key). */
+  vehicleMode = false;
+  /** Current forward cruise speed in m/s (adjustable via W/S in cruiseMode). */
+  cruiseSpeed = 120;
+  /** Smoothed visual bank angle (rad) during coordinated turns in cruiseMode. */
+  cruiseBank = 0;
   /** M11w20f: the scripted autopilot owns the pose while this is true —
    * auto-level must not fight it. Exiting the nadir skip cone with a scripted
    * orientation up to a half-roll away from level read as a sudden clunk
@@ -66,6 +74,7 @@ export class CameraRig {
   private readonly basisM = new THREE.Matrix4();
   private readonly AXIS_X = new THREE.Vector3(1, 0, 0);
   private readonly AXIS_Y = new THREE.Vector3(0, 1, 0);
+  private readonly AXIS_Z = new THREE.Vector3(0, 0, 1);
   private readonly dir = new THREE.Vector3();
   private readonly fwd = new THREE.Vector3();
   private readonly right = new THREE.Vector3();
@@ -123,7 +132,7 @@ export class CameraRig {
       // Guard against Chromium/Windows pointer-lock warp spikes
       const dx = clamp(ev.movementX, -80, 80);
       const dy = clamp(ev.movementY, -80, 80);
-      if (this.stickMode) {
+      if (this.stickMode || this.vehicleMode) {
         this.stickDx += dx;
         this.stickDy += dy;
         return;
@@ -141,10 +150,11 @@ export class CameraRig {
         if (d >= 1 && d <= 5) this.speedMultiplier = d;
       }
       if (ev.code === 'ShiftLeft' || ev.code === 'ShiftRight') this.boost = true;
-      // R toggles auto-level in free-cam mode; in flight mode R respawns the
-      // aircraft (handled by main.ts), so the toggle must not fire.
-      if (ev.code === 'KeyR' && !this.stickMode) this.autoLevel = !this.autoLevel;
-      if (ev.code.startsWith('Arrow')) ev.preventDefault();
+      // R toggles auto-level in free-cam mode; in flight/vehicle mode R is reserved.
+      if (ev.code === 'KeyR' && !this.stickMode && !this.vehicleMode && !this.cruiseMode) {
+        this.autoLevel = !this.autoLevel;
+      }
+      if (ev.code.startsWith('Arrow') || ev.code === 'Space') ev.preventDefault();
     });
     window.addEventListener('keyup', (ev) => {
       this.keys.delete(ev.code);
@@ -212,13 +222,37 @@ export class CameraRig {
     this.smoothPitch = 0;
   }
 
-  /** Key-down test for the flight model (throttle/brake reads). */
+  /** Key-down test for the flight model / vehicle controller. */
   isDown(code: string): boolean {
     return this.keys.has(code);
   }
 
+  /** Consume accumulated mouse look delta (used by ground vehicle orbit camera). */
+  consumeLookDelta(): { dx: number; dy: number } {
+    const dx = this.stickDx;
+    const dy = this.stickDy;
+    this.stickDx = 0;
+    this.stickDy = 0;
+    return { dx, dy };
+  }
+
+  /** Initialize cruise speed smoothly from current AGL altitude. */
+  initCruiseSpeed(): void {
+    const agl = Math.max(this.getAltitude(), 0);
+    this.cruiseSpeed = clamp(agl * 0.35, 75, 1200);
+    this.cruiseBank = 0;
+  }
+
   update(dt: number): void {
     const k = this.keys;
+    if (this.vehicleMode) {
+      // Ground vehicle owns camera position & orientation; keep tight near plane for hood/wheels/ground.
+      if (Math.abs(this.camera.near - 0.18) > 0.02) {
+        this.camera.near = 0.18;
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
     if (this.stickMode) {
       // Flight mode: mouse/arrows deflect the stick (gentle spring-return when idle),
       // no camera motion here — FlightModel.step() owns the pose.
@@ -247,6 +281,86 @@ export class CameraRig {
       this.currentSpeed = 0;
       return;
     }
+    // ---- Airplane Cruise Auto-Forward Mode (C key) ----
+    if (this.cruiseMode) {
+      if (Math.abs(this.smoothYaw) > 1e-6 || Math.abs(this.smoothPitch) > 1e-6) {
+        const alpha = 1 - Math.exp(-dt * 36);
+        const dyaw = this.smoothYaw * alpha;
+        const dpitch = this.smoothPitch * alpha;
+        this.pendingYaw += dyaw;
+        this.pendingPitch += dpitch;
+        this.smoothYaw -= dyaw;
+        this.smoothPitch -= dpitch;
+      }
+      const turnRate = 1.05 * dt;
+      if (k.has('ArrowLeft') || k.has('KeyA')) this.pendingYaw += turnRate;
+      if (k.has('ArrowRight') || k.has('KeyD')) this.pendingYaw -= turnRate;
+      if (k.has('ArrowUp')) this.pendingPitch += turnRate * 0.85;
+      if (k.has('ArrowDown')) this.pendingPitch -= turnRate * 0.85;
+
+      const alt = Math.max(this.getAltitude(), 0);
+      // Smooth throttle adjustment: W speeds up, S brakes, Shift gives afterburner boost
+      const maxSpd = clamp(Math.max(2400, alt * 1.6), 2400, 1.5e6);
+      if (k.has('KeyW')) this.cruiseSpeed = Math.min(this.cruiseSpeed * Math.exp(dt * 0.95) + 12 * dt, maxSpd);
+      if (k.has('KeyS')) this.cruiseSpeed = Math.max(this.cruiseSpeed * Math.exp(-dt * 1.15) - 10 * dt, 18);
+      const effSpeed = this.cruiseSpeed * this.speedMultiplier * (this.boost ? 2.5 : 1);
+      this.currentSpeed = effSpeed;
+
+      // Coordinated aircraft bank angle proportional to current turn rate
+      const yawRate = dt > 1e-4 ? this.pendingYaw / dt : 0;
+      const targetBank = clamp(-yawRate * 0.62, -0.82, 0.82); // up to ~47 deg bank into turn
+      this.cruiseBank += (targetBank - this.cruiseBank) * (1 - Math.exp(-dt * 6.0));
+
+      // Apply yaw around local zenith + pitch around local horizontal right, then apply coordinated bank!
+      const q = this.camera.quaternion;
+      this.fwd.set(0, 0, -1).applyQuaternion(q);
+      this.zenith.copy(this.getUp()).normalize();
+      if (this.zenith.lengthSq() > 0.5) {
+        if (this.pendingYaw !== 0) {
+          this.tmpQ.setFromAxisAngle(this.zenith, this.pendingYaw);
+          this.fwd.applyQuaternion(this.tmpQ).normalize();
+        }
+        this.rightH.crossVectors(this.fwd, this.zenith);
+        if (this.rightH.lengthSq() > 1e-4) {
+          this.rightH.normalize();
+          if (this.pendingPitch !== 0) {
+            const curPitch = Math.asin(clamp(this.fwd.dot(this.zenith), -1, 1));
+            const nextPitch = clamp(curPitch + this.pendingPitch, -1.42, 1.42);
+            const dp = nextPitch - curPitch;
+            this.tmpQ.setFromAxisAngle(this.rightH, dp);
+            this.fwd.applyQuaternion(this.tmpQ).normalize();
+          }
+          this.upH.crossVectors(this.rightH, this.fwd).normalize();
+          this.back.copy(this.fwd).negate();
+          this.basisM.makeBasis(this.rightH, this.upH, this.back);
+          q.setFromRotationMatrix(this.basisM);
+          if (Math.abs(this.cruiseBank) > 1e-4) {
+            this.tmpQ.setFromAxisAngle(this.AXIS_Z, this.cruiseBank);
+            q.multiply(this.tmpQ);
+          }
+          q.normalize();
+        }
+      }
+      this.pendingYaw = 0;
+      this.pendingPitch = 0;
+
+      // Always glide forward along nose direction + optional Q/E altitude trim
+      this.camera.position.addScaledVector(this.fwd, effSpeed * dt);
+      if (this.zenith.lengthSq() > 0.5) {
+        const trimSpd = clamp(effSpeed * 0.35, 10, 800);
+        if (k.has('KeyE')) this.camera.position.addScaledVector(this.zenith, trimSpd * dt);
+        if (k.has('KeyQ')) this.camera.position.addScaledVector(this.zenith, -trimSpd * dt);
+      }
+
+      const nearCap = alt < 26000 ? this.nearCapAlt * 0.4 : Infinity;
+      const near = clamp(Math.min(alt * 0.08, nearCap), 0.18, 5e3);
+      if (Math.abs(near - this.camera.near) / near > 0.15) {
+        this.camera.near = near;
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
     // Smoothly drain mouse look impulse (responsive ~25 ms tau, removes high-DPI jitter)
     if (Math.abs(this.smoothYaw) > 1e-6 || Math.abs(this.smoothPitch) > 1e-6) {
       const alpha = 1 - Math.exp(-dt * 42);
@@ -328,23 +442,17 @@ export class CameraRig {
     }
 
     const alt = Math.max(this.getAltitude(), 0);
-    const speed = clamp(alt * 0.4, 15, 1e6) * this.speedMultiplier * (this.boost ? 8 : 1);
+    const speed = clamp(alt * 0.4, 8, 1e6) * this.speedMultiplier * (this.boost ? 8 : 1);
     this.currentSpeed = this.dir.lengthSq() > 0 ? speed : 0;
     if (this.dir.lengthSq() > 0) {
       this.camera.position.addScaledVector(this.dir.normalize(), speed * dt);
     }
 
-    // M11n3: near must stay well INSIDE the near cloud hull while the hull
-    // paints (the march lives below ~25 km altitude; the hull follows the
-    // camera so its FOV-edge fragments sit ~1.8 km out and a larger near
-    // plane would clip them). ABOVE the march band the hull paints nothing
-    // (alpha 0), so the cap lifts and the altitude-adaptive near keeps the
-    // old depth precision at altitude — a fixed 1 km near at orbital
-    // distances degrades sea/terrain depth separation ~50x (z-fight risk
-    // on the co-planar limb at spawn).
+    // Reversed-Z gives millimeter precision even with near=0.18 m, so using true
+    // terrain AGL clearance lets you fly right down to pebbles & ground without clipping!
     const nearCap = alt < 26000 ? this.nearCapAlt * 0.4 : Infinity;
-    const near = clamp(Math.min(alt * 0.2, nearCap), 0.5, 5e4);
-    if (Math.abs(near - this.camera.near) / near > 0.3) {
+    const near = clamp(Math.min(alt * 0.08, nearCap), 0.18, 5e3);
+    if (Math.abs(near - this.camera.near) / near > 0.15) {
       this.camera.near = near;
       this.camera.updateProjectionMatrix();
     }
