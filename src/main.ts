@@ -216,7 +216,11 @@ if (planet.vegMaterial.uniforms.uLinearOutput) {
 
 // ---- Phase 9: the moon -------------------------------------------------
 const R_MOON = MOON.radius;
-const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, envUniforms.uOriginMod);
+// Moon-body-anchored periodic origin offset: posMod(world.origin - MOON.center, 4096).
+// Cancels the Moon's ~1,023 m/s orbital motion in float64 so procedural Voronoi
+// micro-craters & regolith grit stay 100% locked to the lunar surface!
+const moonOriginMod = { value: new THREE.Vector3() };
+const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, moonOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
   maxLevel: 20,
   tauPx: 3,
@@ -240,7 +244,7 @@ if (urlParams.get('moon') === '0') moonView.root.visible = false;
 // sun direction and the floodlight stay in sync.
 const moonFallbackMat = moonMaterial.clone();
 moonFallbackMat.uniforms.uSunDir = atmoUniforms.uSunDir;
-moonFallbackMat.uniforms.uOriginMod = envUniforms.uOriginMod;
+moonFallbackMat.uniforms.uOriginMod = moonOriginMod;
 moonFallbackMat.uniforms.uLampPos = moonMaterial.uniforms.uLampPos;
 moonFallbackMat.uniforms.uLampOn = moonMaterial.uniforms.uLampOn;
 moonFallbackMat.side = THREE.FrontSide; // a closed sphere seen from outside
@@ -1075,6 +1079,11 @@ for (let i = 0; i < speedup; i++) {
       posMod(world.origin.x, 4096),
       posMod(world.origin.y, 4096),
       posMod(world.origin.z, 4096),
+    );
+    moonOriginMod.value.set(
+      posMod(world.origin.x - MOON.center.x, 4096),
+      posMod(world.origin.y - MOON.center.y, 4096),
+      posMod(world.origin.z - MOON.center.z, 4096),
     );
   }
   {

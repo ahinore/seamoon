@@ -180,16 +180,18 @@ export function makeMoonMaterial(
         vec3 V = normalize(cameraPosition - vWorld);
         float dist = distance(cameraPosition, vWorld);
 
-        // Precision-safe periodic domain (uOriginMod keeps float32 exact).
+        // Precision-safe Moon-anchored periodic domain (uOriginMod = mod(origin - moonCenter, 4096)).
         vec3 dp = vWorld + uOriginMod;
+        // Exact screen-space meters-per-pixel footprint (Nyquist anti-aliasing kills grazing shimmer!)
+        float pxM = length(fwidth(dp));
 
-        // ---- Multi-scale dusty regolith micro-grit (4 octaves: 64m -> 0.4m, visible all the way to horizon!) ----
+        // ---- Multi-scale dusty regolith micro-grit (4 octaves: 64m -> 0.4m, AA-filtered) ----
         vec3 N = N0;
         vec3 albedo = vCol;
-        float wMacro = 1.0 - smoothstep(16000.0, 140000.0, dist); // 64 m lunar terrain grit
-        float wFine  = 1.0 - smoothstep(2500.0, 24000.0, dist);   // 16 m regolith relief
-        float wMic   = 1.0 - smoothstep(180.0, 2200.0, dist);     // 2.56 m boulders/pitted dust
-        float wUltra = 1.0 - smoothstep(12.0, 220.0, dist);       // 0.4 m fine regolith sparkle
+        float wMacro = (1.0 - smoothstep(16000.0, 140000.0, dist)) * smoothstep(32.0, 10.0, pxM);
+        float wFine  = (1.0 - smoothstep(2500.0, 24000.0, dist))   * smoothstep(8.0,  2.5,  pxM);
+        float wMic   = (1.0 - smoothstep(180.0, 2200.0, dist))     * smoothstep(1.3,  0.4,  pxM);
+        float wUltra = (1.0 - smoothstep(12.0, 180.0, dist))       * smoothstep(0.22, 0.06, pxM);
         float sparkle = 0.0;
         if (wMacro > 0.001) {
           vec4 n64 = mNoise3Grad(dp * (1.0 / 64.0), 64.0);
@@ -207,19 +209,19 @@ export function makeMoonMaterial(
           }
           if (wUltra > 0.001) {
             vec4 n04 = mNoise3Grad(dp * (1.0 / 0.4), 10240.0);
-            g += n04.yzw * (0.30 * wUltra);
-            grit += (n04.x - 0.5) * 0.12 * wUltra;
-            sparkle = pow(max(0.0, n04.x - 0.60) / 0.40, 6.0);
+            g += n04.yzw * (0.28 * wUltra);
+            grit += (n04.x - 0.5) * 0.11 * wUltra;
+            sparkle = pow(max(0.0, n04.x - 0.65) / 0.35, 6.0);
           }
           g -= N0 * dot(g, N0);
           N = normalize(N0 - g);
           albedo *= 1.0 + grit;
         }
 
-        // ---- Multi-scale periodic micro-craters (3 octaves: 256m -> 32m -> 4m) ----
-        float wC256 = 1.0 - smoothstep(12000.0, 95000.0, dist);   // 256 m Apollo horizon craterlets!
-        float wC32  = 1.0 - smoothstep(1800.0, 14000.0, dist);    // 32 m craterlets
-        float wC4   = 1.0 - smoothstep(90.0, 900.0, dist);        // 4 m pockmarks
+        // ---- Multi-scale periodic micro-craters (3 octaves: 256m -> 32m -> 4m, AA-filtered) ----
+        float wC256 = (1.0 - smoothstep(12000.0, 95000.0, dist)) * smoothstep(90.0, 24.0, pxM);
+        float wC32  = (1.0 - smoothstep(1400.0, 12000.0, dist))  * smoothstep(11.0,  3.0, pxM);
+        float wC4   = (1.0 - smoothstep(60.0, 650.0, dist))      * smoothstep(1.4,  0.35, pxM);
         float aoSum = 0.0;
         float rimSum = 0.0;
         vec3 gCrater = vec3(0.0);
