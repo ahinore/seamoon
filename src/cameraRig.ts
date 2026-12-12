@@ -30,6 +30,8 @@ export class CameraRig {
    */
   nearCapAlt = Infinity;
   speedMultiplier = 1;
+  /** User-tunable mouse sensitivity multiplier (0.2 .. 3.0, persisted in localStorage). */
+  mouseSensitivity = 1.0;
   autoLevel = true;
   /** Flight-mode stick deflections (-1..1, spring-centered). FlightModel reads. */
   readonly ctl = { pitch: 0, roll: 0, yaw: 0 };
@@ -47,6 +49,10 @@ export class CameraRig {
   private boost = false;
   private pendingYaw = 0;
   private pendingPitch = 0;
+  private smoothYaw = 0;
+  private smoothPitch = 0;
+  /** Drop the first mousemove after pointer lock (Chromium/Windows often emits a huge spike). */
+  private skipNextMove = false;
   /** Unconsumed mouse deltas feeding the flight stick. */
   private stickDx = 0;
   private stickDy = 0;
@@ -87,21 +93,45 @@ export class CameraRig {
     this.camera.position.copy(position);
     this.camera.lookAt(lookAt);
 
+    // Restore saved mouse sensitivity (or optional ?sens= override)
+    try {
+      const saved = Number(localStorage.getItem('seamoon.mouseSens'));
+      if (Number.isFinite(saved) && saved >= 0.1 && saved <= 5) {
+        this.mouseSensitivity = clamp(saved, 0.2, 3.0);
+      }
+    } catch { /* ignore storage errors */ }
+    const urlSens = Number(new URLSearchParams(location.search).get('sens'));
+    if (Number.isFinite(urlSens) && urlSens > 0) {
+      this.mouseSensitivity = clamp(urlSens, 0.2, 3.0);
+    }
+
     el.addEventListener('click', () => {
       if (!this.mouseLocked) this.el.requestPointerLock?.();
     });
     document.addEventListener('pointerlockchange', () => {
       this.mouseLocked = document.pointerLockElement === this.el;
+      this.skipNextMove = this.mouseLocked;
+      this.stickDx = 0;
+      this.stickDy = 0;
     });
     document.addEventListener('mousemove', (ev) => {
       if (!this.mouseLocked) return;
-      if (this.stickMode) {
-        this.stickDx += ev.movementX;
-        this.stickDy += ev.movementY;
+      if (this.skipNextMove) {
+        this.skipNextMove = false;
         return;
       }
-      this.pendingYaw -= ev.movementX * 0.0022;
-      this.pendingPitch -= ev.movementY * 0.0022;
+      // Guard against Chromium/Windows pointer-lock warp spikes
+      const dx = clamp(ev.movementX, -80, 80);
+      const dy = clamp(ev.movementY, -80, 80);
+      if (this.stickMode) {
+        this.stickDx += dx;
+        this.stickDy += dy;
+        return;
+      }
+      // Calm, controllable base look sensitivity (~0.034 deg/px at 1.0x)
+      const gain = 0.0006 * this.mouseSensitivity;
+      this.smoothYaw -= dx * gain;
+      this.smoothPitch -= dy * gain;
     });
     window.addEventListener('keydown', (ev) => {
       if (ev.repeat) return;
@@ -165,10 +195,21 @@ export class CameraRig {
     this.pendingPitch += pitch;
   }
 
+  /** Adjust mouse sensitivity multiplicatively and persist to localStorage. */
+  scaleMouseSensitivity(factor: number): number {
+    this.mouseSensitivity = clamp(Math.round(this.mouseSensitivity * factor * 100) / 100, 0.2, 3.0);
+    try {
+      localStorage.setItem('seamoon.mouseSens', String(this.mouseSensitivity));
+    } catch { /* ignore */ }
+    return this.mouseSensitivity;
+  }
+
   /** Drop accumulated (not yet applied) view-relative turns. */
   clearPendingTurn(): void {
     this.pendingYaw = 0;
     this.pendingPitch = 0;
+    this.smoothYaw = 0;
+    this.smoothPitch = 0;
   }
 
   /** Key-down test for the flight model (throttle/brake reads). */
@@ -179,25 +220,45 @@ export class CameraRig {
   update(dt: number): void {
     const k = this.keys;
     if (this.stickMode) {
-      // Flight mode: mouse/arrows deflect the stick (spring-centered), no
-      // camera motion here — FlightModel.step() owns the pose.
-      const rate = 2.2 * dt;
+      // Flight mode: mouse/arrows deflect the stick (gentle spring-return when idle),
+      // no camera motion here — FlightModel.step() owns the pose.
+      const rate = 2.0 * dt;
       const d = (v: number, inc: boolean, dec: boolean) =>
         clamp(v + (inc ? rate : 0) - (dec ? rate : 0), -1, 1);
+      const pitchKeys = k.has('ArrowUp') || k.has('ArrowDown');
+      const rollKeys = k.has('ArrowLeft') || k.has('ArrowRight');
+      const yawKeys = k.has('KeyA') || k.has('KeyD');
       if (this.mouseLocked) {
-        this.ctl.pitch = clamp(this.ctl.pitch - this.stickDy * 0.06, -1, 1);
-        this.ctl.roll = clamp(this.ctl.roll - this.stickDx * 0.06, -1, 1);
+        // ~250 px of smooth mouse travel = full stick deflection at 1.0x sensitivity
+        const stickGain = 0.004 * this.mouseSensitivity;
+        this.ctl.pitch = clamp(this.ctl.pitch - this.stickDy * stickGain, -1, 1);
+        this.ctl.roll = clamp(this.ctl.roll - this.stickDx * stickGain, -1, 1);
         this.stickDx = 0;
         this.stickDy = 0;
       }
+      // Smooth spring-centering toward neutral when not holding keyboard inputs
+      const decay = Math.exp(-dt * 2.2);
+      if (!pitchKeys) this.ctl.pitch *= decay;
+      if (!rollKeys) this.ctl.roll *= decay;
+      if (!yawKeys) this.ctl.yaw *= Math.exp(-dt * 4.0);
       this.ctl.pitch = d(this.ctl.pitch, k.has('ArrowUp'), k.has('ArrowDown'));
       this.ctl.roll = d(this.ctl.roll, k.has('ArrowLeft'), k.has('ArrowRight'));
       this.ctl.yaw = d(this.ctl.yaw, k.has('KeyA'), k.has('KeyD'));
       this.currentSpeed = 0;
       return;
     }
+    // Smoothly drain mouse look impulse (responsive ~25 ms tau, removes high-DPI jitter)
+    if (Math.abs(this.smoothYaw) > 1e-6 || Math.abs(this.smoothPitch) > 1e-6) {
+      const alpha = 1 - Math.exp(-dt * 42);
+      const dyaw = this.smoothYaw * alpha;
+      const dpitch = this.smoothPitch * alpha;
+      this.pendingYaw += dyaw;
+      this.pendingPitch += dpitch;
+      this.smoothYaw -= dyaw;
+      this.smoothPitch -= dpitch;
+    }
     // Arrow keys feed the same accumulator as the mouse.
-    const turn = 1.5 * dt;
+    const turn = 1.2 * dt;
     if (k.has('ArrowLeft')) this.pendingYaw += turn;
     if (k.has('ArrowRight')) this.pendingYaw -= turn;
     if (k.has('ArrowUp')) this.pendingPitch += turn;

@@ -688,6 +688,14 @@ window.addEventListener('keydown', (e) => {
     const elev = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(up.dot(sunDir), -1, 1)));
     hud.setNote(`sun elev ${elev.toFixed(1)}°`);
   }
+  if (e.code === 'Minus' || e.code === 'NumpadSubtract') {
+    const s = rig.scaleMouseSensitivity(0.8);
+    hud.setNote(`mouse sens ${s.toFixed(2)}x`);
+  }
+  if (e.code === 'Equal' || e.code === 'NumpadAdd') {
+    const s = rig.scaleMouseSensitivity(1.25);
+    hud.setNote(`mouse sens ${s.toFixed(2)}x`);
+  }
 });
 
 const SUN_PRESETS = [
@@ -1179,6 +1187,8 @@ for (let i = 0; i < speedup; i++) {
     `sea tiles ${sea.stats.visibleTiles}  tris ${(sea.stats.triangles / 1000).toFixed(1)}k  maxLvl ${sea.stats.maxVisibleLevel}`,
     `queue ${s.pending}  cache ${s.cached}  built ${s.built} (wk ${s.workerBuilt})  evicted ${s.evicted}  hits ${s.cacheHits}  veg ${planet.vegTiles}`,
     `drawcalls ${renderer.info.render.calls}`,
-    rig.mouseLocked ? 'mouse locked' : 'click = mouse look (arrows also work)',
+    rig.mouseLocked
+      ? `mouse locked  sens ${rig.mouseSensitivity.toFixed(2)}x (-/+)`
+      : `click = mouse look  sens ${rig.mouseSensitivity.toFixed(2)}x (-/+)`,
   ]);
 });
