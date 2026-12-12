@@ -279,7 +279,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec2 tSunPlanet = atmoRaySphere(roKm, uSunDir, ATMO_RE - 0.08);
         float planetLit = (tSunPlanet.x > 0.0) ? 0.0 : 1.0;
         vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
-        vec3 sunIrrad = sunTrans * uSunIntensity * 0.165;
+        vec3 sunIrrad = sunTrans * uSunIntensity * 0.115;
 
         float cShadow = (uCloudShadow > 0.5)
           ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
@@ -521,7 +521,7 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         vec2 tSunPlanet = atmoRaySphere(roKm, uSunDir, ATMO_RE - 0.08);
         float planetLit = (tSunPlanet.x > 0.0) ? 0.0 : 1.0;
         vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
-        vec3 sunIrrad = sunTrans * uSunIntensity * 0.165;
+        vec3 sunIrrad = sunTrans * uSunIntensity * 0.115;
 
         float cShadow = (uCloudShadow > 0.5)
           ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)

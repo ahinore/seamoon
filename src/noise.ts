@@ -241,7 +241,9 @@ export function gradFbm3(
     if (spacing > 0 && baseWl > 0) {
       a *= smoothstep01(2 * spacing, 4 * spacing, baseWl / freq);
     }
-    sum += a * gradNoise3(x * freq, y * freq, z * freq, seed + o * 1013);
+    if (a > 1e-6) {
+      sum += a * gradNoise3(x * freq, y * freq, z * freq, seed + o * 1013);
+    }
     norm += amp;
     amp *= gain;
     freq *= lacunarity;
@@ -273,8 +275,10 @@ export function gradRidged3(
     if (spacing > 0 && baseWl > 0) {
       a *= smoothstep01(2 * spacing, 4 * spacing, baseWl / freq);
     }
-    const n = 1 - Math.min(1, Math.abs(gradNoise3(x * freq, y * freq, z * freq, seed + o * 1013)));
-    sum += a * n * n;
+    if (a > 1e-6) {
+      const n = 1 - Math.min(1, Math.abs(gradNoise3(x * freq, y * freq, z * freq, seed + o * 1013)));
+      sum += a * n * n;
+    }
     norm += amp;
     amp *= gain;
     freq *= lacunarity;

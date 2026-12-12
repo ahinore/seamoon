@@ -61,12 +61,16 @@ export function terrainHeight(x: number, y: number, z: number, spacing = 0): num
   const pz = z + wz * W;
 
   // mountain ranges: ridged noise, 354 km -> 11 km wavelengths.
-  // Ridged noise is already crest-sharpening; squaring the ridge term
-  // narrows the crests further (Himalaya-like spine-and-valley profile)
-  // so a taller amplitude doesn't just look like inflated hills.
+  // Note: gradNoise3 clusters near 0 (std ~0.25), so 1 - |gradNoise3| stays
+  // ~0.75 across broad plains. Remap with a sharp threshold + tectonic range
+  // mask so 75%+ of continental land stays green lowlands/hills (20-800 m)
+  // while narrow tectonic spines rise into dramatic snow-capped alpine ranges
+  // up to ~8,500 m.
   const mRaw = gradRidged3(px * 18, py * 18, pz * 18, SEED + 77, 6, 2, 0.5, R_E / 18, spacing);
-  const m = mRaw * mRaw;
-  const mountainMask = land * smoothstep(0.06, 0.38, c);
+  const ridge = smoothstep(0.56, 0.90, mRaw);
+  const m = ridge * ridge;
+  const tectonic = smoothstep(0.08, 0.42, gradFbm3(px * 4.2, py * 4.2, pz * 4.2, SEED + 223, 3, 2, 0.5, R_E / 4.2, spacing));
+  const mountainMask = land * smoothstep(0.10, 0.42, c) * tectonic;
 
   // rolling hills: 45 km -> 2.8 km wavelengths, everywhere on land
   const d = gradFbm3(px * 140, py * 140, pz * 140, SEED + 191, 5, 2, 0.5, R_E / 140, spacing);
@@ -93,10 +97,10 @@ export function terrainHeight(x: number, y: number, z: number, spacing = 0): num
   const ocean = -900 - 2600 * smoothstep(0.0, -0.6, c) - 6500 * smoothstep(0.55, 0.95, trench);
 
   const baseElev =
-    180 * land +                          // coastal plains baseline (keeps lowlands above sea level)
-    9200 * mountainMask * m +             // mountain ranges (Everest-class)
-    700 * (d * 0.5 + 0.5) * land +        // hills: UNIPOLAR 0..700 so inland terrain never dips below sea level
-    420 * (g * 0.5 + 0.5) * land;         // foothills: unipolar 0..420
+    75 * land +                           // coastal plains baseline (lush lowlands, gentle beaches)
+    8600 * mountainMask * m +             // dramatic tectonic alpine ranges (Everest-class)
+    480 * (d * 0.5 + 0.5) * land +        // rolling hills (0..480 m)
+    240 * (g * 0.5 + 0.5) * land;         // foothills & ridges (0..240 m)
 
   // crags are boosted on steep/high terrain (bare rock faces) and muted on
   // low coastal plains; sign is free (±45 m) but the amplitude stays small.

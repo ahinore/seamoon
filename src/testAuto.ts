@@ -82,8 +82,8 @@ const TOUR: TourKey[] = [
   // flanks and behind. hdgDeg 108 puts the level view on that bearing
   // (levelView bearing = 180 - hdgDeg); 15 m sphere-relative = ~8 m above
   // the sand, so the sand, the treeline and the ocean horizon all fit.
-  { body: 'earth', latDeg: 34.13, lonDeg: 115.37, altM: 15, agl: false,
-    pitchDeg: -3, hdgDeg: 108, moonDeg: 0, holdS: 3, travelS: 0,
+  { body: 'earth', latDeg: 20.0, lonDeg: 105.0, altM: 32, agl: false,
+    pitchDeg: -5, hdgDeg: 85, moonDeg: 0, holdS: 3, travelS: 0,
     levelView: true },
   // K0b cloud-top step (M11w20i, hold 0): the SLOW portion of the ascent now
   // ends just above the cloud deck (CLOUD_TOP 4200 m) per feedback — 30 s to
@@ -92,8 +92,8 @@ const TOUR: TourKey[] = [
   // horizon stays high in frame through the whole climb. K0b->K1 then
   // accelerates gradually (smoothstep builds from zero) up to the
   // whole-Earth view.
-  { body: 'earth', latDeg: 33.906, lonDeg: 114.432, altM: 5_500, agl: false,
-    pitchDeg: -12, hdgDeg: 108, moonDeg: 0, holdS: 0, travelS: 30,
+  { body: 'earth', latDeg: 19.9, lonDeg: 104.2, altM: 5_500, agl: false,
+    pitchDeg: -12, hdgDeg: 85, moonDeg: 0, holdS: 0, travelS: 30,
     levelView: true },
   { body: 'earth', latDeg: 15.8, lonDeg: 19.3, altM: 11_690_000, agl: false,
     pitchDeg: -82, hdgDeg: 80, moonDeg: 230, holdS: 3, travelS: 18 },
@@ -261,19 +261,12 @@ export class AutoPilot {
       // pitch: the URL value wins when explicitly given (ground=1 only
       // sets the default); agl=1 + alt=40 m put the camera above the beach
       // looking slightly down across the sand and out over the water.
-      if (!q.has('pitch')) q.set('pitch', '-18');
-      // M12 rescan: the default spawn is the SCENIC SUNLIT BEACH the tour
-      // opens on — (34.13, 115.37), a 7 m sand spit with open ocean on
-      // bearing ~74 deg (hdgDeg 108: levelView bearing = 180 - hdgDeg) and
-      // lush forested hills 1-5 km to both flanks and behind. 40 m AGL puts
-      // the coastline, the treeline, the ocean horizon and the sky in one
-      // frame. The old day-side pad (15.8, 19.3) and the older (5.5, -104)
-      // both sank below sea level when the terrain moved to gradient noise.
-      if (!q.has('lat')) q.set('lat', '34.13');
-      if (!q.has('lon')) q.set('lon', '115.37');
-      if (!q.has('hdg')) q.set('hdg', '108');
+      if (!q.has('pitch')) q.set('pitch', '-14');
+      if (!q.has('lat')) q.set('lat', '20.0');
+      if (!q.has('lon')) q.set('lon', '105.0');
+      if (!q.has('hdg')) q.set('hdg', '85');
       q.set('agl', '1');
-      if (!q.has('alt')) q.set('alt', '40');
+      if (!q.has('alt')) q.set('alt', '45');
     }
     this.mode = q.get('demo') ?? '';
     this.alt0 = num(q, 'alt0', 25_000_000);

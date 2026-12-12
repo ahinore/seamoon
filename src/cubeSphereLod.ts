@@ -700,7 +700,7 @@ export class PlanetView {
     // M11h: drain staged worker results first, a bounded batch per frame so
     // a burst of finished tiles never uploads all its buffers in one render
     if (this.staged.length > 0) {
-      const budget = Math.min(this.staged.length, 6);
+      const budget = Math.min(this.staged.length, 16);
       for (let i = 0; i < budget; i++) {
         const { node, tile } = this.staged.shift()!;
         if (node.dead || node.tile) {

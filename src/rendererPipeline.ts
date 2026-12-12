@@ -130,7 +130,11 @@ const COMPOSITE_FS = /* glsl */ `
             vec3 trans = (tPlanet.x > 0.0)
               ? vec3(0.0)
               : sampleTransmittance(uTransmittanceLut, ATMO_RE + max(uCamAltKm, 0.002), dot(rd, uCamUp));
-            col = col * trans + skyLum;
+            // Suppress faint background stars in bright daytime sky while preserving the HDR sun disc
+            float skyLuma = dot(skyLum, vec3(0.2126, 0.7152, 0.0722));
+            float isSunDisc = smoothstep(2.5, 5.0, max(col.r, max(col.g, col.b)));
+            float bgVis = mix(exp(-skyLuma * 24.0), 1.0, isSunDisc);
+            col = col * trans * bgVis + skyLum;
           } else {
             // Space / high-altitude view: direct LUT-accelerated limb raymarch
             vec3 trans;

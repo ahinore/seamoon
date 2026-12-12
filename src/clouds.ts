@@ -185,8 +185,8 @@ const CLOUD_FS = /* glsl */ `
     float windU = uTime * 2.2e-6;
     vec4 weather = texture2D(uWeatherMap, dirToWeatherUv(dir, windU));
 
-    // Global coverage scaling from uCover
-    float covBias = clamp(uCover * 1.45, 0.05, 1.4);
+    // Global coverage scaling from uCover (keeps broken synoptic fronts & cumulus visible)
+    float covBias = clamp(uCover * 1.65, 0.08, 1.5);
     float coverage = clamp(remap(weather.r, 1.0 - covBias, 1.0, 0.0, 1.0), 0.0, 1.0);
     float cloudType = weather.g;
     float wetness = weather.b;
@@ -197,44 +197,42 @@ const CLOUD_FS = /* glsl */ `
     if (cirrusH > 0.001 && weather.a > 0.05) {
       vec3 cUvw = pKm * vec3(0.022, 0.08, 0.022) + vec3(uTime * 0.0004, 0.0, uTime * 0.00015);
       float cShape = texture(uShapeTex, cUvw).r;
-      cirrusDens = smoothstep(0.45, 0.85, weather.a * cShape) * cirrusH * 0.14;
+      cirrusDens = smoothstep(0.38, 0.78, weather.a * cShape) * cirrusH * 0.22;
     }
 
     float hGrad = heightGradient(outHFrac, cloudType);
     if (coverage * hGrad <= 0.004) return cirrusDens;
 
     // Anvil top widening for tall cumulonimbus
-    float anvilSpread = smoothstep(0.65, 0.90, outHFrac) * smoothstep(0.65, 0.95, cloudType);
+    float anvilSpread = smoothstep(0.62, 0.88, outHFrac) * smoothstep(0.60, 0.92, cloudType);
     outAnvil = anvilSpread;
     float effCov = clamp(coverage + anvilSpread * 0.25, 0.0, 1.0);
 
     // 3D world-anchored shape coordinate (tileable 128^3 volume, period ~24 km)
     vec3 windKm = vec3(uTime * 0.009, 0.0, uTime * 0.003);
-    // Slight wind shear with altitude so cloud tops lean naturally
     vec3 shear = vec3(0.7, 0.0, 0.3) * (outHFrac * 1.6);
     vec3 shapeUvw = (pKm + windKm + shear) * 0.042;
     vec4 s = texture(uShapeTex, shapeUvw);
     float lowFbm = s.g * 0.625 + s.b * 0.25 + s.a * 0.125;
-    float baseCloud = remap(s.r, -(1.0 - lowFbm) * 0.85, 1.0, 0.0, 1.0);
+    float baseCloud = remap(s.r, -(1.0 - lowFbm) * 0.65, 1.0, 0.0, 1.0);
     baseCloud = clamp(baseCloud * hGrad, 0.0, 1.0);
 
-    float d = remap(baseCloud, 1.0 - effCov, 1.0, 0.0, 1.0);
-    d = clamp(d * effCov, 0.0, 1.0);
+    // Threshold by weather coverage without squaring effCov away
+    float d = clamp(remap(baseCloud, (1.0 - effCov) * 0.78, 1.0, 0.0, 1.0), 0.0, 1.0);
+    d *= smoothstep(0.02, 0.35, effCov);
 
     // High-frequency Worley detail erosion for crisp cauliflower edges (near/mid only)
-    if (doDetail && d > 0.005 && distKm < 110.0) {
-      float detFade = 1.0 - smoothstep(40.0, 110.0, distKm);
+    if (doDetail && d > 0.005 && distKm < 120.0) {
+      float detFade = 1.0 - smoothstep(45.0, 120.0, distKm);
       vec3 detUvw = (pKm - windKm * 0.6) * 0.24;
       vec3 det = texture(uDetailTex, detUvw).rgb;
       float detFbm = det.r * 0.625 + det.g * 0.25 + det.b * 0.125;
-      // Billowy roundness at base, wispier at tops
       float detMod = mix(detFbm, 1.0 - detFbm, clamp(outHFrac * 1.8, 0.0, 1.0));
-      d = remap(d, detMod * 0.34 * detFade, 1.0, 0.0, 1.0);
+      d = remap(d, detMod * 0.28 * detFade, 1.0, 0.0, 1.0);
       d = max(d, 0.0);
     }
 
-    // Soften base entry slightly and scale optical density
-    float density = d * (0.65 + 0.55 * wetness) * smoothstep(0.0, 0.05, outHFrac);
+    float density = d * (0.85 + 0.65 * wetness) * smoothstep(0.0, 0.04, outHFrac);
     return max(density, cirrusDens);
   }
 
@@ -332,7 +330,10 @@ const CLOUD_FS = /* glsl */ `
       float jitter = fract(ign + mod(uFrameIdx, 16.0) * 0.61803398875);
 
       float cosTheta = dot(rd, uSunDir);
-      float phase = cloudPhase(cosTheta);
+      // Blend isotropic multi-scattering floor with dual-lobe HG so sunlit clouds
+      // gleam bright white at all viewing angles (including 90 deg and from space)
+      // while keeping strong silver linings when looking toward the sun.
+      float phase = mix(0.24, cloudPhase(cosTheta) * 2.6, 0.55);
 
       vec3 accumLight = vec3(0.0);
       float trans = 1.0;
@@ -364,22 +365,21 @@ const CLOUD_FS = /* glsl */ `
 
           // Physical sunlight color attenuated through Atmosphere Transmittance LUT!
           vec3 sunTrans = sampleTransmittance(uTransmittanceLut, r, muSun) * planetShadow;
-          vec3 directSunCol = sunTrans * uSunIntensity * 0.24;
+          vec3 directSunCol = sunTrans * uSunIntensity * 0.26;
 
           // Self-shadowing light march + powder effect
-          float lightEnergy = (spaceBlend < 0.7) ? lightMarch(p, t) : mix(0.45, 1.0, smoothstep(-0.1, 0.5, muSun));
-          float powder = mix(1.0, 1.0 - exp(-dens * 7.5), 0.35 * (1.0 - max(cosTheta, 0.0)));
+          float lightEnergy = (spaceBlend < 0.7) ? lightMarch(p, t) : mix(0.55, 1.0, smoothstep(-0.1, 0.5, muSun));
+          float powder = mix(1.0, 1.0 - exp(-dens * 7.5), 0.30 * (1.0 - max(cosTheta, 0.0)));
 
           // Height-modulated sky ambient (brighter tops, cooler shadowed bases)
           float dayAmbScale = smoothstep(-0.14, 0.12, muSun);
-          vec3 amb = mix(skyAmb * 0.45, skyAmb * 1.15, smoothstep(0.0, 0.75, hFrac)) * (0.04 + 0.96 * dayAmbScale);
-          // Subtle ground bounce on cloud undersides in daytime
+          vec3 amb = mix(skyAmb * 0.42, skyAmb * 1.15, smoothstep(0.0, 0.75, hFrac)) * (0.04 + 0.96 * dayAmbScale);
           amb += vec3(0.06, 0.08, 0.10) * max(muSun, 0.0) * (1.0 - hFrac) * 0.35;
 
-          vec3 scatterLight = directSunCol * lightEnergy * phase * powder * 3.8 + amb;
+          vec3 scatterLight = directSunCol * lightEnergy * phase * powder * 2.4 + amb;
 
-          // Extinction integration (physically energy-conserving step)
-          float sigmaT = dens * mix(1.15, 1.85, spaceBlend);
+          // Extinction integration (solid puffy cumulus & vivid satellite fronts)
+          float sigmaT = dens * mix(2.2, 4.2, spaceBlend);
           float stepTrans = exp(-sigmaT * dt);
           vec3 integ = scatterLight * (1.0 - stepTrans);
 
