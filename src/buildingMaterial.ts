@@ -11,8 +11,9 @@ import type { SurfaceEnvUniforms } from './materials';
  *    (vBldgMeters carries per-axis meters so floor lines never stretch with the instance).
  *  - Ground-floor lobby glass band, per-floor slab lines, top parapet wall, rooftop gravel/HVAC.
  *  - Tinted glass panes with Fresnel Sky-View LUT reflection + GGX sun glint + interior depth.
+ *  - Glass curtain-wall towers vs matte masonry mid-rise (height-driven), ground-contact AO.
  *  - Deterministic per-room night lighting (tungsten / warm office / cool white, HDR > 1.5 -> bloom).
- *  - Red aviation warning beacons on tall towers (vBldgSize.y > 55 m) at night.
+ *  - Red aviation warning beacons on tall towers (vBldgSize.y > 90 m) at night.
  *  - Shared AtmosphereLUT sun/sky, 1-tap cloud shadow, street-canyon AO, distance shrink fade.
  */
 export function makeBuildingMaterial(
@@ -234,6 +235,13 @@ export function makeBuildingMaterial(
         float ao = mix(0.45, 1.0, smoothstep(0.0, 0.35, vHeightNorm));
         // Small-scale roughness/AO boost right at the street (dirt, splash-back)
         float streetAO = mix(0.62, 1.0, smoothstep(0.0, 12.0, vBldgMeters.y));
+        // Ground-contact AO: a tight darkening in the first 5 m so every building
+        // sits solidly on the pavement instead of looking pasted on.
+        float contactAO = mix(0.50, 1.0, smoothstep(0.0, 5.0, vBldgMeters.y));
+        // Glass curtain-wall towers vs matte masonry mid-rise, driven by the
+        // instance's real-world height (towers 50..195 m, blocks 8..34 m).
+        float glassFactor = smoothstep(38.0, 72.0, vBldgSize.y);
+        float masonry = 1.0 - glassFactor;
 
         // ---- Roof vs wall split ----
         float isRoof = smoothstep(0.65, 0.85, abs(dot(N, upN)));
@@ -274,9 +282,10 @@ export function makeBuildingMaterial(
         float win = wx * wy * (1.0 - parapet) * (1.0 - isRoof);
         win = mix(0.52, win, gridAA);
 
-        // Distance to the pane edge -> recessed frame shading
+        // Distance to the pane edge -> recessed frame shading (deeper reveals
+        // on masonry blocks, tighter on flush curtain walls)
         float edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
-        float edgeAO = mix(0.70, 1.0, smoothstep(0.0, 0.07, edge));
+        float edgeAO = mix(0.70 - 0.14 * masonry, 1.0, smoothstep(0.0, 0.07, edge));
 
         // ---- Per-window deterministic variation ----
         float h1 = bHash21(vec2(bayIdx, floorIdx) + vSeed * 97.0);
@@ -288,13 +297,16 @@ export function makeBuildingMaterial(
         float grime = bNoise2(vec2(hcoord * 3.1, vBldgMeters.y * 0.19) + vSeed * 43.0);
         facade *= 0.82 + 0.34 * streak;
         facade *= 0.93 + 0.14 * grime;
+        // Matte masonry: brick / render grain instead of crisp curtain-wall panels
+        float masonryGrain = bNoise2(vec2(hcoord * 2.1, vBldgMeters.y * 0.85) + vSeed * 7.0);
+        facade *= mix(1.0, 0.92 + 0.16 * masonryGrain, masonry * 0.8);
         // Horizontal floor-slab shadow lines
         float slab = smoothstep(0.055, 0.0, abs(cell.y - 0.5) - 0.5 + 0.055);
         float slabLine = smoothstep(0.06, 0.0, min(cell.y, 1.0 - cell.y));
         facade *= 1.0 - 0.22 * slabLine;
-        // Vertical mullion strips get a slight steel sheen
+        // Vertical mullion strips: crisp steel bands on glass towers, subtle on masonry
         float mullion = 1.0 - smoothstep(0.02, 0.09, min(cell.x, 1.0 - cell.x));
-        facade *= 1.0 + 0.10 * mullion;
+        facade *= 1.0 + (0.05 + 0.18 * glassFactor) * mullion;
 
         float ndl = max(dot(N, uSunDir), 0.0);
         vec3 facadeLit = facade * (
@@ -322,14 +334,17 @@ export function makeBuildingMaterial(
         float blind = smoothstep(0.58, 0.92, h2);
         float blindStripe = 0.78 + 0.22 * sin(cell.y * 21.0 + h2 * 30.0);
         vec3 glassBody = glassTint * (skyFill * 0.55 * dayFade + sunIrrad * 0.05 * ndl) * (1.0 - 0.35 * blind);
-        vec3 glass = glassBody + skyRef * (fres * 1.05) * mix(1.0, blindStripe, blind);
+        // Glass curtain walls mirror far more sky (high Fresnel); masonry windows
+        // sit in deep reveals and read darker and flatter.
+        vec3 glass = glassBody + skyRef * (fres * mix(0.55, 1.30, glassFactor)) * mix(1.0, blindStripe, blind);
+        glass *= mix(0.62, 1.0, glassFactor);
 
         // Crisp GGX sun specular glint (glass pane)
         vec3 H = normalize(V + uSunDir);
         float ndh = max(dot(N, H), 0.0);
         float Fv = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
         float spec = min(bGGX(ndh, 0.075) * Fv * 0.22, 14.0) * sunVis * cShadow;
-        glass += sunIrrad * spec;
+        glass += sunIrrad * spec * mix(0.45, 1.0, glassFactor);
 
         // ---- Twilight / night interior illumination (HDR, drives Kawase bloom) ----
         float occupancy = mix(0.45, 0.65, fract(vSeed * 3.71));
@@ -350,7 +365,7 @@ export function makeBuildingMaterial(
         // Warm spill bleeding onto the facade around lit panes
         vec3 spill = wcol * 0.035 * lit * night * (0.4 + 0.6 * h2);
 
-        vec3 wallCol = mix(facadeLit + spill, glass, win);
+        vec3 wallCol = mix(facadeLit + spill, glass, win) * contactAO;
 
         // ---- Roof: weathered concrete / tar gravel + HVAC grid, darker, rough ----
         vec2 rp = vBldgMeters.xz + vSeed * 61.0;
@@ -374,8 +389,8 @@ export function makeBuildingMaterial(
           + skyFill * (0.70 + 0.30 * roofNdl) * (0.06 + 0.94 * dayFade)
         ) * ao;
 
-        // Red aviation warning beacons on tall towers at night
-        float tall = step(55.0, vBldgSize.y);
+        // Red aviation warning beacons on tall towers (> 90 m) at night
+        float tall = step(90.0, vBldgSize.y);
         float beaconBand = smoothstep(0.955, 0.985, vHeightNorm);
         float beaconRad = 1.0 - smoothstep(0.02, 0.10,
           length(vBldgMeters.xz) / max(min(vBldgSize.x, vBldgSize.z) * 0.5, 1.0));

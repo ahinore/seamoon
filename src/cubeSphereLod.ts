@@ -561,7 +561,9 @@ export class PlanetView {
     }
 
     let added = 0;
-    const placeBucket = (bucket: ScatterBucket, geo: THREE.BufferGeometry, mat: THREE.Material) => {
+    const placeBucket = (
+      bucket: ScatterBucket, geo: THREE.BufferGeometry, mat: THREE.Material, maxDist: number,
+    ) => {
       if (bucket.count === 0) return;
       const im = new THREE.InstancedMesh(geo, mat, bucket.count);
       (im.instanceMatrix.array as Float32Array).set(bucket.matrices);
@@ -570,14 +572,17 @@ export class PlanetView {
       im.instanceColor.needsUpdate = true;
       im.frustumCulled = false; // culling is the tile quadtree's job
       im.renderOrder = 2;
+      // Per-bucket distance visibility gate (see show()): past this distance the
+      // instances are sub-pixel, so the whole draw call is skipped.
+      im.userData.scatterMaxDist = maxDist;
       t.mesh.add(im);
       added++;
     };
-    placeBucket(scatter.pines, this.pineGeo, this.vegMaterial);
-    placeBucket(scatter.broadleaves, this.broadleafGeo, this.vegMaterial);
-    placeBucket(scatter.rocks, this.rockGeo, this.vegMaterial);
-    if (scatter.towers) placeBucket(scatter.towers, this.towerGeo, this.buildingMaterial);
-    if (scatter.blocks) placeBucket(scatter.blocks, this.blockGeo, this.buildingMaterial);
+    placeBucket(scatter.pines, this.pineGeo, this.vegMaterial, 7800);
+    placeBucket(scatter.broadleaves, this.broadleafGeo, this.vegMaterial, 7800);
+    placeBucket(scatter.rocks, this.rockGeo, this.vegMaterial, 4200);
+    if (scatter.towers) placeBucket(scatter.towers, this.towerGeo, this.buildingMaterial, 15000);
+    if (scatter.blocks) placeBucket(scatter.blocks, this.blockGeo, this.buildingMaterial, 8800);
     if (added > 0) this.vegTiles++;
   }
 
@@ -597,6 +602,23 @@ export class PlanetView {
     );
     t.mesh.updateMatrix();
     t.mesh.visible = true;
+    // Per-bucket distance visibility culling: each scatter InstancedMesh carries
+    // its own scatterMaxDist; past it the instances are sub-pixel, so the draw
+    // call is skipped entirely (hundreds of wasted calls on mid-distance tiles).
+    // Tile-local scatter is centred on the tile mesh, so the tile-centre
+    // distance is a good approximation of every instance's distance.
+    const kids = t.mesh.children;
+    if (kids.length > 0) {
+      const dx = t.mesh.position.x - this._camRel.x;
+      const dy = t.mesh.position.y - this._camRel.y;
+      const dz = t.mesh.position.z - this._camRel.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i];
+        const maxD = c.userData.scatterMaxDist as number | undefined;
+        if (maxD !== undefined) c.visible = d2 < maxD * maxD;
+      }
+    }
     // M11h: re-attach if the mesh was detached while hidden (see visit())
     if (!t.mesh.parent) this.root.add(t.mesh);
     this.stats.visibleTiles++;
