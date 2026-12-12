@@ -59,9 +59,9 @@ const renderer = new THREE.WebGLRenderer({
 const audio = new FlightAudio(urlParams.get('audio') !== '0');
 
 const QUALITY_PRESETS = [
-  { name: 'Fast',     dprCap: 0.90, cloudScale: 0.30, bloom: false },
-  { name: 'Balanced', dprCap: 1.25, cloudScale: 0.38, bloom: true  },
-  { name: 'High',     dprCap: 1.75, cloudScale: 0.50, bloom: true  },
+  { name: 'Fast',     dprCap: 0.85, cloudScale: 0.28, bloom: false, capPx: 980, seaCapPx: 1100 },
+  { name: 'Balanced', dprCap: 1.25, cloudScale: 0.38, bloom: true,  capPx: 760, seaCapPx: 900  },
+  { name: 'High',     dprCap: 1.75, cloudScale: 0.50, bloom: true,  capPx: 540, seaCapPx: 640  },
 ] as const;
 const qParam = (urlParams.get('q') ?? '').toLowerCase();
 let qualityIdx = qParam === 'fast' || qParam === 'low' ? 0 : qParam === 'high' ? 2 : 1;
@@ -176,7 +176,7 @@ const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
   maxLevel: 18,
   tauPx: 7.2,
-  capPx: 380,
+  capPx: 760,
   res: 33,
   cacheSize: 300,
   vegEnv: envUniforms,
@@ -187,7 +187,7 @@ const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
   maxLevel: 15,
   tauPx: 6.5,
-  capPx: 340,
+  capPx: 900,
   res: 25,
   cacheSize: 120,
   seaMode: true,
@@ -242,6 +242,7 @@ const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, moonOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
   maxLevel: 18,
   tauPx: 4.8,
+  capPx: 720,
   res: 41,
   cacheSize: 700,
   grazingBoost: 3,
@@ -725,6 +726,8 @@ function applyQualityPreset(): void {
   renderer.setSize(window.innerWidth, window.innerHeight);
   pipeline.setCloudScale(qp.cloudScale);
   pipeline.resize(Math.floor(window.innerWidth * dprNow), Math.floor(window.innerHeight * dprNow));
+  (planet as unknown as { o: { capPx: number } }).o.capPx = qp.capPx;
+  (sea as unknown as { o: { capPx: number } }).o.capPx = qp.seaCapPx;
   if (!urlParams.has('bloom')) {
     pipeline.bloomEnabled = qp.bloom;
   }
