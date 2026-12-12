@@ -685,9 +685,6 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         }
 
         // ---- Wireframe overlay ----
-        // ---- Orbital NASA Blue Marble Cloud Shell + Parallax Shadows over Ocean (active ONLY above 140 km!) ----
-        col = applyOrbitalClouds(col, up, uSunDir, sunH, uCamAltKm, uCloudTime, uCloudCover, sunIrrad, max(skyMs * 0.55, vec3(0.003, 0.005, 0.010)));
-
         if (uWire > 0.5) {
           float fx = fwidth(vGrid.x) + 1e-6;
           float fy = fwidth(vGrid.y) + 1e-6;
