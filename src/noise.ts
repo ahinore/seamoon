@@ -145,3 +145,139 @@ export function dirHash(dir: { x: number; y: number; z: number }, seed: number):
 export function hash3i(x: number, y: number, z: number, seed: number): number {
   return hash3(x, y, z, seed);
 }
+
+// ---------------------------------------------------------------------------
+// 3D gradient (Perlin-style) noise
+// ---------------------------------------------------------------------------
+
+const fade5 = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10);
+
+const smoothstep01 = (e0: number, e1: number, x: number): number => {
+  const t = Math.min(Math.max((x - e0) / (e1 - e0), 0), 1);
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * The 12 canonical Perlin 3D edge gradients: every (±1,±1,0) permutation.
+ * Unit length, so no normalization is needed at sampling time.
+ */
+const GRAD3 = new Float64Array([
+  1, 1, 0, -1, 1, 0, 1, -1, 0, -1, -1, 0,
+  1, 0, 1, -1, 0, 1, 1, 0, -1, -1, 0, -1,
+  0, 1, 1, 0, -1, 1, 0, 1, -1, 0, -1, -1,
+]);
+
+/** Dot of the corner's pseudo-random gradient with the offset from it. */
+function gradDot(ix: number, iy: number, iz: number, seed: number, dx: number, dy: number, dz: number): number {
+  let gi = (hash3a(ix, iy, iz, seed) * 12) | 0;
+  if (gi > 11) gi = 11;
+  const g = gi * 3;
+  return GRAD3[g] * dx + GRAD3[g + 1] * dy + GRAD3[g + 2] * dz;
+}
+
+/**
+ * 3D gradient noise in roughly [-1, 1] (scaled by 1.15 to use the full
+ * range). Quintic Hermite fade + the 12 canonical edge gradients selected
+ * by the avalanche hash `hash3a`, so neighbouring lattice cells are
+ * uncorrelated (no axis-aligned value-noise artefacts) and the field is
+ * C2-continuous at cell borders.
+ */
+export function gradNoise3(x: number, y: number, z: number, seed: number): number {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const zi = Math.floor(z);
+  const xf = x - xi;
+  const yf = y - yi;
+  const zf = z - zi;
+  const u = fade5(xf);
+  const v = fade5(yf);
+  const w = fade5(zf);
+
+  const n000 = gradDot(xi, yi, zi, seed, xf, yf, zf);
+  const n100 = gradDot(xi + 1, yi, zi, seed, xf - 1, yf, zf);
+  const n010 = gradDot(xi, yi + 1, zi, seed, xf, yf - 1, zf);
+  const n110 = gradDot(xi + 1, yi + 1, zi, seed, xf - 1, yf - 1, zf);
+  const n001 = gradDot(xi, yi, zi + 1, seed, xf, yf, zf - 1);
+  const n101 = gradDot(xi + 1, yi, zi + 1, seed, xf - 1, yf, zf - 1);
+  const n011 = gradDot(xi, yi + 1, zi + 1, seed, xf, yf - 1, zf - 1);
+  const n111 = gradDot(xi + 1, yi + 1, zi + 1, seed, xf - 1, yf - 1, zf - 1);
+
+  const x00 = n000 + (n100 - n000) * u;
+  const x10 = n010 + (n110 - n010) * u;
+  const x01 = n001 + (n101 - n001) * u;
+  const x11 = n011 + (n111 - n011) * u;
+  const y0 = x00 + (x10 - x00) * v;
+  const y1 = x01 + (x11 - x01) * v;
+  return (y0 + (y1 - y0) * w) * 1.15;
+}
+
+/**
+ * Gradient-noise fBm, roughly [-1, 1].
+ *
+ * Per-octave anti-aliasing: when `spacing > 0 && baseWl > 0` an octave whose
+ * ground wavelength `baseWl / freq` falls below ~4 vertex spacings fades out
+ * (`smoothstep(2*spacing, 4*spacing, wl)`). The normalization divisor always
+ * sums the FULL theoretical amplitude — fading an octave out reduces detail
+ * without shifting the mean, so coarse LOD tiles never drift up/down and
+ * tile borders stay seamless.
+ */
+export function gradFbm3(
+  x: number,
+  y: number,
+  z: number,
+  seed: number,
+  octaves = 6,
+  lacunarity = 2,
+  gain = 0.5,
+  baseWl = 0,
+  spacing = 0,
+): number {
+  let amp = 1;
+  let freq = 1;
+  let sum = 0;
+  let norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    let a = amp;
+    if (spacing > 0 && baseWl > 0) {
+      a *= smoothstep01(2 * spacing, 4 * spacing, baseWl / freq);
+    }
+    sum += a * gradNoise3(x * freq, y * freq, z * freq, seed + o * 1013);
+    norm += amp;
+    amp *= gain;
+    freq *= lacunarity;
+  }
+  return sum / norm;
+}
+
+/**
+ * Gradient-noise ridged multifractal in [0, 1] (sharp crests, flat valleys).
+ * Same anti-aliasing / normalization contract as gradFbm3.
+ */
+export function gradRidged3(
+  x: number,
+  y: number,
+  z: number,
+  seed: number,
+  octaves = 6,
+  lacunarity = 2,
+  gain = 0.5,
+  baseWl = 0,
+  spacing = 0,
+): number {
+  let amp = 1;
+  let freq = 1;
+  let sum = 0;
+  let norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    let a = amp;
+    if (spacing > 0 && baseWl > 0) {
+      a *= smoothstep01(2 * spacing, 4 * spacing, baseWl / freq);
+    }
+    const n = 1 - Math.min(1, Math.abs(gradNoise3(x * freq, y * freq, z * freq, seed + o * 1013)));
+    sum += a * n * n;
+    norm += amp;
+    amp *= gain;
+    freq *= lacunarity;
+  }
+  return sum / norm;
+}

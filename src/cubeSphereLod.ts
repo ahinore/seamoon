@@ -253,7 +253,14 @@ export class PlanetView {
 
     return {
       face, level, ix, iy, center,
-      boundRadius: boundRadius * 1.05,
+      // Terrain tiles are displaced UP by up to maxElev, so the sphere-patch
+      // bound radius alone under-estimates the node: a mountain tile at a
+      // deep LOD level then fails the frustum test near the screen edge and
+      // pops out. Fold the max elevation into the radius (the sea shell is a
+      // smooth sphere, so seaMode keeps the plain bound).
+      boundRadius: this.o.seaMode
+        ? boundRadius * 1.05
+        : Math.hypot(boundRadius, this.body.maxElev) * 1.05,
       nx: center.x / this.radius,
       ny: center.y / this.radius,
       nz: center.z / this.radius,
@@ -611,6 +618,20 @@ export class PlanetView {
     node.children = null;
   }
 
+  /**
+   * Dispose a tile and keep the scatter HUD counter honest: every tile that
+   * attached vegetation/rocks incremented vegTiles exactly once (see
+   * attachScatter), so disposal must decrement it — otherwise the count
+   * only ever grows and the HUD reports forests that no longer exist.
+   */
+  private disposeTile(t: TileMesh): void {
+    if (t.vegDone) {
+      t.vegDone = false;
+      if (this.vegTiles > 0) this.vegTiles--;
+    }
+    t.dispose();
+  }
+
   private disposeSubtree(node: QNode): void {
     node.dead = true;
     if (node.children) for (const c of node.children) this.disposeSubtree(c);
@@ -622,12 +643,12 @@ export class PlanetView {
       const dup = this.cache.get(key);
       if (dup && dup !== node.tile) {
         this.cache.delete(key);
-        dup.dispose();
+        this.disposeTile(dup);
       }
       if (this.cache.size >= this.o.cacheSize) {
         const oldest = this.cache.keys().next().value as string | undefined;
         if (oldest !== undefined) {
-          this.cache.get(oldest)!.dispose();
+          this.disposeTile(this.cache.get(oldest)!);
           this.cache.delete(oldest);
           this.stats.evicted++;
         }
@@ -712,12 +733,12 @@ export class PlanetView {
       // Same key cached twice (e.g. merge+resplit raced an in-flight job):
       // dispose the old copy, keep the fresh one.
       this.cache.delete(key);
-      dup.dispose();
+      this.disposeTile(dup);
     }
     if (this.cache.size >= this.o.cacheSize) {
       const oldest = this.cache.keys().next().value as string | undefined;
       if (oldest !== undefined) {
-        this.cache.get(oldest)!.dispose();
+        this.disposeTile(this.cache.get(oldest)!);
         this.cache.delete(oldest);
         this.stats.evicted++;
       }
@@ -732,9 +753,18 @@ export class PlanetView {
    * hover (velocity ~ 0).
    */
   private priority(node: QNode): number {
-    const d = this.camPos.distanceTo(node.center);
+    // node.center is BODY-RELATIVE (Earth: absolute; moon: relative to its
+    // orbit group) while camPos is ABSOLUTE — add the body center before any
+    // distance, or the moon's queue is sorted by a constant |bodyCenter|
+    // offset and tiles far ahead can outrank the ones under the camera.
+    const c = this._pTmp.set(
+      node.center.x + this.bodyCenter.x,
+      node.center.y + this.bodyCenter.y,
+      node.center.z + this.bodyCenter.z,
+    );
+    const d = this.camPos.distanceTo(c);
     if (this.lookAhead.lengthSq() === 0) return d;
-    const toNode = this._pTmp.copy(node.center).sub(this.camPos);
+    const toNode = c.sub(this.camPos);
     const dist = toNode.length();
     if (dist < 1) return d;
     toNode.multiplyScalar(1 / dist);

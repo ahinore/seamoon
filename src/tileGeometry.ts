@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { terrainHeight, terrainColor, MAX_ELEV } from './terrain';
+import { terrainHeight, terrainColor, terrainMoisture, MAX_ELEV } from './terrain';
 
 /**
  * A renderable celestial body's surface: the height/color pair the tile
@@ -14,6 +14,12 @@ export interface BodySurface {
   color(x: number, y: number, z: number, h: number, slope: number): [number, number, number];
   /** Max plausible elevation — skirt depth sizing. */
   maxElev: number;
+  /**
+   * Optional per-vertex moisture in [-1, 1] for the aBiome attribute
+   * (fragment-shader biome blending). Bodies without a moisture model
+   * (the moon) omit it and the attribute defaults to 0.
+   */
+  moisture?(x: number, y: number, z: number): number;
 }
 
 /** The default body (Earth) — preserves the pre-Phase-9 call signature. */
@@ -21,6 +27,7 @@ export const EARTH_BODY: BodySurface = {
   height: terrainHeight,
   color: terrainColor,
   maxElev: MAX_ELEV,
+  moisture: terrainMoisture,
 };
 
 // Cube face definitions.
@@ -66,16 +73,14 @@ export interface BuiltTile {
  * Builds one quadtree tile of the cube sphere WITH terrain (Phase 3).
  *
  * PERF (profiled): terrainHeight is ~2 us/call, so per-vertex sampling x4
- * (position + 3 forward-difference evals for the normal) cost ~33 ms/tile —
- * the worst frame-time offender at 12 builds/frame. Instead we sample ONE
- * (n+2)x(n+2) height lattice (the vertex grid extended by 1 cell per side)
- * and derive:
+ * (position + 3 stencil evals for the normal) cost ~33 ms/tile — the worst
+ * frame-time offender at 12 builds/frame. Instead we sample ONE (n+2)x(n+2)
+ * height lattice (the vertex grid extended by 1 cell per side) and derive:
  *   - positions: dir * (R + h_lattice)
- *   - normals:   forward differences ACROSS the lattice (zero extra evals)
+ *   - normals:   central differences ACROSS the lattice (zero extra evals)
  *   - colors:    from the same lattice height + a lattice slope estimate
- * => ~4.5k height evals per tile instead of ~18k. The difference stencil
- * spans the same one-cell spacing as before, so results match the old
- * normals to float precision.
+ *   - aBiome:    (elev, slope, moisture, latitude) per vertex for shaders
+ * => ~4.5k height evals per tile instead of ~18k.
  *
  * Vertex layout: (res x res) surface grid + 1-vertex skirt ring around it.
  * Local offsets are computed in double BEFORE being stored into the
@@ -113,14 +118,15 @@ export function buildTileGeometry(
 
   // Skirt depth: swallow T-junction gaps against neighbours up to ~3 levels
   // coarser, PLUS full terrain amplitude so skirts stay buried under relief.
+  // Level-adaptive: a fixed 120 m floor keeps deep-level skirts sane while
+  // coarse tiles (spacing tens of km) get a proportional extra margin.
   cubeToSphereDir(face, u0, v0, pA);
   cubeToSphereDir(face, u1, v0, pB);
   const edge = pA.distanceTo(pB);
-  const oneLevel = (edge * edge) / (2 * (res - 1) * (res - 1) * radius);
-  const skirtDepth = oneLevel * 20 + body.maxElev;
-
   // meters between adjacent lattice points — also drives LOD octave fading
   const spacing = edge / (n - 1);
+  const oneLevel = (edge * edge) / (2 * (res - 1) * (res - 1) * radius);
+  const skirtDepth = oneLevel * 20 + Math.min(body.maxElev, Math.max(spacing * 14, 120));
 
   // ---- shared height lattice: grid extended by 1 cell on every side ----
   // Lattice (I,J) with I,J in 0..n+1 maps to grid (ii, jj) = I-1, J-1 in
@@ -145,22 +151,25 @@ export function buildTileGeometry(
       dirLat[k * 3 + 2] = dir.z;
     }
   }
-  // meters between adjacent lattice points
-  void spacing;
 
   const positions = new Float32Array(nu * nu * 3);
   const normals = new Float32Array(nu * nu * 3);
   const centers = new Float32Array(nu * nu * 3);
   const grids = new Float32Array(nu * nu * 3);
   const colors = new Float32Array(nu * nu * 3);
+  // Per-vertex biome payload for fragment shaders: (elev m, slope, moisture,
+  // latitude rad). Skirts get slope 0; moisture is 0 on bodies without one.
+  const biomes = new Float32Array(nu * nu * 4);
 
   const p0 = new THREE.Vector3();
   const p1 = new THREE.Vector3();
   const p2 = new THREE.Vector3();
+  const p3 = new THREE.Vector3();
   const nrm = new THREE.Vector3();
 
   let ptr = 0;
   let gptr = 0;
+  let bptr = 0;
   for (let j = 0; j < nu; j++) {
     for (let i = 0; i < nu; i++) {
       const skirt = i === 0 || j === 0 || i === nu - 1 || j === nu - 1;
@@ -198,17 +207,25 @@ export function buildTileGeometry(
         normals[ptr + 1] = hy;
         normals[ptr + 2] = hz;
       } else {
-        // Height-field normal via lattice forward differences: pR/pU are the
-        // neighbor positions (+u / +v axes); cross(pR-p0, pU-p0) is outward
-        // for the CCW (u x v = axis) parameterization.
+        // Height-field normal via CENTRAL differences across the lattice
+        // (I-1..I+1 and J-1..J+1 — always inside 0..n+1 for I,J in 1..n).
+        // One-sided forward differences biased the normal toward +u/+v,
+        // producing a lighting step along every other lattice line; the
+        // symmetric stencil is second-order accurate and unbiased.
         const kR = J * nLat + (I + 1);
+        const kL = J * nLat + (I - 1);
         const kU = (J + 1) * nLat + I;
+        const kD = (J - 1) * nLat + I;
         const r0 = radius + h;
         const rR = radius + hLat[kR];
+        const rL = radius + hLat[kL];
         const rU = radius + hLat[kU];
+        const rD = radius + hLat[kD];
         p0.set(hx * r0, hy * r0, hz * r0);
-        p1.set(dirLat[kR * 3] * rR, dirLat[kR * 3 + 1] * rR, dirLat[kR * 3 + 2] * rR).sub(p0);
-        p2.set(dirLat[kU * 3] * rU, dirLat[kU * 3 + 1] * rU, dirLat[kU * 3 + 2] * rU).sub(p0);
+        p3.set(dirLat[kL * 3] * rL, dirLat[kL * 3 + 1] * rL, dirLat[kL * 3 + 2] * rL);
+        p1.set(dirLat[kR * 3] * rR, dirLat[kR * 3 + 1] * rR, dirLat[kR * 3 + 2] * rR).sub(p3);
+        p3.set(dirLat[kD * 3] * rD, dirLat[kD * 3 + 1] * rD, dirLat[kD * 3 + 2] * rD);
+        p2.set(dirLat[kU * 3] * rU, dirLat[kU * 3 + 1] * rU, dirLat[kU * 3 + 2] * rU).sub(p3);
         nrm.crossVectors(p1, p2).normalize();
         if (nrm.dot(p0) < 0) nrm.negate();
         normals[ptr] = nrm.x;
@@ -222,30 +239,33 @@ export function buildTileGeometry(
       grids[gptr] = ii;
       grids[gptr + 1] = jj;
       grids[gptr + 2] = skirt ? 1 : 0;
+      // slope for biome rock: max |dh| over one cell / spacing (tangent)
+      let slope = 0;
       if (!skirt) {
-        // slope for biome rock: max |dh| over one cell / spacing (tangent)
         const dR = Math.abs(hLat[J * nLat + (I + 1)] - h);
         const dL = Math.abs(h - hLat[J * nLat + (I - 1)]);
         const dU = Math.abs(hLat[(J + 1) * nLat + I] - h);
         const dD = Math.abs(h - hLat[(J - 1) * nLat + I]);
-        const slope = Math.max(dR, dL, dU, dD) / spacing;
+        slope = Math.max(dR, dL, dU, dD) / spacing;
+      }
+      {
+        // M11j: skirts used to carry color 0 — from a nadir camera the
+        // M11f inward-tilt exposes the skirt's inner face as a black
+        // ring around every near tile (the descent-camera "black band").
+        // Skirts reuse the nearest surface vertex's color so the exposed
+        // walls shade like ground.
         const c = body.color(hx, hy, hz, h, slope);
         colors[ptr] = c[0];
         colors[ptr + 1] = c[1];
         colors[ptr + 2] = c[2];
-      } else {
-        // M11j: skirts used to carry color 0 — from a nadir camera the
-        // M11f inward-tilt exposes the skirt's inner face as a black
-        // ring around every near tile (the descent-camera "black band").
-        // Give skirts the color of their nearest surface vertex (the
-        // clamped lattice corner) so the exposed walls shade like ground.
-        const cS = body.color(hx, hy, hz, h, 0);
-        colors[ptr] = cS[0];
-        colors[ptr + 1] = cS[1];
-        colors[ptr + 2] = cS[2];
       }
+      biomes[bptr] = h;
+      biomes[bptr + 1] = slope;
+      biomes[bptr + 2] = body.moisture ? body.moisture(hx, hy, hz) : 0;
+      biomes[bptr + 3] = Math.asin(Math.min(Math.max(hy, -1), 1));
       ptr += 3;
       gptr += 3;
+      bptr += 4;
     }
   }
 
@@ -269,6 +289,7 @@ export function buildTileGeometry(
   geometry.setAttribute('center', new THREE.BufferAttribute(centers, 3));
   geometry.setAttribute('aGrid', new THREE.BufferAttribute(grids, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute('aBiome', new THREE.BufferAttribute(biomes, 4));
   geometry.setIndex(new THREE.BufferAttribute(idx, 1));
   geometry.computeBoundingSphere();
 

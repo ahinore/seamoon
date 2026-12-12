@@ -313,20 +313,36 @@ export function buildMoonFallbackGeometry(resPerFace = 32, inset = 3000): THREE.
   geo.setIndex(new THREE.BufferAttribute(idx, 1));
   geo.computeVertexNormals();
   // weld normals across the 12 cube-face seams: computeVertexNormals leaves
-  // duplicated border vertices with one-sided normals — average the
-  // duplicates so no shading seams stripe the fallback sphere
-  const weld = new Map<string, number[]>();
+  // duplicated border vertices with one-sided normals — average ALL the
+  // duplicates and write the welded normal back to EVERY one of them.
+  // (The old code kept only the first index per position key, so every
+  // duplicate but one kept its one-sided normal and the seams still showed
+  // as shading stripes — the exact artefact welding was meant to remove.)
+  const weld = new Map<string, { nx: number; ny: number; nz: number; indices: number[] }>();
   const key = (x: number, y: number, z: number) =>
     `${Math.round(x / 500)},${Math.round(y / 500)},${Math.round(z / 500)}`;
   for (let i = 0; i < total; i++) {
     const k = key(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
     let e = weld.get(k);
-    if (!e) { e = [0, 0, 0, i]; weld.set(k, e); }
-    e[0] += nrm[i * 3]; e[1] += nrm[i * 3 + 1]; e[2] += nrm[i * 3 + 2];
+    if (!e) {
+      e = { nx: 0, ny: 0, nz: 0, indices: [] };
+      weld.set(k, e);
+    }
+    e.nx += nrm[i * 3];
+    e.ny += nrm[i * 3 + 1];
+    e.nz += nrm[i * 3 + 2];
+    e.indices.push(i);
   }
   weld.forEach((e) => {
-    const len = Math.hypot(e[0], e[1], e[2]) || 1;
-    for (let c = 0; c < 3; c++) nrm[e[3] * 3 + c] = e[c] / len;
+    const len = Math.hypot(e.nx, e.ny, e.nz) || 1;
+    const wx = e.nx / len;
+    const wy = e.ny / len;
+    const wz = e.nz / len;
+    for (const i of e.indices) {
+      nrm[i * 3] = wx;
+      nrm[i * 3 + 1] = wy;
+      nrm[i * 3 + 2] = wz;
+    }
   });
   geo.getAttribute('normal').needsUpdate = true;
   return geo;

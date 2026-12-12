@@ -14,6 +14,7 @@ export interface TransferredTile {
   center: Float32Array;
   aGrid: Float32Array;
   color: Float32Array;
+  biome: Float32Array;
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
@@ -72,6 +73,7 @@ export class TileMesh {
     geometry.setAttribute('center', new THREE.BufferAttribute(t.center, 3));
     geometry.setAttribute('aGrid', new THREE.BufferAttribute(t.aGrid, 3));
     geometry.setAttribute('color', new THREE.BufferAttribute(t.color, 3));
+    geometry.setAttribute('aBiome', new THREE.BufferAttribute(t.biome, 4));
     geometry.setIndex(new THREE.BufferAttribute(t.index, 1));
     geometry.computeBoundingSphere();
     const center = new THREE.Vector3(t.centerAbs[0], t.centerAbs[1], t.centerAbs[2]);
@@ -93,6 +95,18 @@ export class TileMesh {
     // geometry left every evicted tile as a live node under the view root,
     // and a long mission accumulated ~2400 dead meshes that the renderer
     // still traversed every frame (the "gradual slowdown").
+    //
+    // Scatter leak fix: vegetation/rock InstancedMeshes are CHILDREN of the
+    // tile mesh. Their per-instance GPU buffers are not owned by the tile
+    // geometry, so geometry.dispose() alone leaked them for every evicted
+    // forested tile. Dispose each child and detach it first.
+    for (const child of [...this.mesh.children]) {
+      const im = child as THREE.InstancedMesh;
+      if ((im as { isInstancedMesh?: boolean }).isInstancedMesh) {
+        im.dispose();
+      }
+      this.mesh.remove(child);
+    }
     this.mesh.removeFromParent();
     this.mesh.geometry.dispose();
   }

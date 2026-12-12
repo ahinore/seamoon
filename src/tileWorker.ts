@@ -59,17 +59,18 @@ ctx.onmessage = (e: MessageEvent<Req>) => {
   const cen = g.getAttribute('center').array as Float32Array;
   const grd = g.getAttribute('aGrid').array as Float32Array;
   const col = g.getAttribute('color').array as Float32Array;
+  const bio = g.getAttribute('aBiome').array as Float32Array;
   const idx = g.getIndex()!.array as Uint32Array;
   const c = built.center;
   const resp: Resp = {
     seq: r.seq,
-    position: pos, normal: nrm, center: cen, aGrid: grd, color: col, index: idx,
+    position: pos, normal: nrm, center: cen, aGrid: grd, color: col, biome: bio, index: idx,
     centerAbs: [c.x, c.y, c.z],
     triangles: idx.length / 3,
   };
   // Transfer everything — zero-copy handoff back to the main thread.
   ctx.postMessage(resp, [
-    pos.buffer, nrm.buffer, cen.buffer, grd.buffer, col.buffer, idx.buffer,
+    pos.buffer, nrm.buffer, cen.buffer, grd.buffer, col.buffer, bio.buffer, idx.buffer,
   ] as unknown as Transferable[]);
 };
 
@@ -80,6 +81,7 @@ interface Resp {
   center: Float32Array;
   aGrid: Float32Array;
   color: Float32Array;
+  biome: Float32Array;
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
