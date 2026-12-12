@@ -170,7 +170,7 @@ function coastalBreakup(
   const rFine = gradRidged3(qx * 265, qy * 265, qz * 265, SEED + 1217, 1, 2, 0.5, R_E / 265, spacing);
   const breakup = (rCoarse - 0.54) * 1.30 + (rFine - 0.55) * 0.55;
 
-  return breakup * band * 0.062;
+  return breakup * band * 0.038;
 }
 
 export function terrainHeight(x: number, y: number, z: number, spacing = 0): number {

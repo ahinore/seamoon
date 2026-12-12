@@ -333,11 +333,11 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec3 colHighland   = mix(vec3(0.095, 0.145, 0.062), vec3(0.175, 0.160, 0.088), clamp(nMid.x * 0.65 + orbMeso * 0.35, 0.0, 1.0));
         vec3 colTundra     = mix(vec3(0.165, 0.158, 0.118), vec3(0.125, 0.142, 0.095), moist * 0.5 + 0.5);
 
-        // Stratified alpine granite & basalt cliffs with crevice darkening (cool neutral slate, never purple)
-        float strataPhase = h * 0.11 + nMid.x * 5.5 + nFine.x * 1.8;
-        float strata = 0.78 + 0.22 * sin(strataPhase) * (0.65 + 0.35 * sin(strataPhase * 2.7));
-        float rockCrevice = mix(0.66, 1.08, rRock.x);
-        vec3 colRock = mix(vec3(0.13, 0.135, 0.135), vec3(0.24, 0.235, 0.215), nFine.x) * strata * rockCrevice;
+        // Stratified alpine granite & basalt cliffs with crisp horizontal geology (never wormy brain-coral!)
+        float strataPhase = h * 0.14 + nMid.x * 4.0 + nFine.x * 1.4;
+        float strata = 0.80 + 0.20 * sin(strataPhase) * (0.65 + 0.35 * sin(strataPhase * 2.6));
+        float rockCrevice = mix(0.84, 1.08, rRock.x * 0.5 + nFine.x * 0.5);
+        vec3 colRock = mix(vec3(0.14, 0.142, 0.140), vec3(0.26, 0.252, 0.232), clamp(nFine.x * 0.6 + nClose.x * 0.4, 0.0, 1.0)) * strata * rockCrevice;
         // Subtle moss clinging to damper mid-slope rock ledges
         float ledgeMoss = smoothstep(-0.1, 0.35, moist) * (1.0 - smoothstep(0.55, 0.85, slope)) * (1.0 - smoothstep(1400.0, 2200.0, h));
         colRock = mix(colRock, vec3(0.068, 0.125, 0.048), ledgeMoss * 0.38);
@@ -515,8 +515,8 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
             grit += (speck - 0.5) * 0.28 * wMicro * (1.0 - urbanMask * 0.6);
           }
           albedo *= (1.0 + grit * (1.0 - snowMask * 0.65));
-          // Crevice ambient occlusion in rock fissures & forest floor
-          float rockAo = mix(1.0, mix(0.64, 1.04, rRock.x), rockMask * wFine);
+          // Crevice ambient occlusion in rock fissures & forest floor (subtle, never dark blotches)
+          float rockAo = mix(1.0, mix(0.84, 1.04, rRock.x * 0.5 + nFine.x * 0.5), rockMask * wFine);
           float closeAo = mix(0.76, 1.08, nClose.x * 0.6 + nMicro.x * 0.4);
           microAo = rockAo * mix(1.0, closeAo, clamp(wClose * 0.72 + wMicro * 0.28, 0.0, 1.0));
         }
@@ -524,22 +524,21 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         // ---- Crisp Multi-Scale Analytic Micro-Normals (tangent-projected 3D gradient) ----
         vec3 N = N0;
         if (uDetail > 0.5 && (wMid > 0.001 || wFine > 0.001 || wClose > 0.001)) {
-          float bumpScale = mix(0.45, 1.05, rockMask);
+          float bumpScale = mix(0.45, 0.92, rockMask);
           bumpScale = mix(bumpScale, 0.20, snowMask);
           bumpScale = mix(bumpScale, 0.24, beachMask);
           float canopyBump = forestPresence * 0.75;
 
           vec3 g = vec3(0.0);
           g += nMid.yzw   * (0.28 * wMid   * (bumpScale * 0.55 + canopyBump * 0.65));
-          g += nFine.yzw  * (0.52 * wFine  * (bumpScale + canopyBump));
-          g += nClose.yzw * (0.48 * wClose * bumpScale);
-          g += nMicro.yzw * (0.36 * wMicro * bumpScale);
-          // Sharp angular ridged cliff fractures (softened on stratified canyon sandstone to avoid wormy ripples)
-          g += rRock.yzw  * (0.55 * mix(1.0, 0.34, canyonMask) * wFine * rockMask);
-          // Subtle horizontal sedimentary strata shelves on canyon walls
-          if (canyonMask > 0.05) {
-            float shelfGrad = cos(h * 0.36 + nFine.x * 1.4) * 0.35 + cos(h * 0.88) * 0.18;
-            g += upN * (shelfGrad * canyonMask * (0.45 * wMid + 0.55 * wFine));
+          g += nFine.yzw  * (0.50 * wFine  * (bumpScale + canopyBump));
+          g += nClose.yzw * (0.50 * wClose * bumpScale);
+          g += nMicro.yzw * (0.42 * wMicro * bumpScale);
+          // Subtle rock fracture + horizontal geological strata shelves (eliminates wormy ridged bump!)
+          g += rRock.yzw  * (0.11 * wFine * rockMask);
+          if (rockMask > 0.05) {
+            float shelfGrad = cos(h * 0.28 + nMid.x * 2.2) * 0.28 + cos(h * 0.75 + nFine.x * 1.2) * 0.15;
+            g += upN * (shelfGrad * rockMask * (0.45 * wMid + 0.55 * wFine));
           }
 
           // Wind-rippled beach sand & snow sastrugi micro-ripples
