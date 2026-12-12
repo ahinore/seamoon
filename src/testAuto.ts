@@ -249,17 +249,23 @@ export class AutoPilot {
     // impression). Explicit params keep the historical behavior.
     const bare = !q.get('demo') && !q.has('alt') && !q.has('pitch')
       && !q.has('lat') && !q.has('lon') && !q.has('hdg');
+    const lookUpAtMoon = bare && q.get('body') !== 'moon' && q.get('ground') !== '1';
     if ((q.get('ground') === '1' || bare) && q.get('body') !== 'moon') {
       if (!q.get('demo')) q.set('demo', 'hover');
-      // pitch: the URL value wins when explicitly given (ground=1 only
-      // sets the default); agl=1 + alt=40 m put the camera above the beach
-      // looking slightly down across the sand and out over the water.
-      if (!q.has('pitch')) q.set('pitch', '-6');
-      if (!q.has('lat')) q.set('lat', '57.56');
-      if (!q.has('lon')) q.set('lon', '20.48');
-      if (!q.has('hdg')) q.set('hdg', '-19');
-      q.set('agl', '1');
-      if (!q.has('alt')) q.set('alt', '240');
+      if (lookUpAtMoon) {
+        // Default start: scenic golden-hour coastal fjord looking up at the Moon (+28 deg elev)
+        q.set('lat', '61.35');
+        q.set('lon', '189.95');
+        q.set('agl', '1');
+        q.set('alt', '85');
+      } else {
+        if (!q.has('pitch')) q.set('pitch', '-6');
+        if (!q.has('lat')) q.set('lat', '57.56');
+        if (!q.has('lon')) q.set('lon', '20.48');
+        if (!q.has('hdg')) q.set('hdg', '-19');
+        q.set('agl', '1');
+        if (!q.has('alt')) q.set('alt', '240');
+      }
     }
     this.mode = q.get('demo') ?? '';
     this.alt0 = num(q, 'alt0', 25_000_000);
@@ -390,18 +396,38 @@ export class AutoPilot {
     // lookAt would collapse a horizon pitch, so rotate the nadir quaternion.
     // ?hdg (deg) then spins the view around the local zenith to match any
     // manually-flown pose; ?level=0 disables auto-level (repro of manual flights).
-    const pitchDeg = num(q, 'pitch', -90);
-    rig.camera.lookAt(0, 0, 0);
-    const east = eastAt(lat, lon, _east);
-    if (pitchDeg !== -90) {
-      const qTilt = _qt.setFromAxisAngle(east, (pitchDeg + 90) * Math.PI / 180);
-      rig.camera.quaternion.premultiply(qTilt);
-    }
-    const hdgDeg = num(q, 'hdg', 0);
-    if (hdgDeg !== 0) {
-      const up = _pos.copy(pos).normalize();
-      const qHdg = _qt.setFromAxisAngle(up, -hdgDeg * Math.PI / 180);
-      rig.camera.quaternion.premultiply(qHdg);
+    if (lookUpAtMoon) {
+      // Aim cleanly along the Moon's exact azimuth tilted +13 deg above horizon so
+      // shoreline, ocean bay & peaks frame the lower third and the Moon sits in the upper sky.
+      if (MOON.center.lengthSq() < 1) {
+        moonPositionAtAngle(this.moonAngle ?? MOON_PHASE0, MOON.center);
+      }
+      const up = pos.clone().normalize();
+      const toMoon = MOON.center.clone().sub(pos).normalize();
+      const horiz = toMoon.addScaledVector(up, -toMoon.dot(up));
+      if (horiz.lengthSq() > 1e-6) {
+        horiz.normalize();
+        const elevRad = 13 * DEG;
+        const fwd = horiz.multiplyScalar(Math.cos(elevRad)).addScaledVector(up, Math.sin(elevRad)).normalize();
+        const right = new THREE.Vector3().crossVectors(fwd, up).normalize();
+        const camUp = new THREE.Vector3().crossVectors(right, fwd).normalize();
+        const basis = new THREE.Matrix4().makeBasis(right, camUp, fwd.clone().negate());
+        rig.camera.quaternion.setFromRotationMatrix(basis);
+      }
+    } else {
+      const pitchDeg = num(q, 'pitch', -90);
+      rig.camera.lookAt(0, 0, 0);
+      const east = eastAt(lat, lon, _east);
+      if (pitchDeg !== -90) {
+        const qTilt = _qt.setFromAxisAngle(east, (pitchDeg + 90) * Math.PI / 180);
+        rig.camera.quaternion.premultiply(qTilt);
+      }
+      const hdgDeg = num(q, 'hdg', 0);
+      if (hdgDeg !== 0) {
+        const up = _pos.copy(pos).normalize();
+        const qHdg = _qt.setFromAxisAngle(up, -hdgDeg * Math.PI / 180);
+        rig.camera.quaternion.premultiply(qHdg);
+      }
     }
     if (q.get('level') === '0') rig.autoLevel = false;
     // Remember the spawn pose for the H (home) key.

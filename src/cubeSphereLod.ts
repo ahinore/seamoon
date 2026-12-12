@@ -583,7 +583,7 @@ export class PlanetView {
 
   private show(node: QNode): void {
     const t = node.tile!;
-    if (this.vegOn && !t.vegDone && node.level >= 10) {
+    if (this.vegOn && !t.vegDone && node.level >= 11) {
       t.vegDone = true;
       this.attachScatter(node, t);
     }

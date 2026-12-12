@@ -59,9 +59,9 @@ ctx.onmessage = (e: MessageEvent<Req>) => {
   ];
 
   // Off-thread forest-only vegetation, boulders & 3D city buildings (reuses tile's aBiome + aFeature!)
-  // Start scatter at level >= 10 (keeps distant tiles fast & zero wasted sub-pixel trees!)
+  // Start scatter at level >= 11 (matches fade distance & slashes distant instanced draw calls)
   let scatter: ScatterTransfer | undefined;
-  if (r.veg && r.body === 'earth' && r.level >= 10) {
+  if (r.veg && r.body === 'earth' && r.level >= 11) {
     const scale = 2 / (1 << r.level);
     const u0 = -1 + r.ix * scale;
     const v0 = -1 + r.iy * scale;
@@ -101,7 +101,7 @@ ctx.onmessage = (e: MessageEvent<Req>) => {
     scatter = buildTileScatterBuffers(
       r.face, r.level, r.ix, r.iy,
       c, edgeM,
-      { res: r.res, minLevel: 10, sampleSurface },
+      { res: r.res, minLevel: 11, sampleSurface },
     );
     transfers.push(
       scatter.pines.matrices.buffer,

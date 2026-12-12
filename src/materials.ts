@@ -225,7 +225,10 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           if (wFine  > 0.001) nFine  = pNoise3Grad(detailP * (1.0 / 16.0),  256.0);
           if (wClose > 0.001) nClose = pNoise3Grad(detailP * (1.0 / 4.0),   1024.0);
           if (wMicro > 0.001) nMicro = pNoise3Grad(detailP * (1.0 / 0.8),   5120.0);
-          if (wFine  > 0.001) rRock  = pRidged3Grad(detailP * (1.0 / 12.0), 341.0);
+          // Only evaluate ridged rock fracture noise on steep slopes, canyons, or alpine rock!
+          if (wFine  > 0.001 && (slope > 0.22 || canyonFeat > 0.08 || h > 1400.0)) {
+            rRock = pRidged3Grad(detailP * (1.0 / 12.0), 341.0);
+          }
         }
 
         float macroVar = (nMacro.x - 0.5) * 0.55 * wMacro

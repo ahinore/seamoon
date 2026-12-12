@@ -173,7 +173,7 @@ function computeScatter(
   edgeM: number,
   opts: ScatterOptions,
 ): Placed[] {
-  const minLevel = opts.minLevel ?? 10;
+  const minLevel = opts.minLevel ?? 11;
   const cellM = opts.cellM ?? DEFAULT_CELL_M;
   const out: Placed[] = [];
   const R = center.length() > 0 ? center.length() : PLANET_R;

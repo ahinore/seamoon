@@ -258,13 +258,13 @@ const CLOUD_FS = /* glsl */ `
     return mix(p1, p2, 0.25);
   }
 
-  // Fast 4-step cone light march toward the sun + 3-octave Wrenninge multi-scattering
+  // Fast 3-step cone light march toward the sun + 3-octave Wrenninge multi-scattering
   vec2 lightMarch(vec3 pKm, float distKm, float spaceBlend, float cosTheta) {
     float od = 0.0;
-    const float offsets[4] = float[4](0.22, 0.72, 1.65, 3.60);
-    const float weights[4] = float[4](0.36, 0.62, 1.15, 2.05);
+    const float offsets[3] = float[3](0.28, 1.15, 3.20);
+    const float weights[3] = float[3](0.55, 1.25, 2.38);
     float hf;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
       vec3 ps = pKm + uSunDir * offsets[i];
       float d = sampleCloudDensity(ps, distKm, spaceBlend, false, hf);
       od += d * weights[i];
@@ -330,7 +330,7 @@ const CLOUD_FS = /* glsl */ `
 
     vec4 currOut = vec4(0.0);
     if (tEnd > tStart + 0.015) {
-      int maxSteps = int(mix(44.0, 32.0, spaceBlend));
+      int maxSteps = int(mix(32.0, 24.0, spaceBlend));
       float span = tEnd - tStart;
       float baseDt = span / float(maxSteps);
 
@@ -359,7 +359,7 @@ const CLOUD_FS = /* glsl */ `
       // Adaptive empty-space skipping raymarch (2x coarse stride in clear air, fine inside clouds)
       float t = tStart + baseDt * jitter;
       int emptyRun = 4;
-      for (int i = 0; i < 48; i++) {
+      for (int i = 0; i < 36; i++) {
         if (t >= tEnd || trans < 0.015 || i >= maxSteps) break;
         float stepMult = (emptyRun >= 3 && spaceBlend < 0.5) ? 2.0 : 1.0;
         float dt = min(baseDt * stepMult, tEnd - t);
@@ -470,6 +470,9 @@ export class VolumetricCloudPass {
   private rtB: THREE.WebGLRenderTarget;
   private ping = 0;
   private frameIdx = 0;
+  private scale = 0.38;
+  private lastFullW = 1;
+  private lastFullH = 1;
 
   private readonly scene: THREE.Scene;
   private readonly cam: THREE.OrthographicCamera;
@@ -496,9 +499,11 @@ export class VolumetricCloudPass {
   ) {
     this.textures = new CloudTextures(renderer);
     this.uniforms = makeCloudUniforms();
+    this.lastFullW = Math.max(1, width);
+    this.lastFullH = Math.max(1, height);
 
-    const hw = Math.max(1, Math.floor(width * 0.5));
-    const hh = Math.max(1, Math.floor(height * 0.5));
+    const hw = Math.max(1, Math.floor(this.lastFullW * this.scale));
+    const hh = Math.max(1, Math.floor(this.lastFullH * this.scale));
     const rtOpts: THREE.RenderTargetOptions = {
       type: THREE.HalfFloatType,
       format: THREE.RGBAFormat,
@@ -572,9 +577,22 @@ export class VolumetricCloudPass {
     return this.textures.weatherRT.texture;
   }
 
+  get resolution(): THREE.Vector2 {
+    return this.mat.uniforms.uResolution.value;
+  }
+
+  setScale(scale: number): void {
+    const s = THREE.MathUtils.clamp(scale, 0.25, 0.65);
+    if (Math.abs(s - this.scale) < 1e-3) return;
+    this.scale = s;
+    this.resize(this.lastFullW, this.lastFullH);
+  }
+
   resize(width: number, height: number): void {
-    const hw = Math.max(1, Math.floor(width * 0.5));
-    const hh = Math.max(1, Math.floor(height * 0.5));
+    this.lastFullW = Math.max(1, width);
+    this.lastFullH = Math.max(1, height);
+    const hw = Math.max(1, Math.floor(this.lastFullW * this.scale));
+    const hh = Math.max(1, Math.floor(this.lastFullH * this.scale));
     this.rtA.setSize(hw, hh);
     this.rtB.setSize(hw, hh);
     this.mat.uniforms.uResolution.value.set(hw, hh);
@@ -591,6 +609,10 @@ export class VolumetricCloudPass {
   ): THREE.Texture {
     const camR = absCam.length();
     const camAltKm = (camR - ATMO_PLANET_R_KM * 1000.0) * 0.001;
+    // Skip volumetric cloud pass completely when disabled or far from Earth (e.g. near Moon)
+    if (this.uniforms.uEnabled.value < 0.5 || camAltKm > 1500.0) {
+      return this.currentTexture;
+    }
     const u = this.mat.uniforms;
 
     u.uDepthTex.value = depthTexture;

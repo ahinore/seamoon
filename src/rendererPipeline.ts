@@ -155,7 +155,7 @@ const HDR_COMPOSITE_FS = /* glsl */ `
         }
       } else {
         // Scene geometry (Earth terrain, sea, forests):
-        // Exact physical Aerial Perspective over [tAtmoEnter, min(tAtmoExit, tSceneKm)]
+        // Physical Aerial Perspective over [tAtmoEnter, min(tAtmoExit, tSceneKm)]
         vec3 atmoT;
         vec3 atmoIn = integrateAtmosphere(
           uTransmittanceLut,
@@ -165,7 +165,7 @@ const HDR_COMPOSITE_FS = /* glsl */ `
           tSceneKm,
           uSunDir,
           uSunIntensity,
-          (uCamAltKm > 80.0) ? 16 : 12,
+          (uCamAltKm > 80.0) ? 12 : 6,
           atmoT
         );
         col = col * atmoT + atmoIn;
@@ -361,7 +361,7 @@ const FINAL_GRADE_FS = /* glsl */ `
   }
 `;
 
-const BLOOM_MIPS = 5;
+const BLOOM_MIPS = 3;
 
 export class RendererPipeline {
   readonly atmoLuts: AtmosphereLUTs;
@@ -463,7 +463,12 @@ export class RendererPipeline {
         uSunIntensity: { value: this.atmoLuts.sunIntensity },
         uAtmoEnabled: { value: 1.0 },
         uCloudsEnabled: { value: 1.0 },
-        uCloudTexelSize: { value: new THREE.Vector2(2 / w, 2 / h) },
+        uCloudTexelSize: {
+          value: new THREE.Vector2(
+            1 / Math.max(this.cloudPass.resolution.x, 1),
+            1 / Math.max(this.cloudPass.resolution.y, 1),
+          ),
+        },
       },
       vertexShader: FULLSCREEN_VS,
       fragmentShader: HDR_COMPOSITE_FS,
@@ -528,13 +533,26 @@ export class RendererPipeline {
     this.quadScene.add(this.quadMesh);
   }
 
+  setCloudScale(scale: number): void {
+    this.cloudPass.setScale(scale);
+    const cr = this.cloudPass.resolution;
+    this.hdrCompositeMat.uniforms.uCloudTexelSize.value.set(
+      1 / Math.max(cr.x, 1),
+      1 / Math.max(cr.y, 1),
+    );
+  }
+
   resize(width: number, height: number): void {
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     this.sceneRT.setSize(w, h);
     this.hdrRT.setSize(w, h);
     this.cloudPass.resize(w, h);
-    this.hdrCompositeMat.uniforms.uCloudTexelSize.value.set(2 / w, 2 / h);
+    const cr = this.cloudPass.resolution;
+    this.hdrCompositeMat.uniforms.uCloudTexelSize.value.set(
+      1 / Math.max(cr.x, 1),
+      1 / Math.max(cr.y, 1),
+    );
 
     let bw = Math.max(2, Math.floor(w * 0.5));
     let bh = Math.max(2, Math.floor(h * 0.5));
@@ -607,7 +625,7 @@ export class RendererPipeline {
     u.uReversedZ.value = isReversedZ ? 1.0 : 0.0;
     u.uSunDir.value.copy(sunDir);
     u.uAtmoEnabled.value = this.atmoEnabled ? 1.0 : 0.0;
-    u.uCloudsEnabled.value = this.cloudsEnabled ? 1.0 : 0.0;
+    u.uCloudsEnabled.value = (this.cloudsEnabled && camAltKm <= 1500.0) ? 1.0 : 0.0;
 
     const prevAutoClear = renderer.autoClear;
     renderer.autoClear = false;

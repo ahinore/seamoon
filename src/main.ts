@@ -43,8 +43,9 @@ if (CAMLOG) {
 }
 
 const renderer = new THREE.WebGLRenderer({
-  // MSAA switchable from URL for A/B diagnosis (?aa=0).
-  antialias: urlParams.get('aa') !== '0',
+  // Offscreen RendererPipeline handles HDR rendering; backbuffer MSAA is unnecessary overhead (?aa=1 enables).
+  antialias: urlParams.get('aa') === '1',
+  powerPreference: 'high-performance',
   // Reversed-Z depth is the DEFAULT (M11w): the three.js 0.170
   // reverseDepthBuffer path has a bug (WebGLState.setReversed tests the OLD
   // `reversed` value, so enabling it leaves NEGATIVE_ONE_TO_ONE clip control
@@ -56,7 +57,20 @@ const renderer = new THREE.WebGLRenderer({
 });
 // M10.9 procedural flight audio (?audio=0 disables; starts on first gesture)
 const audio = new FlightAudio(urlParams.get('audio') !== '0');
-const initDpr = Math.min(window.devicePixelRatio, 2);
+
+const QUALITY_PRESETS = [
+  { name: 'Fast',     dprCap: 0.90, cloudScale: 0.30, bloom: false },
+  { name: 'Balanced', dprCap: 1.25, cloudScale: 0.38, bloom: true  },
+  { name: 'High',     dprCap: 1.75, cloudScale: 0.50, bloom: true  },
+] as const;
+const qParam = (urlParams.get('q') ?? '').toLowerCase();
+let qualityIdx = qParam === 'fast' || qParam === 'low' ? 0 : qParam === 'high' ? 2 : 1;
+const urlDpr = Number(urlParams.get('dpr'));
+const currentDpr = (): number => {
+  if (Number.isFinite(urlDpr) && urlDpr > 0) return Math.min(urlDpr, 2);
+  return Math.min(window.devicePixelRatio || 1, QUALITY_PRESETS[qualityIdx].dprCap);
+};
+const initDpr = currentDpr();
 renderer.setPixelRatio(initDpr);
 renderer.setSize(window.innerWidth, window.innerHeight);
 // Linear HDR rendering into RendererPipeline's HalfFloat target; single ACES Filmic
@@ -160,22 +174,22 @@ const envUniforms: SurfaceEnvUniforms = {
 
 const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
-  maxLevel: 20,
-  tauPx: 5.6,
-  capPx: 460,
-  res: 49,
-  cacheSize: 360,
+  maxLevel: 18,
+  tauPx: 7.2,
+  capPx: 380,
+  res: 33,
+  cacheSize: 300,
   vegEnv: envUniforms,
 });
 
 // Phase 7: ocean shell — a second quadtree LOD at sea level with per-vertex water depth.
 const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
-  maxLevel: 19,
-  tauPx: 3.6,
-  capPx: 380,
-  res: 33,
-  cacheSize: 160,
+  maxLevel: 15,
+  tauPx: 6.5,
+  capPx: 340,
+  res: 25,
+  cacheSize: 120,
   seaMode: true,
 });
 if (urlParams.get('sea') === '0') {
@@ -226,18 +240,11 @@ const R_MOON = MOON.radius;
 const moonOriginMod = { value: new THREE.Vector3() };
 const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, moonOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
-  maxLevel: 20,
-  tauPx: 3,
-  res: 65,
-  // M11n3b: 300 starved the SURFACE-view horizon ring — from 2 km the
-  // quadtree wants ~700 visible tiles (center L12 + the grazing horizon
-  // ring to L13+), so the far tiles lost the build/evict race and the
-  // horizon band rendered as bare background (the moon black band).
-  cacheSize: 900,
-  // M11n9h: the moon has no haze — boost the horizon-ring split so the
-  // grazing band fills with terrain instead of void (earth keeps 0: its
-  // band is haze-covered and the boost costs draw calls)
-  grazingBoost: 5,
+  maxLevel: 18,
+  tauPx: 4.8,
+  res: 41,
+  cacheSize: 700,
+  grazingBoost: 3,
   }, MOON_BODY);
 if (urlParams.get('moon') === '0') moonView.root.visible = false;
 // M11n9r: global fallback sphere under the moon's tile quadtree — the
@@ -704,7 +711,25 @@ window.addEventListener('keydown', (e) => {
     const s = rig.scaleMouseSensitivity(1.25);
     hud.setNote(`mouse sens ${s.toFixed(2)}x`);
   }
+  if (e.code === 'KeyV') {
+    qualityIdx = (qualityIdx + 1) % QUALITY_PRESETS.length;
+    applyQualityPreset();
+    hud.setNote(`quality: ${QUALITY_PRESETS[qualityIdx].name}`);
+  }
 });
+
+function applyQualityPreset(): void {
+  const qp = QUALITY_PRESETS[qualityIdx];
+  const dprNow = currentDpr();
+  renderer.setPixelRatio(dprNow);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  pipeline.setCloudScale(qp.cloudScale);
+  pipeline.resize(Math.floor(window.innerWidth * dprNow), Math.floor(window.innerHeight * dprNow));
+  if (!urlParams.has('bloom')) {
+    pipeline.bloomEnabled = qp.bloom;
+  }
+}
+applyQualityPreset();
 
 const SUN_PRESETS = [
   { label: 'Golden Afternoon (18°)', elevDeg: 18, azDeg: 225 },
@@ -741,7 +766,7 @@ if (urlParams.get('lvl') === '1') {
 }
 
 window.addEventListener('resize', () => {
-  const dprNow = Math.min(window.devicePixelRatio, 2);
+  const dprNow = currentDpr();
   renderer.setPixelRatio(dprNow);
   renderer.setSize(window.innerWidth, window.innerHeight);
   pipeline.resize(Math.floor(window.innerWidth * dprNow), Math.floor(window.innerHeight * dprNow));
@@ -1220,7 +1245,7 @@ for (let i = 0; i < speedup; i++) {
     `queue ${s.pending}  cache ${s.cached}  built ${s.built} (wk ${s.workerBuilt})  evicted ${s.evicted}  hits ${s.cacheHits}  veg ${planet.vegTiles}`,
     `drawcalls ${renderer.info.render.calls}`,
     rig.mouseLocked
-      ? `mouse locked  sens ${rig.mouseSensitivity.toFixed(2)}x (-/+)`
-      : `click = mouse look  sens ${rig.mouseSensitivity.toFixed(2)}x (-/+)`,
+      ? `mouse locked  sens ${rig.mouseSensitivity.toFixed(2)}x (-/+)  quality ${QUALITY_PRESETS[qualityIdx].name}(V)`
+      : `click = mouse look  sens ${rig.mouseSensitivity.toFixed(2)}x (-/+)  quality ${QUALITY_PRESETS[qualityIdx].name}(V)`,
   ]);
 });
