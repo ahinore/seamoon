@@ -544,13 +544,13 @@ export function makePineGeometry(): THREE.BufferGeometry {
   const TOP = 1.0;
   const parts: THREE.BufferGeometry[] = [];
 
-  // Tapered 7-sided bark trunk, warm dark reddish-brown.
-  const trunk = new THREE.CylinderGeometry(0.040, 0.108, 0.52, 7, 1, false).toNonIndexed();
-  trunk.translate(0, 0.26, 0);
+  // Tapered 7-sided bark trunk, rooted -0.16 below y=0 so trunks never float on steep slopes!
+  const trunk = new THREE.CylinderGeometry(0.040, 0.115, 0.68, 7, 1, false).toNonIndexed();
+  trunk.translate(0, 0.18, 0);
   trunk.computeVertexNormals();
   setVegAttrs(trunk, (_x, y) => {
-    const k = 0.70 + 0.40 * clamp01(y / 0.52); // root flare sits in shadow
-    return [0.165 * k, 0.088 * k, 0.058 * k];
+    const k = 0.55 + 0.45 * clamp01(y / 0.52); // dark rooted base
+    return [0.155 * k, 0.082 * k, 0.052 * k];
   }, TOP);
   parts.push(trunk);
 
@@ -588,14 +588,30 @@ export function makePineGeometry(): THREE.BufferGeometry {
     }
     cone.translate(0, yb + hgt * 0.5, 0);
     cone.computeVertexNormals();
+    // Smooth canopy normals: blend flat facet normal 72% toward outward radial-up direction
+    // so conifers read as lush organic layered boughs instead of faceted low-poly cones!
+    {
+      const np = cone.getAttribute('normal') as THREE.BufferAttribute;
+      const cy = yb + hgt * 0.28;
+      for (let i = 0; i < p.count; i++) {
+        const vx = p.getX(i), vy = p.getY(i) - cy, vz = p.getZ(i);
+        const rLen = Math.hypot(vx, vy * 0.65, vz) || 1;
+        const sx = vx / rLen, sy = (vy * 0.65 + 0.22 * rLen) / rLen, sz = vz / rLen;
+        const nx = np.getX(i) * 0.28 + sx * 0.72;
+        const ny = np.getY(i) * 0.28 + sy * 0.72;
+        const nz = np.getZ(i) * 0.28 + sz * 0.72;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        np.setXYZ(i, nx / nl, ny / nl, nz / nl);
+      }
+    }
     setVegAttrs(cone, (_x, y) => {
       const t = clamp01((y - yb) / hgt);
-      const lit = (0.38 + 0.62 * t) * (0.66 + 0.34 * shade);
+      const lit = (0.34 + 0.66 * t) * (0.64 + 0.36 * shade);
       const blue = 0.25 + 0.75 * t; // tips lean blue-green (spruce)
       return [
-        0.105 * lit * (1.0 - 0.12 * blue),
-        0.250 * lit,
-        0.132 * lit * (1.0 + 0.38 * blue),
+        0.088 * lit * (1.0 - 0.12 * blue),
+        0.215 * lit,
+        0.112 * lit * (1.0 + 0.36 * blue),
       ];
     }, TOP);
     parts.push(cone);
@@ -613,12 +629,13 @@ export function makeBroadleafGeometry(): THREE.BufferGeometry {
   const TOP = 1.05;
   const parts: THREE.BufferGeometry[] = [];
 
-  const trunk = new THREE.CylinderGeometry(0.050, 0.118, 0.48, 7, 1, false).toNonIndexed();
-  trunk.translate(0, 0.24, 0);
+  // Rooted -0.16 below y=0 so trunks stay firmly grounded on steep hillsides
+  const trunk = new THREE.CylinderGeometry(0.050, 0.125, 0.64, 7, 1, false).toNonIndexed();
+  trunk.translate(0, 0.16, 0);
   trunk.computeVertexNormals();
   setVegAttrs(trunk, (_x, y) => {
-    const k = 0.68 + 0.42 * clamp01(y / 0.48);
-    return [0.180 * k, 0.110 * k, 0.064 * k];
+    const k = 0.55 + 0.45 * clamp01(y / 0.48);
+    return [0.168 * k, 0.102 * k, 0.058 * k];
   }, TOP);
   parts.push(trunk);
 
@@ -666,10 +683,27 @@ export function makeBroadleafGeometry(): THREE.BufferGeometry {
     }
     g.translate(bx, by, bz);
     g.computeVertexNormals();
+    // AAA foliage normal smoothing: replace faceted low-poly icosahedron normals with
+    // smooth spherical crown normals (85% outward from whole-canopy center + 15% local lobe)
+    // so canopies shade like lush continuous leaf volumes!
+    {
+      const np = g.getAttribute('normal') as THREE.BufferAttribute;
+      for (let i = 0; i < p.count; i++) {
+        const cx = p.getX(i), cy = p.getY(i) - 0.64, cz = p.getZ(i);
+        const cLen = Math.hypot(cx, cy, cz) || 1;
+        const lx = p.getX(i) - bx, ly = p.getY(i) - by, lz = p.getZ(i) - bz;
+        const lLen = Math.hypot(lx, ly, lz) || 1;
+        const nx = (cx / cLen) * 0.65 + (lx / lLen) * 0.25 + np.getX(i) * 0.10;
+        const ny = (cy / cLen) * 0.65 + (ly / lLen) * 0.25 + np.getY(i) * 0.10;
+        const nz = (cz / cLen) * 0.65 + (lz / lLen) * 0.25 + np.getZ(i) * 0.10;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        np.setXYZ(i, nx / nl, ny / nl, nz / nl);
+      }
+    }
     setVegAttrs(g, (_x, y) => {
       const t = smoothstep01(0.36, 1.00, y);
-      const k = 0.42 + 0.76 * t; // 0.42x underside -> 1.18x sunlit crown
-      return [0.118 * k, 0.300 * k, 0.088 * k];
+      const k = 0.36 + 0.78 * t; // deep shaded underside -> sunlit emerald crown
+      return [0.095 * k, 0.245 * k, 0.068 * k];
     }, TOP);
     parts.push(g);
   }

@@ -181,17 +181,20 @@ export function makeVegMaterial(
         vec3 V = normalize(cameraPosition - vWorld);
         float dist = distance(cameraPosition, vWorld);
 
-        // Foliage micro-cluster bump & leaf color variation (eliminates smooth plastic look!)
+        // Multi-scale foliage leaf-cluster bump & dappled shadow mottling (kills any low-poly read!)
         vec3 N = N0;
         vec3 baseCol = vCol;
-        float wLeaf = 1.0 - smoothstep(180.0, 1400.0, dist);
+        float wLeaf = 1.0 - smoothstep(250.0, 1800.0, dist);
+        float wTwig = 1.0 - smoothstep(40.0, 320.0, dist);
         if (wLeaf > 0.001) {
           vec3 dp = vWorld + uOriginMod;
-          vec4 lf1 = vNoise3Grad(dp * (1.0 / 1.6), 2560.0);
-          vec3 g = lf1.yzw * (0.62 * wLeaf);
+          vec4 lf1 = vNoise3Grad(dp * (1.0 / 2.2), 1860.0);
+          vec4 lf2 = (wTwig > 0.001) ? vNoise3Grad(dp * (1.0 / 0.55), 7440.0) : vec4(0.5, 0.0, 0.0, 0.0);
+          vec3 g = lf1.yzw * (0.72 * wLeaf) + lf2.yzw * (0.55 * wTwig);
           g -= N0 * dot(g, N0);
           N = normalize(N0 - g);
-          baseCol *= 0.82 + 0.36 * mix(0.5, lf1.x, wLeaf);
+          float leafVar = (lf1.x - 0.5) * 0.42 * wLeaf + (lf2.x - 0.5) * 0.34 * wTwig;
+          baseCol *= clamp(1.0 + leafVar, 0.58, 1.38);
         }
 
         vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm) + (vWorld - uCamPos) * 0.001;
