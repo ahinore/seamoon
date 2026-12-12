@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import { CameraRig } from './cameraRig';
 import { PlanetView } from './cubeSphereLod';
-import { makePlanetMaterial, makeSeaMaterial, makeStars, makeSunDisc } from './materials';
-import { makeAtmosphereMesh, makeAtmosphereUniforms } from './atmosphere';
-import { makeCloudMesh, makeCloudUniforms } from './clouds';
+import { makePlanetMaterial, makeSeaMaterial, makeStars, makeSunDisc, type SurfaceEnvUniforms } from './materials';
+import { makeAtmosphereUniforms } from './atmosphere';
+import { RendererPipeline } from './rendererPipeline';
 import { Hud } from './hud';
 import { AutoPilot } from './testAuto';
 import { FlightModel } from './flight';
@@ -56,18 +56,12 @@ const renderer = new THREE.WebGLRenderer({
 });
 // M10.9 procedural flight audio (?audio=0 disables; starts on first gesture)
 const audio = new FlightAudio(urlParams.get('audio') !== '0');
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const initDpr = Math.min(window.devicePixelRatio, 2);
+renderer.setPixelRatio(initDpr);
 renderer.setSize(window.innerWidth, window.innerHeight);
-// M10.3: HDR tone mapping. Terrain/sea shaders output HDR values (sun glint
-// 1-exp(-d*fres*0.12) caps at 1, but inscatter * 1.15 and vertex colors on
-// the sunlit limb exceed 1.0); without tone mapping those clip to flat white.
-// ACES gives filmic rolloff for the glint hotspot and the atmosphere's
-// horizon band. ?tonemap=0 keeps the old pass-through for A/B.
-// NOTE: our custom ShaderMaterials call <colorspace_fragment> themselves, so
-// three's output tonemap chunk never runs for them — we apply the same ACES
-// curve inline in each shader (uToneMap flag) instead. Built-in materials
-// (Lambert for vegetation) DO get renderer.toneMapping automatically.
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
+// Linear HDR rendering into RendererPipeline's HalfFloat target; single ACES Filmic
+// tonemapping + sRGB encoding runs once at the final composite pass.
+renderer.toneMapping = THREE.NoToneMapping;
 renderer.toneMappingExposure = 1.0;
 document.body.appendChild(renderer.domElement);
 
@@ -80,7 +74,10 @@ document.body.appendChild(renderer.domElement);
 // Fix from app side: set the correct clip mapping, correct the tracked
 // depth clear (three thinks it cleared 1; with ZERO_TO_ONE mapping the
 // window-space clear must be 0), and prime the depth buffer now.
-if ((renderer as unknown as { capabilities: { reverseDepthBuffer: boolean } }).capabilities.reverseDepthBuffer) {
+const isReversedZ = Boolean(
+  (renderer as unknown as { capabilities: { reverseDepthBuffer: boolean } }).capabilities.reverseDepthBuffer,
+);
+if (isReversedZ) {
   const glc = renderer.getContext() as WebGL2RenderingContext;
   const clip = glc.getExtension('EXT_clip_control');
   if (clip) {
@@ -125,7 +122,39 @@ const fovDeg = Math.min(Math.max(Number(urlParams.get('fov') ?? '60') || 60, 25)
 const world = new WorldOrigin();
 const ORIGIN_REBASE_M = 2_000; // recenters whenever the camera drifts >2 km
 
-const material = makePlanetMaterial();
+// Unified HDR + Reversed-Z Depth + Physical Atmosphere LUT + Volumetric Clouds pipeline
+const pipeline = new RendererPipeline(
+  renderer,
+  Math.floor(window.innerWidth * initDpr),
+  Math.floor(window.innerHeight * initDpr),
+);
+pipeline.atmoEnabled = urlParams.get('atmo') !== '0';
+pipeline.cloudsEnabled = urlParams.get('clouds') !== '0';
+pipeline.toneMapEnabled = urlParams.get('tonemap') !== '0';
+
+// Shared atmosphere & surface environment uniforms (single source of truth)
+const atmoUniforms = makeAtmosphereUniforms(R);
+atmoUniforms.uSunDir.value.copy(sunDir);
+
+const envUniforms: SurfaceEnvUniforms = {
+  uSunDir: atmoUniforms.uSunDir,
+  uCamPos: atmoUniforms.uCamPos,
+  uOrigin: atmoUniforms.uOrigin,
+  uOriginMod: { value: new THREE.Vector3() },
+  uCamUp: atmoUniforms.uCamUp,
+  uCamAltKm: atmoUniforms.uCamAltKm,
+  uPlanetR: atmoUniforms.uPlanetR,
+  uSunIntensity: atmoUniforms.uSunIntensity,
+  uTransmittanceLut: { value: pipeline.atmoLuts.transmittanceRT.texture },
+  uMultiScatterLut: { value: pipeline.atmoLuts.multiScatterRT.texture },
+  uSkyViewLut: { value: pipeline.atmoLuts.skyViewRT.texture },
+  uWeatherMap: { value: pipeline.cloudPass.weatherTexture },
+  uCloudTime: pipeline.cloudPass.uniforms.uTime,
+  uCloudCover: pipeline.cloudPass.uniforms.uCover,
+  uCloudShadow: { value: urlParams.get('cloudshadow') === '0' ? 0 : 1 },
+};
+
+const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
   maxLevel: 20,
   tauPx: 2,
@@ -133,26 +162,8 @@ const planet = new PlanetView(scene, R, material, {
   cacheSize: 300,
 });
 
-// Phase 5 atmosphere uniforms FIRST (single source of truth): terrain and
-// sea materials reference these same objects.
-const atmoUniforms = makeAtmosphereUniforms(R);
-atmoUniforms.uSunDir.value.copy(sunDir);
-
-// Phase 7: ocean shell — a second quadtree LOD at sea level with per-vertex
-// water depth. Coarser than terrain (smooth sphere; waves are shader-side),
-// so it gets a smaller cache and slightly laxer error threshold. renderOrder
-// after terrain; depth test keeps it hidden under land automatically.
-const seaMaterial = makeSeaMaterial({
-  uSunDir: atmoUniforms.uSunDir,
-  uCamPos: atmoUniforms.uCamPos,
-  uOrigin: atmoUniforms.uOrigin,
-  uPlanetR: atmoUniforms.uPlanetR,
-  uAtmoR: atmoUniforms.uAtmoR,
-  uBetaR: atmoUniforms.uBetaR,
-  uBetaM: atmoUniforms.uBetaM,
-  uHR: atmoUniforms.uHR,
-  uHM: atmoUniforms.uHM,
-});
+// Phase 7: ocean shell — a second quadtree LOD at sea level with per-vertex water depth.
+const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
   maxLevel: 19,
   tauPx: 2,
@@ -168,24 +179,12 @@ if (urlParams.get('nocull') === '1') {
   (planet as unknown as { o: { noFrustumCull?: boolean } }).o.noFrustumCull = true;
   (sea as unknown as { o: { noFrustumCull?: boolean } }).o.noFrustumCull = true;
 }
-// M10.3: ?tonemap=0 disables the in-shader ACES curve (A/B diagnosis).
-const tonemapOn = urlParams.get('tonemap') !== '0';
-if (!tonemapOn) {
-  material.uniforms.uToneMap.value = 0;
-  seaMaterial.uniforms.uToneMap.value = 0;
-  renderer.toneMapping = THREE.NoToneMapping;
-}
 // M10.4: ?detail=0 disables per-pixel procedural detail splatting (A/B).
 if (urlParams.get('detail') === '0') {
   material.uniforms.uDetail.value = 0;
 }
 const stars = makeStars(6000, 6e8);
-// M11w20f: the milky way band was removed per user feedback (it read as an
-// unnatural white stripe — only the star points remain).
 scene.add(stars);
-// Sun disc (M9.4): placed along sunDir at a fixed camera distance each frame
-// (inside the far plane; stars are at 6e8 so the sun sits well inside them).
-// ?sun=0 hides it (A/B diagnosis).
 const SUN_DIST = 5e8;
 const sunDisc = makeSunDisc(SUN_DIST);
 scene.add(sunDisc);
@@ -193,76 +192,24 @@ if (urlParams.get('sun') === '0') sunDisc.visible = false;
 const _sunPos = new THREE.Vector3();
 const _moonNdc = new THREE.Vector3(); // loddbg: moon screen position (NDC)
 
-// Phase 5: atmosphere shell. The mesh sits at the frame-relative planet
-// center (-origin each frame) and its shader takes the frame-relative
-// camera position and the floating origin as uniforms.
-const atmosphere = makeAtmosphereMesh(R, atmoUniforms);
-scene.add(atmosphere);
-// Terrain and sea uniforms are SHARED with the atmosphere: one source of
-// truth per frame (uSunDir/uCamPos/uOrigin/betas/scale heights).
-material.uniforms.uSunDir = atmoUniforms.uSunDir;
-material.uniforms.uCamPos = atmoUniforms.uCamPos;
-material.uniforms.uOrigin = atmoUniforms.uOrigin;
-material.uniforms.uPlanetR = atmoUniforms.uPlanetR;
-material.uniforms.uAtmoR = atmoUniforms.uAtmoR;
-material.uniforms.uBetaR = atmoUniforms.uBetaR;
-material.uniforms.uBetaM = atmoUniforms.uBetaM;
-material.uniforms.uHR = atmoUniforms.uHR;
-material.uniforms.uHM = atmoUniforms.uHM;
-// ?atmo=0 disables the shell (A/B for diagnosis)
-if (urlParams.get('atmo') === '0') atmosphere.visible = false;
-
-// Phase 8: cloud shell (same inverted-hull pattern; ?clouds=0 disables).
-const cloudUniforms = makeCloudUniforms(R);
-cloudUniforms.uSunDir = atmoUniforms.uSunDir; // share the sun object
-// M11n4 cloud shadows: terrain/sea evaluate the deck's MACRO weather field —
-// share the coverage uniform and the (wt-freezable) weather clock so the
-// shadows always agree with the visible deck's weather phase.
-material.uniforms.uCover = cloudUniforms.uCover;
-material.uniforms.uTime = cloudUniforms.uTime;
-seaMaterial.uniforms.uCover = cloudUniforms.uCover;
-seaMaterial.uniforms.uWTime = cloudUniforms.uTime;
-if (urlParams.get('cloudshadow') === '0') {
-  material.uniforms.uCloudShadow.value = 0;
-  seaMaterial.uniforms.uCloudShadow.value = 0;
-}
-const clouds = makeCloudMesh(R, cloudUniforms);
-scene.add(clouds);
-if (urlParams.get('clouds') === '0') clouds.visible = false;
-// A/B for the dual-hull work: hide one hull at a time (?nearhull=0 /
-// ?farhull=0). clouds.children = [nearMesh, farMesh].
-if (urlParams.get('nearhull') === '0') clouds.children[0].visible = false;
-if (urlParams.get('farhull') === '0') clouds.children[1].visible = false;
-// Same-session A/B (tools/abshot.mjs): expose the group for toggling.
 if (urlParams.has('abshot')) {
-  (window as unknown as { __clouds: unknown }).__clouds = clouds;
-  // M11n: expose the cloud uniforms too (uCover sweeps for deck tests)
-  (window as unknown as { __cloudU: unknown }).__cloudU = cloudUniforms;
+  (window as unknown as { __cloudU: unknown }).__cloudU = pipeline.cloudPass.uniforms;
+  (window as unknown as { __pipeline: unknown }).__pipeline = pipeline;
 }
-// Probe access for tools/reentry.mjs: the flight model (heat, note,
-// phase). Assigned after the FlightModel exists (it's declared at line
-// ~301) — registered via a lazy getter on first frame instead.
 let __flightExposed = false;
-// ?cloudbg=1: color-code which term suppresses the far deck (red = fbm
-// below threshold, green = weather gate, yellow = partial). 2 = march
-// probe for the below-deck view. Floats pass straight through for the
-// shader-side probes (2.5 / 6 / 7.5 ...).
-{
-  const cdb = parseFloat(urlParams.get('cloudbg') ?? '0');
-  if (cdb > 0) cloudUniforms.uCloudDbg.value = cdb;
-}
 
-// M10.5: vegetation lighting shares the same sun-direction object as the
-// terrain/atmosphere — trees and ground can never disagree on the light.
+// Vegetation lighting shares the same sun-direction / origin objects
 planet.vegMaterial.uniforms.uSunDir = atmoUniforms.uSunDir;
+if (planet.vegMaterial.uniforms.uOrigin) {
+  planet.vegMaterial.uniforms.uOrigin = atmoUniforms.uOrigin;
+}
+if (planet.vegMaterial.uniforms.uLinearOutput) {
+  planet.vegMaterial.uniforms.uLinearOutput.value = 1;
+}
 
 // ---- Phase 9: the moon -------------------------------------------------
-// Reuses the ENTIRE cube-sphere LOD pipeline via the BodySurface interface:
-// same quadtree, same tile builder, same material pattern — a different
-// radius, height function (craters), and a Lambert no-atmosphere material.
-// ?moon=0 hides it (A/B diagnosis).
 const R_MOON = MOON.radius;
-const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir);
+const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, envUniforms.uOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
   maxLevel: 20,
   tauPx: 2,
@@ -286,6 +233,7 @@ if (urlParams.get('moon') === '0') moonView.root.visible = false;
 // sun direction and the floodlight stay in sync.
 const moonFallbackMat = moonMaterial.clone();
 moonFallbackMat.uniforms.uSunDir = atmoUniforms.uSunDir;
+moonFallbackMat.uniforms.uOriginMod = envUniforms.uOriginMod;
 moonFallbackMat.uniforms.uLampPos = moonMaterial.uniforms.uLampPos;
 moonFallbackMat.uniforms.uLampOn = moonMaterial.uniforms.uLampOn;
 moonFallbackMat.side = THREE.FrontSide; // a closed sphere seen from outside
@@ -679,7 +627,8 @@ const rig = new CameraRig(
       _bodyUp.add(world.origin).sub(MOON.center);
       return _bodyUp.normalize();
     }
-    return _up.copy(world.origin).normalize();
+    _up.copy(rigRef ? rigRef.camera.position : _bodyUp.set(0, 0, 0)).add(world.origin);
+    return _up.normalize();
   },
 );
 rig.camera.fov = fovDeg;
@@ -726,17 +675,20 @@ if (urlParams.get('lvl') === '1') {
 }
 
 window.addEventListener('resize', () => {
+  const dprNow = Math.min(window.devicePixelRatio, 2);
+  renderer.setPixelRatio(dprNow);
   renderer.setSize(window.innerWidth, window.innerHeight);
+  pipeline.resize(Math.floor(window.innerWidth * dprNow), Math.floor(window.innerHeight * dprNow));
   rig.camera.aspect = window.innerWidth / window.innerHeight;
   rig.camera.updateProjectionMatrix();
 });
 
+const posMod = (v: number, m: number): number => ((v % m) + m) % m;
+
 const fmtDist = (m: number): string =>
   m >= 1e6 ? (m / 1e6).toFixed(2) + ' Mm' : m >= 1e4 ? (m / 1e3).toFixed(1) + ' km' : m.toFixed(1) + ' m';
 
-// M11n9k: visible version tag — bump on every cloud/renderer change so a
-// stale cached module is instantly obvious in screenshots
-const SIM_VERSION = 'sim v11.9w20-tour11';
+const SIM_VERSION = 'sim v12.0-hdr-lut-nubis';
 
 const auto = new AutoPilot(rig, world);
 world.abs(rig.camera.position, absCam); // autopilot placed the camera
@@ -1040,57 +992,26 @@ for (let i = 0; i < speedup; i++) {
   sunDisc.position.copy(_sunPos);
   sunDisc.quaternion.copy(rig.camera.quaternion);
 
-  // Atmosphere shell follows the planet center (-origin in frame space) and
-  // feeds the shader the camera pose in the same frame. The terrain material
-  // shares the aerial-perspective uniforms.
-  atmosphere.position.copy(world.origin).negate();
+  // Update shared camera / floating-origin / precision-safe atmosphere uniforms
   atmoUniforms.uCamPos.value.copy(rig.camera.position);
   atmoUniforms.uOrigin.value.copy(world.origin);
-  clouds.position.copy(world.origin).negate();
-  // M11n3: the NEAR hull follows the camera. A planet-centered near hull
-  // would not rasterize at all from inside (its fragments vanished while
-  // the same geometry centered on the camera rendered fine — probe aV=4),
-  // which blanked every cloud above the horizon when inside/below the
-  // deck. The shader math is position-independent: ro comes from uCamPos,
-  // and rd = normalize(vWorld - uCamPos) is the fragment direction either
-  // way, so moving the mesh only moves the rasterization footprint.
-  clouds.children[0].position.copy(absCam);
-  // M11n3: draw the near hull AFTER the far hull. Both share renderOrder 4
-  // and the transparent sort can order far-then-near; the far hull's own
-  // alpha=1 debug pixels (and its shell color) would then overwrite the
-  // marched volume and clouds vanished from inside/below the deck.
-  clouds.children[0].renderOrder = 5;
-  cloudUniforms.uCamPos.value.copy(rig.camera.position);
-  cloudUniforms.uOrigin.value.copy(world.origin);
-  // M11w7: camera altitude for the terrain/sea cloud-shadow LOD key — the
-  // shadow's sys field is octave-gated on camAlt/1000 exactly like the
-  // march's (ro = uCamPos + uOrigin in the cloud shader, so the same sum
-  // here; hypot avoids a per-frame vector allocation)
   {
-    const p = rig.camera.position, o = world.origin;
-    const camAltM = Math.hypot(p.x + o.x, p.y + o.y, p.z + o.z) - R;
-    material.uniforms.uCamAlt.value = camAltM;
-    seaMaterial.uniforms.uCamAlt.value = camAltM;
+    const camR = absCam.length();
+    atmoUniforms.uCamUp.value.copy(absCam).divideScalar(Math.max(camR, 1));
+    atmoUniforms.uCamAltKm.value = (camR - R) * 0.001;
+    envUniforms.uOriginMod.value.set(
+      posMod(world.origin.x, 4096),
+      posMod(world.origin.y, 4096),
+      posMod(world.origin.z, 4096),
+    );
   }
-  // ?wt=SECONDS: freeze the weather-clock for deterministic cloud A/B
-  // (the field drifts with wall clock; tests must pin it to compare
-  // march vs far shell at the same weather phase).
   {
     const wt = urlParams.get('wt');
-    cloudUniforms.uTime.value = wt !== null ? parseFloat(wt) : performance.now() / 1000;
+    pipeline.cloudPass.uniforms.uTime.value = wt !== null ? parseFloat(wt) : performance.now() / 1000;
   }
-  cloudUniforms.uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(rig.camera.fov) * 0.5);
-  cloudUniforms.uViewportH.value = window.innerHeight;
-  // (M11w20i: the moon-orbit block moved ABOVE the planet/sea/moonView
-  // updates — see the comment there — so tiles never lag the fallback.)
-  // Nearest-body selection (M9.2): whichever surface the camera is closest
-  // to (SOI handoff reference; steers the rig's altitude/zenith). The rule
-  // lives in frames.ts (M9.6) — one definition for the whole app.
   nearBody = nearestFrame(absCam);
-  // M11n3: the near cloud hull (R+2.6 km, camera-following) exists around
-  // the EARTH only. The rig caps its near plane at 40% of the hull
-  // clearance so the hull can never fall behind the near plane.
-  rig.nearCapAlt = nearBody === 'moon' ? Infinity : 2600;
+  // No near cloud sphere hull to clip against anymore
+  rig.nearCapAlt = Infinity;
   // M11c/M11k lander floodlight: on EITHER body's night side below 60 km
   // AGL the camera carries a warm point light that pools on the terrain
   // ahead — the final approach is otherwise pitch black (the M11c moon
@@ -1129,7 +1050,7 @@ for (let i = 0; i < speedup; i++) {
   seaMaterial.uniforms.uFovTan.value = Math.tan(THREE.MathUtils.degToRad(rig.camera.fov) * 0.5);
   seaMaterial.uniforms.uViewportH.value = window.innerHeight;
 
-  renderer.render(scene, rig.camera);
+  pipeline.render(renderer, scene, rig.camera, absCam, atmoUniforms.uSunDir.value, isReversedZ);
   hud.frame(dt);
   drawRadar(dt); // M11w16 ship-centered 3D map + HUD bearing arrows
 

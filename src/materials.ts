@@ -1,351 +1,405 @@
 import * as THREE from 'three';
-import { cloudWeatherGLSL, cloudShadowDeckGLSL } from './clouds';
+import { ATMO_PLANET_R_KM, atmosphereCommonGLSL } from './atmosphereLut';
+import { cloudShadowMapGLSL } from './clouds';
 
 /**
- * Planet material: single color + Lambert term against a fixed sun direction.
- * Deliberately a custom ShaderMaterial so Phases 3-5 can replace the shading
- * without touching the render pipeline. Depth handling is reversed-Z: the
- * renderer clears depth to 0 and tests GreaterEqual, and the camera's
- * projection matrix flips the z axis, so shaders need no depth output work.
+ * Shared environment uniforms bound to terrain, sea, and vegetation shaders.
  */
-export function makePlanetMaterial(): THREE.ShaderMaterial {
+export interface SurfaceEnvUniforms {
+  uSunDir: { value: THREE.Vector3 };
+  uCamPos: { value: THREE.Vector3 };
+  uOrigin: { value: THREE.Vector3 };
+  uOriginMod: { value: THREE.Vector3 }; // float64 mod(origin, 4096) for sub-mm detail precision
+  uCamUp: { value: THREE.Vector3 };
+  uCamAltKm: { value: number };
+  uPlanetR: { value: number };
+  uSunIntensity: { value: number };
+  uTransmittanceLut: { value: THREE.Texture | null };
+  uMultiScatterLut: { value: THREE.Texture | null };
+  uSkyViewLut: { value: THREE.Texture | null };
+  uWeatherMap: { value: THREE.Texture | null };
+  uCloudTime: { value: number };
+  uCloudCover: { value: number };
+  uCloudShadow: { value: number };
+}
+
+// 4096 m periodic 3D value noise with analytic spatial gradient (for micro-normals)
+const PERIODIC_NOISE_GLSL = /* glsl */ `
+float pHash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+
+// Returns vec4(value in [0,1], dVal/dx, dVal/dy, dVal/dz) with exact integer period
+vec4 pNoise3Grad(vec3 x, float period) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  vec3 u = f * f * (3.0 - 2.0 * f);
+  vec3 du = 6.0 * f * (1.0 - f);
+
+  vec3 i0 = mod(i, period);
+  vec3 i1 = mod(i + 1.0, period);
+
+  float a = pHash13(vec3(i0.x, i0.y, i0.z));
+  float b = pHash13(vec3(i1.x, i0.y, i0.z));
+  float c = pHash13(vec3(i0.x, i1.y, i0.z));
+  float d = pHash13(vec3(i1.x, i1.y, i0.z));
+  float e = pHash13(vec3(i0.x, i0.y, i1.z));
+  float f1 = pHash13(vec3(i1.x, i0.y, i1.z));
+  float g = pHash13(vec3(i0.x, i1.y, i1.z));
+  float h = pHash13(vec3(i1.x, i1.y, i1.z));
+
+  float k0 = a;
+  float k1 = b - a;
+  float k2 = c - a;
+  float k3 = e - a;
+  float k4 = a - b - c + d;
+  float k5 = a - c - e + g;
+  float k6 = a - b - e + f1;
+  float k7 = -a + b + c - d + e - f1 - g + h;
+
+  float val = k0 + k1 * u.x + k2 * u.y + k3 * u.z
+            + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x
+            + k7 * u.x * u.y * u.z;
+  vec3 grad = du * vec3(
+    k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+    k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+    k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y
+  );
+  return vec4(val, grad);
+}
+`;
+
+/**
+ * Earth Terrain Material (Linear HDR output for RendererPipeline).
+ *
+ * Features:
+ *  - Continuous fragment-level biome splatting from per-vertex aBiome(h, slope, moisture, lat)
+ *    with organic noise-perturbed transitions (zero triangular vertex-color staircase seams)
+ *  - Sub-millimeter precision periodic micro-normals & albedo detail via uOriginMod
+ *  - Biome-aware PBR roughness + GGX specular + Transmittance LUT sunlit tint
+ *  - 1-tap Weather Map cloud shadow (replaces 11x gnoise3 per pixel)
+ *  - Physically masked night-side city lights (land, lowland, gentle slope, non-polar)
+ */
+export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
-      uSunDir: { value: new THREE.Vector3(1, 0.3, 0.35).normalize() },
-      uBase: { value: new THREE.Color(0x1f5fa8) },
+      uSunDir: env.uSunDir,
+      uCamPos: env.uCamPos,
+      uOrigin: env.uOrigin,
+      uOriginMod: env.uOriginMod,
+      uCamUp: env.uCamUp,
+      uCamAltKm: env.uCamAltKm,
+      uPlanetR: env.uPlanetR,
+      uSunIntensity: env.uSunIntensity,
+      uTransmittanceLut: env.uTransmittanceLut,
+      uMultiScatterLut: env.uMultiScatterLut,
+      uSkyViewLut: env.uSkyViewLut,
+      uWeatherMap: env.uWeatherMap,
+      uCloudTime: env.uCloudTime,
+      uCloudCover: env.uCloudCover,
+      uCloudShadow: env.uCloudShadow,
       uWire: { value: 0 },
-      // Aerial perspective (Phase 5): distance fog toward the in-scattered
-      // atmosphere color. Shared uniform objects with the atmosphere shell
-      // so terrain and shell always agree on sun/camera/frame geometry.
-      uCamPos: { value: new THREE.Vector3() },
-      uOrigin: { value: new THREE.Vector3() },
-      uPlanetR: { value: 6_371_000 },
-      uAtmoR: { value: 6_371_000 + 60_000 },
-      uBetaR: { value: new THREE.Vector3(5.8e-6, 13.5e-6, 33.1e-6) },
-      uBetaM: { value: new THREE.Vector3(4e-6, 4e-6, 4e-6) },
-      uHR: { value: 8500 },
-      uHM: { value: 1200 },
-      // M10.3: 1 = apply ACES tone mapping in-shader (custom ShaderMaterials
-      // never run three's tonemap chunk); 0 = pass-through (?tonemap=0).
-      uToneMap: { value: 1 },
-      // M10.4: 1 = per-pixel procedural detail splatting (?detail=0 A/B).
       uDetail: { value: 1 },
-      // M11k: lander floodlight (mirrors moonMaterial's uLampPos/uLampOn) —
-      // a camera-anchored point light for night-side landings on EARTH
-      // (the return mission's touchdown is on the planet's night side).
       uLampPos: { value: new THREE.Vector3() },
       uLampOn: { value: 0 },
-      // M11n4: cloud shadows — uTime drives the deck's weather drift, uCover
-      // is SHARED with the cloud hulls by main.ts (one coverage source),
-      // uCloudShadow = 0 disables (?cloudshadow=0 A/B).
-      uTime: { value: 0 },
-      uCover: { value: 0.42 },
-      // M11w7: camera altitude in meters — the LOD key for the shadow's sys
-      // field (the march keys its octave gates on camAlt/1000)
-      uCamAlt: { value: 0 },
-      uCloudShadow: { value: 1 },
     },
     vertexShader: /* glsl */ `
       #include <common>
       attribute vec3 center;
       attribute vec3 aGrid;
       attribute vec3 color;
+      attribute vec4 aBiome;
       varying vec3 vN;
-      varying vec3 vC;
       varying vec3 vGrid;
       varying vec3 vCol;
       varying vec3 vWorld;
+      varying vec4 vBiome;
       void main() {
         vN = normalize(mat3(modelMatrix) * normal);
-        vC = center;
         vGrid = aGrid;
         vCol = color;
+        vBiome = aBiome;
         vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
-        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     `,
     fragmentShader: /* glsl */ `
+      precision highp float;
       uniform vec3 uSunDir;
-      uniform vec3 uBase;
-      uniform float uWire;
       uniform vec3 uCamPos;
       uniform vec3 uOrigin;
+      uniform vec3 uOriginMod;
+      uniform vec3 uCamUp;
+      uniform float uCamAltKm;
       uniform float uPlanetR;
-      uniform float uAtmoR;
-      uniform vec3 uBetaR;
-      uniform vec3 uBetaM;
-      uniform float uHR;
-      uniform float uHM;
-      uniform float uToneMap;
+      uniform float uSunIntensity;
+      uniform sampler2D uTransmittanceLut;
+      uniform sampler2D uMultiScatterLut;
+      uniform sampler2D uSkyViewLut;
+      uniform sampler2D uWeatherMap;
+      uniform float uCloudTime;
+      uniform float uCloudCover;
+      uniform float uCloudShadow;
+      uniform float uWire;
       uniform float uDetail;
       uniform vec3 uLampPos;
       uniform float uLampOn;
-      uniform float uTime;
-      uniform float uCover;
-      uniform float uCamAlt;
-      uniform float uCloudShadow;
+
       varying vec3 vN;
-      varying vec3 vC;
       varying vec3 vGrid;
       varying vec3 vCol;
       varying vec3 vWorld;
+      varying vec4 vBiome;
 
-      // ACES filmic (Narkowicz approximation) — the same curve three's
-      // ACESFilmicToneMapping applies to built-in materials, inlined because
-      // custom ShaderMaterials skip the tonemap chunk.
-      vec3 acesToneMap(vec3 x) {
-        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-      }
+      ${atmosphereCommonGLSL}
+      ${cloudShadowMapGLSL}
+      ${PERIODIC_NOISE_GLSL}
 
-      // M10.4: cheap hash-based value noise for per-pixel detail splatting.
-      // The vertex colors change every ~1-70 m (res grid), so between
-      // vertices the ground is a smooth gradient — flat plastic look up
-      // close. Two octaves of world-space noise restore texture at sub-meter
-      // scale without any texture fetch (terrain is procedural; splatting a
-      // bitmap would break the deterministic-noise rule anyway).
-      float hash13(vec3 p) {
-        p = fract(p * 0.1031);
-        p += dot(p, p.zyx + 31.32);
-        return fract((p.x + p.y) * p.z);
-      }
-      float vnoise(vec3 p) {
-        vec3 i = floor(p);
-        vec3 f = fract(p);
-        f = f * f * (3.0 - 2.0 * f); // smoothstep fade
-        float n000 = hash13(i + vec3(0.0, 0.0, 0.0));
-        float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
-        float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
-        float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
-        float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
-        float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
-        float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
-        float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
-        return mix(
-          mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
-          mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
-          f.z);
-      }
-
-      ${cloudWeatherGLSL('cw')}
-      ${cloudShadowDeckGLSL('cw')}
       void main() {
-        // wrapped Lambert: soft terminator instead of a hard day/night cut
-        float ndl = clamp((dot(normalize(vN), uSunDir) + 0.18) / 1.18, 0.0, 1.0);
-        // M11n9d: cloud shadows — evaluate the deck's REGION/BODY structure
-        // (the same fields the cloud hulls draw, via the shared cw* noise)
-        // at the sun ray's slab crossing, and dim the DIRECT sun term under
-        // it. The 0.10 ambient floor keeps shadows readable.
-        // M11w7: the deck is now the march's M11w6 UNION — structured
-        // region/body PLUS the far map's sys deck (cwshadowDeck) — so the
-        // ground darkens under every cloud the hulls paint (before this,
-        // vast sys-deck stretches had clouds overhead but no shadow).
-        float cShadow = 1.0;
-        if (uCloudShadow > 0.5) {
-          vec3 sro = vWorld + uOrigin;      // surface point, planet frame
-          float rMid2 = uPlanetR + 3000.0;
-          float sb = dot(sro, uSunDir);
-          float sc = dot(sro, sro) - rMid2 * rMid2;
-          float shq = sb * sb - sc;
-          if (shq > 0.0) {
-            float st = (-sb - sqrt(shq)) > 0.0 ? (-sb - sqrt(shq)) : (-sb + sqrt(shq));
-            if (st > 0.0) {
-              vec3 pX = sro + uSunDir * st;
-              vec3 windS = vec3(uTime * 4.5, uTime * 4.5 * 1.3, -uTime * 4.5 * 0.8);
-              float dens = cwshadowDeck(normalize(pX), pX, windS, uTime, uCover, uCamAlt * 0.001);
-              cShadow = 1.0 - 0.72 * clamp(dens, 0.0, 1.0);
-            }
+        vec3 N0 = normalize(vN);
+        vec3 V = normalize(uCamPos - vWorld);
+        float dist = distance(uCamPos, vWorld);
+
+        // Safe planet-centered unit direction (km-scale, zero 6.37e6 cancellation)
+        vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm) + (vWorld - uCamPos) * 0.001;
+        float rKm = length(roKm);
+        vec3 upN = roKm / max(rKm, 1e-4);
+
+        // Per-vertex biome attributes interpolated smoothly across triangles
+        float h = vBiome.x;
+        float vSlope = vBiome.y;
+        float moist = vBiome.z;
+        float latRad = vBiome.w;
+        // True fragment geometric slope from vertex normal vs local up
+        float gSlope = clamp(1.0 - max(dot(N0, upN), 0.0), 0.0, 1.0);
+        float slope = max(vSlope, sqrt(gSlope) * 1.15);
+
+        // ---- Precision-safe 4096m-periodic procedural detail & micro-normals ----
+        // detailP stays within ~6 km of origin -> 0.0005 m float32 precision!
+        vec3 detailP = vWorld + uOriginMod;
+        float wMid  = 1.0 - smoothstep(4000.0, 22000.0, dist);
+        float wFine = 1.0 - smoothstep(450.0, 3200.0, dist);
+        float wMicro = 1.0 - smoothstep(40.0, 320.0, dist);
+
+        vec4 nMid  = vec4(0.5, 0.0, 0.0, 0.0);
+        vec4 nFine = vec4(0.5, 0.0, 0.0, 0.0);
+        vec4 nMic  = vec4(0.5, 0.0, 0.0, 0.0);
+        if (uDetail > 0.5) {
+          if (wMid > 0.001)  nMid  = pNoise3Grad(detailP * (1.0 / 64.0), 64.0);   // 64 m patches
+          if (wFine > 0.001) nFine = pNoise3Grad(detailP * (1.0 / 16.0), 256.0);  // 16 m detail
+          if (wMicro > 0.001) nMic = pNoise3Grad(detailP * (1.0 / 2.0), 2048.0);  // 2 m grit
+        }
+        float macroVar = (nMid.x - 0.5) * wMid + (nFine.x - 0.5) * 0.5 * wFine;
+
+        // ---- Continuous Fragment Biome Splatting ----
+        // Temperature & snowline (matches terrain.ts / scatter.ts)
+        float latNorm = abs(latRad) / (0.5 * ATMO_PI);
+        float temp = pow(latNorm, 1.35) * (3400.0 / 3000.0)
+                   + (h / 6000.0) * 0.55
+                   - moist * 0.06;
+        float snowH = 3400.0 - temp * 3000.0 + macroVar * 160.0;
+
+        // Biome palettes (linear RGB, realistic muted Earth albedos)
+        vec3 colOceanFloor = mix(vec3(0.08, 0.22, 0.28), vec3(0.012, 0.04, 0.09), clamp(-h / 2500.0, 0.0, 1.0));
+        vec3 colSandDry    = vec3(0.56, 0.49, 0.34);
+        vec3 colSandWet    = vec3(0.28, 0.24, 0.16);
+        vec3 colDesert     = mix(vec3(0.54, 0.44, 0.27), vec3(0.45, 0.36, 0.23), nMid.x);
+        vec3 colGrass      = mix(vec3(0.14, 0.27, 0.09), vec3(0.22, 0.32, 0.11), nMid.x);
+        vec3 colForest     = mix(vec3(0.055, 0.145, 0.045), vec3(0.09, 0.19, 0.065), nFine.x);
+        vec3 colHighland   = mix(vec3(0.18, 0.23, 0.11), vec3(0.28, 0.25, 0.14), nMid.x);
+        vec3 colTundra     = mix(vec3(0.26, 0.24, 0.17), vec3(0.20, 0.22, 0.15), moist * 0.5 + 0.5);
+        // Stratified cliff rock (subtle horizontal geological strata)
+        float strata = 0.85 + 0.15 * sin(h * 0.085 + nMid.x * 4.0);
+        vec3 colRock       = mix(vec3(0.20, 0.19, 0.18), vec3(0.32, 0.29, 0.26), nFine.x) * strata;
+        vec3 colSnow       = vec3(0.82, 0.86, 0.91);
+
+        // Lowland biome blend: desert <-> grass <-> forest by moisture
+        float wetT    = smoothstep(-0.32, 0.05, moist + macroVar * 0.14);
+        float forestT = smoothstep(0.02, 0.42, moist + macroVar * 0.16);
+        vec3 colLow = mix(colDesert, mix(colGrass, colForest, forestT), wetT);
+
+        // Elevation bands: beach -> lowland -> highland -> tundra
+        float wetBeachT = 1.0 - smoothstep(0.0, 2.8, h);
+        vec3 colBeach = mix(colSandDry, colSandWet, wetBeachT);
+        float beachMask = (1.0 - smoothstep(4.0, 18.0 + macroVar * 8.0, h)) * smoothstep(-3.0, 1.0, h) * (1.0 - smoothstep(0.25, 0.50, slope));
+        float highMask  = smoothstep(480.0, 1150.0, h + macroVar * 120.0);
+        float tundMask  = smoothstep(snowH * 0.50, snowH * 0.70, h);
+
+        vec3 albedo = mix(colLow, colHighland, highMask);
+        albedo = mix(albedo, colTundra, tundMask);
+        albedo = mix(albedo, colBeach, beachMask);
+
+        // Steep cliff rock & alpine rock band
+        float rockBySlope = smoothstep(0.36, 0.64, slope + macroVar * 0.10);
+        float rockByAlt   = smoothstep(snowH * 0.70, snowH * 0.92, h);
+        float rockMask    = clamp(max(rockBySlope, rockByAlt), 0.0, 1.0);
+        albedo = mix(albedo, colRock, rockMask);
+
+        // Snow & polar ice: clings to flatter ledges even on high peaks
+        float snowSlopeAllow = 1.0 - smoothstep(0.46, 0.78, slope);
+        float snowMask = smoothstep(snowH - 140.0, snowH + 160.0, h) * snowSlopeAllow;
+        // Polar ice caps cover even steeper slopes
+        snowMask = max(snowMask, smoothstep(0.86, 0.95, latNorm));
+        albedo = mix(albedo, colSnow, snowMask);
+
+        // Ocean floor below sea level
+        float landMask = smoothstep(-2.0, 1.5, h);
+        albedo = mix(colOceanFloor, albedo, landMask);
+
+        // Biome roughness & micro-normal bump amplitude
+        float rough = mix(0.88, 0.78, rockMask);
+        rough = mix(rough, mix(0.75, 0.20, wetBeachT), beachMask);
+        rough = mix(rough, 0.36, snowMask);
+
+        // Micro-albedo modulation (mottling + fine grain)
+        if (uDetail > 0.5) {
+          float mottling = (nFine.x - 0.5) * 0.22 * wFine + (nMic.x - 0.5) * 0.14 * wMicro;
+          albedo *= (1.0 + mottling);
+        }
+
+        // ---- Analytic Procedural Micro-Normals (tangent-projected 3D gradient) ----
+        vec3 N = N0;
+        if (uDetail > 0.5 && (wFine > 0.001 || wMicro > 0.001)) {
+          float bumpScale = mix(0.32, 0.78, rockMask);
+          bumpScale = mix(bumpScale, 0.14, snowMask);
+          bumpScale = mix(bumpScale, 0.16, beachMask);
+          // Forest canopy stippling bump at mid-range
+          float canopyBump = forestT * (1.0 - highMask) * (1.0 - rockMask) * (1.0 - beachMask) * 0.45;
+          vec3 g = nFine.yzw * (0.35 * wFine * (bumpScale + canopyBump))
+                 + nMic.yzw  * (0.28 * wMicro * bumpScale);
+          // Project gradient onto surface tangent plane
+          g -= N0 * dot(g, N0);
+          N = normalize(N0 - g);
+        }
+
+        // ---- Physical Direct Sun + Sky Ambient + GGX Specular ----
+        float sunH = dot(upN, uSunDir);
+        vec2 tSunPlanet = atmoRaySphere(roKm, uSunDir, ATMO_RE - 0.08);
+        float planetLit = (tSunPlanet.x > 0.0) ? 0.0 : 1.0;
+        vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
+        vec3 sunIrrad = sunTrans * uSunIntensity * 0.165;
+
+        float cShadow = (uCloudShadow > 0.5)
+          ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
+          : 1.0;
+
+        float ndl = max(dot(N, uSunDir), 0.0);
+        vec3 direct = albedo * ndl * sunIrrad * cShadow;
+
+        // GGX microfacet specular (wet sand, snow sparkle, sunlit rock)
+        vec3 H = normalize(V + uSunDir);
+        float ndh = max(dot(N, H), 0.0);
+        float ndv = max(dot(N, V), 0.001);
+        float a = rough * rough;
+        float a2 = a * a;
+        float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        float D = a2 / (ATMO_PI * denom * denom + 1e-5);
+        float fres = 0.03 + 0.97 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+        float spec = (D * fres) / (4.0 * ndv * max(ndl, 0.05) + 0.25);
+        spec = min(spec, 3.0);
+        direct += vec3(spec) * sunIrrad * ndl * cShadow * 0.35;
+
+        // Sky hemisphere ambient from Multi-Scatter LUT (automatically matches noon/sunset/night!)
+        vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunIntensity;
+        float dayAmt = smoothstep(-0.14, 0.14, sunH);
+        vec3 skyFill = max(skyMs * 0.65, vec3(0.003, 0.004, 0.008));
+        float hemi = 0.55 + 0.45 * max(dot(N, upN), 0.0);
+        vec3 ambient = albedo * skyFill * hemi * (0.08 + 0.92 * dayAmt);
+
+        vec3 col = direct + ambient;
+
+        // ---- Night-side City Lights (masked to habitable lowland terrain only!) ----
+        float night = smoothstep(0.04, -0.08, sunH);
+        if (night > 0.001 && h > 3.0 && h < 1500.0 && slope < 0.28) {
+          float habLat = exp(-pow((abs(latRad) - 0.52) / 0.45, 2.0));
+          float habMoist = smoothstep(-0.42, -0.05, moist);
+          float coastal = 0.55 + 0.65 * exp(-h / 260.0);
+          vec3 cityP = upN * 14.0;
+          float cl1 = pNoise3Grad(cityP, 64.0).x;
+          float cl2 = pNoise3Grad(upN * 85.0 + vec3(7.3, 2.9, 5.1), 256.0).x;
+          float pop = smoothstep(0.50, 0.74, cl1) * smoothstep(0.46, 0.70, cl2) * habLat * habMoist * coastal;
+          if (pop > 0.002) {
+            float sp = pNoise3Grad(upN * 900.0 + vec3(3.7, 9.1, 1.3), 2048.0).x;
+            float spFine = pNoise3Grad(detailP * (1.0 / 32.0), 128.0).x;
+            float lights = pop * smoothstep(0.52, 0.78, sp) * (0.55 + 0.45 * smoothstep(0.4, 0.8, spFine));
+            col += vec3(1.8, 1.25, 0.62) * lights * night * (1.0 - snowMask);
           }
         }
-        // per-vertex terrain color (sRGB-ish values authored in linear space)
-        vec3 col = vCol * (0.10 + 0.90 * ndl * cShadow);
 
-        // M11n5: night-side city lights — procedural population clusters.
-        // Two coarse fbm gates (~1000 km habitable regions, ~130 km metro
-        // areas) and a fine speckle octave (~3 km light points), modulated
-        // by a mid-latitude population band. Warm sodium-orange glow, only
-        // where the sun is below the horizon.
-        {
-          vec3 upN = normalize(vWorld + uOrigin);
-          float sunHf = dot(upN, uSunDir);
-          float night = smoothstep(0.06, -0.04, sunHf);
-          if (night > 0.001) {
-            vec3 absP = vWorld + uOrigin;
-            float cl1 = cwfbm2(absP * (1.0 / 900000.0));
-            float cl2 = cwfbm2(absP * (1.0 / 120000.0) + vec3(7.31, 2.9, 5.13));
-            float latDeg = asin(clamp(upN.y, -1.0, 1.0)) * 57.29578;
-            float popBand = 0.35 + 0.65 * exp(-pow((latDeg - 30.0) / 38.0, 2.0));
-            float pop = smoothstep(0.46, 0.68, cl1) * smoothstep(0.40, 0.62, cl2) * popBand;
-            if (pop > 0.001) {
-              float sp = cwfbm2(absP * (1.0 / 800.0) + vec3(3.7, 9.1, 1.3));
-              float lights = pop * smoothstep(0.46, 0.72, sp);
-              col += vec3(1.0, 0.84, 0.55) * lights * night * 1.7;
-            }
-          }
-        }
-
-        // M11k: lander floodlight pool — the same inverse-square warm
-        // point light the moon material carries, for night-side landings
-        // on EARTH (the return mission touches down on the planet's
-        // night side; the final approach is otherwise pitch black).
+        // ---- Lander Floodlight Pool (night landings) ----
         if (uLampOn > 0.001) {
           vec3 toLamp = uLampPos - vWorld;
           float d2 = max(dot(toLamp, toLamp), 4.0);
           float atten = min(uLampOn * 3.0e4 / d2, 30.0);
-          float ndlLamp = clamp(dot(normalize(vN), normalize(toLamp)), 0.0, 1.0);
+          float ndlLamp = clamp(dot(N, normalize(toLamp)), 0.0, 1.0);
           float near = smoothstep(1.5, 5.0, sqrt(d2));
-          col += vec3(1.0, 0.96, 0.88) * (ndlLamp * atten * near) * vCol * 6.0;
+          col += vec3(1.0, 0.96, 0.88) * (ndlLamp * atten * near) * albedo * 6.0;
         }
 
-        // M10.4: per-pixel detail splatting. World-space noise (absolute pos
-        // via vWorld + uOrigin) so the pattern is continuous across tile
-        // boundaries, LOD transitions and floating-origin rebases. Oct1 ~3 m
-        // patches (albedo mottling), oct2 ~0.5 m speckle. Weighted by view
-        // distance so far tiles don't shimmer (noise < 1px aliases).
-        if (uDetail > 0.5) {
-          vec3 absP = vWorld + uOrigin;
-          float dist = distance(uCamPos, vWorld);
-          float w = clamp(1.0 - (dist - 1500.0) / 4500.0, 0.0, 1.0);
-          if (w > 0.001) {
-            float d1 = vnoise(absP * 0.33) - 0.5;         // ~3 m mottling
-            float d2 = vnoise(absP * 2.1) - 0.5;          // ~0.5 m speckle
-            col *= 1.0 + w * (d1 * 0.22 + d2 * 0.10);
-          }
-        }
-
-        // Aerial perspective: cheap single-scatter fog toward the atmosphere
-        // color. Optical depth from the exponential density over the view
-        // distance (no per-pixel integration — 2 samples suffice for fog).
-        // Planet center is at -uOrigin in frame space; vWorld/uCamPos are
-        // frame-relative, matching the atmosphere shell's frame.
-        {
-          vec3 pc = -uOrigin;
-          vec3 ro = uCamPos - pc;
-          vec3 rEnd = vWorld - pc;
-          float dist = distance(uCamPos, vWorld);
-          vec3 rd = (rEnd - ro) / max(dist, 1e-3);
-          // midpoint density as the fog weight (fine for 60 km shell)
-          vec3 mid = ro + rd * (dist * 0.5);
-          float hgt = max(length(mid) - uPlanetR, 0.0);
-          float dR = exp(-hgt / uHR) * dist;
-          float dM = exp(-hgt / uHM) * dist;
-          vec3 odView = vec3(dR * uBetaR.x, dR * uBetaR.y, dR * uBetaR.z) + dM * uBetaM;
-          // light optical depth: from the midpoint toward the sun (2 samples)
-          vec3 p0 = mid;
-          vec3 p1 = mid + uSunDir * (uHR * 2.0);
-          float h0 = max(length(p0) - uPlanetR, 0.0);
-          float h1 = max(length(p1) - uPlanetR, 0.0);
-          float sLen = distance(p0, p1);
-          float sdR = (exp(-h0 / uHR) + exp(-h1 / uHR)) * 0.5 * sLen;
-          float sdM = (exp(-h0 / uHM) + exp(-h1 / uHM)) * 0.5 * sLen;
-          vec3 odSun = vec3(sdR * uBetaR.x, sdR * uBetaR.y, sdR * uBetaR.z) + sdM * uBetaM;
-          float mu = dot(rd, uSunDir);
-          float phR = 3.0 / (16.0 * 3.14159) * (1.0 + mu * mu);
-          float g = 0.76;
-          float phM = 3.0 / (8.0 * 3.14159) * ((1.0 - g*g)*(1.0+mu*mu)) / ((2.0+g*g)*pow(1.0+g*g-2.0*g*mu, 1.5));
-          vec3 inscatter = (vec3(dR * uBetaR.x, dR * uBetaR.y, dR * uBetaR.z) * phR + dM * uBetaM * phM) * exp(-odSun);
-          // sun height fade at the fragment (night side: fog vanishes)
-          float sunH = dot(normalize(mid), uSunDir);
-          inscatter *= smoothstep(-0.15, 0.1, sunH);
-          float fog = clamp(1.0 - exp(-min(dR * uBetaR.x + dM * uBetaM.x, 12.0)), 0.0, 1.0);
-          // M11n9v4 EXPOSURE MATCH: the atmosphere shell renders its own
-          // inscatter with a 6x gain + Reinhard shoulder — without the same
-          // curve here the fog target stayed far darker than the sky behind
-          // it, so distant terrain sank into a dark blue-gray band (the
-          // user's wedge flicker: cloud bodies at the coverage edge popped
-          // against it). Fade into the SAME haze the sky shows.
-          vec3 hazeC = inscatter * 6.0 / (1.0 + 2.2 * inscatter);
-          // never fully swallow nearby terrain; cap fog at 85%
-          col = mix(col, hazeC, min(fog, 0.85));
-        }
-        // Wireframe overlay drawn IN the surface shader (front faces only,
-        // depth-tested). Two layers:
-        //  - tile boundary lines: always (1 px), uniform at every LOD level
-        //  - interior cell grid: only when a cell spans >= ~4 px on screen,
-        //    fading out below that — the 1-3 px band would alias into moire
-        // Skirt vertices (vGrid.z = 1) never get lines (they would read as
-        // bright walls at grazing angles).
+        // ---- Wireframe overlay ----
         if (uWire > 0.5) {
           float fx = fwidth(vGrid.x) + 1e-6;
           float fy = fwidth(vGrid.y) + 1e-6;
-          // tile boundary: distance to the tile edge in grid units
           float b = min(min(vGrid.x, 64.0 - vGrid.x), min(vGrid.y, 64.0 - vGrid.y));
           float boundary = 1.0 - clamp(min(b / fx, b / fy), 0.0, 1.0);
-          // interior grid at integer lines, anti-aliased via fwidth
           vec2 gf = abs(fract(vGrid.xy - 0.5) - 0.5);
           float grid = 1.0 - clamp(min(gf.x / fx, gf.y / fy), 0.0, 1.0);
           float fade = clamp((0.25 - max(fx, fy)) / 0.125, 0.0, 1.0);
           float line = max(boundary, grid * fade) * (1.0 - vGrid.z);
           col = mix(col, vec3(0.95), line * 0.85);
         }
-        // M10.3: HDR rolloff before sRGB conversion (uToneMap note above).
-        col = mix(col, acesToneMap(col), uToneMap);
-        gl_FragColor = vec4(col, 1.0);
-        #include <colorspace_fragment>
+
+        // Output pure LINEAR HDR (RendererPipeline applies Aerial Perspective + Clouds + ACES)
+        gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
     `,
   });
 }
 
 /**
- * Ocean material (Phase 7): sea-surface sphere shell with wave shading at
- * three LODs — analytic waves (near), normal-perturbed shading (mid), and
- * pure sun-glint (far) — blended by the projected pixel size of a reference
- * 1024 m wave patch. Sun glint uses a GGX-style specular lobe; shallow water
- * lightens and foams via the per-vertex aDepth attribute (meters below the
- * surface, 0 at the shoreline).
+ * Spherical Ocean Material (Linear HDR output for RendererPipeline).
  *
- * Wave LOD design (matches the strategy note's 3-tier plan without FFT):
- * near/mid waves are ANALYTIC and their phase is computed from the absolute
- * position modulo a fixed 1024 m wavelength — so the pattern is continuous
- * across tile boundaries, LOD transitions, and floating-origin rebases.
+ * Features:
+ *  - Precision-safe triplanar spherical wave normals using uOriginMod (exact 4096m wrap,
+ *    zero equatorial/polar stretching, zero float32 quantization across rebases)
+ *  - Multi-octave Gerstner-like swell + chop + capillary ripples with pixel-size LOD fade
+ *  - Physical Sky-View LUT reflections (sunset glows naturally on waves!)
+ *  - Transmittance-tinted GGX sun glint + 1-tap Weather Map cloud shadow
+ *  - Depth-based Beer-Lambert shallow-to-deep absorption + animated shore foam
  */
-export function makeSeaMaterial(shared: {
-  uSunDir: { value: THREE.Vector3 };
-  uCamPos: { value: THREE.Vector3 };
-  uOrigin: { value: THREE.Vector3 };
-  uPlanetR: { value: number };
-  uAtmoR: { value: number };
-  uBetaR: { value: THREE.Vector3 };
-  uBetaM: { value: THREE.Vector3 };
-  uHR: { value: number };
-  uHM: { value: number };
-}): THREE.ShaderMaterial {
+export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
-      // shared objects — updated once per frame alongside the terrain
-      uSunDir: shared.uSunDir,
-      uCamPos: shared.uCamPos,
-      uOrigin: shared.uOrigin,
-      uPlanetR: shared.uPlanetR,
-      uAtmoR: shared.uAtmoR,
-      uBetaR: shared.uBetaR,
-      uBetaM: shared.uBetaM,
-      uHR: shared.uHR,
-      uHM: shared.uHM,
+      uSunDir: env.uSunDir,
+      uCamPos: env.uCamPos,
+      uOrigin: env.uOrigin,
+      uOriginMod: env.uOriginMod,
+      uCamUp: env.uCamUp,
+      uCamAltKm: env.uCamAltKm,
+      uPlanetR: env.uPlanetR,
+      uSunIntensity: env.uSunIntensity,
+      uTransmittanceLut: env.uTransmittanceLut,
+      uMultiScatterLut: env.uMultiScatterLut,
+      uSkyViewLut: env.uSkyViewLut,
+      uWeatherMap: env.uWeatherMap,
+      uCloudTime: env.uCloudTime,
+      uCloudCover: env.uCloudCover,
+      uCloudShadow: env.uCloudShadow,
       uTime: { value: 0 },
-      // M11w7: weather clock shared with the cloud hulls; uCamAlt keys the
-      // shadow's sys-field LOD (the march's camAlt/1000)
-      uWTime: { value: 0 },
-      uCover: { value: 0.42 },
-      uCamAlt: { value: 0 },
-      uCloudShadow: { value: 1 },
       uWire: { value: 0 },
       uFovTan: { value: Math.tan(THREE.MathUtils.degToRad(60) * 0.5) },
       uViewportH: { value: 1000 },
-      // M10.3: in-shader ACES toggle (custom shaders skip three's tonemap).
-      uToneMap: { value: 1 },
     },
     vertexShader: /* glsl */ `
       #include <common>
-      uniform float uFovTan;      // tan(fov/2)
-      uniform float uViewportH;   // viewport height in px
-      uniform vec3 uOrigin;       // floating origin (absolute frame offset)
+      uniform float uFovTan;
+      uniform float uViewportH;
       attribute vec3 center;
       attribute float aDepth;
       varying vec3 vN;
       varying vec3 vWorld;
-      varying vec3 vAbsPos;
       varying float vDepth;
       varying float vPxPerM;
       void main() {
@@ -353,244 +407,192 @@ export function makeSeaMaterial(shared: {
         vDepth = aDepth;
         vec3 wPos = (modelMatrix * vec4(position, 1.0)).xyz;
         vWorld = wPos;
-        // absolute position for wave phase (continuous across rebases)
-        vAbsPos = wPos + uOrigin;
-        // meters per screen pixel at this fragment's distance
         float dist = distance(cameraPosition, wPos);
-        vPxPerM = dist * 2.0 * uFovTan / uViewportH;
-        vec4 mvPosition = viewMatrix * vec4(wPos, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
+        vPxPerM = dist * 2.0 * uFovTan / max(uViewportH, 1.0);
+        gl_Position = projectionMatrix * viewMatrix * vec4(wPos, 1.0);
       }
     `,
     fragmentShader: /* glsl */ `
+      precision highp float;
       uniform vec3 uSunDir;
       uniform vec3 uCamPos;
       uniform vec3 uOrigin;
+      uniform vec3 uOriginMod;
+      uniform vec3 uCamUp;
+      uniform float uCamAltKm;
       uniform float uPlanetR;
-      uniform float uAtmoR;
-      uniform vec3 uBetaR;
-      uniform vec3 uBetaM;
-      uniform float uHR;
-      uniform float uHM;
-      uniform float uTime;
-      uniform float uWTime;
-      uniform float uCover;
-      uniform float uCamAlt;
+      uniform float uSunIntensity;
+      uniform sampler2D uTransmittanceLut;
+      uniform sampler2D uMultiScatterLut;
+      uniform sampler2D uSkyViewLut;
+      uniform sampler2D uWeatherMap;
+      uniform float uCloudTime;
+      uniform float uCloudCover;
       uniform float uCloudShadow;
+      uniform float uTime;
       uniform float uWire;
-      uniform float uToneMap;
+
       varying vec3 vN;
       varying vec3 vWorld;
-      varying vec3 vAbsPos;
       varying float vDepth;
       varying float vPxPerM;
 
-      // ACES filmic (Narkowicz) — matches the terrain shader (M10.3).
-      vec3 acesToneMap(vec3 x) {
-        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+      ${atmosphereCommonGLSL}
+      ${cloudShadowMapGLSL}
+      ${PERIODIC_NOISE_GLSL}
+
+      // 2D multi-wave slope evaluation with exact 4096 m integer-harmonic wavevectors
+      // (100% seamless across uOriginMod rebases!)
+      vec2 waveSlope2D(vec2 p, vec4 w) {
+        const float KBASE = 6.28318530718 / 4096.0;
+        vec2 k0 = vec2( 9.0,  4.0) * KBASE;    // ~416 m mega swell
+        vec2 k1 = vec2(27.0, 17.0) * KBASE;    // ~128 m swell
+        vec2 k2 = vec2(-79.0, 97.0) * KBASE;   // ~33 m chop
+        vec2 k3 = vec2(211.0, -353.0) * KBASE; // ~10 m ripple
+        vec2 k4 = vec2(-521.0, -409.0) * KBASE; // ~6 m capillary
+
+        float p0 = dot(p, k0) + uTime * 0.42;
+        float p1 = dot(p, k1) + uTime * 0.95;
+        float p2 = dot(p, k2) + uTime * 1.75;
+        float p3 = dot(p, k3) + uTime * 2.85;
+        float p4 = dot(p, k4) + uTime * 3.90;
+
+        vec2 s = vec2(0.0);
+        s += k0 * (cos(p0) * 2.4 * w.x);
+        s += k1 * (cos(p1) * 1.4 * w.y);
+        s += k2 * (cos(p2) * 0.55 * w.z);
+        s += k3 * (cos(p3) * 0.16 * w.w);
+        s += k4 * (cos(p4) * 0.08 * w.w);
+        return s;
       }
 
-      // analytic Gerstner-ish wave normal — M11w8: 4 octaves with
-      // per-octave LOD weights (vec4 w = 400 m mega, 128 m swell, 32 m
-      // chop, 8 m ripple). The old single amp faded ALL octaves at high
-      // altitude, leaving a glassy flat ocean ("the sea looks flat");
-      // the 400/128 m swells stay resolved even at 100 m/px, so they can
-      // survive the far LOD while the short waves fade out.
-      vec3 waveNormal(vec3 n, vec3 t, vec3 b, vec3 absP, vec4 w) {
-        vec2 d0 = vec2(0.95, 0.31);  // wave directions (unit)
-        vec2 d1 = vec2(0.8, 0.6);
-        vec2 d2 = vec2(-0.6, 0.8);
-        vec2 d3 = vec2(0.45, -0.89);
-        float k0 = 6.2831853 / 400.0;  // 400 m mega swell (far-visible)
-        float k1 = 6.2831853 / 128.0;  // 128 m swell
-        float k2 = 6.2831853 / 32.0;   // 32 m chop
-        float k3 = 6.2831853 / 8.0;    // 8 m ripples
-        float p0 = dot(absP.xz, d0) * k0 + uTime * 0.45;
-        float p1 = dot(absP.xz, d1) * k1 + uTime * 1.2;
-        float p2 = dot(absP.xz, d2) * k2 + uTime * 2.0;
-        float p3 = dot(absP.xz, d3) * k3 + uTime * 3.1;
-        // slope in tangent frame (t = east-ish, b = north-ish);
-        // wave heights: 3 m / 1.8 m / 0.8 m / 0.28 m
-        float st = cos(p0) * k0 * 3.0 * w.x
-                 + cos(p1) * k1 * 1.8 * w.y
-                 + cos(p2) * k2 * 0.8 * w.z * d2.x / d1.x
-                 + cos(p3) * k3 * 0.28 * w.w;
-        float sb = cos(p0) * k0 * 3.0 * w.x * d0.y
-                 + cos(p1) * k1 * 1.8 * w.y * d1.y
-                 + cos(p2) * k2 * 0.8 * w.z * d2.y
-                 + cos(p3) * k3 * 0.28 * w.w * d3.y;
-        return normalize(n - t * st * 0.35 - b * sb * 0.35);
-      }
+      // Spherical triplanar wave normal: uniform on equator, poles, and all longitudes!
+      vec3 sphericalWaveNormal(vec3 N0, vec3 detailP, vec4 w, float noiseW) {
+        vec3 bw = pow(abs(N0), vec3(4.0));
+        bw /= max(bw.x + bw.y + bw.z, 1e-4);
 
-      ${cloudWeatherGLSL('cw')}
-      ${cloudShadowDeckGLSL('cw')}
-      // M11n9d: cloud shadow — the SAME union deck the march draws
-      // (cwshadowDeck; see makePlanetMaterial's cShadow block). M11w7:
-      // structured region/body PLUS the far map's sys deck.
-      float cloudShadow(vec3 sroV, vec3 origin, float planetR, float time, float cover, float camAlt) {
-        float cShadow = 1.0;
-        vec3 sro = sroV + origin;
-        float rMid2 = planetR + 3000.0;
-        float sb = dot(sro, uSunDir);
-        float sc = dot(sro, sro) - rMid2 * rMid2;
-        float shq = sb * sb - sc;
-        if (shq > 0.0) {
-          float st = (-sb - sqrt(shq)) > 0.0 ? (-sb - sqrt(shq)) : (-sb + sqrt(shq));
-          if (st > 0.0) {
-            vec3 pX = sro + uSunDir * st;
-            vec3 windS = vec3(time * 4.5, time * 4.5 * 1.3, -time * 4.5 * 0.8);
-            float dens = cwshadowDeck(normalize(pX), pX, windS, time, cover, camAlt * 0.001);
-            cShadow = 1.0 - 0.72 * clamp(dens, 0.0, 1.0);
-          }
+        vec2 sXY = waveSlope2D(detailP.xy, w);
+        vec2 sXZ = waveSlope2D(detailP.xz, w);
+        vec2 sYZ = waveSlope2D(detailP.yz, w);
+
+        vec3 g = vec3(sXY.x, sXY.y, 0.0) * bw.z
+               + vec3(sXZ.x, 0.0, sXZ.y) * bw.y
+               + vec3(0.0, sYZ.x, sYZ.y) * bw.x;
+
+        if (noiseW > 0.001) {
+          vec4 j1 = pNoise3Grad(detailP * (1.0 / 64.0) + vec3(uTime * 0.03, 0.0, -uTime * 0.02), 64.0);
+          vec4 j2 = pNoise3Grad(detailP * (1.0 / 16.0) + vec3(-uTime * 0.05, uTime * 0.02, 0.0), 256.0);
+          g += (j1.yzw * 0.45 + j2.yzw * 0.35) * noiseW;
         }
-        return cShadow;
+
+        g -= N0 * dot(g, N0);
+        return normalize(N0 - g * 0.55);
       }
 
       void main() {
         vec3 V = normalize(uCamPos - vWorld);
         vec3 N0 = normalize(vN);
-        // tangent frame on the sphere (east/north-ish)
-        vec3 up = normalize(vWorld + uOrigin);
-        vec3 t0 = normalize(cross(vec3(0.0, 1.0, 0.0), up));
-        vec3 b0 = cross(up, t0);
 
-        // ---- wave LOD selection (px per reference 1024 m patch) ----
-        float pxPerPatch = 1024.0 / vPxPerM;
-        // per-octave weights (M11w8): short waves still fade with LOD
-        // (subpixel at range), the long swells survive — the ocean now
-        // shows rolling undulation from every altitude instead of going
-        // glassy flat
-        float nearW = clamp((pxPerPatch - 24.0) / 200.0, 0.0, 1.0);
-        float midW  = clamp((pxPerPatch - 2.0) / 60.0, 0.0, 1.0) * (1.0 - nearW);
-        float farW  = clamp((pxPerPatch - 2.0) / 14.0, 0.0, 1.0);
-        vec4 wamp = vec4(farW * 0.65 + midW * 0.35,  // 400 m mega swell
-                         farW * 0.9 + midW * 0.5,    // 128 m swell
-                         midW * 0.85 + nearW * 0.4,  // 32 m chop
-                         nearW);                     // 8 m ripple
-        // calm in the surf zone
-        wamp *= clamp(vDepth / 25.0, 0.15, 1.0);
+        vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm) + (vWorld - uCamPos) * 0.001;
+        float rKm = length(roKm);
+        vec3 up = roKm / max(rKm, 1e-4);
+        vec3 detailP = vWorld + uOriginMod;
 
-        vec3 N = N0;
-        if (dot(wamp, vec4(1.0)) > 0.001) N = waveNormal(N0, t0, b0, vAbsPos, wamp);
-        // M11w8: noise jitter — two drifting noise scales break the
-        // pure-sine regularity into wind-driven texture (cat's paws),
-        // strongest where the swells are visible (far LOD)
-        float jw = (0.22 * farW + 0.12 * midW + 0.08 * nearW)
-                 * clamp(vDepth / 25.0, 0.15, 1.0);
-        if (jw > 0.001) {
-          float j1 = cwnoise3(vec3(vAbsPos.x, vAbsPos.z, vAbsPos.y)
-                              * (1.0 / 73.0)
-                              + vec3(uTime * 0.02, -uTime * 0.013, 0.0)) - 0.5;
-          float j2 = cwnoise3(vec3(vAbsPos.z, vAbsPos.x, vAbsPos.y)
-                              * (1.0 / 19.0)
-                              + vec3(-uTime * 0.03, uTime * 0.021, 0.0)) - 0.5;
-          N = normalize(N - t0 * (j1 * 0.65 + j2 * 0.35) * jw
-                          - b0 * (j1 * 0.35 + j2 * 0.65) * jw);
+        // Per-octave LOD weights by screen pixel footprint
+        float pxPerPatch = 1024.0 / max(vPxPerM, 1e-4);
+        float nearW = smoothstep(18.0, 180.0, pxPerPatch);
+        float midW  = smoothstep(2.5, 45.0, pxPerPatch);
+        float farW  = smoothstep(0.6, 10.0, pxPerPatch);
+
+        float surfCalm = clamp(vDepth / 18.0, 0.18, 1.0);
+        vec4 wamp = vec4(
+          farW * 0.85,
+          farW * 0.70 + midW * 0.45,
+          midW * 0.85,
+          nearW * 0.95
+        ) * surfCalm;
+
+        float noiseW = (0.14 * farW + 0.18 * midW + 0.14 * nearW) * surfCalm;
+        vec3 N = (dot(wamp, vec4(1.0)) + noiseW > 0.001)
+          ? sphericalWaveNormal(N0, detailP, wamp, noiseW)
+          : N0;
+
+        float sunH = dot(up, uSunDir);
+        vec2 tSunPlanet = atmoRaySphere(roKm, uSunDir, ATMO_RE - 0.08);
+        float planetLit = (tSunPlanet.x > 0.0) ? 0.0 : 1.0;
+        vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
+        vec3 sunIrrad = sunTrans * uSunIntensity * 0.165;
+
+        float cShadow = (uCloudShadow > 0.5)
+          ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
+          : 1.0;
+
+        // Deep-to-Shallow Water Body Color (Beer-Lambert absorption)
+        vec3 shallowCol = vec3(0.055, 0.28, 0.29);
+        vec3 deepCol    = vec3(0.005, 0.024, 0.058);
+        float depthT = 1.0 - exp(-vDepth / 26.0);
+        vec3 bodyAlbedo = mix(shallowCol, deepCol, depthT);
+
+        float ndl = max(dot(N0, uSunDir), 0.0);
+        vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunIntensity;
+        float dayAmt = smoothstep(-0.14, 0.14, sunH);
+        vec3 waterCol = bodyAlbedo * (sunIrrad * ndl * cShadow + max(skyMs * 0.55, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt));
+
+        // Physical Fresnel Sky Reflection from Sky-View LUT
+        float ndv = max(dot(N, V), 0.0);
+        float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+        vec3 R = reflect(-V, N);
+        float rUp = dot(R, up);
+        if (rUp < 0.02) R = normalize(R + up * (0.02 - rUp));
+
+        vec3 skyRef;
+        if (uCamAltKm < 90.0) {
+          skyRef = texture2D(uSkyViewLut, skyDirToUv(R, uCamUp, uSunDir)).rgb * 0.72;
+        } else {
+          skyRef = skyMs * 0.65 * (0.05 + 0.95 * dayAmt);
         }
+        skyRef *= (0.45 + 0.55 * cShadow);
 
-        // ---- water body color: deep -> shallow by depth ----
-        vec3 deep = vec3(0.012, 0.055, 0.115);
-        vec3 shallow = vec3(0.10, 0.42, 0.42);
-        float dfac = clamp(vDepth / 45.0, 0.0, 1.0);
-        vec3 body = mix(shallow, deep, sqrt(dfac));
-
-        // ---- lighting ----
-        float ndl = clamp(dot(N0, uSunDir) * 0.5 + 0.5, 0.0, 1.0);
-        // M11n4: cloud shadow — dims the direct sun term AND the sun glint
-        float cShadow = uCloudShadow > 0.5
-          ? cloudShadow(vWorld, uOrigin, uPlanetR, uWTime, uCover, uCamAlt) : 1.0;
-        vec3 col = body * (0.08 + 0.92 * ndl * cShadow);
-
-        // Fresnel: sky reflection stronger at grazing angles
-        float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
-        vec3 skyRef = vec3(0.35, 0.55, 0.85) * clamp(dot(N0, uSunDir) * 0.5 + 0.6, 0.0, 1.2);
-
-        // ---- sun glint: GGX-ish specular, always on (far-LOD shading) ----
+        // Crisp GGX Sun Glint
         vec3 H = normalize(V + uSunDir);
-        float rough = mix(0.08, 0.38, 1.0 - nearW * 0.7); // calmer look far away
-        float a2 = rough * rough;
-        float ndh = clamp(dot(N, H), 0.0, 1.0);
-        float d = a2 / (3.14159 * pow(ndh * ndh * (a2 - 1.0) + 1.0, 2.0));
-        // tone-map the glint (smooth cap) instead of a hard clamp: keeps a
-        // bright hotspot without blowing out to white streaks
-        float glint = 1.0 - exp(-d * fres * 0.12);
-        col += vec3(1.0, 0.95, 0.85) * glint * cShadow * clamp(dot(N0, uSunDir) + 0.3, 0.0, 1.0);
+        float rough = mix(0.24, 0.055, nearW * 0.75 + midW * 0.25);
+        float a = rough * rough;
+        float a2 = a * a;
+        float ndh = max(dot(N, H), 0.0);
+        float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        float D = a2 / (ATMO_PI * denom * denom + 1e-5);
+        float glint = min(D * fres * 0.18, 12.0);
+        vec3 specCol = sunIrrad * glint * cShadow * smoothstep(-0.02, 0.12, sunH);
 
-        // ---- foam near the shore (depth < ~3 m) ----
-        float foamBand = 1.0 - smoothstep(0.5, 3.5, vDepth);
-        float foamPat = 0.6 + 0.4 * sin(dot(vAbsPos.xz, vec2(0.11, 0.07)) + uTime * 1.5);
-        col = mix(col, vec3(0.9), foamBand * foamPat * 0.7);
+        vec3 col = mix(waterCol, skyRef, fres * 0.85) + specCol;
 
-        // combine sky reflection (Fresnel-weighted)
-        col = mix(col, skyRef, fres * 0.65);
+        // Animated Coastal Surf Foam (near shore < 4.5 m depth)
+        float foamBand = (1.0 - smoothstep(0.3, 4.2, vDepth)) * smoothstep(0.0, 0.15, vDepth);
+        if (foamBand > 0.001 && nearW + midW > 0.01) {
+          float fn = pNoise3Grad(detailP * (1.0 / 8.0) + vec3(uTime * 0.18, 0.0, -uTime * 0.14), 512.0).x;
+          float wavePulse = 0.5 + 0.5 * sin(vDepth * 2.2 - uTime * 2.0 + fn * 3.5);
+          float foam = foamBand * smoothstep(0.30, 0.72, fn * 0.75 + wavePulse * 0.35);
+          vec3 foamLit = vec3(0.85, 0.88, 0.90) * (sunIrrad * max(ndl, 0.15) * cShadow + skyMs * 0.5 * dayAmt);
+          col = mix(col, foamLit, clamp(foam * 0.85, 0.0, 0.85));
+        }
 
         if (uWire > 0.5) {
-          col = mix(col, vec3(0.6, 0.9, 1.0), 0.4);
+          col = mix(col, vec3(0.5, 0.85, 1.0), 0.35);
         }
 
-        // night fade
-        float sunH = dot(up, uSunDir);
-        col *= smoothstep(-0.12, 0.08, sunH);
-
-        // aerial perspective — same fog as terrain (frame-relative math)
-        {
-          vec3 pc = -uOrigin;
-          vec3 ro = uCamPos - pc;
-          float dist = distance(uCamPos, vWorld);
-          vec3 rd = (vWorld - uCamPos) / max(dist, 1e-3);
-          vec3 mid = ro + rd * (dist * 0.5);
-          float hgt = max(length(mid) - uPlanetR, 0.0);
-          float dR = exp(-hgt / uHR) * dist;
-          float dM = exp(-hgt / uHM) * dist;
-          vec3 odView = vec3(dR * uBetaR.x, dR * uBetaR.y, dR * uBetaR.z) + dM * uBetaM;
-          vec3 p0 = mid;
-          vec3 p1 = mid + uSunDir * (uHR * 2.0);
-          float h0 = max(length(p0) - uPlanetR, 0.0);
-          float h1 = max(length(p1) - uPlanetR, 0.0);
-          float sLen = distance(p0, p1);
-          float sdR = (exp(-h0 / uHR) + exp(-h1 / uHR)) * 0.5 * sLen;
-          float sdM = (exp(-h0 / uHM) + exp(-h1 / uHM)) * 0.5 * sLen;
-          vec3 odSun = vec3(sdR * uBetaR.x, sdR * uBetaR.y, sdR * uBetaR.z) + sdM * uBetaM;
-          float mu = dot(rd, uSunDir);
-          float phR = 3.0 / (16.0 * 3.14159) * (1.0 + mu * mu);
-          float g = 0.76;
-          float phM = 3.0 / (8.0 * 3.14159) * ((1.0 - g*g)*(1.0+mu*mu)) / ((2.0+g*g)*pow(1.0+g*g-2.0*g*mu, 1.5));
-          vec3 inscatter = (vec3(dR * uBetaR.x, dR * uBetaR.y, dR * uBetaR.z) * phR + dM * uBetaM * phM) * exp(-odSun);
-          float sh2 = dot(normalize(mid), uSunDir);
-          inscatter *= smoothstep(-0.15, 0.1, sh2);
-          float fog = clamp(1.0 - exp(-min(dR * uBetaR.x + dM * uBetaM.x, 12.0)), 0.0, 1.0);
-          // M11n9v4: same exposure gain as the terrain fog / atmosphere shell
-          vec3 hazeC = inscatter * 6.0 / (1.0 + 2.2 * inscatter);
-          col = mix(col, hazeC, min(fog, 0.85));
-        }
-        // M10.3: HDR rolloff (glint hotspot) before sRGB conversion.
-        col = mix(col, acesToneMap(col), uToneMap);
-        gl_FragColor = vec4(col, 1.0);
-        #include <colorspace_fragment>
+        gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
     `,
-    // The sea shell draws AFTER the terrain (renderOrder set below) and
-    // still writes depth: its surface is a real opaque body. The shoreline
-    // fight is won by geometry — sea skirts are dug 12 km deep, so land
-    // skirts/vertices always sit in front of the sea wall behind them.
     depthWrite: true,
   });
 }
 
-/**
- * Starfield (Phase 9 M9.4). Deterministic (seeded PRNG — same sky every
- * session), magnitude-weighted (few bright / many dim, power-law), with
- * blackbody-ish color classes and a density enhancement along a galactic
- * band. Points are centered on the camera every frame (directions only).
- * ?starsize=<px> overrides the base point size (diagnosis/A-B).
- */
 function urlStarSize(): number {
   const v = Number(new URLSearchParams(location.search).get('starsize') ?? '1.6');
   return Number.isFinite(v) && v > 0 ? Math.min(v, 64) : 1.6;
 }
+
 export function makeStars(count = 6000, radius = 6e8): THREE.Points {
-  // mulberry32 — tiny deterministic PRNG; the sky must not reshuffle on
-  // every reload (stars are "catalog" objects, not effects).
   const rnd = (() => {
     let s = 0x9e3779b9;
     return () => {
@@ -604,10 +606,7 @@ export function makeStars(count = 6000, radius = 6e8): THREE.Points {
   const mag = new Float32Array(count);
   const col = new Float32Array(count * 3);
   const v = new THREE.Vector3();
-  // Galactic band plane: an arbitrary fixed tilt (not tied to any real
-  // catalog — visual density cue only). Stars concentrate near this plane.
   const bn = v.set(0.2, 0.95, 0.35).normalize().clone();
-  const w = new THREE.Vector3();
   let i = 0;
   let guard = 0;
   while (i < count && guard++ < count * 20) {
@@ -615,9 +614,6 @@ export function makeStars(count = 6000, radius = 6e8): THREE.Points {
     const phi = rnd() * Math.PI * 2;
     const r = Math.sqrt(1 - z * z);
     v.set(r * Math.cos(phi), z, r * Math.sin(phi));
-    // Band acceptance: uniform background + gaussian concentration around
-    // the band plane (sigma ~0.18 rad). Rejection sampling keeps directions
-    // exactly uniform where the band adds nothing.
     const bandAng = Math.asin(Math.min(Math.abs(v.dot(bn)), 1));
     const weight = 1 + 2.8 * Math.exp(-(bandAng * bandAng) / (0.18 * 0.18));
     if (rnd() > weight / 3.8) continue;
@@ -625,18 +621,15 @@ export function makeStars(count = 6000, radius = 6e8): THREE.Points {
     pos[i * 3] = v.x;
     pos[i * 3 + 1] = v.y;
     pos[i * 3 + 2] = v.z;
-    // Magnitude: power law — most stars dim, a handful bright.
     const m = Math.pow(rnd(), 4);
     mag[i] = m;
-    // Color class by "temperature": blue-white / white / yellow / orange /
-    // red, weighted toward white-yellow like the real sky.
     const t = rnd();
     let cr = 1, cg = 1, cb = 1;
-    if (t < 0.10) { cr = 0.72; cg = 0.82; cb = 1.0; }       // blue-white
-    else if (t < 0.55) { cr = 1.0; cg = 0.98; cb = 0.95; }  // white
-    else if (t < 0.80) { cr = 1.0; cg = 0.93; cb = 0.80; }  // yellow
-    else if (t < 0.94) { cr = 1.0; cg = 0.82; cb = 0.62; }  // orange
-    else { cr = 1.0; cg = 0.72; cb = 0.58; }                // red
+    if (t < 0.10) { cr = 0.72; cg = 0.82; cb = 1.0; }
+    else if (t < 0.55) { cr = 1.0; cg = 0.98; cb = 0.95; }
+    else if (t < 0.80) { cr = 1.0; cg = 0.93; cb = 0.80; }
+    else if (t < 0.94) { cr = 1.0; cg = 0.82; cb = 0.62; }
+    else { cr = 1.0; cg = 0.72; cb = 0.58; }
     col[i * 3] = cr;
     col[i * 3 + 1] = cg;
     col[i * 3 + 2] = cb;
@@ -662,7 +655,6 @@ export function makeStars(count = 6000, radius = 6e8): THREE.Points {
         vMag = aMag;
         vCol = aCol;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        // Bright stars are larger points (size grows with squared magnitude).
         gl_PointSize = uSize * (0.8 + 2.6 * aMag * aMag);
       }
     `,
@@ -670,12 +662,10 @@ export function makeStars(count = 6000, radius = 6e8): THREE.Points {
       varying float vMag;
       varying vec3 vCol;
       void main() {
-        // Round point sprite (fade the square edge), additive brightness.
         vec2 d = gl_PointCoord * 2.0 - 1.0;
-        float fall = 1.0 - smoothstep(0.6, 1.0, length(d));
-        float b = 0.30 + 1.5 * vMag * vMag;
+        float fall = 1.0 - smoothstep(0.55, 1.0, length(d));
+        float b = 0.12 + 2.2 * vMag * vMag;
         gl_FragColor = vec4(vCol * b * fall, 1.0);
-        #include <colorspace_fragment>
       }
     `,
   });
@@ -685,17 +675,9 @@ export function makeStars(count = 6000, radius = 6e8): THREE.Points {
   return pts;
 }
 
-/**
- * Sun disc (Phase 9 M9.4): a camera-facing quad with an analytic disk and a
- * subtle glare, positioned along the sun direction every frame (inside the
- * far plane). Depth-tested, so the planet occludes it naturally; additive so
- * the atmosphere glow layers over it. Physical angular radius from Earth is
- * ~0.267 deg (0.00465 rad) — the on-screen size comes out right without any
- * texture.
- */
 export function makeSunDisc(distance = 1e9): THREE.Mesh {
-  const angR = 0.00465;             // solar angular radius (rad) from 1 AU
-  const halfRad = angR * 5;         // quad half-size: disk + glare margin
+  const angR = 0.00465;
+  const halfRad = angR * 5;
   const size = halfRad * distance;
   const g = new THREE.PlaneGeometry(size * 2, size * 2);
   const m = new THREE.ShaderMaterial({
@@ -712,21 +694,19 @@ export function makeSunDisc(distance = 1e9): THREE.Mesh {
     fragmentShader: /* glsl */ `
       varying vec2 vUv;
       void main() {
-        float r = length(vUv);                       // 1.0 at quad edge
-        float edge = 1.0 / 5.0;                      // disk edge (angR/halfRad)
-        float disk = 1.0 - smoothstep(edge - 0.02, edge + 0.02, r);
-        float glare = exp(-r * 8.0) * 0.25;          // soft halo
-        float a = disk + glare;
+        float r = length(vUv);
+        float edge = 1.0 / 5.0;
+        float disk = 1.0 - smoothstep(edge - 0.015, edge + 0.015, r);
+        float glare = exp(-r * 7.5) * 0.45;
+        float a = disk * 32.0 + glare * 3.5;
         if (a <= 0.001) discard;
-        // Limb darkening: hotter white core, warmer edge.
-        vec3 col = mix(vec3(1.0, 0.96, 0.90), vec3(1.0, 0.85, 0.55), smoothstep(0.0, edge * 1.4, r));
+        vec3 col = mix(vec3(1.0, 0.98, 0.94), vec3(1.0, 0.88, 0.65), smoothstep(0.0, edge * 1.4, r));
         gl_FragColor = vec4(col * a, 1.0);
-        #include <colorspace_fragment>
       }
     `,
   });
   const mesh = new THREE.Mesh(g, m);
   mesh.frustumCulled = false;
-  mesh.renderOrder = -5; // transparent pass: stars, then sun, then atmo glow
+  mesh.renderOrder = -5;
   return mesh;
 }
