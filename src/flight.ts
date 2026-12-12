@@ -349,8 +349,17 @@ export class FlightModel {
       this.primMu = MU;
     }
     this.spawnHdg = num(q, 'hdg', 90);
-    const lat = num(q, 'lat', 5.5);
-    const lon = num(q, 'lon', -104);
+    // M12 rescan: the old (5.5, -104) pad is 4,450 m UNDERWATER on the
+    // gradient-noise terrain (findSpawn finds no cell above 20 m in its
+    // ±57 km window and falls back to sea level, so the aircraft ditched on
+    // spawn) and sits on the night side besides. The default airfield moved
+    // to the coastal plain behind the scenic beach: findSpawn from
+    // (34.10, 114.80) settles on (34.014, 115.423) — h 43 m, slope 0.019,
+    // sun 0.858, open water within 5 km on 13 of 24 bearings. It is
+    // idempotent (re-running findSpawn from the result returns the same
+    // cell), so the takeoff point is stable.
+    const lat = num(q, 'lat', 34.1);
+    const lon = num(q, 'lon', 114.8);
     // terrain spawn search is meaningless off-earth (orbital spawns on the
     // rail, lunar on the moon's surface — both set their own state above)
     if (this.mode === 'manual' || this.mode === 'fly') this.findSpawn(lat, lon);

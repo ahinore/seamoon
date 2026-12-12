@@ -55,11 +55,13 @@ interface TourKey {
  * safety: the moon angle completes its tween during the FIRST 60% of each
  * leg (while the camera is still far away), so every approach converges on a
  * STATIC moon; the moon-local chords all stay >2 Mm above the sphere, so no
- * leg passes through it. K0 is a terrain-scan beach (low sand, trees left,
- * water ahead-right — the default spawn sits 900 m inland so it cannot
- * reproduce image 1); its HUD heading differs from the screenshot's 188 deg
- * because the user's exact beach spot is unknown — the COMPOSITION is what
- * is matched. K1 keeps the image-2 pose (whole Earth + moon above the limb).
+ * leg passes through it. K0 is a terrain-scan beach (low sand, ocean ahead,
+ * forested hills on both flanks — the default spawn sits ~15 km inland on the
+ * airfield plain so it cannot reproduce image 1); its HUD heading differs
+ * from the screenshot's 188 deg because the user's exact beach spot is
+ * unknown — the COMPOSITION is what is matched. (M12: the rescan moved K0 to
+ * the new gradient-noise coastline at 34.13N 115.37E, bearing 74 deg.) K1
+ * keeps the image-2 pose (whole Earth + moon above the limb).
  * K1b (M11w20e) is a hold-0 departure high point: the direct K1->moon chord
  * dips to ~1.1 Mm above Earth where the planet's disc hides the moon, so the
  * Earth->moon crossing climbs to 13.6 Mm first — with lookAtMoon on both
@@ -71,17 +73,27 @@ interface TourKey {
  * at rig-heading 118) reached by a slow 60 s descent. */
 const TOUR: TourKey[] = [
   // K0 beach — hold 3 s (M11w20h: was 18, user wants launch ~3 s in).
-  { body: 'earth', latDeg: 5.45, lonDeg: 20.75, altM: 45.9, agl: false,
-    pitchDeg: 0.7, hdgDeg: 255, moonDeg: 0, holdS: 3, travelS: 0,
+  // M12 rescan: the gradient-noise terrain sank the old (5.45, 20.75) spot
+  // to -1669 m (open ocean), so K0 is a fresh scan of the new surface:
+  // (34.13, 115.37) is a 7 m sand spit, slope 0.055, sun 0.858 (front-lit —
+  // the sun sits ~178 deg behind this view), open water from 400 m to well
+  // past 3 km (h -14 m at 400 m, -75 m at 3 km) on bearing ~74 deg (ENE),
+  // and lush forested hills (h 20-254 m, moisture 0.25) at 1-5 km on both
+  // flanks and behind. hdgDeg 108 puts the level view on that bearing
+  // (levelView bearing = 180 - hdgDeg); 15 m sphere-relative = ~8 m above
+  // the sand, so the sand, the treeline and the ocean horizon all fit.
+  { body: 'earth', latDeg: 34.13, lonDeg: 115.37, altM: 15, agl: false,
+    pitchDeg: -3, hdgDeg: 108, moonDeg: 0, holdS: 3, travelS: 0,
     levelView: true },
   // K0b cloud-top step (M11w20i, hold 0): the SLOW portion of the ascent now
   // ends just above the cloud deck (CLOUD_TOP 4200 m) per feedback — 30 s to
-  // cloud height while drifting ~100 km BACKWARD (bearing ~105, behind the K0
-  // camera) with pitch only -12, so the horizon stays high in frame through
-  // the whole climb. K0b->K1 then accelerates gradually (smoothstep builds
-  // from zero) up to the whole-Earth view.
-  { body: 'earth', latDeg: 5.2, lonDeg: 21.6, altM: 5_000, agl: false,
-    pitchDeg: -12, hdgDeg: 255, moonDeg: 0, holdS: 0, travelS: 30,
+  // cloud height while drifting ~90 km BACKWARD along the reverse of the K0
+  // view bearing (254 deg, behind the K0 camera) with pitch only -12, so the
+  // horizon stays high in frame through the whole climb. K0b->K1 then
+  // accelerates gradually (smoothstep builds from zero) up to the
+  // whole-Earth view.
+  { body: 'earth', latDeg: 33.906, lonDeg: 114.432, altM: 5_500, agl: false,
+    pitchDeg: -12, hdgDeg: 108, moonDeg: 0, holdS: 0, travelS: 30,
     levelView: true },
   { body: 'earth', latDeg: 15.8, lonDeg: 19.3, altM: 11_690_000, agl: false,
     pitchDeg: -82, hdgDeg: 80, moonDeg: 230, holdS: 3, travelS: 18 },
@@ -247,15 +259,21 @@ export class AutoPilot {
     if ((q.get('ground') === '1' || bare) && q.get('body') !== 'moon') {
       if (!q.get('demo')) q.set('demo', 'hover');
       // pitch: the URL value wins when explicitly given (ground=1 only
-      // sets the default); agl=1 + alt=2 m put the camera ON the terrain.
-      if (!q.has('pitch')) q.set('pitch', '-60');
-      // day-side default pad (the subsolar point) — the historical default
-      // (5.5, -104) spawned on the night side: "opening the app shows
-      // nothing" reports.
-      if (!q.has('lat')) q.set('lat', '15.8');
-      if (!q.has('lon')) q.set('lon', '19.3');
+      // sets the default); agl=1 + alt=40 m put the camera above the beach
+      // looking slightly down across the sand and out over the water.
+      if (!q.has('pitch')) q.set('pitch', '-18');
+      // M12 rescan: the default spawn is the SCENIC SUNLIT BEACH the tour
+      // opens on — (34.13, 115.37), a 7 m sand spit with open ocean on
+      // bearing ~74 deg (hdgDeg 108: levelView bearing = 180 - hdgDeg) and
+      // lush forested hills 1-5 km to both flanks and behind. 40 m AGL puts
+      // the coastline, the treeline, the ocean horizon and the sky in one
+      // frame. The old day-side pad (15.8, 19.3) and the older (5.5, -104)
+      // both sank below sea level when the terrain moved to gradient noise.
+      if (!q.has('lat')) q.set('lat', '34.13');
+      if (!q.has('lon')) q.set('lon', '115.37');
+      if (!q.has('hdg')) q.set('hdg', '108');
       q.set('agl', '1');
-      if (!q.has('alt')) q.set('alt', '2');
+      if (!q.has('alt')) q.set('alt', '40');
     }
     this.mode = q.get('demo') ?? '';
     this.alt0 = num(q, 'alt0', 25_000_000);
