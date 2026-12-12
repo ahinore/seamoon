@@ -137,8 +137,45 @@ export function sampleRiverAndCanyon(
   return { river, riverProx, canyon: canyonWall, carveM };
 }
 
+/**
+ * Shoreline-hugging, domain-warped coastal breakup field (added to the
+ * continental fBm value `c`). Only evaluated inside the |c - 0.08| < 0.12
+ * shoreline band, so it costs nothing across the open ocean or deep interior,
+ * and its amplitude is small enough to keep the macro continent layout intact
+ * while turning smooth blobs into peninsulas, fjords, bays and barrier islands.
+ */
+function coastalBreakup(
+  x: number, y: number, z: number,
+  c: number,
+  spacing: number,
+): number {
+  const shoreD = Math.abs(c - 0.08);
+  if (shoreD >= 0.12) return 0;
+
+  // Taper: strongest right at the waterline, fading to zero at the band edge.
+  const band = 1 - smoothstep(0.02, 0.12, shoreD);
+
+  // Domain warp (~245 km) so the breakup follows the coastline rather than
+  // the noise lattice.
+  const wx = gradFbm3(x * 26 + 4.1, y * 26, z * 26, SEED + 1201, 1, 2, 0.5, R_E / 26, spacing);
+  const wy = gradFbm3(x * 26, y * 26 + 9.3, z * 26, SEED + 1202, 1, 2, 0.5, R_E / 26, spacing);
+  const wz = gradFbm3(x * 26, y * 26, z * 26 + 2.7, SEED + 1203, 1, 2, 0.5, R_E / 26, spacing);
+  const qx = x + wx * 0.0042;
+  const qy = y + wy * 0.0042;
+  const qz = z + wz * 0.0042;
+
+  // Crisp ridged breakup (~70 km, 3 octaves) plus a finer filament (~24 km)
+  // for fjord fingers and barrier-island chains.
+  const rCoarse = gradRidged3(qx * 90, qy * 90, qz * 90, SEED + 1211, 3, 2, 0.5, R_E / 90, spacing);
+  const rFine = gradRidged3(qx * 265, qy * 265, qz * 265, SEED + 1217, 1, 2, 0.5, R_E / 265, spacing);
+  const breakup = (rCoarse - 0.54) * 1.30 + (rFine - 0.55) * 0.55;
+
+  return breakup * band * 0.062;
+}
+
 export function terrainHeight(x: number, y: number, z: number, spacing = 0): number {
-  const c = gradFbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, 2, 0.5, R_E / 1.4, spacing);
+  const cRaw = gradFbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, 2, 0.5, R_E / 1.4, spacing);
+  const c = cRaw + coastalBreakup(x, y, z, cRaw, spacing);
   const land = smoothstep(0.05, 0.13, c);
 
   const wx = gradFbm3(x * 5.5 + 11.3, y * 5.5, z * 5.5, SEED + 901, 3, 2, 0.5, R_E / 5.5, spacing);
@@ -172,12 +209,25 @@ export function terrainHeight(x: number, y: number, z: number, spacing = 0): num
   const trench = gradRidged3(px * 14, py * 14, pz * 14, SEED + 611, 4, 2, 0.5, R_E / 14, spacing);
   const ocean = -900 - 2600 * smoothstep(0.0, -0.6, c) - 6500 * smoothstep(0.55, 0.95, trench);
 
+  // Eroded alpine spurs & gullies with smooth talus foothills (Alps/Rockies
+  // character): a broad apron lifts the mountain feet while signed spur noise
+  // carves intervening eroded valleys instead of blobby cones. Gated so the
+  // extra noise is only paid on real mountains, not across ocean/lowland.
+  let talusElev = 0;
+  if (mountainMask > 0.02 && m > 0.10) {
+    const spurRaw = gradRidged3(px * 58, py * 58, pz * 58, SEED + 641, 3, 2, 0.5, R_E / 58, spacing);
+    const spur = smoothstep(0.34, 0.82, spurRaw);
+    const alpine = mountainMask * smoothstep(0.14, 0.62, m);
+    talusElev = alpine * (190 + 520 * (spur - 0.45));
+  }
+
   const baseElev =
     75 * land +
     8600 * mountainMask * m +
     3600 * coastalAlpine +
     520 * (d * 0.5 + 0.5) * land +
-    280 * (g * 0.5 + 0.5) * land;
+    280 * (g * 0.5 + 0.5) * land +
+    talusElev;
 
   const cragBoost = 0.3 + 0.7 * smoothstep(200, 2500, baseElev);
   const crags = 45 * f * land * erosion * cragBoost;
@@ -220,7 +270,8 @@ export function terrainFeatures(
   }
 
   const m = moisture ?? terrainMoisture(x, y, z);
-  const c = gradFbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4);
+  const cRaw = gradFbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4);
+  const c = cRaw + coastalBreakup(x, y, z, cRaw, 0);
   const land = smoothstep(0.05, 0.13, c);
   const rc = sampleRiverAndCanyon(x, y, z, land, Math.max(h, 2), m, 0);
 
