@@ -242,17 +242,17 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         float borealT = smoothstep(0.48, 0.72, latNorm);
         colForest = mix(colForest, vec3(0.022, 0.068, 0.036), borealT * 0.65);
 
-        vec3 colHighland   = mix(vec3(0.12, 0.175, 0.075), vec3(0.22, 0.195, 0.105), nMid.x);
-        vec3 colTundra     = mix(vec3(0.20, 0.185, 0.13), vec3(0.15, 0.165, 0.11), moist * 0.5 + 0.5);
+        vec3 colHighland   = mix(vec3(0.10, 0.165, 0.068), vec3(0.18, 0.175, 0.092), nMid.x);
+        vec3 colTundra     = mix(vec3(0.165, 0.165, 0.125), vec3(0.135, 0.155, 0.105), moist * 0.5 + 0.5);
 
-        // Stratified alpine granite & basalt cliffs with crevice darkening
+        // Stratified alpine granite & basalt cliffs with crevice darkening (cool neutral slate, never purple)
         float strataPhase = h * 0.11 + nMid.x * 5.5 + nFine.x * 1.8;
         float strata = 0.78 + 0.22 * sin(strataPhase) * (0.65 + 0.35 * sin(strataPhase * 2.7));
-        float rockCrevice = mix(0.68, 1.08, rRock.x);
-        vec3 colRock = mix(vec3(0.13, 0.125, 0.12), vec3(0.25, 0.23, 0.205), nFine.x) * strata * rockCrevice;
+        float rockCrevice = mix(0.66, 1.08, rRock.x);
+        vec3 colRock = mix(vec3(0.13, 0.135, 0.135), vec3(0.24, 0.235, 0.215), nFine.x) * strata * rockCrevice;
         // Subtle moss clinging to damper mid-slope rock ledges
         float ledgeMoss = smoothstep(-0.1, 0.35, moist) * (1.0 - smoothstep(0.55, 0.85, slope)) * (1.0 - smoothstep(1400.0, 2200.0, h));
-        colRock = mix(colRock, vec3(0.075, 0.13, 0.05), ledgeMoss * 0.35);
+        colRock = mix(colRock, vec3(0.068, 0.125, 0.048), ledgeMoss * 0.38);
 
         vec3 colSnow = vec3(0.84, 0.89, 0.96);
 
@@ -264,12 +264,15 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         colLow = mix(colLow, colGrass, grassT);
         colLow = mix(colLow, colForest, forestT);
 
-        // Coastal beach & wet wave-wash zone
-        float wetBeachT = 1.0 - smoothstep(0.0, 2.4, h);
+        // Coastal beach (only on genuinely gentle coves!) vs dark wet coastal rock on fjord walls
+        float wetBeachT = 1.0 - smoothstep(0.0, 2.2, h);
         vec3 colBeach = mix(colSandDry, colSandWet, wetBeachT);
-        float beachMask = (1.0 - smoothstep(3.0, 12.0 + macroVar * 5.0, h))
-                        * smoothstep(-2.5, 0.8, h)
-                        * (1.0 - smoothstep(0.18, 0.38, slope));
+        float beachMask = (1.0 - smoothstep(2.2, 8.5 + macroVar * 3.5, h))
+                        * smoothstep(-2.0, 0.7, h)
+                        * (1.0 - smoothstep(0.07, 0.19, slope));
+        float wetCliffMask = (1.0 - smoothstep(0.0, 6.5, h))
+                           * smoothstep(-2.5, 0.5, h)
+                           * smoothstep(0.13, 0.28, slope);
 
         float highMask = smoothstep(450.0, 1150.0, h + macroVar * 140.0);
         float tundMask = smoothstep(snowH * 0.48, snowH * 0.68, h);
@@ -277,6 +280,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec3 albedo = mix(colLow, colHighland, highMask);
         albedo = mix(albedo, colTundra, tundMask);
         albedo = mix(albedo, colBeach, beachMask);
+        albedo = mix(albedo, colRock * 0.55, wetCliffMask);
 
         // Steep cliffs & alpine scree rock band
         float rockBySlope = smoothstep(0.30, 0.56, slope + macroVar * 0.10);
@@ -294,27 +298,28 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         float landMask = smoothstep(-2.0, 1.2, h);
         albedo = mix(colOceanFloor, albedo, landMask);
 
-        // Forest undergrowth dark micro-dapple (grounds 3D trees & looks like rich canopy texture at mid-range!)
+        // Forest undergrowth dark micro-dapple (grounds 3D trees & adds tactile woodland texture!)
         float forestPresence = forestT * (1.0 - highMask * 0.8) * (1.0 - rockMask) * (1.0 - beachMask) * (1.0 - snowMask) * landMask;
-        float canopyDapple = mix(0.66, 1.12, nFine.x * 0.6 + nClose.x * 0.4);
-        albedo *= mix(1.0, canopyDapple, forestPresence * (0.55 * wMid + 0.45 * wFine));
+        float canopyDapple = mix(0.56, 1.12, nFine.x * 0.45 + nClose.x * 0.35 + nMicro.x * 0.20);
+        albedo *= mix(1.0, canopyDapple, forestPresence * (0.50 * wMid + 0.50 * wFine));
 
         // ---- Biome PBR Roughness ----
         float rough = mix(0.90, 0.76, rockMask);
         rough = mix(rough, mix(0.78, 0.08, wetBeachT), beachMask); // mirror-wet shoreline sand!
+        rough = mix(rough, 0.22, wetCliffMask);                    // wet splash-zone fjord granite
         rough = mix(rough, 0.30, snowMask);                        // crisp snow sparkle
 
         // ---- High-Frequency Micro-Albedo & Crevice AO ----
         float microAo = 1.0;
         if (uDetail > 0.5) {
-          float grit = (nFine.x - 0.5) * 0.18 * wFine
-                     + (nClose.x - 0.5) * 0.22 * wClose
-                     + (nMicro.x - 0.5) * 0.18 * wMicro;
+          float grit = (nFine.x - 0.5) * 0.22 * wFine
+                     + (nClose.x - 0.5) * 0.30 * wClose
+                     + (nMicro.x - 0.5) * 0.28 * wMicro;
           albedo *= (1.0 + grit * (1.0 - snowMask * 0.65));
           // Crevice ambient occlusion in rock fissures & forest floor
-          float rockAo = mix(1.0, mix(0.68, 1.04, rRock.x), rockMask * wFine);
-          float closeAo = mix(0.86, 1.04, nClose.x);
-          microAo = rockAo * mix(1.0, closeAo, wClose * 0.75);
+          float rockAo = mix(1.0, mix(0.64, 1.04, rRock.x), rockMask * wFine);
+          float closeAo = mix(0.80, 1.06, nClose.x);
+          microAo = rockAo * mix(1.0, closeAo, wClose * 0.82);
         }
 
         // ---- Crisp Multi-Scale Analytic Micro-Normals (tangent-projected 3D gradient) ----

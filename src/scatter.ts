@@ -18,11 +18,11 @@ import { cubeToSphereDir } from './tileGeometry';
  *    own [u0,u1) x [v0,v1) rectangle, so each tree belongs to EXACTLY ONE
  *    tile at ANY level: LOD splits re-partition the forest, they never
  *    regenerate it (no warping, no duplicates, no popping).
- *  - Density & LOD stratification: `cellM` defaults to 24 m for deep tiles
- *    (level >= 11) where individual trunks are visible. Coarser tiles
- *    (level 8..10) evaluate a power-of-2 STRIDE of the same global lattice
+ *  - Density & LOD stratification: `cellM` defaults to 16 m for deep tiles
+ *    (level >= 12) where individual trunks are visible. Coarser tiles
+ *    (level 8..11) evaluate a power-of-2 STRIDE of the same global lattice
  *    (gu % stride === 0) so their cell count per tile stays capped near
- *    64x64 — a coarse tile therefore shows an exact SUBSET of the same
+ *    48x48 — a coarse tile therefore shows an exact SUBSET of the same
  *    forest, and finer levels grow trees in rather than swapping them.
  *  - Biome gate: the same moisture/temperature/slope rules terrainColor
  *    uses, plus a medium-scale clustering fbm so forests form organic groves
@@ -48,14 +48,16 @@ const KIND_BROADLEAF = 1;
 const KIND_ROCK = 2;
 
 /** Default placement cell size (meters of face arc). */
-const DEFAULT_CELL_M = 24;
-/** Deepest levels below this evaluate a strided subset of the global lattice. */
-const STRIDE_MAX_LEVEL = 11;
+const DEFAULT_CELL_M = 16;
+/** Deepest levels below this evaluate a strided subset of the global lattice.
+ *  From level 14 down a tile spans <= 48 lattice cells per axis, so the
+ *  stride is 1 there anyway — the cap only ever thins coarse tiles. */
+const STRIDE_MAX_LEVEL = 14;
 /** Cap on evaluated lattice cells per tile axis for coarse tiles. */
-const MAX_CELLS_PER_AXIS = 64;
+const MAX_CELLS_PER_AXIS = 48;
 /** Instance world-size multipliers (geometry is ~1 unit tall). */
-const TREE_M = 10;
-const ROCK_M = 6;
+const TREE_M = 16;
+const ROCK_M = 8;
 /** Fallback planet radius when a caller passes a zero center. */
 const PLANET_R = 6_371_000;
 
@@ -77,6 +79,8 @@ const SALT = {
   colorG: 9,
   colorB: 10,
   density: 11,
+  /** Coastal/shoreline boulder roll + species accent variation. */
+  aux: 12,
 } as const;
 
 /** Deterministic [0,1) roll for global lattice cell (gu,gv) on `face`. */
@@ -229,7 +233,6 @@ function computeScatter(
         slope = Math.min((Math.abs(hU - h) + Math.abs(hV - h)) / (2 * cellM), 1);
       }
       if (h <= 0) continue;
-      if (h < 7) continue; // beach
 
       // Biome gate — exact shared terrainMoisture() from terrain.ts
       const m = terrainMoisture(_n.x, _n.y, _n.z);
@@ -252,25 +255,49 @@ function computeScatter(
 
       const rDensity = roll(gu, gv, face, SALT.density);
       const rKind = roll(gu, gv, face, SALT.kind);
+      const rAux = roll(gu, gv, face, SALT.aux);
 
-      // Per-instance linear RGB tint, 0.7..1.25 per channel.
+      // Per-instance linear RGB tint, species-specific natural palettes:
+      //  - conifers: deep blue-spruce through vivid emerald pine
+      //  - broadleaves: sunlit olive / lime / rich green, with ~8% warm
+      //    golden-olive accent trees so woodland reads as mixed, not cloned
       const tintOf = (kind: number): [number, number, number] => {
-        let tr = 0.70 + 0.55 * roll(gu, gv, face, SALT.colorR);
-        let tg = 0.70 + 0.55 * roll(gu, gv, face, SALT.colorG);
-        let tb = 0.70 + 0.55 * roll(gu, gv, face, SALT.colorB);
+        const cR = roll(gu, gv, face, SALT.colorR);
+        const cG = roll(gu, gv, face, SALT.colorG);
+        const cB = roll(gu, gv, face, SALT.colorB);
+        let tr = 0.74 + 0.46 * cR;
+        let tg = 0.74 + 0.46 * cG;
+        let tb = 0.74 + 0.46 * cB;
         if (kind === KIND_PINE) {
-          tr *= 0.92; tb *= 1.05; // cooler, bluer conifers
+          // spruce..emerald axis: cool/blue at one end, vivid green at the other
+          const spruce = roll(gu, gv, face, SALT.aux);
+          tr *= 0.84 + 0.18 * (1 - spruce);
+          tg *= 0.90 + 0.18 * spruce;
+          tb *= 0.98 + 0.24 * spruce;
+          tg *= 0.94 + 0.12 * wet; // moisture deepens the needles
         } else if (kind === KIND_BROADLEAF) {
-          tr *= 1.08; tg *= 1.03; // warmer, brighter broadleaf
+          if (rAux < 0.08) {
+            // warm golden-olive accent tree
+            tr *= 1.30; tg *= 1.10; tb *= 0.72;
+          } else {
+            // sunlit olive -> lime -> rich green
+            tr *= 1.00 + 0.18 * cG;
+            tg *= 1.02 + 0.16 * cR;
+            tb *= 0.82 + 0.16 * cB;
+            tg *= 0.92 + 0.18 * wet;
+          }
+        } else {
+          // boulders: realistic correlated granite / slate / warm-stone tone (never pink/magenta!)
+          const stone = 0.72 + 0.44 * cR;
+          const warm = (cG - 0.5) * 0.08;
+          tr = stone * (1.02 + warm);
+          tg = stone * (1.00 + warm * 0.4);
+          tb = stone * (0.96 - warm * 0.8);
         }
-        tg *= 0.86 + 0.28 * wet;  // moisture deepens the green
-        tr *= 1 - 0.12 * cold;    // cold latitudes go duller/darker
+        tr *= 1 - 0.12 * cold; // cold latitudes go duller/darker
         tg *= 1 - 0.08 * cold;
-        return [
-          Math.min(Math.max(tr, 0.7), 1.25),
-          Math.min(Math.max(tg, 0.7), 1.25),
-          Math.min(Math.max(tb, 0.7), 1.25),
-        ];
+        const cc = (x: number): number => Math.min(Math.max(x, 0.6), 1.35);
+        return [cc(tr), cc(tg), cc(tb)];
       };
 
       const rScale = roll(gu, gv, face, SALT.scale);
@@ -298,11 +325,13 @@ function computeScatter(
         let s: number;
         let sy: number;
         if (kind === KIND_ROCK) {
-          s = (0.6 + 0.9 * rScale) * ROCK_M;
-          sy = s * (0.7 + 0.5 * rScaleY);
+          s = (0.55 + 0.75 * rScale) * ROCK_M;
+          sy = s * (0.70 + 0.50 * rScaleY);
         } else {
-          s = (0.8 + 0.9 * rScale) * TREE_M;
-          sy = s * (0.9 + 0.35 * rScaleY);
+          // Trees ~13..28 m tall: readable as individual trunks at 50 m and as
+          // a continuous canopy at 2,000 m.
+          s = (0.80 + 0.75 * rScale) * TREE_M;
+          sy = s * (0.98 + 0.14 * rScaleY);
         }
         _scl.set(s, sy, s);
         out.push({
@@ -313,13 +342,28 @@ function computeScatter(
       };
 
       if (rocky) {
-        // Bare-rock band / steep slopes: sparse rocks only.
-        if (rDensity < 0.10 * (0.35 + 0.65 * grove)) emit(KIND_ROCK, tintOf(KIND_ROCK));
+        // Alpine scree / cliff band: boulders only, denser on the highest,
+        // craggiest ground so cliffs read as broken rock instead of a wall.
+        const scree = h > snowH * 0.60 || slope > 0.50;
+        const rockP = scree
+          ? 0.24 * (0.45 + 0.55 * grove)
+          : 0.10 * (0.35 + 0.65 * grove);
+        if (rDensity < rockP) emit(KIND_ROCK, tintOf(KIND_ROCK));
         continue;
       }
 
+      // Rocky shoreline boulder clusters: craggy coast right at the surf line
+      // and the low cliffs above it (h 0.8..14 m, slope > 0.22). ~30% of such
+      // cells, grove-modulated, so shores read as boulder fields, not walls.
+      if (h >= 0.8 && h < 14 && slope > 0.22 && rAux < 0.30) {
+        emit(KIND_ROCK, tintOf(KIND_ROCK));
+        continue;
+      }
+
+      if (h < 3.5) continue; // beach / dune line: trees start behind the sand
+
       // Vegetated band: forest density by moisture x grove cluster.
-      const forestness = (0.10 + 0.52 * wet) * grove;
+      const forestness = (0.18 + 0.62 * wet) * (0.25 + 0.75 * grove);
       if (rDensity < forestness) {
         // Cooler / higher / drier ground favours conifers; warm wet lowlands
         // get a mixed broadleaf-dominant stand. Never all-or-nothing so the
@@ -490,50 +534,69 @@ function mergeParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
 }
 
 /**
- * Conifer: trunk + 3 stacked slightly-irregular cone tiers (widest at the
- * bottom, narrowest at the top) with vertex colors that darken toward the
- * lower/inner tiers. Height ~1 unit; instance matrices scale to 8-17 m.
+ * AAA conifer: tapered bark trunk + 5 overlapping irregular swept-down cone
+ * tiers (widest drooping skirt at the bottom, slender spire tip at the top),
+ * with a strong internal vertical AO ramp in aCol — deep forest shadow under
+ * each tier, sunlit blue-green needle tips on the outer/upper boughs.
+ * Height ~1 unit; instance matrices scale to ~13..28 m.
  */
 export function makePineGeometry(): THREE.BufferGeometry {
-  const TOP = 0.98;
+  const TOP = 1.0;
   const parts: THREE.BufferGeometry[] = [];
 
-  const trunk = new THREE.CylinderGeometry(0.045, 0.085, 0.36, 6, 1, false).toNonIndexed();
-  trunk.translate(0, 0.18, 0);
+  // Tapered 7-sided bark trunk, warm dark reddish-brown.
+  const trunk = new THREE.CylinderGeometry(0.040, 0.108, 0.52, 7, 1, false).toNonIndexed();
+  trunk.translate(0, 0.26, 0);
   trunk.computeVertexNormals();
-  setVegAttrs(trunk, () => [0.20, 0.13, 0.07], TOP);
+  setVegAttrs(trunk, (_x, y) => {
+    const k = 0.70 + 0.40 * clamp01(y / 0.52); // root flare sits in shadow
+    return [0.165 * k, 0.088 * k, 0.058 * k];
+  }, TOP);
   parts.push(trunk);
 
-  // yBase, height, radius, shade (0 = lowest/darkest tier)
+  // 5 tiers: yBase, height, radius, shade (0 = lowest/darkest tier).
   const tiers: Array<[number, number, number, number]> = [
-    [0.24, 0.40, 0.32, 0.0],
-    [0.46, 0.34, 0.25, 0.5],
-    [0.66, 0.30, 0.17, 1.0],
+    [0.20, 0.46, 0.40, 0.00],
+    [0.35, 0.42, 0.33, 0.25],
+    [0.50, 0.38, 0.26, 0.50],
+    [0.64, 0.34, 0.19, 0.75],
+    [0.76, 0.24, 0.12, 1.00],
   ];
-  for (const [yb, hgt, rad, shade] of tiers) {
-    const cone = new THREE.ConeGeometry(rad, hgt, 9, 1).toNonIndexed();
+  const SEG = 10;
+  for (let ti = 0; ti < tiers.length; ti++) {
+    const [yb, hgt, rad, shade] = tiers[ti];
+    // openEnded: no interior cap to z-fight inside the canopy
+    const cone = new THREE.ConeGeometry(rad, hgt, SEG, 1, true).toNonIndexed();
     const p = cone.getAttribute('position') as THREE.BufferAttribute;
-    // Per-vertex radial jitter keyed on the (duplicated) vertex position, so
-    // shared corners move together and the tier stays watertight.
     for (let i = 0; i < p.count; i++) {
       const x = p.getX(i);
       const y = p.getY(i);
       const z = p.getZ(i);
       const ang = Math.atan2(z, x);
-      const j = 0.84 + 0.30 * hash3a(
-        Math.round(ang * 131), Math.round(y * 523), Math.round(rad * 977), SEED + 2200,
-      );
-      p.setXYZ(i, x * j, y, z * j);
+      const hs = Math.round(ang * 977);
+      const t = clamp01((y + hgt * 0.5) / hgt); // 0 = base rim, 1 = spire tip
+      // Deterministic radial spread per angular step. Keyed on the angle (not
+      // the vertex index) so shared corners move together and the tier stays
+      // watertight.
+      const j = 0.76 + 0.46 * hash3a(hs, ti * 37, 3, SEED + 2200);
+      // Swept-down bough droop: the outer rim hangs below the tier base by a
+      // per-branch random amount while the spire tip stays clean, so each
+      // tier reads as organic layered boughs instead of a smooth cone.
+      const d0 = (1 - t) * (1 - t) * hgt * (0.22 + 0.42 * hash3a(hs, ti * 53, 7, SEED + 2210));
+      const droop = Math.min(d0, yb * 0.85); // never punch through the ground
+      p.setXYZ(i, x * j, y - droop, z * j);
     }
     cone.translate(0, yb + hgt * 0.5, 0);
     cone.computeVertexNormals();
-    const br = 0.085 + 0.045 * shade;
-    const bg = 0.20 + 0.10 * shade;
-    const bb = 0.075 + 0.04 * shade;
     setVegAttrs(cone, (_x, y) => {
       const t = clamp01((y - yb) / hgt);
-      const k = 0.72 + 0.28 * t; // darken toward the inner/lower part
-      return [br * k, bg * k, bb * k];
+      const lit = (0.38 + 0.62 * t) * (0.66 + 0.34 * shade);
+      const blue = 0.25 + 0.75 * t; // tips lean blue-green (spruce)
+      return [
+        0.105 * lit * (1.0 - 0.12 * blue),
+        0.250 * lit,
+        0.132 * lit * (1.0 + 0.38 * blue),
+      ];
     }, TOP);
     parts.push(cone);
   }
@@ -541,44 +604,72 @@ export function makePineGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Broadleaf: trunk + 4 clustered, slightly-perturbed icosahedron crown blobs
- * (rounded silhouette). Upper foliage is brighter, the underside darker.
+ * AAA broadleaf: tapered trunk + 2 angled main branches + 7 clustered
+ * irregular foliage lobes (lower wide boughs + domed sunlit crown). Canopy
+ * aCol carries a rich AO gradient: dark shaded interior/underside (0.42x)
+ * to vibrant sunlit emerald upper crown (1.18x).
  */
 export function makeBroadleafGeometry(): THREE.BufferGeometry {
-  const TOP = 1.02;
+  const TOP = 1.05;
   const parts: THREE.BufferGeometry[] = [];
 
-  const trunk = new THREE.CylinderGeometry(0.055, 0.10, 0.44, 6, 1, false).toNonIndexed();
-  trunk.translate(0, 0.22, 0);
+  const trunk = new THREE.CylinderGeometry(0.050, 0.118, 0.48, 7, 1, false).toNonIndexed();
+  trunk.translate(0, 0.24, 0);
   trunk.computeVertexNormals();
-  setVegAttrs(trunk, () => [0.22, 0.14, 0.075], TOP);
+  setVegAttrs(trunk, (_x, y) => {
+    const k = 0.68 + 0.42 * clamp01(y / 0.48);
+    return [0.180 * k, 0.110 * k, 0.064 * k];
+  }, TOP);
   parts.push(trunk);
 
-  // x, y, z, radius of each crown blob
-  const blobs: Array<[number, number, number, number]> = [
-    [0.0, 0.66, 0.0, 0.30],
-    [0.19, 0.58, 0.06, 0.22],
-    [-0.16, 0.60, -0.07, 0.21],
-    [0.03, 0.82, -0.02, 0.20],
+  // 2 subtle angled main branches reaching up into the canopy.
+  // tiltZ, tiltX, length, baseY
+  const branches: Array<[number, number, number, number]> = [
+    [0.44, 0.12, 0.36, 0.34],
+    [-0.38, -0.16, 0.31, 0.30],
   ];
-  for (const [bx, by, bz, br] of blobs) {
+  for (const [tz, tx, len, by] of branches) {
+    const br = new THREE.CylinderGeometry(0.014, 0.034, len, 5, 1, false).toNonIndexed();
+    br.translate(0, len * 0.5, 0);
+    br.rotateZ(tz);
+    br.rotateX(tx);
+    br.translate(0, by, 0);
+    br.computeVertexNormals();
+    setVegAttrs(br, () => [0.160, 0.098, 0.058], TOP);
+    parts.push(br);
+  }
+
+  // 7 clustered irregular lobes: x, y, z, radius, squashY, squashXZ.
+  const blobs: Array<[number, number, number, number, number, number]> = [
+    [0.00, 0.60, 0.00, 0.34, 0.86, 1.06],
+    [0.27, 0.66, 0.09, 0.26, 0.92, 0.94],
+    [-0.25, 0.62, -0.12, 0.25, 0.88, 1.02],
+    [0.11, 0.79, -0.23, 0.24, 0.95, 0.92],
+    [-0.15, 0.81, 0.21, 0.23, 0.93, 0.96],
+    [0.02, 0.93, 0.02, 0.21, 1.02, 0.90],
+    [-0.21, 0.73, 0.06, 0.20, 0.90, 1.00],
+  ];
+  for (let bi = 0; bi < blobs.length; bi++) {
+    const [bx, by, bz, br, sy, sxz] = blobs[bi];
     const g = nonIndexed(new THREE.IcosahedronGeometry(br, 1));
     const p = g.getAttribute('position') as THREE.BufferAttribute;
     for (let i = 0; i < p.count; i++) {
       const x = p.getX(i);
       const y = p.getY(i);
       const z = p.getZ(i);
-      const j = 0.86 + 0.24 * hash3a(
-        Math.round(x * 311), Math.round(y * 311), Math.round(z * 311), SEED + 2300,
+      // Organic radial perturbation, a different salt per lobe so the 7 lobes
+      // never repeat the same silhouette.
+      const j = 0.80 + 0.34 * hash3a(
+        Math.round(x * 311), Math.round(y * 311), Math.round(z * 311), SEED + 2300 + bi * 101,
       );
-      p.setXYZ(i, x * j, y * j, z * j);
+      p.setXYZ(i, x * j * sxz, y * j * sy, z * j * sxz);
     }
     g.translate(bx, by, bz);
     g.computeVertexNormals();
     setVegAttrs(g, (_x, y) => {
-      const t = clamp01((y - 0.42) / 0.6); // brighter upper foliage
-      const k = 0.62 + 0.55 * t;
-      return [0.13 * k, 0.30 * k, 0.095 * k];
+      const t = smoothstep01(0.36, 1.00, y);
+      const k = 0.42 + 0.76 * t; // 0.42x underside -> 1.18x sunlit crown
+      return [0.118 * k, 0.300 * k, 0.088 * k];
     }, TOP);
     parts.push(g);
   }
@@ -586,15 +677,32 @@ export function makeBroadleafGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Boulder: faceted icosahedron with hash3a vertex jitter (deterministic),
- * slightly flattened, gray-brown vertex colors and aHeightNorm.
+ * AAA boulder: crisp flat-shaded icosahedron (detail 2) with deterministic
+ * radial jitter + planar strata cuts that slice off convex chunks, strata
+ * color banding in aCol, warm grey granite with a mossy greenish tint on the
+ * upper facets (y > 0.55). Grounded (y >= 0) with aHeightNorm in [0, 1].
  */
 export function makeRockGeometry(): THREE.BufferGeometry {
-  const g = nonIndexed(new THREE.IcosahedronGeometry(0.5, 1));
+  const g = nonIndexed(new THREE.IcosahedronGeometry(0.55, 2));
   const p = g.getAttribute('position') as THREE.BufferAttribute;
   const n = p.count;
-  const col = new Float32Array(n * 3);
-  const hn = new Float32Array(n);
+
+  // Planar cuts (normal + offset): every vertex outside the half-space is
+  // projected back onto the plane, so the boulder grows crisp craggy facets.
+  const planes: Array<[number, number, number, number]> = [
+    [0.62, 0.52, 0.58, 0.44],
+    [-0.72, 0.26, 0.64, 0.42],
+    [0.16, -0.86, 0.48, 0.40],
+    [-0.36, -0.42, -0.84, 0.43],
+    [0.30, 0.88, -0.36, 0.46],
+  ];
+  for (const pl of planes) {
+    const inv = 1 / Math.hypot(pl[0], pl[1], pl[2]);
+    pl[0] *= inv;
+    pl[1] *= inv;
+    pl[2] *= inv;
+  }
+
   const ys = new Float32Array(n);
   let yMin = Infinity;
   let yMax = -Infinity;
@@ -602,27 +710,59 @@ export function makeRockGeometry(): THREE.BufferGeometry {
     const x = p.getX(i);
     const y = p.getY(i);
     const z = p.getZ(i);
-    const j = 0.78 + 0.44 * hash3a(
-      Math.round(x * 311), Math.round(y * 311), Math.round(z * 311), SEED + 9100,
+    const j = 0.80 + 0.40 * hash3a(
+      Math.round(x * 397), Math.round(y * 397), Math.round(z * 397), SEED + 9100,
     );
-    const yj = y * j * 0.72;
-    p.setXYZ(i, x * j, yj, z * j);
-    ys[i] = yj;
-    if (yj < yMin) yMin = yj;
-    if (yj > yMax) yMax = yj;
-    const shade = 0.30 + j * 0.16;
-    col[i * 3] = shade * 1.06;
-    col[i * 3 + 1] = shade * 0.99;
-    col[i * 3 + 2] = shade * 0.90;
+    let vx = x * j;
+    let vy = y * j;
+    let vz = z * j;
+    for (const [nx, ny, nz, d] of planes) {
+      const dp = vx * nx + vy * ny + vz * nz;
+      if (dp > d) {
+        const e = dp - d;
+        vx -= nx * e;
+        vy -= ny * e;
+        vz -= nz * e;
+      }
+    }
+    vy *= 0.88; // settle: boulders are wider than they are tall
+    p.setXYZ(i, vx, vy, vz);
+    ys[i] = vy;
+    if (vy < yMin) yMin = vy;
+    if (vy > yMax) yMax = vy;
   }
-  // Ground contact: aHeightNorm 0 at the lowest facet, 1 at the top, and the
-  // boulder sits on the ground plane like the trees do.
+
+  // Ground contact: aHeightNorm 0 at the lowest facet, 1 at the top.
   const span = Math.max(yMax - yMin, 1e-6);
+  const hn = new Float32Array(n);
   for (let i = 0; i < n; i++) hn[i] = clamp01((ys[i] - yMin) / span);
   g.translate(0, -yMin, 0);
-  g.setAttribute('aCol', new THREE.BufferAttribute(col, 3));
   g.setAttribute('aHeightNorm', new THREE.BufferAttribute(hn, 1));
-  g.computeVertexNormals();
+  g.computeVertexNormals(); // non-indexed -> crisp per-face normals
+
+  const nAttr = g.getAttribute('normal') as THREE.BufferAttribute;
+  const col = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const yN = hn[i];
+    // Horizontal strata banding: each layer shifts tone slightly.
+    const band = Math.floor(yN * 7);
+    const tone = 0.86 + 0.24 * hash3a(band, 5, 13, SEED + 9200);
+    const grain = 0.94 + 0.12 * hash3a(
+      Math.round(p.getX(i) * 173), Math.round(p.getY(i) * 173), Math.round(p.getZ(i) * 173),
+      SEED + 9300,
+    );
+    // Mossy greenish tint on upward-facing facets near the top.
+    const moss =
+      smoothstep01(0.55, 0.98, yN) * smoothstep01(0.20, 0.80, nAttr.getY(i)) * 0.60;
+    const base = 0.315 * tone * grain;
+    const r0 = base * 1.03;
+    const g0 = base * 0.99;
+    const b0 = base * 0.92;
+    col[i * 3] = r0 * (1 - moss) + 0.205 * tone * moss;
+    col[i * 3 + 1] = g0 * (1 - moss) + 0.295 * tone * moss;
+    col[i * 3 + 2] = b0 * (1 - moss) + 0.160 * tone * moss;
+  }
+  g.setAttribute('aCol', new THREE.BufferAttribute(col, 3));
   g.computeBoundingSphere();
   return g;
 }

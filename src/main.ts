@@ -738,7 +738,7 @@ const posMod = (v: number, m: number): number => ((v % m) + m) % m;
 const fmtDist = (m: number): string =>
   m >= 1e6 ? (m / 1e6).toFixed(2) + ' Mm' : m >= 1e4 ? (m / 1e3).toFixed(1) + ' km' : m.toFixed(1) + ' m';
 
-const SIM_VERSION = 'sim v13.0-aaa-agx-bloom-nubis';
+const SIM_VERSION = 'sim v13.1-aaa-final';
 
 const auto = new AutoPilot(rig, world);
 world.abs(rig.camera.position, absCam); // autopilot placed the camera

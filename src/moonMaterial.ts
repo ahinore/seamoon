@@ -5,8 +5,13 @@ import * as THREE from 'three';
  *
  * Upgrades:
  *  - Precision-safe 4096m-periodic micro-regolith bump normal & albedo grit (uOriginMod)
- *  - Lommel-Seeliger + Lambert dusty regolith reflectance + subtle opposition surge
- *  - Linear HDR output (unified ACES tonemapping applied in RendererPipeline)
+ *  - Multi-scale periodic 3D Voronoi micro-craters (32 m craterlets + 4 m pockmarks)
+ *    with analytic bowl/rim height derivative -> tangent-plane normal perturbation,
+ *    bright ejecta rims and cavity-AO bowl floors
+ *  - 3-octave periodic micro-grit normals (16 m / 2.56 m / 0.4 m) + mineral micro-glint
+ *  - Hapke / Lommel-Seeliger dusty regolith reflectance with a crisp vacuum terminator
+ *    and a sharp opposition surge (backscatter)
+ *  - Linear HDR output (unified AgX tonemapping applied in RendererPipeline)
  */
 export function makeMoonMaterial(
   sunDir: { value: THREE.Vector3 },
@@ -58,6 +63,8 @@ export function makeMoonMaterial(
         return fract((p.x + p.y) * p.z);
       }
 
+      // 4096m-periodic value noise with analytic gradient.
+      // Returns vec4(value in [0,1], dVal/dx, dVal/dy, dVal/dz).
       vec4 mNoise3Grad(vec3 x, float period) {
         vec3 i = floor(x);
         vec3 f = fract(x);
@@ -92,35 +99,162 @@ export function makeMoonMaterial(
         return vec4(val, grad);
       }
 
+      // Periodic 3D Voronoi distance field. Returns vec4(r, gradX, gradY, gradZ)
+      // where r = distance to the nearest jittered feature point and grad = unit
+      // radial direction. rnd = a stable per-cell random in [0,1] (crater size/depth).
+      vec4 mVoroDist(vec3 p, float period, out float rnd) {
+        vec3 base = floor(p);
+        float best = 1e20;
+        vec3 bd = vec3(0.0, 0.0, 1.0);
+        vec3 bc = base;
+        for (int k = -1; k <= 1; ++k) {
+          for (int j = -1; j <= 1; ++j) {
+            for (int i = -1; i <= 1; ++i) {
+              vec3 cell = base + vec3(float(i), float(j), float(k));
+              vec3 cc = mod(cell, period);
+              vec3 fp = cell + vec3(
+                mHash13(cc),
+                mHash13(cc + vec3(17.3, 9.1, 3.7)),
+                mHash13(cc + vec3(41.7, 27.9, 13.1))
+              );
+              vec3 d = p - fp;
+              float dd = dot(d, d);
+              if (dd < best) {
+                best = dd;
+                bd = d;
+                bc = cell;
+              }
+            }
+          }
+        }
+        float r = sqrt(best);
+        rnd = mHash13(mod(bc, period) + vec3(53.1, 11.7, 91.3));
+        return vec4(r, bd / max(r, 1e-5));
+      }
+
+      // Crater height profile in cell units. Returns vec2(height, dHeight/dr).
+      // Parabolic bowl (floor below zero) + raised rim ring, support to 1.4 R.
+      vec2 mCraterProfile(float r, float R, float D, float H) {
+        float Rr = 1.4 * R;
+        if (r < R) {
+          float t = r / R;
+          return vec2(D * (t * t - 1.0), 2.0 * D * r / (R * R));
+        }
+        if (r < Rr) {
+          float Rm = 1.2 * R;
+          float W = 0.2 * R;
+          float u = (r - Rm) / W;
+          return vec2(H * (1.0 - u * u), -2.0 * H * u / W);
+        }
+        return vec2(0.0, 0.0);
+      }
+
+      // One octave of micro-craters. Returns the surface height gradient (slope,
+      // dimensionless) in the tangent plane basis, plus cavity-AO and rim-glow masks.
+      vec3 mCraterOctave(
+        vec3 p, float period, float baseR, float depthK, float rimK,
+        out float ao, out float rimGlow
+      ) {
+        float rnd;
+        vec4 v = mVoroDist(p, period, rnd);
+        float r = v.x;
+        vec3 rad = v.yzw;
+        float R = baseR * (0.45 + 0.85 * rnd);
+        float D = R * depthK * (0.7 + 0.6 * fract(rnd * 7.13));
+        float H = R * rimK;
+        vec2 pr = mCraterProfile(r, R, D, H);
+
+        // Bowl floor darkening (cavity AO), fades to zero at the rim.
+        float t = clamp(r / max(R, 1e-5), 0.0, 1.0);
+        ao = (r < R) ? -(1.0 - t * t) : 0.0;
+        // Fresh bright rim ring + a fading ejecta halo outside it.
+        float ring = exp(-pow((r - 1.18 * R) / (0.20 * R), 2.0));
+        float halo = 0.30 * exp(-max(r - R, 0.0) / (0.6 * R));
+        rimGlow = ring + halo;
+
+        return rad * pr.y;
+      }
+
       void main() {
         vec3 N0 = normalize(gl_FrontFacing ? vN : -vN);
         vec3 V = normalize(cameraPosition - vWorld);
         float dist = distance(cameraPosition, vWorld);
 
-        // Micro-regolith normal & dust grit near surface (precision-safe via uOriginMod)
+        // Precision-safe periodic domain (uOriginMod keeps float32 exact).
+        vec3 dp = vWorld + uOriginMod;
+
+        // ---- Multi-scale dusty regolith micro-grit (3 octaves) ----
         vec3 N = N0;
         vec3 albedo = vCol;
-        float wFine = 1.0 - smoothstep(800.0, 6000.0, dist);
-        float wMic  = 1.0 - smoothstep(40.0, 400.0, dist);
+        float wFine  = 1.0 - smoothstep(800.0, 6000.0, dist);   // 16 m
+        float wMic   = 1.0 - smoothstep(40.0, 400.0, dist);     // 2.56 m
+        float wUltra = 1.0 - smoothstep(6.0, 90.0, dist);       // 0.4 m
+        float sparkle = 0.0;
         if (wFine > 0.001) {
-          vec3 dp = vWorld + uOriginMod;
-          vec4 n1 = mNoise3Grad(dp * (1.0 / 16.0), 256.0);
-          vec4 n2 = wMic > 0.001 ? mNoise3Grad(dp * (1.0 / 2.0), 2048.0) : vec4(0.5, 0.0, 0.0, 0.0);
-          vec3 g = n1.yzw * (0.42 * wFine) + n2.yzw * (0.35 * wMic);
+          vec4 n16 = mNoise3Grad(dp * (1.0 / 16.0), 256.0);
+          vec3 g = n16.yzw * (0.42 * wFine);
+          float grit = (n16.x - 0.5) * 0.22 * wFine;
+          if (wMic > 0.001) {
+            vec4 n25 = mNoise3Grad(dp * (1.0 / 2.56), 1600.0);
+            g += n25.yzw * (0.34 * wMic);
+            grit += (n25.x - 0.5) * 0.15 * wMic;
+          }
+          if (wUltra > 0.001) {
+            vec4 n04 = mNoise3Grad(dp * (1.0 / 0.4), 10240.0);
+            g += n04.yzw * (0.26 * wUltra);
+            grit += (n04.x - 0.5) * 0.10 * wUltra;
+            sparkle = pow(max(0.0, n04.x - 0.60) / 0.40, 6.0);
+          }
           g -= N0 * dot(g, N0);
           N = normalize(N0 - g);
-          albedo *= 1.0 + (n1.x - 0.5) * 0.22 * wFine + (n2.x - 0.5) * 0.16 * wMic;
+          albedo *= 1.0 + grit;
         }
 
-        // Rough lunar regolith (Lommel-Seeliger + Lambert blend: realistic dusty backscatter)
-        float ndl = max(dot(N, uSunDir), 0.0);
+        // ---- Multi-scale periodic micro-craters (2 octaves) ----
+        float wC32 = 1.0 - smoothstep(600.0, 3500.0, dist);     // 32 m craterlets
+        float wC4  = 1.0 - smoothstep(40.0, 260.0, dist);       // 4 m pockmarks
+        float aoSum = 0.0;
+        float rimSum = 0.0;
+        vec3 gCrater = vec3(0.0);
+        if (wC32 > 0.002) {
+          float ao, rim;
+          vec3 gc = mCraterOctave(dp * (1.0 / 32.0), 128.0, 0.34, 0.26, 0.055, ao, rim);
+          gCrater += gc * (0.62 * wC32);
+          aoSum += ao * wC32;
+          rimSum += rim * wC32;
+        }
+        if (wC4 > 0.002) {
+          float ao, rim;
+          vec3 gc = mCraterOctave(dp * (1.0 / 4.0), 1024.0, 0.34, 0.30, 0.07, ao, rim);
+          gCrater += gc * (0.52 * wC4);
+          aoSum += ao * 0.8 * wC4;
+          rimSum += rim * 0.8 * wC4;
+        }
+        if (abs(gCrater.x) + abs(gCrater.y) + abs(gCrater.z) > 1e-6) {
+          gCrater -= N0 * dot(gCrater, N0);
+          N = normalize(N - gCrater);
+        }
+        albedo *= clamp(1.0 + aoSum * 0.34 + rimSum * 0.30, 0.55, 1.55);
+
+        // ---- Hapke / Lommel-Seeliger dusty lunar reflectance ----
+        float ndlS = dot(N, uSunDir);
+        float ndl = max(ndlS, 0.0);
         float ndv = max(dot(N, V), 0.05);
         float ls = (ndl / max(ndl + ndv, 0.08)) * 1.45;
-        float diff = mix(ndl, ls, 0.42);
-        float opp = pow(max(dot(V, uSunDir), 0.0), 6.0) * 0.18;
+        float diff = mix(ndl, ls, 0.46);
+        // Vacuum terminator: crisp cut, no atmospheric bleed.
+        diff *= smoothstep(0.0, 0.045, ndlS + 0.012);
+        // Sharp opposition surge (backscatter brightening near full phase).
+        float opp = pow(max(dot(V, uSunDir), 0.0), 10.0) * 0.30 * ndl;
 
-        // Linear HDR sunlit regolith + faint earthshine ambient
-        vec3 col = albedo * (0.015 + (diff + opp * ndl) * 1.35) + vec3(0.008, 0.010, 0.014);
+        // Linear HDR sunlit regolith + faint cool earthshine floor.
+        vec3 col = albedo * (0.006 + (diff + opp) * 1.5) + vec3(0.004, 0.006, 0.011);
+
+        // Subtle sunlit mineral micro-glint (roughness ~ 0.85 -> broad lobe).
+        if (sparkle > 0.001) {
+          float lobe = pow(max(dot(reflect(-uSunDir, N), V), 0.0), 8.0);
+          col += vec3(1.0, 0.98, 0.94) * sparkle * lobe * wUltra * ndl * 0.5;
+        }
 
         if (uLampOn > 0.001) {
           vec3 toLamp = uLampPos - vWorld;

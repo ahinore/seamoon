@@ -259,8 +259,8 @@ export function buildTileGeometry(
         colors[ptr + 1] = c[1];
         colors[ptr + 2] = c[2];
       }
-      biomes[bptr] = h;
-      biomes[bptr + 1] = slope;
+      biomes[bptr] = skirt ? Math.min(h, 120) : h;
+      biomes[bptr + 1] = skirt ? 1.0 : slope;
       biomes[bptr + 2] = body.moisture ? body.moisture(hx, hy, hz) : 0;
       biomes[bptr + 3] = Math.asin(Math.min(Math.max(hy, -1), 1));
       ptr += 3;

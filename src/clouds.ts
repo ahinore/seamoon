@@ -197,16 +197,16 @@ const CLOUD_FS = /* glsl */ `
     if (coverage * hGrad <= 0.01) return cirrusDens;
 
     // From orbit (spaceBlend -> 1): crisp swirling NASA Blue Marble cyclones & filaments
-    // (~45% coverage so emerald continents, ochre deserts, and deep sapphire oceans shine through!)
+    // (~42% coverage so emerald continents, ochre deserts, and deep sapphire oceans shine through!)
     if (spaceBlend > 0.80) {
       vec3 orbUvw1 = pKm * 0.0085 + vec3(uTime * 0.0002, 0.0, 0.0);
-      vec3 orbUvw2 = pKm * 0.024  - vec3(0.0, uTime * 0.0001, uTime * 0.00015);
+      vec3 orbUvw2 = pKm * 0.026  - vec3(0.0, uTime * 0.0001, uTime * 0.00015);
       float orbMod1 = texture(uShapeTex, orbUvw1).r;
       float orbMod2 = texture(uShapeTex, orbUvw2).g;
-      float orbDetail = orbMod1 * 0.68 + orbMod2 * 0.32;
-      float orbFront = smoothstep(0.36, 0.88, coverage * (0.58 + 0.72 * orbDetail));
-      float dOrb = orbFront * hGrad * (0.78 + 0.50 * wetness);
-      return max(dOrb, cirrusDens * 1.15);
+      float orbDetail = orbMod1 * 0.66 + orbMod2 * 0.34;
+      float orbFront = smoothstep(0.41, 0.89, coverage * (0.55 + 0.74 * orbDetail));
+      float dOrb = orbFront * hGrad * (0.76 + 0.48 * wetness);
+      return max(dOrb, cirrusDens * 1.05);
     }
 
     // Anvil top widening for tall cumulonimbus
@@ -330,14 +330,14 @@ const CLOUD_FS = /* glsl */ `
 
     vec4 currOut = vec4(0.0);
     if (tEnd > tStart + 0.015) {
-      int maxSteps = int(mix(44.0, 26.0, spaceBlend));
+      int maxSteps = int(mix(44.0, 32.0, spaceBlend));
       float span = tEnd - tStart;
       float baseDt = span / float(maxSteps);
 
-      // Spatio-temporal Interleaved Gradient Noise jitter
+      // Spatio-temporal Interleaved Gradient Noise jitter (gentler in orbit to kill limb dither)
       vec2 px = vUv * uResolution;
       float ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
-      float jitter = fract(ign + mod(uFrameIdx, 16.0) * 0.61803398875);
+      float jitter = fract(ign + mod(uFrameIdx, 16.0) * 0.61803398875) * mix(1.0, 0.25, spaceBlend);
 
       float cosTheta = dot(rd, uSunDir);
       vec3 accumLight = vec3(0.0);

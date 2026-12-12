@@ -201,13 +201,17 @@ export function makeVegMaterial(
         float dayFade = smoothstep(-0.12, 0.08, sunH);
 
         // Wrapped diffuse + ground/interior AO + warm sunlit canopy SSS translucency
-        float ndl = clamp((dot(N, uSunDir) + 0.25) / 1.25, 0.0, 1.0);
-        float ao = mix(0.32, 1.05, smoothstep(0.0, 0.72, vHeightNorm));
-        float backLight = pow(clamp(dot(-uSunDir, V), 0.0, 1.0), 2.8)
-          * 0.52 * smoothstep(0.22, 0.85, vHeightNorm);
-        // Subtle sunlit waxy leaf sheen
+        // Fade SSS & leaf sheen at low sunset angles and long distance so distant
+        // silhouetted hillside trees never sparkle as yellow-green fireflies!
+        float ndl = clamp((dot(N, uSunDir) + 0.22) / 1.22, 0.0, 1.0);
+        float ao = mix(0.28, 1.04, smoothstep(0.0, 0.72, vHeightNorm));
+        float nearSss = (1.0 - smoothstep(140.0, 1100.0, dist)) * smoothstep(0.06, 0.34, sunH);
+        float backLight = pow(clamp(dot(-uSunDir, V), 0.0, 1.0), 3.0)
+          * 0.46 * smoothstep(0.24, 0.85, vHeightNorm) * nearSss;
+        // Subtle sunlit waxy leaf sheen (near range only)
         vec3 H = normalize(V + uSunDir);
-        float sheen = pow(max(dot(N, H), 0.0), 18.0) * 0.09 * smoothstep(0.30, 0.85, vHeightNorm);
+        float sheen = pow(max(dot(N, H), 0.0), 20.0) * 0.08
+          * smoothstep(0.30, 0.85, vHeightNorm) * (1.0 - smoothstep(80.0, 750.0, dist)) * smoothstep(0.04, 0.25, sunH);
 
         vec3 col;
         if (uUseEnvLut > 0.5) {
