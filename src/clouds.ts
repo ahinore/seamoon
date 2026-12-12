@@ -164,10 +164,9 @@ const CLOUD_FS = /* glsl */ `
 
   // Cloud vertical profile by cloud type (0 = stratus, 0.5 = cumulus, 1 = cumulonimbus anvil)
   float heightGradient(float hFrac, float cloudType) {
-    float stratus = smoothstep(0.0, 0.06, hFrac) * (1.0 - smoothstep(0.14, 0.28, hFrac));
-    float cumulus = smoothstep(0.0, 0.08, hFrac) * (1.0 - smoothstep(0.32, 0.58, hFrac));
+    float stratus = smoothstep(0.0, 0.06, hFrac) * (1.0 - smoothstep(0.20, 0.38, hFrac));
+    float cumulus = smoothstep(0.0, 0.08, hFrac) * (1.0 - smoothstep(0.42, 0.68, hFrac));
     float anvil   = smoothstep(0.0, 0.07, hFrac) * (1.0 - smoothstep(0.76, 0.98, hFrac));
-    // Slight anvil flare widen at top of tall towers
     float t1 = smoothstep(0.0, 0.5, cloudType);
     float t2 = smoothstep(0.5, 1.0, cloudType);
     return mix(mix(stratus, cumulus, t1), anvil, t2);
@@ -340,11 +339,11 @@ const CLOUD_FS = /* glsl */ `
       float weightedT = 0.0;
       float weightSum = 0.0;
 
-      // Sky ambient reference color from Sky-View LUT / Multi-Scatter
+      // Sky ambient reference color from Sky-View LUT zenith (direct UV avoids atan(0,0) NaN!)
       float sunCosCam = dot(uCamUp, uSunDir);
       vec3 skyAmbBase = (uCamAltKm < 100.0)
-        ? texture2D(uSkyViewLut, skyDirToUv(uCamUp, uCamUp, uSunDir)).rgb * 0.55
-        : sampleMultiScatter(uMultiScatterLut, ATMO_RE + 4.0, sunCosCam) * uSunIntensity * 0.8;
+        ? texture2D(uSkyViewLut, vec2(0.5, 0.96)).rgb * 0.60
+        : sampleMultiScatter(uMultiScatterLut, ATMO_RE + 4.0, sunCosCam) * uSunIntensity * 0.85;
       // Floor night ambient gently (moonlight/starlight)
       vec3 skyAmb = max(skyAmbBase, vec3(0.004, 0.006, 0.012));
 

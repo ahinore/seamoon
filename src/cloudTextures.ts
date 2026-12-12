@@ -215,25 +215,26 @@ const WEATHER_MAP_FS = /* glsl */ `
     float stormTrack = 0.14 * exp(-pow((absLat - 0.90) / 0.30, 2.0));
     float climateBias = itcz + drySub + stormTrack;
 
-    // Synoptic fronts + broken cumulus fields (leaves clear blue sky oceans & continents)
-    float rawCov = macro * 0.62 + meso * 0.28 + fine * 0.10 + climateBias;
-    float coverage = smoothstep(0.42, 0.74, rawCov);
-    // Scattered fair-weather cumulus islands in clearer zones
-    float fairCumulus = smoothstep(0.58, 0.78, meso * 0.6 + fine * 0.4) * 0.42;
+    // Synoptic fronts + broken cumulus fields (gnoise fbm has std ~0.08 around 0.50,
+    // so remap tightly around 0.44..0.60 for iconic Earth cloud bands + clear sky gaps)
+    float rawCov = macro * 0.58 + meso * 0.30 + fine * 0.12 + climateBias * 0.55;
+    float coverage = smoothstep(0.45, 0.61, rawCov);
+    // Scattered fair-weather cumulus islands in clearer zones so beach/flight skies stay lively
+    float fairCumulus = smoothstep(0.51, 0.64, meso * 0.55 + fine * 0.45) * 0.62;
     coverage = clamp(max(coverage, fairCumulus), 0.0, 1.0);
 
     // Cloud type: 0 = flat stratocumulus, 0.5 = cumulus, 1.0 = towering cumulonimbus
     float conv = fbm(dir * 5.2 + warp * 0.8 + vec3(21.4, 3.3, 14.9));
-    float cloudType = clamp(smoothstep(0.32, 0.78, conv + itcz * 1.2) * (0.35 + 0.65 * coverage), 0.0, 1.0);
+    float cloudType = clamp(smoothstep(0.42, 0.62, conv + itcz * 0.5) * (0.45 + 0.55 * coverage), 0.18, 1.0);
 
     // Optical thickness / moisture
-    float moisture = clamp(0.45 + 0.55 * fbm(dir * 6.5 + vec3(9.1, 22.7, 5.4)), 0.0, 1.0);
+    float moisture = clamp(0.50 + 0.50 * smoothstep(0.38, 0.62, fbm(dir * 6.5 + vec3(9.1, 22.7, 5.4))), 0.0, 1.0);
 
     // High-altitude wispy cirrus streams (independent stretched field)
     vec3 qCirrus = vec3(q.x * 0.65, q.y * 1.9, q.z * 0.65);
     float c1 = fbm(qCirrus * 4.8 + vec3(31.2, 11.4, 7.9));
     float c2 = fbm(qCirrus * 12.0 + warp * 2.0);
-    float cirrus = smoothstep(0.54, 0.78, c1 * 0.65 + c2 * 0.35);
+    float cirrus = smoothstep(0.50, 0.64, c1 * 0.65 + c2 * 0.35);
 
     gl_FragColor = vec4(coverage, cloudType, moisture, cirrus);
   }

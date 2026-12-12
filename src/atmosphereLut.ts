@@ -103,7 +103,10 @@ vec2 skyDirToUv(vec3 dir, vec3 up, vec3 sunDir) {
                            : normalize(cross(abs(up.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
   vec3 rightH = cross(up, fwdH);
   vec3 dProj = dir - up * dot(dir, up);
-  float azim = atan(dot(dProj, rightH), dot(dProj, fwdH)); // [-PI, PI]
+  float ax = dot(dProj, fwdH);
+  float ay = dot(dProj, rightH);
+  // Guard atan(0, 0) at exact zenith/nadir (undefined/NaN in GLSL ES 3.00!)
+  float azim = (abs(ax) + abs(ay) > 1e-6) ? atan(ay, ax) : 0.0;
   float u = azim / (2.0 * ATMO_PI) + 0.5;
   float sgn = elev >= 0.0 ? 1.0 : -1.0;
   float v = 0.5 + 0.5 * sgn * sqrt(abs(elev) / (0.5 * ATMO_PI));

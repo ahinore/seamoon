@@ -44,7 +44,7 @@ export function buildSeaGeometry(
 
   cubeToSphereDir(face, u0, v0, pA);
   cubeToSphereDir(face, u1, v0, pB);
-  const edge = pA.distanceTo(pB);
+  const edge = pA.distanceTo(pB) * radius;
   // skirt only needs to cover curvature gaps (no elevation on water)
   const oneLevel = (edge * edge) / (2 * (res - 1) * (res - 1) * radius);
   const skirtDepth = oneLevel * 20;

@@ -122,8 +122,8 @@ export function buildTileGeometry(
   // coarse tiles (spacing tens of km) get a proportional extra margin.
   cubeToSphereDir(face, u0, v0, pA);
   cubeToSphereDir(face, u1, v0, pB);
-  const edge = pA.distanceTo(pB);
-  // meters between adjacent lattice points — also drives LOD octave fading
+  const edge = pA.distanceTo(pB) * radius;
+  // meters between adjacent lattice points — also drives LOD octave fading & slope
   const spacing = edge / (n - 1);
   const oneLevel = (edge * edge) / (2 * (res - 1) * (res - 1) * radius);
   const skirtDepth = oneLevel * 20 + Math.min(body.maxElev, Math.max(spacing * 14, 120));
