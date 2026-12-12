@@ -14,6 +14,7 @@ import { moonPosition, moonPositionAtAngle } from './moonOrbit';
 import { terrainHeight } from './terrain';
 import { NavMap } from './navMap';
 import { GroundVehicle } from './vehicle';
+import { AutoVoyage } from './voyage';
 import { MOON_BODY } from './moonBody';
 import { EARTH, MOON, nearestFrame } from './frames';
 import { FlightAudio, updateFlightAudio } from './audio';
@@ -692,6 +693,7 @@ if (urlParams.has('bloom')) {
 // mission). In flight mode the autopilot test driver is disabled.
 const flight = new FlightModel(rig, world);
 const vehicle = new GroundVehicle(scene, atmoUniforms.uSunDir);
+const voyage = new AutoVoyage();
 const cruiseHudEl = document.getElementById('cruisehud') as HTMLElement | null;
 
 if (flight.mode === 'fly' || flight.mode === 'lunar' || flight.mode === 'orbital') {
@@ -705,6 +707,7 @@ if (flight.mode === 'fly' || flight.mode === 'lunar' || flight.mode === 'orbital
  * aborts the scripted tour and hands over the free camera at the current
  * pose (no aircraft respawn — the user keeps the tour location). */
 function toggleFlight(): void {
+  if (voyage.active) voyage.stop();
   if (vehicle.active) {
     vehicle.exit();
     rig.vehicleMode = false;
@@ -727,6 +730,7 @@ function toggleFlight(): void {
 
 /** Toggle Airplane Auto-Forward Cruise Mode right at the current spot (C key). */
 function toggleCruise(): void {
+  if (voyage.active) voyage.stop();
   if (rig.stickMode) {
     rig.stickMode = false;
     rig.ctl.pitch = rig.ctl.roll = rig.ctl.yaw = 0;
@@ -748,6 +752,7 @@ function toggleCruise(): void {
 
 /** Toggle Ground Buggy / Lunar Rover Mode directly on the surface below (B key). */
 function toggleVehicle(): void {
+  if (voyage.active) voyage.stop();
   if (rig.stickMode) {
     rig.stickMode = false;
     rig.ctl.pitch = rig.ctl.roll = rig.ctl.yaw = 0;
@@ -771,10 +776,44 @@ function toggleVehicle(): void {
   }
 }
 
-// Optional URL startup mode (?mode=cruise or ?mode=vehicle)
+/** Toggle Seamless Earth <-> Moon Automated Voyage (P key). */
+function toggleVoyage(): void {
+  if (voyage.active) {
+    voyage.stop();
+    rig.currentSpeed = 0;
+    rig.clearPendingTurn();
+    hud.setNote('自動航行を中断しました');
+    return;
+  }
+  if (rig.stickMode) {
+    rig.stickMode = false;
+    rig.ctl.pitch = rig.ctl.roll = rig.ctl.yaw = 0;
+    auto.resume();
+  }
+  if (vehicle.active) {
+    vehicle.exit();
+    rig.vehicleMode = false;
+  }
+  rig.cruiseMode = false;
+  auto.exitTourIfRunning();
+  if (MOON.center.lengthSq() === 0) moonPosition(0, MOON.center);
+  world.abs(rig.camera.position, absCam);
+  nearBody = nearestFrame(absCam);
+  voyage.start(absCam, rig.camera, nearBody);
+  rig.clearPendingTurn();
+  hud.setNote(nearBody === 'moon'
+    ? '自動航行開始: 月 → 地球 (Pで中断)'
+    : '自動航行開始: 地球 → 月 (Pで中断)');
+}
+
+// Optional URL startup mode (?mode=cruise, ?mode=vehicle, or ?voyage=1)
 {
   const mParam = (urlParams.get('mode') ?? '').toLowerCase();
-  if (mParam === 'cruise') {
+  if (urlParams.get('voyage') === '1' || mParam === 'voyage') {
+    toggleVoyage();
+    const at = Number(urlParams.get('voyageAt'));
+    if (Number.isFinite(at) && at > 0) voyage.seekProgress(at);
+  } else if (mParam === 'cruise') {
     toggleCruise();
   } else if (mParam === 'vehicle' || mParam === 'buggy' || mParam === 'rover') {
     if (MOON.center.lengthSq() === 0) moonPosition(0, MOON.center);
@@ -786,6 +825,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyF' && !e.repeat) toggleFlight();
   if (e.code === 'KeyC' && !e.repeat) toggleCruise();
   if (e.code === 'KeyB' && !e.repeat) toggleVehicle();
+  if (e.code === 'KeyP' && !e.repeat) toggleVoyage();
   if (e.code === 'KeyX' && vehicle.active && !e.repeat) {
     const fp = vehicle.toggleView();
     hud.setNote(fp ? 'ビークル: 一人称視点' : 'ビークル: 後方追従視点');
@@ -971,8 +1011,8 @@ for (let i = 0; i < speedup; i++) {
     moonPosition(performance.now() / 1000 - t0Sim, MOON.center);
     _dMoon.copy(MOON.center).sub(_prevMoonCenter);
     const dLenSq = _dMoon.lengthSq();
-    // Ignore large non-orbital jumps (> 50 km/step) and let flight/autopilot own their frames.
-    if (dLenSq > 0 && dLenSq < 2.5e9 && !rig.stickMode && !auto.active) {
+    // Ignore large non-orbital jumps (> 50 km/step) and let flight/autopilot/voyage own their frames.
+    if (dLenSq > 0 && dLenSq < 2.5e9 && !rig.stickMode && !auto.active && !voyage.active) {
       world.abs(rig.camera.position, absCam);
       const distMoon = absCam.distanceTo(_prevMoonCenter);
       let wMoon = 0;
@@ -1014,6 +1054,13 @@ for (let i = 0; i < speedup; i++) {
     if (flight.msStageEvents !== lastMsStageEvents) {
       lastMsStageEvents = flight.msStageEvents;
       audio.chuteCrack();
+    }
+  } else if (voyage.active) {
+    const stillGoing = voyage.step(dt, rig, world, absCam);
+    if (!stillGoing) {
+      hud.setNote(voyage.destBody.name === 'moon'
+        ? '月面に到着しました（地球を見上げています）'
+        : '地球に到着しました（月を見上げています）');
     }
   } else if (vehicle.active) {
     rig.update(dt);
@@ -1166,6 +1213,7 @@ for (let i = 0; i < speedup; i++) {
     (window as unknown as { __renderer: unknown }).__renderer = renderer;
     (window as unknown as { __views: unknown }).__views = { planet, sea, moonView };
     (window as unknown as { __rig: unknown }).__rig = rig; // M11i probe (camera pose)
+    (window as unknown as { __voyage: unknown }).__voyage = voyage;
   }
 
   // M10.8 reentry plasma overlay: brightness follows the flight model's
@@ -1208,6 +1256,7 @@ for (let i = 0; i < speedup; i++) {
     ...errors.slice(-3),
     SIM_VERSION,
     ...(autoLine ? [autoLine] : []),
+    ...(voyage.active ? [voyage.statusLine()] : []),
     ...(cruiseLine ? [cruiseLine] : []),
     ...(vehicle.active ? [vehicle.statusLine()] : []),
     ...(rig.stickMode ? [flight.statusLine()] : []),
