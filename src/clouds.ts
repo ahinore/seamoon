@@ -228,15 +228,15 @@ const CLOUD_FS = /* glsl */ `
     d *= smoothstep(0.04, 0.44, effCov);
 
     // High-frequency Worley cauliflower erosion (crisp billowy turrets even at 2 km close-up!)
-    if (doDetail && d > 0.004 && distKm < 95.0) {
-      float detFade = 1.0 - smoothstep(28.0, 95.0, distKm);
+    if (doDetail && d > 0.004 && distKm < 55.0) {
+      float detFade = 1.0 - smoothstep(16.0, 55.0, distKm);
       vec3 detUvw = (pKm - windKm * 0.55) * 0.42;
       vec3 det = texture(uDetailTex, detUvw).rgb;
       float detFbm = det.r * 0.625 + det.g * 0.25 + det.b * 0.125;
       float detMod = mix(detFbm, 1.0 - detFbm, clamp(outHFrac * 1.9, 0.0, 1.0));
       // Extra close-range sharpness prevents soft cotton-ball blur when flying through cloud deck
-      float closeCrisp = 1.0 - smoothstep(4.0, 22.0, distKm);
-      d = clamp(remap(d, detMod * (0.38 + 0.12 * closeCrisp) * detFade, 1.0, 0.0, 1.0), 0.0, 1.0);
+      float closeCrisp = 1.0 - smoothstep(4.0, 20.0, distKm);
+      d = clamp(remap(d, detMod * (0.50 + 0.18 * closeCrisp) * detFade, 1.0, 0.0, 1.0), 0.0, 1.0);
     }
 
     // Blend smoothly into orbital synoptic density between 50 km and 400 km altitude
@@ -330,7 +330,7 @@ const CLOUD_FS = /* glsl */ `
 
     vec4 currOut = vec4(0.0);
     if (tEnd > tStart + 0.015) {
-      int maxSteps = int(mix(32.0, 24.0, spaceBlend));
+      int maxSteps = int(mix(28.0, 20.0, spaceBlend));
       float span = tEnd - tStart;
       float baseDt = span / float(maxSteps);
 
@@ -356,12 +356,12 @@ const CLOUD_FS = /* glsl */ `
       vec3 skyAmbTop = max(skyZenith * 0.85 + skyHorizon * 0.25, vec3(0.005, 0.008, 0.016));
       vec3 skyAmbBot = max(skyZenith * 0.32 + vec3(0.06, 0.09, 0.14) * max(sunCosCam, 0.0), vec3(0.003, 0.005, 0.010));
 
-      // Adaptive empty-space skipping raymarch (2x coarse stride in clear air, fine inside clouds)
+      // Adaptive empty-space skipping raymarch (2.4x coarse stride in clear air, fine inside clouds)
       float t = tStart + baseDt * jitter;
       int emptyRun = 4;
       for (int i = 0; i < 36; i++) {
-        if (t >= tEnd || trans < 0.015 || i >= maxSteps) break;
-        float stepMult = (emptyRun >= 3 && spaceBlend < 0.5) ? 2.0 : 1.0;
+        if (t >= tEnd || trans < 0.025 || i >= maxSteps) break;
+        float stepMult = (emptyRun >= 3 && spaceBlend < 0.5) ? 2.4 : 1.0;
         float dt = min(baseDt * stepMult, tEnd - t);
 
         vec3 p = roKm + rd * t;
@@ -370,7 +370,7 @@ const CLOUD_FS = /* glsl */ `
 
         if (dens > 0.003) {
           if (stepMult > 1.1) {
-            t = max(tStart, t - baseDt * 0.90);
+            t = max(tStart, t - baseDt * 1.20);
             emptyRun = 0;
             continue;
           }
@@ -401,7 +401,16 @@ const CLOUD_FS = /* glsl */ `
                    * (0.35 + 0.65 * lm.y) * (0.04 + 0.96 * dayScale);
           vec3 groundBounce = vec3(0.11, 0.13, 0.12) * max(muSun, 0.0) * (1.0 - hFrac) * 0.35;
 
-          vec3 scatterLight = directSunCol * lm.x * powder * 1.45 + amb + groundBounce;
+          // Flat darker condensation bases, bright sunlit billowing tops.
+          float baseShade = mix(0.45, 1.0, smoothstep(0.0, 0.30, hFrac));
+          float topGlow = 1.0 + 0.38 * smoothstep(0.50, 0.92, hFrac);
+          // Luminous silver-lining forward scattering on thin rims near the sun.
+          float silver = pow(max(cosTheta, 0.0), 5.0) * exp(-dens * 2.4)
+                       * smoothstep(0.15, 0.75, hFrac) * (1.0 - smoothstep(0.85, 0.99, hFrac));
+
+          vec3 scatterLight = directSunCol * lm.x * powder * 1.45 * baseShade * topGlow
+                            + directSunCol * silver * 2.1
+                            + amb + groundBounce;
 
           float sigmaT = dens * mix(2.55, 3.10, spaceBlend);
           float stepTrans = exp(-sigmaT * dt);
@@ -457,6 +466,10 @@ const CLOUD_FS = /* glsl */ `
         }
       }
     }
+
+    // Smooth fade-out over 200..320 km; above 320 km the pass is skipped and a
+    // separate analytic orbital cloud shell takes over.
+    currOut *= 1.0 - smoothstep(200.0, 320.0, uCamAltKm);
 
     gl_FragColor = currOut;
   }
@@ -609,8 +622,9 @@ export class VolumetricCloudPass {
   ): THREE.Texture {
     const camR = absCam.length();
     const camAltKm = (camR - ATMO_PLANET_R_KM * 1000.0) * 0.001;
-    // Skip volumetric cloud pass completely when disabled or far from Earth (e.g. near Moon)
-    if (this.uniforms.uEnabled.value < 0.5 || camAltKm > 1500.0) {
+    // Skip volumetric cloud pass when disabled or in the high atmosphere /
+    // space, where the analytic orbital cloud shell takes over (> 320 km).
+    if (this.uniforms.uEnabled.value < 0.5 || camAltKm > 320.0) {
       return this.currentTexture;
     }
     const u = this.mat.uniforms;

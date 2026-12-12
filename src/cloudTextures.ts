@@ -105,13 +105,15 @@ const SHAPE_ATLAS_FS = /* glsl */ `
     vec3 uvw = (vec3(localPx, z) + 0.5) / SIZE;
 
     float perlin = tilePerlinFbm(uvw, 4.0);
-    float w0 = tileWorley3(uvw, 4.0);
-    float w1 = tileWorley3(uvw, 8.0);
-    float w2 = tileWorley3(uvw, 16.0);
+    // Contrast-boosted Worley: crisp cell walls (photographic cauliflower
+    // edges) instead of soft cotton puffs.
+    float w0 = smoothstep(0.08, 0.90, tileWorley3(uvw, 4.0));
+    float w1 = smoothstep(0.10, 0.92, tileWorley3(uvw, 8.0));
+    float w2 = smoothstep(0.12, 0.94, tileWorley3(uvw, 16.0));
     float wFbm = w0 * 0.625 + w1 * 0.25 + w2 * 0.125;
 
     // Sculpted Perlin-Worley: crisp billowy cauliflower lobes with genuine empty pockets
-    float pw = clamp(mix(perlin, wFbm, 0.55) * 1.15 - 0.08, 0.0, 1.0);
+    float pw = clamp(mix(perlin, wFbm, 0.62) * 1.26 - 0.13, 0.0, 1.0);
     gl_FragColor = vec4(pw, w0, w1, w2);
   }
 `;
@@ -132,10 +134,11 @@ const DETAIL_ATLAS_FS = /* glsl */ `
     float z = sliceIdx.y * COLS + sliceIdx.x;
     vec3 uvw = (vec3(localPx, z) + 0.5) / SIZE;
 
-    float w0 = tileWorley3(uvw, 4.0);
-    float w1 = tileWorley3(uvw, 8.0);
-    float w2 = tileWorley3(uvw, 16.0);
-    float p0 = tilePerlin3(uvw, 6.0);
+    // Sharper high-frequency Worley (crisp photographic erosion, not mush)
+    float w0 = smoothstep(0.06, 0.90, tileWorley3(uvw, 4.0));
+    float w1 = smoothstep(0.08, 0.92, tileWorley3(uvw, 8.0));
+    float w2 = smoothstep(0.10, 0.94, tileWorley3(uvw, 16.0));
+    float p0 = smoothstep(0.12, 0.90, tilePerlin3(uvw, 6.0));
     gl_FragColor = vec4(w0, w1, w2, p0);
   }
 `;
@@ -250,11 +253,22 @@ const WEATHER_MAP_FS = /* glsl */ `
     // Optical thickness / liquid water content
     float moisture = clamp(0.48 + 0.52 * smoothstep(0.36, 0.64, fbm(dir * 7.2 + vec3(9.1, 22.7, 5.4))), 0.0, 1.0);
 
-    // High-altitude wispy cirrus streaks
+    // High-altitude wispy cirrus: multi-layer wind-sheared streaks + delicate
+    // filaments so the sky reads as low cumulus over high cirrus.
     vec3 qCirrus = vec3(q.x * 0.55, q.y * 2.2, q.z * 0.55);
     float c1 = fbm(qCirrus * 4.5 + vec3(31.2, 11.4, 7.9));
     float c2 = fbm(qCirrus * 13.0 + warp1 * 2.2);
-    float cirrus = smoothstep(0.51, 0.65, c1 * 0.62 + c2 * 0.38);
+    float cBase = smoothstep(0.50, 0.64, c1 * 0.60 + c2 * 0.40);
+
+    // Long zonal streaks sheared by the latitude-varying jet flow, with fine
+    // filamentary edges that catch the light like real cirrus.
+    float shear = warp1.y * 3.4 + lat * 1.6;
+    vec3 qStreak = vec3(q.x * 0.24 + shear * 0.10, q.y * 3.4, q.z * 0.24);
+    float s1 = fbm(qStreak * 6.0 + vec3(41.7, 3.9, 17.2));
+    float s2 = fbm(qStreak * 21.0 + warp1 * 2.6 + vec3(5.3, 28.1, 9.7));
+    float streak = smoothstep(0.50, 0.62, s1 * 0.58 + s2 * 0.42);
+    float filament = smoothstep(0.60, 0.74, s2) * streak;
+    float cirrus = clamp(cBase * 0.82 + streak * 0.42 + filament * 0.30, 0.0, 1.0);
 
     gl_FragColor = vec4(coverage, cloudType, moisture, cirrus);
   }
