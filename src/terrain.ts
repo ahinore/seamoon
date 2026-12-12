@@ -112,15 +112,15 @@ export function sampleRiverAndCanyon(
   const normalCarve = Math.min(baseElev - 2.2, 16 + 0.14 * baseElev) * valleyOuter * valleyOuter;
 
   // Dramatic Grand Canyon / River Gorge terraced walls (220..680 m deep!)
-  const gorgeOuter = 1.0 - smoothstep(mainWaterW * 0.8, 0.050, dMain);
-  const gorgeInner = 1.0 - smoothstep(mainWaterW * 0.6, 0.022, dMain);
+  const gorgeOuter = 1.0 - smoothstep(mainWaterW * 0.8, 0.036, dMain);
+  const gorgeInner = 1.0 - smoothstep(mainWaterW * 0.6, 0.016, dMain);
   // Stepped geological strata benches along canyon walls
-  const terraced = gorgeOuter + 0.075 * Math.sin(gorgeOuter * Math.PI * 8.0) * gorgeOuter * (1.0 - gorgeOuter);
+  const terraced = gorgeOuter + 0.085 * Math.sin(gorgeOuter * Math.PI * 8.0) * gorgeOuter * (1.0 - gorgeOuter);
   const maxGorge = Math.min(Math.max(baseElev - 14, 0), 680);
-  const gorgeCarve = maxGorge * clamp01(terraced * 0.78 + gorgeInner * 0.22) * canyonMask;
+  const gorgeCarve = maxGorge * clamp01(terraced * 0.76 + gorgeInner * 0.24) * canyonMask;
 
   // Tributary mini-gorge carve
-  const tribOuter = 1.0 - smoothstep(0.004, 0.028, dTrib);
+  const tribOuter = 1.0 - smoothstep(0.004, 0.024, dTrib);
   const tribCarve = Math.min(Math.max(baseElev - 6, 0), 140) * tribOuter * tribOuter * (0.25 * tribGate + 0.65 * canyonMask);
 
   // Smooth river bed channel cut
@@ -128,8 +128,8 @@ export function sampleRiverAndCanyon(
 
   const carveM = -Math.max(normalCarve, gorgeCarve, tribCarve) - bedCut * 0.35;
   const canyonWall = clamp01(
-    canyonMask * smoothstep(0.005, 0.016, dMain) * (1.0 - smoothstep(0.042, 0.056, dMain)) * 1.35
-    + canyonMask * smoothstep(0.003, 0.010, dTrib) * (1.0 - smoothstep(0.022, 0.032, dTrib)) * 0.85,
+    canyonMask * smoothstep(0.004, 0.012, dMain) * (1.0 - smoothstep(0.030, 0.042, dMain)) * 1.40
+    + canyonMask * smoothstep(0.003, 0.009, dTrib) * (1.0 - smoothstep(0.019, 0.028, dTrib)) * 0.85,
   );
 
   return { river, riverProx, canyon: canyonWall, carveM };

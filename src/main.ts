@@ -161,7 +161,7 @@ const envUniforms: SurfaceEnvUniforms = {
 const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
   maxLevel: 20,
-  tauPx: 4.5,
+  tauPx: 5.6,
   capPx: 460,
   res: 49,
   cacheSize: 360,
@@ -172,7 +172,7 @@ const planet = new PlanetView(scene, R, material, {
 const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
   maxLevel: 19,
-  tauPx: 2.2,
+  tauPx: 3.6,
   capPx: 380,
   res: 33,
   cacheSize: 160,

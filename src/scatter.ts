@@ -280,11 +280,13 @@ function computeScatter(
 
       // ---- 1. Procedural 3D City Buildings (aligned to local orthogonal street grid!) ----
       if (urbanF > 0.16 && riverF < 0.25 && canyonF < 0.20 && slope < 0.18) {
-        // Leave clean avenues along every 3rd lattice cell so buildings form crisp city blocks!
-        if ((gu % 3 === 0) || (gv % 3 === 0)) continue;
-        const bldgProb = smoothstep01(0.16, 0.65, urbanF) * 0.88;
+        // Leave broad avenues along every 4th lattice cell + green parks in mid/outer districts
+        if ((gu % 4 === 0) || (gv % 4 === 0)) continue;
+        if (urbanF < 0.72 && rAux > 0.82) continue;
+        const bldgProb = smoothstep01(0.16, 0.60, urbanF) * 0.72;
         if (rDensity < bldgProb) {
-          const isTower = urbanF > 0.48 && rKind < smoothstep01(0.45, 0.85, urbanF) * 0.72;
+          // Concentrate skyscrapers strictly in compact downtown cores so skyline tapers naturally
+          const isTower = urbanF > 0.66 && rKind < smoothstep01(0.64, 0.94, urbanF) * 0.46;
           const kind = isTower ? KIND_TOWER : KIND_BLOCK;
 
           // Align building orthogonally to local East/North on the sphere (0/90/180/270 deg)
@@ -298,14 +300,14 @@ function computeScatter(
 
           let sx: number, sy: number, sz: number;
           if (isTower) {
-            const coreBoost = smoothstep01(0.48, 0.92, urbanF);
-            sx = 16 + 14 * rScale;
-            sz = 16 + 14 * rAux;
-            sy = (34 + 115 * Math.pow(rScaleY, 1.35) * (0.45 + 0.55 * coreBoost));
+            const coreBoost = smoothstep01(0.66, 0.95, urbanF);
+            sx = 15 + 13 * rScale;
+            sz = 15 + 13 * rAux;
+            sy = (42 + 135 * Math.pow(rScaleY, 1.55) * (0.45 + 0.55 * coreBoost));
           } else {
-            sx = 13 + 12 * rScale;
-            sz = 12 + 11 * rAux;
-            sy = 8 + 26 * rScaleY * (0.45 + 0.55 * smoothstep01(0.16, 0.65, urbanF));
+            sx = 12 + 11 * rScale;
+            sz = 11 + 10 * rAux;
+            sy = 7 + 22 * Math.pow(rScaleY, 1.2) * (0.40 + 0.60 * smoothstep01(0.16, 0.70, urbanF));
           }
           _scl.set(sx, sy, sz);
 

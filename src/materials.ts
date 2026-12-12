@@ -265,13 +265,16 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         colRock = mix(colRock, vec3(0.068, 0.125, 0.048), ledgeMoss * 0.38);
 
         // Grand Canyon / Gorge layered geological sandstone & red-ochre strata (warm in arid plateaus, cool granite in wet highlands)
-        float canBand1 = 0.5 + 0.5 * sin(h * 0.16 + nMid.x * 3.2);
-        float canBand2 = 0.5 + 0.5 * sin(h * 0.44 + nFine.x * 2.1);
+        float canBand1 = 0.5 + 0.5 * sin(h * 0.13 + nMid.x * 2.4);
+        float canBand2 = 0.5 + 0.5 * sin(h * 0.36 + nFine.x * 1.4);
+        float canBand3 = 0.5 + 0.5 * sin(h * 0.88 + nFine.x * 0.9);
         vec3 colSandstone = mix(
-          mix(vec3(0.38, 0.17, 0.095), vec3(0.54, 0.29, 0.15), canBand1),
-          vec3(0.62, 0.45, 0.28),
-          canBand2 * 0.55
-        ) * mix(0.68, 1.12, rRock.x);
+          mix(vec3(0.34, 0.145, 0.082), vec3(0.55, 0.28, 0.14), canBand1),
+          vec3(0.64, 0.46, 0.29),
+          canBand2 * 0.52
+        );
+        colSandstone *= mix(0.84, 1.10, canBand3);
+        colSandstone *= mix(0.86, 1.08, rRock.x * 0.50 + nFine.x * 0.50);
         float aridCanyon = 1.0 - smoothstep(-0.12, 0.28, moist);
         vec3 colCanyon = mix(colRock * 0.92, colSandstone, aridCanyon * 0.88);
 
@@ -398,8 +401,13 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           g += nFine.yzw  * (0.52 * wFine  * (bumpScale + canopyBump));
           g += nClose.yzw * (0.48 * wClose * bumpScale);
           g += nMicro.yzw * (0.36 * wMicro * bumpScale);
-          // Sharp angular ridged cliff fractures
-          g += rRock.yzw  * (0.55 * wFine  * rockMask);
+          // Sharp angular ridged cliff fractures (softened on stratified canyon sandstone to avoid wormy ripples)
+          g += rRock.yzw  * (0.55 * mix(1.0, 0.34, canyonMask) * wFine * rockMask);
+          // Subtle horizontal sedimentary strata shelves on canyon walls
+          if (canyonMask > 0.05) {
+            float shelfGrad = cos(h * 0.36 + nFine.x * 1.4) * 0.35 + cos(h * 0.88) * 0.18;
+            g += upN * (shelfGrad * canyonMask * (0.45 * wMid + 0.55 * wFine));
+          }
 
           // Wind-rippled beach sand & snow sastrugi micro-ripples
           float rippleMask = max(beachMask * (1.0 - wetBeachT), snowMask * 0.65) * wMicro;
@@ -413,13 +421,13 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           N = normalize(N0 - g * 0.78 * (1.0 - riverWater));
         }
 
-        // Animated flowing river water normal (smooth level water plane + current ripples!)
+        // Animated flowing river water normal (smooth level water plane + gentle current ripples)
         if (riverWater > 0.01) {
-          vec4 rv1 = pNoise3Grad(detailP * (1.0 / 16.0) + vec3(uTime * 0.28, 0.0, -uTime * 0.19), 256.0);
+          vec4 rv1 = pNoise3Grad(detailP * (1.0 / 18.0) + vec3(uTime * 0.24, 0.0, -uTime * 0.16), 256.0);
           vec4 rv2 = (wClose > 0.001)
-            ? pNoise3Grad(detailP * (1.0 / 4.0) + vec3(-uTime * 0.42, 0.0, uTime * 0.31), 1024.0)
+            ? pNoise3Grad(detailP * (1.0 / 5.0) + vec3(-uTime * 0.34, 0.0, uTime * 0.25), 1024.0)
             : vec4(0.5, 0.0, 0.0, 0.0);
-          vec3 rg = rv1.yzw * (0.28 * wFine) + rv2.yzw * (0.22 * wClose);
+          vec3 rg = rv1.yzw * (0.16 * wFine) + rv2.yzw * (0.12 * wClose);
           rg -= upN * dot(rg, upN);
           vec3 Nriver = normalize(upN - rg);
           N = normalize(mix(N, Nriver, riverWater));
@@ -482,22 +490,22 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           rSky *= (0.48 + 0.52 * cShadow);
           vec3 rSpec = vec3(min(D * rFres * 0.28, 12.0)) * sunIrrad * max(ndlRaw, 0.0) * cShadow;
           vec3 riverCol = mix(rivLit, rSky, clamp(rFres * 0.88, 0.0, 0.90)) + rSpec;
-          // Whitewater rapids on steeper canyon river drops
-          float rapids = smoothstep(0.06, 0.18, slope) * smoothstep(0.45, 0.78, nClose.x) * wFine;
+          // Whitewater rapids strictly on genuinely steep mountain river cascades (never calm estuaries)
+          float rapids = smoothstep(0.22, 0.48, slope) * smoothstep(0.58, 0.86, nClose.x * 0.55 + nMicro.x * 0.45) * wFine;
           vec3 foamCol = vec3(0.85, 0.90, 0.94) * (sunIrrad * max(ndl, 0.2) * cShadow + skyFill * dayAmt);
-          riverCol = mix(riverCol, foamCol, clamp(rapids * 0.75, 0.0, 0.75));
+          riverCol = mix(riverCol, foamCol, clamp(rapids * 0.42, 0.0, 0.42));
           col = mix(col, riverCol, riverWater);
         }
 
         // ---- Night-Side City Lights (100% synced to procedural urban zones + orbital glow!) ----
         float night = smoothstep(0.05, -0.08, sunH);
         if (night > 0.001 && h > 2.0 && h < 1600.0 && slope < 0.30) {
-          // Streetlamps & plazas directly inside procedural urban cities (visible close-up & mid-range!)
+          // Subtle warm sodium streetlamps along avenues so glowing 3D skyscraper windows stand out crisply
           if (urbanMask > 0.01) {
-            float lampPulse = smoothstep(0.32, 0.78, nClose.x * 0.6 + nFine.x * 0.4);
-            float streetGlow = (streetMask * 1.15 + (1.0 - streetMask) * 0.35 * lampPulse) * urbanFeat;
-            vec3 stCol = mix(vec3(2.2, 1.25, 0.45), vec3(3.1, 2.35, 1.35), smoothstep(0.45, 0.85, urbanFeat));
-            col += stCol * streetGlow * night * 1.15;
+            float lampDash = smoothstep(0.46, 0.86, nClose.x * 0.65 + nMicro.x * 0.35);
+            float streetGlow = (streetMask * (0.10 + 0.36 * lampDash) + (1.0 - streetMask) * 0.04 * lampDash) * urbanFeat;
+            vec3 stCol = mix(vec3(1.15, 0.56, 0.16), vec3(1.55, 0.95, 0.42), smoothstep(0.55, 0.90, urbanFeat));
+            col += stCol * streetGlow * night * 0.52;
           }
           // Macro orbital city lights glow (visible from space when L0..L4 tiles are coarse)
           float habLat = exp(-pow((abs(latRad) - 0.50) / 0.48, 2.0));
