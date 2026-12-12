@@ -748,9 +748,9 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         // Strict foreshortened pixel footprint on the ocean plane (meters/pixel) -> kills all grazing moire!
         float viewCos = max(abs(dot(N0, V)), 0.12);
         float pxFoot = vPxPerM / viewCos;
-        float wMacro = 1.0 - smoothstep(140.0, 480.0, pxFoot);
-        float wSwell = 1.0 - smoothstep(22.0,  78.0,  pxFoot);
-        float wMid   = 1.0 - smoothstep(7.5,   26.0,  pxFoot);
+        float wMacro = 1.0 - smoothstep(46.0,  140.0, pxFoot);
+        float wSwell = 1.0 - smoothstep(18.0,  62.0,  pxFoot);
+        float wMid   = 1.0 - smoothstep(7.0,   24.0,  pxFoot);
         float wFine  = 1.0 - smoothstep(2.2,   8.0,   pxFoot);
         float wMicro = 1.0 - smoothstep(0.65,  2.4,   pxFoot);
         float farW = wMacro;
