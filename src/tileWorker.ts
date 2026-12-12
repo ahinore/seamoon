@@ -1,27 +1,16 @@
 import * as THREE from 'three';
-import { buildTileGeometry, EARTH_BODY, type BodySurface } from './tileGeometry';
+import { buildTileGeometry, cubeToSphereDir, EARTH_BODY, type BodySurface } from './tileGeometry';
 import { MOON_BODY } from './moonBody';
+import { buildTileScatterBuffers, type ScatterTransfer } from './scatter';
 
 /**
- * Tile-builder worker (M10.1) — terrain tile geometry moves OFF the main
- * thread. Runs the exact same buildTileGeometry() the synchronous path used
- * (single source of truth: CPU/GPU agreement and LOD octave fading are
- * unchanged), then transfers the raw typed arrays back. The main thread
- * re-wraps them into a THREE.BufferGeometry (attribute upload is the only
- * main-thread cost left, ~0.3 ms/tile).
+ * Tile-builder worker — offloads BOTH terrain geometry AND forest/rock
+ * scatter generation off the main thread.
  *
- * Protocol (request → response):
- *   { seq, face, level, ix, iy, radius, res, body: 'earth' | 'moon' }
- * → { seq, position, normal, center, aGrid, color, index,
- *     centerAbs: [x,y,z], triangles }   (all buffers transferred)
- *
- * Cancel protocol: a job whose result arrives after the requesting node was
- * disposed is simply dropped by the pool (no round-trip cost — cancellation
- * happens on the main side, the worker always finishes what it started).
- *
- * Sea tiles stay on the main thread deliberately: buildSeaGeometry samples a
- * coarse 5x5 lattice (~2 ms) and its depth attribute feeds shore shading —
- * the complexity of a second worker protocol is not justified.
+ * When building Earth tiles at level >= 8 with veg enabled, scatter samples
+ * elevation and slope by bilinearly interpolating the tile's already-computed
+ * `aBiome` lattice (zero extra terrainHeight() calls!) and transfers the
+ * flat instance matrices + colors back zero-copy.
  */
 
 interface Req {
@@ -33,6 +22,7 @@ interface Req {
   radius: number;
   res: number;
   body: 'earth' | 'moon';
+  veg: boolean;
 }
 
 const BODIES: Record<string, BodySurface> = {
@@ -40,14 +30,14 @@ const BODIES: Record<string, BodySurface> = {
   moon: MOON_BODY,
 };
 
-// Minimal dedicated-worker scope shape (the DOM lib does not declare
-// DedicatedWorkerGlobalScope in this project's tsconfig lib set).
 interface WorkerScope {
   onmessage: ((e: MessageEvent) => void) | null;
   postMessage(msg: unknown, transfer?: Transferable[]): void;
 }
 
 const ctx = self as unknown as WorkerScope;
+const _pA = new THREE.Vector3();
+const _pB = new THREE.Vector3();
 
 ctx.onmessage = (e: MessageEvent<Req>) => {
   const r = e.data;
@@ -62,16 +52,67 @@ ctx.onmessage = (e: MessageEvent<Req>) => {
   const bio = g.getAttribute('aBiome').array as Float32Array;
   const idx = g.getIndex()!.array as Uint32Array;
   const c = built.center;
+
+  const transfers: Transferable[] = [
+    pos.buffer, nrm.buffer, cen.buffer, grd.buffer, col.buffer, bio.buffer, idx.buffer,
+  ];
+
+  // Off-thread vegetation & rock scatter (reuses the tile's aBiome height+slope lattice!)
+  let scatter: ScatterTransfer | undefined;
+  if (r.veg && r.body === 'earth' && r.level >= 8) {
+    const scale = 2 / (1 << r.level);
+    const u0 = -1 + r.ix * scale;
+    const v0 = -1 + r.iy * scale;
+    cubeToSphereDir(r.face, u0, v0, _pA).multiplyScalar(r.radius);
+    cubeToSphereDir(r.face, u0 + scale, v0, _pB).multiplyScalar(r.radius);
+    const edgeM = _pA.distanceTo(_pB);
+
+    const n = r.res;
+    const nu = n + 2;
+    const sampleSurface = (uNorm: number, vNorm: number): { h: number; slope: number } => {
+      const fx = Math.min(Math.max(uNorm, 0), 1) * (n - 1);
+      const fy = Math.min(Math.max(vNorm, 0), 1) * (n - 1);
+      const ix0 = Math.min(Math.floor(fx), n - 2);
+      const iy0 = Math.min(Math.floor(fy), n - 2);
+      const tx = fx - ix0;
+      const ty = fy - iy0;
+      const k00 = ((iy0 + 1) * nu + (ix0 + 1)) * 4;
+      const k10 = ((iy0 + 1) * nu + (ix0 + 2)) * 4;
+      const k01 = ((iy0 + 2) * nu + (ix0 + 1)) * 4;
+      const k11 = ((iy0 + 2) * nu + (ix0 + 2)) * 4;
+      const h0 = bio[k00] + (bio[k10] - bio[k00]) * tx;
+      const h1 = bio[k01] + (bio[k11] - bio[k01]) * tx;
+      const s0 = bio[k00 + 1] + (bio[k10 + 1] - bio[k00 + 1]) * tx;
+      const s1 = bio[k01 + 1] + (bio[k11 + 1] - bio[k01 + 1]) * tx;
+      return {
+        h: h0 + (h1 - h0) * ty,
+        slope: s0 + (s1 - s0) * ty,
+      };
+    };
+
+    scatter = buildTileScatterBuffers(
+      r.face, r.level, r.ix, r.iy,
+      c, edgeM,
+      { res: r.res, sampleSurface },
+    );
+    transfers.push(
+      scatter.pines.matrices.buffer,
+      scatter.pines.colors.buffer,
+      scatter.broadleaves.matrices.buffer,
+      scatter.broadleaves.colors.buffer,
+      scatter.rocks.matrices.buffer,
+      scatter.rocks.colors.buffer,
+    );
+  }
+
   const resp: Resp = {
     seq: r.seq,
     position: pos, normal: nrm, center: cen, aGrid: grd, color: col, biome: bio, index: idx,
     centerAbs: [c.x, c.y, c.z],
     triangles: idx.length / 3,
+    scatter,
   };
-  // Transfer everything — zero-copy handoff back to the main thread.
-  ctx.postMessage(resp, [
-    pos.buffer, nrm.buffer, cen.buffer, grd.buffer, col.buffer, bio.buffer, idx.buffer,
-  ] as unknown as Transferable[]);
+  ctx.postMessage(resp, transfers as unknown as Transferable[]);
 };
 
 interface Resp {
@@ -85,8 +126,5 @@ interface Resp {
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
+  scatter?: ScatterTransfer;
 }
-
-// Keep THREE in the bundle graph (tileGeometry imports it); the worker never
-// constructs scene objects.
-void THREE;

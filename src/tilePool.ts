@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { TileMesh, type TransferredTile } from './tileMesh';
+import { TileMesh } from './tileMesh';
+import type { ScatterTransfer } from './scatter';
 import type { BodySurface } from './tileGeometry';
 
 /**
@@ -40,6 +41,7 @@ interface Job {
   level: number;
   ix: number;
   iy: number;
+  veg: boolean;
 }
 
 export interface TilePoolOptions {
@@ -97,8 +99,9 @@ export class TilePool {
     radius: number, res: number,
     material: THREE.Material, bodyKey: string,
     done: Done,
+    veg = false,
   ): void {
-    const job: Job = { key: nodeKey, face, level, ix, iy };
+    const job: Job = { key: nodeKey, face, level, ix, iy, veg };
     this.waiting.push({ fn: done, job });
     this.pump(radius, res, material, bodyKey);
   }
@@ -133,7 +136,7 @@ export class TilePool {
       this.workerLoad[wi]++;
       this.workers[wi].postMessage({
         seq, face: j.face, level: j.level, ix: j.ix, iy: j.iy,
-        radius, res, body: bodyKey,
+        radius, res, body: bodyKey, veg: j.veg,
       });
     }
   }
@@ -176,6 +179,7 @@ interface WorkerResp {
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
+  scatter?: ScatterTransfer;
 }
 
 // THREE is used for the geometry wrap below.

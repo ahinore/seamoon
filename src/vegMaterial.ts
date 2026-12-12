@@ -1,109 +1,174 @@
 import * as THREE from 'three';
+import { ATMO_PLANET_R_KM, atmosphereCommonGLSL } from './atmosphereLut';
+import { cloudShadowMapGLSL } from './clouds';
+import type { SurfaceEnvUniforms } from './materials';
 
 /**
- * Vegetation material (M10.5). The scene deliberately carries ZERO THREE
- * lights (every other material is a hand-written ShaderMaterial — terrain,
- * sea, clouds, moon), but M10.2 attached scatter as MeshLambertMaterial,
- * which is light-dependent: with no lights the Lambert term is 0 and every
- * tree/rock rendered near-black (probe showed 000000 crowns from 600 m).
+ * Physical Vegetation Material (Linear HDR output when bound to RendererPipeline).
  *
- * This shader replaces it: same wrapped-Lambert + fixed ambient model as the
- * terrain material, driven by the shared uSunDir uniform object so trees and
- * ground always agree on lighting. Vertex colors (trunk brown / canopy green
- * / rock gray) come from the merged scatter geometry.
- *
- * Fog: scatter only exists at level>=8 tiles near the camera, so aerial
- * perspective is negligible at those distances — a cheap exp2 height-fog
- * toward the sky color keeps distant trees from popping out of hazy scenes.
+ * Integrates:
+ *  - Per-instance color tint (USE_INSTANCING_COLOR) + per-vertex aCol & aHeightNorm
+ *  - Correct inverse-transpose normal transform under non-uniform instance scale
+ *  - Ground-contact AO + backlit foliage translucency
+ *  - Shared physical sun transmittance & multi-scatter sky ambient (AtmosphereLUTs)
+ *  - Shared 1-tap Weather Map cloud shadow (matches terrain directly beneath trees!)
+ *  - Clean night-side fade (zero glowing blue trees at night!)
  */
-export function makeVegMaterial(sunDir: { value: THREE.Vector3 }): THREE.ShaderMaterial {
+export function makeVegMaterial(
+  sunDir: { value: THREE.Vector3 },
+  env?: SurfaceEnvUniforms,
+): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
-      uSunDir: sunDir,
-      // M10.3: custom shaders run their own colorspace_fragment, so they
-      // never see renderer.toneMapping — inline ACES behind a toggle.
+      uSunDir: env?.uSunDir ?? sunDir,
+      uCamPos: env?.uCamPos ?? { value: new THREE.Vector3() },
+      uOrigin: env?.uOrigin ?? { value: new THREE.Vector3() },
+      uCamUp: env?.uCamUp ?? { value: new THREE.Vector3(0, 1, 0) },
+      uCamAltKm: env?.uCamAltKm ?? { value: 0.05 },
+      uPlanetR: env?.uPlanetR ?? { value: 6_371_000 },
+      uSunIntensity: env?.uSunIntensity ?? { value: 18.0 },
+      uTransmittanceLut: env?.uTransmittanceLut ?? { value: null },
+      uMultiScatterLut: env?.uMultiScatterLut ?? { value: null },
+      uWeatherMap: env?.uWeatherMap ?? { value: null },
+      uCloudTime: env?.uCloudTime ?? { value: 0 },
+      uCloudCover: env?.uCloudCover ?? { value: 0.48 },
+      uCloudShadow: env?.uCloudShadow ?? { value: 0 },
+      uUseEnvLut: { value: env ? 1 : 0 },
       uToneMap: { value: 1 },
+      uLinearOutput: { value: env ? 1 : 0 },
+      uFadeStart: { value: 8000 },
+      uFadeEnd: { value: 22000 },
     },
     vertexShader: /* glsl */ `
       #include <common>
-      // 'color' is a reserved-ish name in three's common chunk when
-      // USE_COLOR isn't defined — use an explicit attribute name instead.
       attribute vec3 aCol;
+      attribute float aHeightNorm;
+      uniform float uFadeStart;
+      uniform float uFadeEnd;
       varying vec3 vN;
       varying vec3 vCol;
       varying vec3 vWorld;
       varying float vShrink;
+      varying float vHeightNorm;
+
       void main() {
         vec3 pos = position;
         vec3 nrm = normal;
+        float shrink = 1.0;
         #ifdef USE_INSTANCING
-        // M10.6: distance-based tree shrink. Scatter is per-tile with a fixed
-        // 55 m lattice, so on far tiles the trees sub-pixel-pop and shimmer.
-        // Scaling the instance toward its ground point as it recedes removes
-        // the pop without alpha (no sorting/depth issues). Full size under
-        // 12 km, gone by 28 km — beyond the level>=8 scatter attach range.
-        //
-        // The distance is measured to the INSTANCE's own ground point in
-        // WORLD space (modelMatrix * instanceMatrix translation column), NOT
-        // to the tile center: the world position of a tree's base never moves
-        // — rebases shift every frame-space position by the same amount, so
-        // the world-space distance (and hence the shrink factor) is INVARIANT
-        // under rebase and LOD transitions. Measuring from the tile center
-        // made the shrink jump whenever a tile was repositioned, which read
-        // as trees visibly sliding while they "grew" near the camera.
           vec3 iTrans = instanceMatrix[3].xyz;
           mat3 iLinear = mat3(instanceMatrix);
           vec3 baseWorld = (modelMatrix * vec4(iTrans, 1.0)).xyz;
-          vShrink = 1.0 - smoothstep(12000.0, 28000.0, distance(cameraPosition, baseWorld));
-          pos = iTrans + iLinear * pos * vShrink;
-          nrm = iLinear * nrm;
-        #else
-          vShrink = 1.0;
+          shrink = 1.0 - smoothstep(uFadeStart, uFadeEnd, distance(cameraPosition, baseWorld));
+          pos = iTrans + iLinear * (pos * shrink);
+          vec3 c0 = iLinear[0];
+          vec3 c1 = iLinear[1];
+          vec3 c2 = iLinear[2];
+          float l0 = max(dot(c0, c0), 1e-8);
+          float l1 = max(dot(c1, c1), 1e-8);
+          float l2 = max(dot(c2, c2), 1e-8);
+          nrm = c0 * (nrm.x / l0) + c1 * (nrm.y / l1) + c2 * (nrm.z / l2);
+        #endif
+        vShrink = shrink;
+        vCol = aCol;
+        #ifdef USE_INSTANCING_COLOR
+          vCol *= instanceColor;
         #endif
         vN = normalize(mat3(modelMatrix) * nrm);
-        vCol = aCol;
         vWorld = (modelMatrix * vec4(pos, 1.0)).xyz;
-        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
+        vHeightNorm = clamp(aHeightNorm, 0.0, 1.0);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
       }
     `,
     fragmentShader: /* glsl */ `
+      precision highp float;
       #include <common>
       uniform vec3 uSunDir;
+      uniform vec3 uCamPos;
+      uniform vec3 uOrigin;
+      uniform vec3 uCamUp;
+      uniform float uCamAltKm;
+      uniform float uSunIntensity;
+      uniform sampler2D uTransmittanceLut;
+      uniform sampler2D uMultiScatterLut;
+      uniform sampler2D uWeatherMap;
+      uniform float uCloudTime;
+      uniform float uCloudCover;
+      uniform float uCloudShadow;
+      uniform float uUseEnvLut;
       uniform float uToneMap;
+      uniform float uLinearOutput;
+
       varying vec3 vN;
       varying vec3 vCol;
       varying vec3 vWorld;
       varying float vShrink;
+      varying float vHeightNorm;
 
-      // ACES filmic (Narkowicz) — matches terrain/sea shaders (M10.3).
+      ${atmosphereCommonGLSL}
+      ${cloudShadowMapGLSL}
+
       vec3 acesToneMap(vec3 x) {
         return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
       }
 
+      vec3 linearToSrgb(vec3 c) {
+        c = clamp(c, 0.0, 1.0);
+        vec3 lo = c * 12.92;
+        vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+        return mix(lo, hi, step(vec3(0.0031308), c));
+      }
+
       void main() {
-        // M10.6: fully shrunk trees are still rasterized as sub-pixel dots at
-        // glancing angles — fade them out completely past the shrink range so
-        // they never shimmer. (vShrink==0 => discard.)
         if (vShrink <= 0.001) discard;
+
         vec3 N = normalize(vN);
-        // wrapped Lambert, same soft-terminator constants as the terrain
-        float ndl = clamp((dot(N, uSunDir) + 0.18) / 1.18, 0.0, 1.0);
-        // Trees are small; their shaded side would go pure black under a
-        // pure directional term. A fixed ~25% sky ambient (bluish, like the
-        // atmosphere's in-scatter) models sky + ground bounce cheaply.
-        vec3 ambient = vCol * vec3(0.30, 0.34, 0.40) * 0.55;
-        vec3 col = vCol * (0.10 + 0.90 * ndl) + ambient * (1.0 - ndl);
+        vec3 V = normalize(cameraPosition - vWorld);
 
-        // Cheap height fog toward the horizon haze color: only matters for
-        // the handful of scatter objects seen from >2 km (renderOrder 2).
-        float dist = distance(cameraPosition, vWorld);
-        float fog = 1.0 - exp(-dist * 6e-5);
-        col = mix(col, vec3(0.55, 0.65, 0.80), fog * 0.6);
+        vec3 roKm = uCamUp * (ATMO_RE + uCamAltKm) + (vWorld - uCamPos) * 0.001;
+        float rKm = length(roKm);
+        vec3 upN = (uUseEnvLut > 0.5) ? (roKm / max(rKm, 1e-4)) : normalize(vWorld + uOrigin);
+        float sunH = dot(upN, uSunDir);
+        float dayFade = smoothstep(-0.12, 0.08, sunH);
 
-        col = mix(col, acesToneMap(col), uToneMap);
-        gl_FragColor = vec4(col, 1.0);
-        #include <colorspace_fragment>
+        float ndl = clamp((dot(N, uSunDir) + 0.22) / 1.22, 0.0, 1.0);
+        float ao = mix(0.42, 1.0, smoothstep(0.0, 0.62, vHeightNorm));
+        float backLight = pow(clamp(dot(-uSunDir, V), 0.0, 1.0), 3.0)
+          * 0.35 * smoothstep(0.25, 0.85, vHeightNorm);
+
+        vec3 col;
+        if (uUseEnvLut > 0.5) {
+          vec2 tSunPlanet = atmoRaySphere(roKm, uSunDir, ATMO_RE - 0.08);
+          float planetLit = (tSunPlanet.x > 0.0) ? 0.0 : 1.0;
+          vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
+          vec3 sunIrrad = sunTrans * uSunIntensity * 0.165;
+
+          float cShadow = (uCloudShadow > 0.5)
+            ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
+            : 1.0;
+
+          vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunIntensity;
+          vec3 skyFill = max(skyMs * 0.68, vec3(0.003, 0.004, 0.008));
+
+          vec3 direct = vCol * (ndl + backLight) * sunIrrad * cShadow;
+          vec3 ambient = vCol * skyFill * (0.55 + 0.45 * max(dot(N, upN), 0.0)) * (0.08 + 0.92 * dayFade);
+          col = (direct + ambient) * ao;
+        } else {
+          vec3 sky = vec3(0.30, 0.34, 0.40);
+          vec3 direct = vCol * (0.10 + 0.90 * ndl);
+          vec3 ambient = vCol * sky * 0.55;
+          col = ((direct + ambient * (1.0 - ndl) + vCol * backLight) * dayFade + vec3(0.008) * vCol) * ao;
+        }
+
+        if (uLinearOutput < 0.5) {
+          float dist = distance(cameraPosition, vWorld);
+          float fog = 1.0 - exp(-dist * 6e-5);
+          vec3 fogCol = vec3(0.55, 0.65, 0.80) * dayFade + vec3(0.008);
+          col = mix(col, fogCol, fog * 0.6);
+          col = mix(col, acesToneMap(col), uToneMap);
+          col = linearToSrgb(col);
+        }
+        gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
     `,
   });

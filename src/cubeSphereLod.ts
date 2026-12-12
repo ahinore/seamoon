@@ -4,8 +4,9 @@ import { buildTileGeometry, cubeToSphereDir, EARTH_BODY, type BodySurface } from
 import { MOON_BODY } from './moonBody';
 import { buildSeaGeometry } from './seaGeometry';
 import { TilePool } from './tilePool';
-import { buildTileScatter, makeTreeGeometry, makeRockGeometry } from './scatter';
+import { buildTileScatterBuffers, makePineGeometry, makeBroadleafGeometry, makeRockGeometry, type ScatterBucket } from './scatter';
 import { makeVegMaterial } from './vegMaterial';
+import type { SurfaceEnvUniforms } from './materials';
 
 export interface PlanetOptions {
   /** Max quadtree depth. 17+ reaches ~1 m vertex spacing on Earth radius. */
@@ -53,6 +54,8 @@ export interface PlanetOptions {
    * moon-only (default 0).
    */
   grazingBoost?: number;
+  /** Shared HDR atmosphere/cloud environment uniforms for vegetation shading. */
+  vegEnv?: SurfaceEnvUniforms;
 }
 
 export interface LodStats {
@@ -79,8 +82,10 @@ interface QNode {
   iy: number;
   /** Tile center on the sphere (double, meters). */
   center: THREE.Vector3;
-  /** Bounding sphere radius (with margin). */
+  /** Horizontal sphere-patch bounding radius (for LOD distance estimate). */
   boundRadius: number;
+  /** Frustum-culling sphere radius (includes maxElev so mountains never mis-cull). */
+  cullRadius: number;
   /** Tile normal (unit) — used for true sphere-patch distance. */
   nx: number;
   ny: number;
@@ -164,7 +169,8 @@ export class PlanetView {
   // ---- M10.2: near-scene vegetation & rocks ----
   /** ?veg=0 disables scattering (A/B diagnosis). */
   private readonly vegOn: boolean;
-  private readonly treeGeo = makeTreeGeometry();
+  private readonly pineGeo = makePineGeometry();
+  private readonly broadleafGeo = makeBroadleafGeometry();
   private readonly rockGeo = makeRockGeometry();
   // M10.5: light-free custom shader (the scene has zero THREE lights —
   // MeshLambertMaterial rendered every tree near-black). Takes the shared
@@ -185,7 +191,7 @@ export class PlanetView {
       seaMode: false,
       ...opts,
     } as Required<Omit<PlanetOptions, 'seaMode'>> & { seaMode: boolean };
-    this.vegMaterial = makeVegMaterial(this.vegSunDir);
+    this.vegMaterial = makeVegMaterial(this.vegSunDir, opts.vegEnv);
     this.syncTiles = body === EARTH_BODY || body === MOON_BODY
       ? new URLSearchParams(location.search).get('noworker') === '1'
       : true; // unknown BodySurface: functions are not in the worker bundle
@@ -253,12 +259,12 @@ export class PlanetView {
 
     return {
       face, level, ix, iy, center,
-      // Terrain tiles are displaced UP by up to maxElev, so the sphere-patch
-      // bound radius alone under-estimates the node: a mountain tile at a
-      // deep LOD level then fails the frustum test near the screen edge and
-      // pops out. Fold the max elevation into the radius (the sea shell is a
-      // smooth sphere, so seaMode keeps the plain bound).
-      boundRadius: this.o.seaMode
+      // Keep boundRadius as the horizontal sphere-patch radius so LOD distance
+      // `dCenter - boundRadius` never over-splits distant tiles by maxElev.
+      boundRadius: boundRadius * 1.05,
+      // Fold maxElev into cullRadius ONLY for the frustum test so tall mountain
+      // tiles at deep LOD levels never get erroneously frustum-culled.
+      cullRadius: this.o.seaMode
         ? boundRadius * 1.05
         : Math.hypot(boundRadius, this.body.maxElev) * 1.05,
       nx: center.x / this.radius,
@@ -362,7 +368,7 @@ export class PlanetView {
     const cy = node.center.y + this.bodyCenter.y - this.originV.y;
     const cz = node.center.z + this.bodyCenter.z - this.originV.z;
     this.sphere.center.set(cx, cy, cz);
-    this.sphere.radius = node.boundRadius;
+    this.sphere.radius = node.cullRadius;
     // M11c: basis-vector sphere-vs-frustum (replaces the degenerate
     // matrix-extracted frustum; see the comment in update()).
     {
@@ -504,31 +510,58 @@ export class PlanetView {
    * tile key always yields the same forest.
    */
   private attachScatter(node: QNode, t: TileMesh): void {
-    // Tangent basis at the tile center: U/V span the local uv plane.
-    const nrm = new THREE.Vector3(node.nx, node.ny, node.nz);
-    // Pick the least-parallel world axis for a stable tangent.
-    const ref = Math.abs(nrm.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
-    const U = new THREE.Vector3().crossVectors(ref, nrm).normalize();
-    const V = new THREE.Vector3().crossVectors(nrm, U).normalize();
+    // Prefer zero-cost off-thread worker scatter buffers; fall back to
+    // synchronous lattice-sampled scatter only for urgent inline builds / ?noworker=1.
+    let scatter = t.scatter;
+    t.scatter = undefined;
+    if (!scatter) {
+      const bioAttr = t.mesh.geometry.getAttribute('aBiome') as THREE.BufferAttribute | undefined;
+      let sampleSurface: ((uNorm: number, vNorm: number) => { h: number; slope: number }) | undefined;
+      if (bioAttr) {
+        const bio = bioAttr.array as Float32Array;
+        const n = this.o.res;
+        const nu = n + 2;
+        sampleSurface = (uNorm: number, vNorm: number) => {
+          const fx = Math.min(Math.max(uNorm, 0), 1) * (n - 1);
+          const fy = Math.min(Math.max(vNorm, 0), 1) * (n - 1);
+          const ix0 = Math.min(Math.floor(fx), n - 2);
+          const iy0 = Math.min(Math.floor(fy), n - 2);
+          const tx = fx - ix0;
+          const ty = fy - iy0;
+          const k00 = ((iy0 + 1) * nu + (ix0 + 1)) * 4;
+          const k10 = ((iy0 + 1) * nu + (ix0 + 2)) * 4;
+          const k01 = ((iy0 + 2) * nu + (ix0 + 1)) * 4;
+          const k11 = ((iy0 + 2) * nu + (ix0 + 2)) * 4;
+          const h0 = bio[k00] + (bio[k10] - bio[k00]) * tx;
+          const h1 = bio[k01] + (bio[k11] - bio[k01]) * tx;
+          const s0 = bio[k00 + 1] + (bio[k10 + 1] - bio[k00 + 1]) * tx;
+          const s1 = bio[k01 + 1] + (bio[k11 + 1] - bio[k01 + 1]) * tx;
+          return { h: h0 + (h1 - h0) * ty, slope: s0 + (s1 - s0) * ty };
+        };
+      }
+      scatter = buildTileScatterBuffers(
+        node.face, node.level, node.ix, node.iy,
+        node.center, node.edgeLen,
+        { res: this.o.res, sampleSurface },
+      );
+    }
 
-    const { trees, rocks } = buildTileScatter(
-      node.face, node.level, node.ix, node.iy,
-      node.center, U, V, node.edgeLen,
-      { res: this.o.res },
-    );
     let added = 0;
-    const place = (matrices: THREE.Matrix4[], geo: THREE.BufferGeometry) => {
-      if (matrices.length === 0) return;
-      const im = new THREE.InstancedMesh(geo, this.vegMaterial, matrices.length);
-      for (let i = 0; i < matrices.length; i++) im.setMatrixAt(i, matrices[i]);
+    const placeBucket = (bucket: ScatterBucket, geo: THREE.BufferGeometry) => {
+      if (bucket.count === 0) return;
+      const im = new THREE.InstancedMesh(geo, this.vegMaterial, bucket.count);
+      (im.instanceMatrix.array as Float32Array).set(bucket.matrices);
       im.instanceMatrix.needsUpdate = true;
+      im.instanceColor = new THREE.InstancedBufferAttribute(bucket.colors, 3);
+      im.instanceColor.needsUpdate = true;
       im.frustumCulled = false; // culling is the tile quadtree's job
       im.renderOrder = 2;
       t.mesh.add(im);
       added++;
     };
-    place(trees, this.treeGeo);
-    place(rocks, this.rockGeo);
+    placeBucket(scatter.pines, this.pineGeo);
+    placeBucket(scatter.broadleaves, this.broadleafGeo);
+    placeBucket(scatter.rocks, this.rockGeo);
     if (added > 0) this.vegTiles++;
   }
 
@@ -719,6 +752,7 @@ export class PlanetView {
             // processQueue drains the staging list a few per frame.
             this.staged.push({ node, tile });
           },
+          this.vegOn,
         );
       }
     }

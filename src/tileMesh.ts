@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { buildTileGeometry } from './tileGeometry';
+import type { ScatterTransfer } from './scatter';
 
 /**
  * A rendered quadtree tile. The mesh is positioned at the tile center (double)
@@ -18,6 +19,7 @@ export interface TransferredTile {
   index: Uint32Array;
   centerAbs: [number, number, number];
   triangles: number;
+  scatter?: ScatterTransfer;
 }
 
 export class TileMesh {
@@ -27,6 +29,8 @@ export class TileMesh {
   /** M10.5: scatter attached guard — lives on the TILE so a cached/reused
    * tile never gets a second forest when a fresh QNode binds to it. */
   vegDone = false;
+  /** Prebuilt off-thread scatter buffers from tileWorker (consumed once on attach). */
+  scatter?: ScatterTransfer;
 
   constructor(
     face: number,
@@ -83,6 +87,7 @@ export class TileMesh {
     (tile as { mesh: THREE.Mesh }).mesh = mesh;
     (tile as { center: THREE.Vector3 }).center = center;
     (tile as { triangles: number }).triangles = t.triangles;
+    tile.scatter = t.scatter;
     mesh.position.copy(center);
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();

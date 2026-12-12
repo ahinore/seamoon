@@ -160,6 +160,7 @@ const planet = new PlanetView(scene, R, material, {
   tauPx: 2,
   res: 65,
   cacheSize: 300,
+  vegEnv: envUniforms,
 });
 
 // Phase 7: ocean shell — a second quadtree LOD at sea level with per-vertex water depth.
