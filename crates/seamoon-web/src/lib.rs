@@ -80,11 +80,25 @@ impl SeamoonEngine {
         self.renderer.resize(width, height).map_err(|e| JsValue::from_str(&e))
     }
 
-    pub fn set_move_input(&mut self, forward: f64, strafe: f64, vertical: f64, boost: bool) {
+    pub fn set_move_input(&mut self, forward: f64, strafe: f64, vertical: f64, roll: f64, boost: bool) {
         self.input.forward = forward;
         self.input.strafe = strafe;
         self.input.vertical = vertical;
+        self.input.roll_in = roll;
         self.input.boost = boost;
+    }
+
+    pub fn toggle_auto_level(&mut self) -> bool {
+        self.sim.auto_level = !self.sim.auto_level;
+        self.sim.auto_level
+    }
+
+    pub fn auto_level_enabled(&self) -> bool {
+        self.sim.auto_level
+    }
+
+    pub fn auto_level_active(&self) -> bool {
+        self.sim.is_auto_level_active()
     }
 
     pub fn add_look(&mut self, dx: f64, dy: f64) {
@@ -246,7 +260,7 @@ impl SeamoonEngine {
             "fps {:.0} (Rust+WASM+WebGL2)\n\
              alt {:.1} m ({body}) agl {:.1} m | speed {:.1} m/s\n\
              moon dist {:.2} Mm | tiles {}\n\
-             revz {} | hdr {}\n\
+             revz {} | hdr {} | level {}(L)\n\
              earth tiles {} ({:.1}k tris, maxLvl {}, res {}, evict {})\n\
              sea tiles {} ({:.1}k tris) | trees {} bldgs {}\n\
              drawcalls {} | tileBuild {:.2} ms | quality {qname}(V)",
@@ -258,6 +272,7 @@ impl SeamoonEngine {
             s.moon_tiles,
             if s.reversed_z { "ON" } else { "off(FwdZ)" },
             if s.r11f_hdr { "R11F_G11F_B10F(32b)" } else { "RGBA16F(64b)" },
+            if !self.sim.auto_level { "OFF(6DOF)" } else if self.sim.is_auto_level_active() { "ON" } else { "auto-OFF(space)" },
             s.earth_tiles,
             (s.earth_tris as f32) * 0.001,
             s.earth_max_lvl,

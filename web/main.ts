@@ -91,6 +91,7 @@ async function boot() {
       case 'KeyC': engine.toggle_cruise(); syncButtons(); break;
       case 'KeyB': engine.toggle_buggy(); syncButtons(); break;
       case 'KeyP': engine.toggle_voyage(); syncButtons(); break;
+      case 'KeyL': engine.toggle_auto_level(); syncButtons(); break;
       case 'KeyT': engine.cycle_sun_time(); break;
       case 'KeyV':
         quality = engine.cycle_quality();
@@ -125,6 +126,7 @@ async function boot() {
   const btnCruise = document.getElementById('btn-cruise')!;
   const btnBuggy = document.getElementById('btn-buggy')!;
   const btnClouds = document.getElementById('btn-clouds')!;
+  const btnLevel = document.getElementById('btn-level')!;
   const btnTime = document.getElementById('btn-time')!;
   const btnQuality = document.getElementById('btn-quality')!;
   const btnMap = document.getElementById('btn-map')!;
@@ -136,6 +138,7 @@ async function boot() {
     btnBuggy.classList.toggle('active', mode === 2);
     btnVoyage.classList.toggle('active', mode === 3);
     btnClouds.classList.toggle('active', engine.clouds_enabled());
+    btnLevel.classList.toggle('active', engine.auto_level_active());
     btnMap.classList.toggle('active', navMap.isVisible());
     btnDetails.classList.toggle('active', showDetails);
     reticleEl.classList.toggle('show', mode === 1);
@@ -146,6 +149,7 @@ async function boot() {
   btnCruise.addEventListener('click', () => { engine.toggle_cruise(); syncButtons(); });
   btnBuggy.addEventListener('click', () => { engine.toggle_buggy(); syncButtons(); });
   btnClouds.addEventListener('click', () => { engine.toggle_clouds(); syncButtons(); });
+  btnLevel.addEventListener('click', () => { engine.toggle_auto_level(); syncButtons(); });
   btnTime.addEventListener('click', () => { engine.cycle_sun_time(); });
   btnQuality.addEventListener('click', () => {
     quality = engine.cycle_quality();
@@ -246,12 +250,14 @@ async function boot() {
     const ks = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
     const kv = (keys.has('KeyE') || keys.has('Space') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
              + (touchUp ? 1 : 0) - (touchDown ? 1 : 0);
+    const kr = (keys.has('KeyZ') ? -1 : 0) + (keys.has('KeyX') ? 1 : 0);
     const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || touchBoost;
 
     engine.set_move_input(
       Math.max(-1, Math.min(1, kf + stickY)),
       Math.max(-1, Math.min(1, ks + stickX)),
       Math.max(-1, Math.min(1, kv)),
+      kr,
       boost,
     );
 

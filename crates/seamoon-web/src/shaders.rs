@@ -530,7 +530,9 @@ void main() {
   float mobile = uOriginModMobile.w;
   float timeSec = uPlanetUpTime.w;
 
-  vec3 roKm = camUp * (ATMO_RE + camAltKm) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  vec3 roKm = (camAltKm > 50000.0)
+    ? (normalize(vNormal) * ATMO_RE)
+    : (camUp * (ATMO_RE + camAltKm) + (vWorld - uCamPosAlt.xyz) * 0.001);
   float rKm = length(roKm);
   vec3 up = roKm / max(rKm, 1e-4);
 
@@ -686,7 +688,9 @@ void main() {
   float sunInt = uSunDirInt.w;
   float mobile = uOriginModMobile.w;
 
-  vec3 roKm = camUp * (ATMO_RE + camAltKm) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  vec3 roKm = (camAltKm > 50000.0)
+    ? (normalize(vNormal) * ATMO_RE)
+    : (camUp * (ATMO_RE + camAltKm) + (vWorld - uCamPosAlt.xyz) * 0.001);
   float rKm = length(roKm);
   vec3 up = roKm / max(rKm, 1e-4);
   vec3 detailP = vWorld + uOriginModMobile.xyz;

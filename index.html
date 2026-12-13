@@ -111,7 +111,7 @@
   <canvas id="gl-canvas"></canvas>
   <div id="hud">Rust + WASM + WebGL2 起動中...</div>
   <canvas id="nav-map" width="154" height="154"></canvas>
-  <div id="help-bar">クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Shift: 加速 / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / T: 時間 / V: 画質 / H: 詳細</div>
+  <div id="help-bar">クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / T: 時間 / V: 画質 / M: 地図 / H: 詳細</div>
   <svg id="reticle" viewBox="0 0 52 22">
     <path d="M2 11 H18 M34 11 H50 M18 11 V16 M34 11 V16" stroke="#6be8ff" stroke-width="1.8" fill="none" opacity="0.88"/>
     <circle cx="26" cy="11" r="2.2" stroke="#6be8ff" stroke-width="1.5" fill="none"/>
@@ -122,6 +122,7 @@
       <button id="btn-cruise" class="t-btn">クルーズ</button>
       <button id="btn-buggy" class="t-btn">バギー</button>
       <button id="btn-clouds" class="t-btn active">雲</button>
+      <button id="btn-level" class="t-btn active">水平</button>
       <button id="btn-time" class="t-btn">時間</button>
       <button id="btn-quality" class="t-btn">画質</button>
       <button id="btn-map" class="t-btn active">地図</button>

@@ -54,6 +54,7 @@ pub struct FlightSim {
     pub sun_elev_deg: f64,
 
     pub mode: FlightMode,
+    pub auto_level: bool,
     pub speed_mult: f64,
     pub cruise_speed_mps: f64,
     pub cruise_bank_rad: f64,
@@ -84,6 +85,7 @@ impl FlightSim {
             sun_azimuth_deg: 215.0,
             sun_elev_deg: 26.0,
             mode: FlightMode::Free,
+            auto_level: true,
             speed_mult: 1.0,
             cruise_speed_mps: 95.0,
             cruise_bank_rad: 0.0,
@@ -136,15 +138,17 @@ impl FlightSim {
         // Point toward the Moon if above horizon, otherwise gentle scenic horizon pitch
         let to_moon = self.moon_center.sub(self.cam_abs).normalize();
         let up = dir;
-        let fwd = if to_moon.dot(up) > -0.05 {
-            to_moon
+        let look = if to_moon.dot(up) > -0.05 {
+            let horiz = to_moon.sub(up.scale(to_moon.dot(up))).normalize();
+            horiz.scale(0.97).add(up.scale(0.24)).normalize()
         } else {
-            // Aim horizontally along coast + slight upward tilt
             let east = DVec3::Y.cross(up).normalize();
             east.scale(0.95).add(up.scale(0.18)).normalize()
         };
-        self.look_along(fwd, up);
+        self.look_along(look, up);
         self.refresh_altitude();
+        // Side-light Earth & Moon at ~90 deg phase so the Moon appears half-lit (half-moon) in the sky!
+        self.aim_sun_half_lit(to_moon, 22.0);
     }
 
     /// Position camera on the Earth-facing lunar limb so Earth rises ~15° above the lunar horizon (Apollo Earthrise!).
@@ -159,11 +163,36 @@ impl FlightSim {
         self.mode = FlightMode::Free;
         self.voyage = None;
         let to_earth = self.cam_abs.neg().normalize();
-        // Aim ~7° above horizon toward Earth so BOTH lunar craters AND Earth fill the frame together!
+        // Aim ~8° above horizon toward Earth so BOTH lunar craters AND half-lit Earth fill the frame together!
         let horiz = to_earth.sub(dir.scale(to_earth.dot(dir))).normalize();
         let look = horiz.scale(0.99).add(dir.scale(0.14)).normalize();
         self.look_along(look, dir);
         self.refresh_altitude();
+        // Side-light Earth at ~90 deg solar phase so half of Earth is brightly lit (Half-Earth)!
+        self.aim_sun_half_lit(to_earth, 20.0);
+    }
+
+    /// Set sun_azimuth_deg & sun_elev_deg so the Sun sits ~90° perpendicular to `target_dir`
+    /// -> renders the target world (Earth or Moon) cleanly HALF-LIT with crisp day/night terminator!
+    pub fn aim_sun_half_lit(&mut self, target_dir: DVec3, elev_deg: f64) {
+        let up = self.local_up();
+        let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
+        let east = ref_a.cross(up).normalize();
+        let north = up.cross(east).normalize();
+        let mut side = up.cross(target_dir);
+        if side.len_sq() < 1e-8 {
+            side = east;
+        }
+        side = side.normalize();
+        let az = side.dot(east).atan2(side.dot(north)).to_degrees().rem_euclid(360.0);
+        self.sun_azimuth_deg = az;
+        self.sun_elev_deg = elev_deg;
+    }
+
+    /// Returns true when horizon auto-leveling is actively engaged (enabled by user AND < 25 km altitude).
+    #[inline]
+    pub fn is_auto_level_active(&self) -> bool {
+        self.auto_level && self.altitude_m < 25_000.0
     }
 
     /// Position camera at explicit Earth `(lat, lon, alt_m)` with `(hdg_deg, pitch_deg)`.
@@ -275,10 +304,11 @@ impl FlightSim {
             let side = DVec3::Y.cross(to_e).normalize();
             to_e.scale(0.26).add(DVec3::Y.scale(0.90)).add(side.scale(0.35)).normalize()
         } else {
-            // Return to scenic sunlit coastal ridge on Earth facing the Moon!
-            let lat = 61.70f64.to_radians();
-            let lon = 190.65f64.to_radians();
-            DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize()
+            // Return to Earth coastal ridge where the Moon rises ~18° above the local horizon!
+            let m_dir = self.moon_center.normalize();
+            let side = DVec3::Y.cross(m_dir).normalize();
+            // Pick a coastal-adjacent spot at ~18° lunar elevation (dot(dir, m_dir) ~ 0.31)
+            m_dir.scale(0.32).add(DVec3::Y.scale(0.86)).add(side.scale(0.39)).normalize()
         };
 
         let target_pos = if to_moon {
@@ -360,27 +390,46 @@ impl FlightSim {
 
     fn step_free(&mut self, dt: f64, inp: &InputState) {
         let up = self.local_up();
-        if inp.look_dx.abs() > 1e-9 {
-            let q_yaw = DQuat::from_axis_angle(up, -inp.look_dx);
-            self.quat = q_yaw.mul(self.quat).normalize();
-        }
-        if inp.look_dy.abs() > 1e-9 {
-            let right = self.cam_right();
-            let q_pitch = DQuat::from_axis_angle(right, -inp.look_dy);
-            let cand = q_pitch.mul(self.quat).normalize();
-            let new_fwd = cand.rotate_vec(DVec3::Z.neg());
-            if new_fwd.dot(up).abs() < 0.992 {
-                self.quat = cand;
+        let level_active = self.is_auto_level_active();
+
+        if level_active {
+            // Surface horizon-locked look (yaw around planet zenith, clamped pitch, smooth horizon level)
+            if inp.look_dx.abs() > 1e-9 {
+                let q_yaw = DQuat::from_axis_angle(up, -inp.look_dx);
+                self.quat = q_yaw.mul(self.quat).normalize();
             }
-        }
-        // Soft auto-level horizon when near surface
-        if self.altitude_m < 80_000.0 {
+            if inp.look_dy.abs() > 1e-9 {
+                let right = self.cam_right();
+                let q_pitch = DQuat::from_axis_angle(right, -inp.look_dy);
+                let cand = q_pitch.mul(self.quat).normalize();
+                let new_fwd = cand.rotate_vec(DVec3::Z.neg());
+                if new_fwd.dot(up).abs() < 0.992 {
+                    self.quat = cand;
+                }
+            }
             let fwd = self.cam_fwd();
             if fwd.dot(up).abs() < 0.96 {
                 let desired_right = fwd.cross(up).normalize();
                 let desired_up = desired_right.cross(fwd).normalize();
                 let target_q = DQuat::from_basis(desired_right, desired_up, fwd.neg());
                 self.quat = self.quat.slerp(target_q, (dt * 4.0).min(1.0));
+            }
+        } else {
+            // Unrestricted 6-DOF free space camera (automatic above 25 km OR when user toggles auto-level OFF!)
+            if inp.look_dx.abs() > 1e-9 {
+                let cam_u = self.cam_up();
+                let q_yaw = DQuat::from_axis_angle(cam_u, -inp.look_dx);
+                self.quat = q_yaw.mul(self.quat).normalize();
+            }
+            if inp.look_dy.abs() > 1e-9 {
+                let cam_r = self.cam_right();
+                let q_pitch = DQuat::from_axis_angle(cam_r, -inp.look_dy);
+                self.quat = q_pitch.mul(self.quat).normalize();
+            }
+            if inp.roll_in.abs() > 1e-6 {
+                let cam_f = self.cam_fwd();
+                let q_roll = DQuat::from_axis_angle(cam_f, inp.roll_in * 1.6 * dt);
+                self.quat = q_roll.mul(self.quat).normalize();
             }
         }
 
@@ -391,9 +440,10 @@ impl FlightSim {
 
         let fwd = self.cam_fwd();
         let right = self.cam_right();
+        let vert_axis = if level_active { up } else { self.cam_up() };
         let move_vec = fwd.scale(inp.forward)
             .add(right.scale(inp.strafe))
-            .add(up.scale(inp.vertical));
+            .add(vert_axis.scale(inp.vertical));
         self.cam_abs = self.cam_abs.add(move_vec.scale(speed * dt));
 
         // Gentle terrain floor collision (allow diving underwater down to seabed + 1.5 m!)
@@ -650,6 +700,10 @@ impl FlightSim {
                     self.origin = self.cam_abs;
                     self.mode = FlightMode::Free;
                     self.voyage = None;
+                    self.refresh_altitude();
+                    // Position the Sun at ~90° phase so the origin world (Earth or Moon) appears HALF-LIT!
+                    let to_orig = origin_body_center.sub(self.cam_abs).normalize();
+                    self.aim_sun_half_lit(to_orig, if v.to_moon { 20.0 } else { 22.0 });
                     return;
                 }
             }
