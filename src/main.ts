@@ -15,6 +15,7 @@ import { terrainHeight } from './terrain';
 import { NavMap } from './navMap';
 import { GroundVehicle } from './vehicle';
 import { AutoVoyage } from './voyage';
+import { TouchControls, type ActiveControlMode } from './touchControls';
 import { MOON_BODY } from './moonBody';
 import { EARTH, MOON, nearestFrame } from './frames';
 import { FlightAudio, updateFlightAudio } from './audio';
@@ -46,29 +47,56 @@ if (CAMLOG) {
   (window as any).__camLog = [];
 }
 
+// Detect touch / mobile devices (iPhone, iPad, Android); forceable via ?touch=1 or disabled via ?touch=0
+const isMobileTouch =
+  urlParams.get('touch') === '1' ||
+  (urlParams.get('touch') !== '0' &&
+    (window.matchMedia('(pointer: coarse)').matches ||
+      ('ontouchstart' in window && navigator.maxTouchPoints > 0)));
+if (isMobileTouch) {
+  document.body.classList.add('mobile-touch');
+}
+
+// Probe WebGL2 EXT_clip_control BEFORE constructing WebGLRenderer so iOS Safari
+// (which lacks EXT_clip_control) cleanly uses standard Forward-Z instead of broken Reversed-Z!
+const supportsRevZ = (() => {
+  if (urlParams.get('revz') === '0') return false;
+  try {
+    const probeCanvas = document.createElement('canvas');
+    const glProbe = probeCanvas.getContext('webgl2');
+    if (!glProbe) return false;
+    return Boolean(glProbe.getExtension('EXT_clip_control'));
+  } catch {
+    return false;
+  }
+})();
+
 const renderer = new THREE.WebGLRenderer({
   // Offscreen RendererPipeline handles HDR rendering; backbuffer MSAA is unnecessary overhead (?aa=1 enables).
   antialias: urlParams.get('aa') === '1',
   powerPreference: 'high-performance',
-  // Reversed-Z depth is the DEFAULT (M11w): the three.js 0.170
-  // reverseDepthBuffer path has a bug (WebGLState.setReversed tests the OLD
-  // `reversed` value, so enabling it leaves NEGATIVE_ONE_TO_ONE clip control
-  // and skips the clear-depth flip), but the app-side workaround below now
-  // fully corrects both — A/B across the 7 smoke views matches forward-Z
-  // pixel-stat for pixel-stat. ?revz=0 falls back to forward 24-bit depth
-  // with the altitude-adaptive near plane for diagnosis.
-  reverseDepthBuffer: urlParams.get('revz') !== '0',
+  reverseDepthBuffer: supportsRevZ,
 });
+// Explicitly enable half-float / float FBO rendering extensions on iOS Safari WebKit
+{
+  const glInit = renderer.getContext() as WebGL2RenderingContext;
+  glInit.getExtension('EXT_color_buffer_float');
+  glInit.getExtension('EXT_color_buffer_half_float');
+}
 // M10.9 procedural flight audio (?audio=0 disables; starts on first gesture)
 const audio = new FlightAudio(urlParams.get('audio') !== '0');
 
 const QUALITY_PRESETS = [
-  { name: 'Fast',     dprCap: 0.85, cloudScale: 0.28, bloom: false, capPx: 980, seaCapPx: 1100 },
+  { name: 'Fast',     dprCap: 0.90, cloudScale: 0.28, bloom: false, capPx: 980, seaCapPx: 1100 },
   { name: 'Balanced', dprCap: 1.25, cloudScale: 0.38, bloom: true,  capPx: 760, seaCapPx: 900  },
   { name: 'High',     dprCap: 1.75, cloudScale: 0.50, bloom: true,  capPx: 540, seaCapPx: 640  },
 ] as const;
 const qParam = (urlParams.get('q') ?? '').toLowerCase();
-let qualityIdx = qParam === 'fast' || qParam === 'low' ? 0 : qParam === 'high' ? 2 : 1;
+// Default to Fast preset on mobile phones (keeps iPhone cool, low RAM & silky smooth)
+let qualityIdx = qParam === 'fast' || qParam === 'low' ? 0
+  : qParam === 'high' ? 2
+  : qParam === 'balanced' ? 1
+  : (isMobileTouch ? 0 : 1);
 const urlDpr = Number(urlParams.get('dpr'));
 const currentDpr = (): number => {
   if (Number.isFinite(urlDpr) && urlDpr > 0) return Math.min(urlDpr, 2);
@@ -178,22 +206,22 @@ const envUniforms: SurfaceEnvUniforms = {
 
 const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
-  maxLevel: 18,
+  maxLevel: isMobileTouch ? 17 : 18,
   tauPx: 7.2,
-  capPx: 760,
+  capPx: isMobileTouch ? 980 : 760,
   res: 33,
-  cacheSize: 300,
+  cacheSize: isMobileTouch ? 180 : 300,
   vegEnv: envUniforms,
 });
 
 // Phase 7: ocean shell — a second quadtree LOD at sea level with per-vertex water depth.
 const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
-  maxLevel: 15,
+  maxLevel: isMobileTouch ? 14 : 15,
   tauPx: 6.5,
-  capPx: 900,
+  capPx: isMobileTouch ? 1100 : 900,
   res: 25,
-  cacheSize: 120,
+  cacheSize: isMobileTouch ? 80 : 120,
   seaMode: true,
 });
 if (urlParams.get('sea') === '0') {
@@ -244,11 +272,11 @@ const R_MOON = MOON.radius;
 const moonOriginMod = { value: new THREE.Vector3() };
 const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, moonOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
-  maxLevel: 18,
+  maxLevel: isMobileTouch ? 17 : 18,
   tauPx: 4.8,
-  capPx: 720,
+  capPx: isMobileTouch ? 860 : 720,
   res: 41,
-  cacheSize: 700,
+  cacheSize: isMobileTouch ? 380 : 700,
   grazingBoost: 3,
   }, MOON_BODY);
 if (urlParams.get('moon') === '0') moonView.root.visible = false;
@@ -544,6 +572,7 @@ rig.camera.fov = fovDeg;
 // Match the actual viewport once at startup; the listener handles the rest.
 rig.camera.aspect = window.innerWidth / window.innerHeight;
 rig.camera.updateProjectionMatrix();
+rig.touchMode = isMobileTouch;
 rigRef = rig;
 const _up = new THREE.Vector3();
 
@@ -834,6 +863,44 @@ window.addEventListener('keydown', (e) => {
   audio.resume(); // any key: browsers need a gesture to start sound
 });
 document.addEventListener('pointerdown', () => audio.resume());
+
+// Mobile touch UI (auto-enabled on iPhone/iPad/Android or ?touch=1)
+const hudEl = document.getElementById('hud') as HTMLElement | null;
+let mobileHudExpanded = false;
+if (isMobileTouch && hudEl) {
+  hudEl.style.display = 'none';
+}
+const touchControls = isMobileTouch
+  ? new TouchControls(renderer.domElement, rig, {
+      onToggleVoyage: () => { audio.resume(); toggleVoyage(); },
+      onToggleCruise: () => { audio.resume(); toggleCruise(); },
+      onToggleVehicle: () => { audio.resume(); toggleVehicle(); },
+      onToggleVehicleView: () => {
+        if (vehicle.active) {
+          const fp = vehicle.toggleView();
+          hud.setNote(fp ? 'ビークル: 一人称視点' : 'ビークル: 後方追従視点');
+        }
+      },
+      onCycleSun: () => {
+        sunPresetIdx = (sunPresetIdx + 1) % SUN_PRESETS.length;
+        const preset = SUN_PRESETS[sunPresetIdx];
+        applyLocalSunAngles(preset.elevDeg, preset.azDeg);
+        hud.setNote(`sun: ${preset.label}`);
+      },
+      onCycleQuality: () => {
+        qualityIdx = (qualityIdx + 1) % QUALITY_PRESETS.length;
+        applyQualityPreset();
+        hud.setNote(`quality: ${QUALITY_PRESETS[qualityIdx].name}`);
+      },
+      onToggleHud: () => {
+        mobileHudExpanded = !mobileHudExpanded;
+        if (hudEl) hudEl.style.display = mobileHudExpanded ? 'block' : 'none';
+      },
+      onToggleMap: () => {
+        if (navMap) navMap.visible = !navMap.visible;
+      },
+    })
+  : null;
 // In flight mode the rig's own R handler must not fire (R = respawn there).
 // The rig listens on window too; guard it via stickMode inside the rig.
 
@@ -1252,6 +1319,23 @@ for (let i = 0; i < speedup; i++) {
   const cruiseLine = rig.cruiseMode
     ? `CRUISE FLIGHT  ${Math.round(rig.currentSpeed * 3.6)} km/h (${fmtDist(rig.currentSpeed)}/s)  bank ${(-THREE.MathUtils.radToDeg(rig.cruiseBank)).toFixed(0)}°`
     : null;
+
+  if (touchControls) {
+    const activeMode: ActiveControlMode = voyage.active
+      ? 'voyage'
+      : rig.stickMode
+        ? 'flight'
+        : vehicle.active
+          ? 'vehicle'
+          : rig.cruiseMode
+            ? 'cruise'
+            : 'free';
+    const spdVal = rig.stickMode && !flight.frozen ? flight.tGs : rig.currentSpeed;
+    const summary = voyage.active
+      ? voyage.statusLine().replace('  [Pで中断]', '')
+      : `${altStr}  ${Math.round(spdVal * 3.6)}km/h  ${QUALITY_PRESETS[qualityIdx].name}`;
+    touchControls.sync(activeMode, mobileHudExpanded, summary);
+  }
 
   hud.update([
     ...errors.slice(-3),

@@ -305,11 +305,14 @@ export class GroundVehicle {
     this.headingFwd.normalize();
     this._right.crossVectors(this.headingFwd, this._up).normalize();
 
-    // ---- Driving Inputs ----
-    const accelIn = (rig.isDown('KeyW') || rig.isDown('ArrowUp')) ? 1 : 0;
-    const brakeIn = (rig.isDown('KeyS') || rig.isDown('ArrowDown')) ? 1 : 0;
-    const steerIn = ((rig.isDown('KeyA') || rig.isDown('ArrowLeft')) ? 1 : 0)
-                  - ((rig.isDown('KeyD') || rig.isDown('ArrowRight')) ? 1 : 0);
+    // ---- Driving Inputs (keyboard + analog virtual thumbstick) ----
+    const stickGas = Math.max(rig.virtualStickY, 0);
+    const stickRev = Math.max(-rig.virtualStickY, 0);
+    const accelIn = Math.max((rig.isDown('KeyW') || rig.isDown('ArrowUp')) ? 1 : 0, stickGas);
+    const brakeIn = Math.max((rig.isDown('KeyS') || rig.isDown('ArrowDown')) ? 1 : 0, stickRev);
+    const keySteer = ((rig.isDown('KeyA') || rig.isDown('ArrowLeft')) ? 1 : 0)
+                   - ((rig.isDown('KeyD') || rig.isDown('ArrowRight')) ? 1 : 0);
+    const steerIn = clamp(keySteer - rig.virtualStickX, -1, 1);
     const turbo   = rig.isDown('ShiftLeft') || rig.isDown('ShiftRight');
     const jumpIn  = rig.isDown('Space');
 

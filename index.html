@@ -2,10 +2,16 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>Seamoon — beach to Moon, one seamless flight</title>
     <style>
-      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+      html, body {
+        margin: 0; height: 100%; overflow: hidden; background: #000;
+        touch-action: none; overscroll-behavior: none;
+        -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+      }
       #hud {
         position: fixed; top: 8px; left: 8px; z-index: 10;
         font: 12px/1.6 ui-monospace, Consolas, monospace;
@@ -63,7 +69,122 @@
         pointer-events: none; display: none;
         opacity: 0.78;
       }
-      canvas { display: block; }
+      canvas { display: block; touch-action: none; }
+
+      /* ---- Mobile / iPhone Touch Controls (auto-shown on touch devices or ?touch=1) ---- */
+      body.mobile-touch #help { display: none; }
+      body.mobile-touch #hud {
+        top: calc(env(safe-area-inset-top, 0px) + 46px);
+        left: calc(env(safe-area-inset-left, 0px) + 8px);
+        font-size: 10px; max-width: calc(100vw - 160px);
+      }
+      @media (max-width: 720px), (max-height: 520px) {
+        body.mobile-touch #map3d {
+          top: calc(env(safe-area-inset-top, 0px) + 46px);
+          right: calc(env(safe-area-inset-right, 0px) + 8px);
+          width: 132px; height: 132px;
+        }
+        body.mobile-touch #map3d canvas {
+          width: 132px !important; height: 132px !important;
+        }
+      }
+      #touch-ui {
+        position: fixed; inset: 0; z-index: 20; pointer-events: none;
+        font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+      }
+      .t-topbar {
+        position: fixed;
+        top: calc(env(safe-area-inset-top, 0px) + 6px);
+        left: calc(env(safe-area-inset-left, 0px) + 8px);
+        right: calc(env(safe-area-inset-right, 0px) + 8px);
+        display: flex; flex-wrap: nowrap; gap: 5px;
+        overflow-x: auto; scrollbar-width: none;
+        pointer-events: auto;
+      }
+      .t-topbar::-webkit-scrollbar { display: none; }
+      .t-btn {
+        flex: 0 0 auto;
+        padding: 7px 11px; border-radius: 18px;
+        border: 1px solid rgba(170, 215, 255, 0.36);
+        background: rgba(6, 16, 34, 0.62);
+        backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+        color: #e4f1ff; font-size: 12px; font-weight: 600;
+        letter-spacing: 0.02em; touch-action: manipulation;
+      }
+      .t-btn.active {
+        background: rgba(34, 150, 243, 0.78);
+        border-color: rgba(155, 232, 255, 0.92);
+        color: #fff;
+        box-shadow: 0 0 12px rgba(64, 196, 255, 0.55);
+      }
+      .t-minihud {
+        position: fixed;
+        top: calc(env(safe-area-inset-top, 0px) + 46px);
+        left: calc(env(safe-area-inset-left, 0px) + 8px);
+        padding: 4px 9px; border-radius: 8px;
+        background: rgba(4, 12, 26, 0.52);
+        border: 1px solid rgba(150, 200, 255, 0.24);
+        color: #cfe6ff; font: 11px/1.4 ui-monospace, Consolas, monospace;
+        max-width: calc(100vw - 156px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        pointer-events: none;
+      }
+      .t-stick {
+        position: fixed;
+        left: calc(env(safe-area-inset-left, 0px) + 18px);
+        bottom: calc(env(safe-area-inset-bottom, 0px) + 18px);
+        width: 124px; height: 124px; border-radius: 50%;
+        background: radial-gradient(circle, rgba(20, 48, 86, 0.38), rgba(6, 16, 34, 0.62));
+        border: 1.5px solid rgba(145, 215, 255, 0.45);
+        backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+        display: flex; align-items: center; justify-content: center;
+        pointer-events: auto; touch-action: none;
+      }
+      .t-stick.active { border-color: rgba(110, 238, 255, 0.9); }
+      .t-stick-knob {
+        width: 48px; height: 48px; border-radius: 50%;
+        background: radial-gradient(circle at 35% 35%, rgba(150, 240, 255, 0.92), rgba(40, 145, 215, 0.78));
+        border: 1.5px solid rgba(255, 255, 255, 0.65);
+        box-shadow: 0 2px 10px rgba(0, 180, 255, 0.45);
+        pointer-events: none;
+      }
+      .t-stick-label {
+        position: absolute; bottom: 8px;
+        font-size: 10px; font-weight: 600; color: rgba(205, 232, 255, 0.75);
+        pointer-events: none;
+      }
+      .t-right {
+        position: fixed;
+        right: calc(env(safe-area-inset-right, 0px) + 14px);
+        bottom: calc(env(safe-area-inset-bottom, 0px) + 18px);
+        pointer-events: auto;
+      }
+      .t-cluster {
+        display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
+      }
+      .t-row { display: flex; gap: 8px; }
+      .t-pad {
+        min-width: 72px; height: 54px; padding: 0 12px;
+        border-radius: 16px;
+        border: 1.5px solid rgba(160, 215, 255, 0.42);
+        background: rgba(6, 18, 38, 0.62);
+        backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+        color: #eaf5ff; font-size: 13px; font-weight: 700;
+        touch-action: none;
+      }
+      .t-pad.t-accent {
+        border-color: rgba(255, 200, 95, 0.62);
+        background: rgba(72, 42, 8, 0.64);
+        color: #ffe49e;
+      }
+      .t-pad.pressed {
+        background: rgba(52, 175, 255, 0.85);
+        border-color: #fff; color: #fff;
+        transform: scale(0.95);
+      }
+      .t-cluster .t-btn {
+        min-width: 72px; height: 54px; padding: 0 12px;
+        border-radius: 16px; font-size: 13px; font-weight: 700;
+      }
     </style>
   </head>
   <body>

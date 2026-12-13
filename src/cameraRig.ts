@@ -45,8 +45,14 @@ export class CameraRig {
   cruiseSpeed = 120;
   /** Smoothed visual bank angle (rad, + = left wing down / left turn, - = right wing down). */
   cruiseBank = 0;
+  /** Analog virtual thumbstick state for mobile touch controls (-1..1). */
+  virtualStickX = 0;
+  virtualStickY = 0;
+  /** When true, skip desktop pointer-lock on canvas click (iOS Safari / mobile). */
+  touchMode = false;
   private cruiseYawVel = 0;
   private cruisePitchVel = 0;
+  private readonly virtualKeys = new Set<string>();
   /** M11w20f: the scripted autopilot owns the pose while this is true —
    * auto-level must not fight it. Exiting the nadir skip cone with a scripted
    * orientation up to a half-roll away from level read as a sudden clunk
@@ -117,7 +123,7 @@ export class CameraRig {
     }
 
     el.addEventListener('click', () => {
-      if (!this.mouseLocked) this.el.requestPointerLock?.();
+      if (!this.touchMode && !this.mouseLocked) this.el.requestPointerLock?.();
     });
     document.addEventListener('pointerlockchange', () => {
       this.mouseLocked = document.pointerLockElement === this.el;
@@ -224,9 +230,35 @@ export class CameraRig {
     this.smoothPitch = 0;
   }
 
-  /** Key-down test for the flight model / vehicle controller. */
+  /** Key-down test for the flight model / vehicle controller (keyboard + mobile virtual buttons). */
   isDown(code: string): boolean {
-    return this.keys.has(code);
+    return this.keys.has(code) || this.virtualKeys.has(code);
+  }
+
+  /** Press/release a virtual button key from mobile touch controls. */
+  setVirtualKey(code: string, down: boolean): void {
+    if (down) this.virtualKeys.add(code);
+    else this.virtualKeys.delete(code);
+  }
+
+  /** Set analog virtual thumbstick axes (-1..1). */
+  setVirtualStick(x: number, y: number): void {
+    this.virtualStickX = clamp(x, -1, 1);
+    this.virtualStickY = clamp(y, -1, 1);
+  }
+
+  /** Apply direct touch-drag look delta (px) without PointerLock (iOS Safari / Android). */
+  addTouchLook(dx: number, dy: number): void {
+    const cdx = clamp(dx, -90, 90);
+    const cdy = clamp(dy, -90, 90);
+    if (this.stickMode || this.vehicleMode) {
+      this.stickDx += cdx * 1.4;
+      this.stickDy += cdy * 1.4;
+      return;
+    }
+    const gain = 0.0028 * this.mouseSensitivity;
+    this.smoothYaw -= cdx * gain;
+    this.smoothPitch -= cdy * gain;
   }
 
   /** Consume accumulated mouse look delta (used by ground vehicle orbit camera). */
@@ -297,14 +329,14 @@ export class CameraRig {
         this.smoothPitch -= dpitch;
       }
       const keyTurnRate = 0.95; // rad/s
-      let keyYaw = 0;
-      let keyPitch = 0;
-      if (k.has('ArrowLeft') || k.has('KeyA')) keyYaw += keyTurnRate;
-      if (k.has('ArrowRight') || k.has('KeyD')) keyYaw -= keyTurnRate;
-      if (k.has('ArrowUp')) keyPitch += keyTurnRate * 0.78;
-      if (k.has('ArrowDown')) keyPitch -= keyTurnRate * 0.78;
+      let keyYaw = -this.virtualStickX * keyTurnRate;
+      let keyPitch = this.virtualStickY * keyTurnRate * 0.78;
+      if (this.isDown('ArrowLeft') || this.isDown('KeyA')) keyYaw += keyTurnRate;
+      if (this.isDown('ArrowRight') || this.isDown('KeyD')) keyYaw -= keyTurnRate;
+      if (this.isDown('ArrowUp')) keyPitch += keyTurnRate * 0.78;
+      if (this.isDown('ArrowDown')) keyPitch -= keyTurnRate * 0.78;
 
-      // Combine mouse impulse + keyboard turn into smooth aerodynamic angular rates
+      // Combine mouse/touch impulse + keyboard/stick turn into smooth aerodynamic angular rates
       const mouseYawRate = dt > 1e-4 ? clamp(this.pendingYaw / dt, -2.2, 2.2) : 0;
       const mousePitchRate = dt > 1e-4 ? clamp(this.pendingPitch / dt, -1.8, 1.8) : 0;
       const targetYawRate = keyYaw + mouseYawRate;
@@ -318,9 +350,10 @@ export class CameraRig {
       const alt = Math.max(this.getAltitude(), 0);
       // Smooth throttle adjustment: W speeds up, S brakes, Shift gives afterburner boost
       const maxSpd = clamp(Math.max(2400, alt * 1.6), 2400, 1.5e6);
-      if (k.has('KeyW')) this.cruiseSpeed = Math.min(this.cruiseSpeed * Math.exp(dt * 0.95) + 12 * dt, maxSpd);
-      if (k.has('KeyS')) this.cruiseSpeed = Math.max(this.cruiseSpeed * Math.exp(-dt * 1.15) - 10 * dt, 18);
-      const effSpeed = this.cruiseSpeed * this.speedMultiplier * (this.boost ? 2.5 : 1);
+      if (this.isDown('KeyW')) this.cruiseSpeed = Math.min(this.cruiseSpeed * Math.exp(dt * 0.95) + 12 * dt, maxSpd);
+      if (this.isDown('KeyS')) this.cruiseSpeed = Math.max(this.cruiseSpeed * Math.exp(-dt * 1.15) - 10 * dt, 18);
+      const isBoost = this.boost || this.isDown('ShiftLeft') || this.isDown('ShiftRight');
+      const effSpeed = this.cruiseSpeed * this.speedMultiplier * (isBoost ? 2.5 : 1);
       this.currentSpeed = effSpeed;
 
       // Coordinated aircraft bank INTO the turn:
@@ -366,8 +399,8 @@ export class CameraRig {
       this.camera.position.addScaledVector(this.fwd, effSpeed * dt);
       if (this.zenith.lengthSq() > 0.5) {
         const trimSpd = clamp(effSpeed * 0.35, 10, 800);
-        if (k.has('KeyE')) this.camera.position.addScaledVector(this.zenith, trimSpd * dt);
-        if (k.has('KeyQ')) this.camera.position.addScaledVector(this.zenith, -trimSpd * dt);
+        if (this.isDown('KeyE')) this.camera.position.addScaledVector(this.zenith, trimSpd * dt);
+        if (this.isDown('KeyQ')) this.camera.position.addScaledVector(this.zenith, -trimSpd * dt);
       }
 
       const nearCap = alt < 26000 ? this.nearCapAlt * 0.4 : Infinity;
@@ -450,20 +483,25 @@ export class CameraRig {
     this.right.set(1, 0, 0).applyQuaternion(q);
 
     this.dir.set(0, 0, 0);
-    if (k.has('KeyW')) this.dir.add(this.fwd);
-    if (k.has('KeyS')) this.dir.sub(this.fwd);
-    if (k.has('KeyD')) this.dir.add(this.right);
-    if (k.has('KeyA')) this.dir.sub(this.right);
+    if (this.isDown('KeyW')) this.dir.add(this.fwd);
+    if (this.isDown('KeyS')) this.dir.sub(this.fwd);
+    if (this.isDown('KeyD')) this.dir.add(this.right);
+    if (this.isDown('KeyA')) this.dir.sub(this.right);
+    if (Math.abs(this.virtualStickY) > 1e-3) this.dir.addScaledVector(this.fwd, this.virtualStickY);
+    if (Math.abs(this.virtualStickX) > 1e-3) this.dir.addScaledVector(this.right, this.virtualStickX);
     if (hasZenith) {
-      if (k.has('KeyE')) this.dir.add(this.zenith);
-      if (k.has('KeyQ')) this.dir.sub(this.zenith);
+      if (this.isDown('KeyE')) this.dir.add(this.zenith);
+      if (this.isDown('KeyQ')) this.dir.sub(this.zenith);
     }
 
     const alt = Math.max(this.getAltitude(), 0);
-    const speed = clamp(alt * 0.4, 8, 1e6) * this.speedMultiplier * (this.boost ? 8 : 1);
-    this.currentSpeed = this.dir.lengthSq() > 0 ? speed : 0;
-    if (this.dir.lengthSq() > 0) {
-      this.camera.position.addScaledVector(this.dir.normalize(), speed * dt);
+    const isBoost = this.boost || this.isDown('ShiftLeft') || this.isDown('ShiftRight');
+    const dirLen = this.dir.length();
+    const analogScale = Math.min(dirLen, 1);
+    const speed = clamp(alt * 0.4, 8, 1e6) * this.speedMultiplier * (isBoost ? 8 : 1) * analogScale;
+    this.currentSpeed = dirLen > 1e-3 ? speed : 0;
+    if (dirLen > 1e-3) {
+      this.camera.position.addScaledVector(this.dir.divideScalar(dirLen), speed * dt);
     }
 
     // Reversed-Z gives millimeter precision even with near=0.18 m, so using true
