@@ -10,7 +10,7 @@
 
 [日本語版 README はこちら](README.ja.md)
 
-Seamoon is a real-scale procedural Earth–Moon flight simulator rewritten from scratch in **Rust + WebAssembly + Raw WebGL2 (GLSL ES 3.00, zero Three.js)**. Take off from a sunlit Earth coastline with volumetric clouds, oceans, forests, rivers, canyons, and 3D cities, climb into orbit to view the whole planet, cross 384,400 km of cislunar space, and glide smoothly onto sunlit lunar craters with Earth rising dead-center above the horizon — with zero loading screens, zero scene switches, and zero texture downloads.
+Seamoon is a real-scale procedural Earth–Moon flight simulator built with **Rust + WebAssembly + Raw WebGL2 (GLSL ES 3.00)**. Take off from a sunlit Earth coastline with volumetric clouds, oceans, forests, rivers, canyons, and 3D cities, climb into orbit to view the whole planet, cross 384,400 km of cislunar space, and glide smoothly onto sunlit lunar craters with Earth rising dead-center above the horizon — with zero loading screens, zero scene switches, and zero texture downloads.
 
 ---
 
