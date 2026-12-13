@@ -740,6 +740,21 @@ impl FlightSim {
         };
         let cur_up = self.cam_up();
 
+        // Compute exact landing horizon frame so Stage 2 pre-aligns roll BEFORE descent
+        // and Stage 3 glides forward along `+arrival_horiz` (Earth/Moon dead-center ahead, zero sideways roll!).
+        let landing_up = v.target_dir;
+        let to_orig_land = origin_body_center.sub(v.target_pos).normalize();
+        let arrival_horiz = to_orig_land
+            .sub(landing_up.scale(to_orig_land.dot(landing_up)))
+            .normalize();
+        // Curved glideslope entry point: 40 deg behind landing site along `-arrival_horiz`, altitude 0.75 * R
+        let entry_ang = 40.0f64.to_radians();
+        let approach_dir = landing_up
+            .scale(entry_ang.cos())
+            .sub(arrival_horiz.scale(entry_ang.sin()))
+            .normalize();
+        let approach_pos = target_body_center.add(approach_dir.scale(target_r * 1.75));
+
         match v.stage {
             // Stage 0 (6.0s): Level coastal flight while smoothly climbing into upper atmosphere
             0 => {
@@ -768,7 +783,6 @@ impl FlightSim {
                 let showcase_pos = origin_body_center.add(depart_dir.scale(showcase_dist));
                 self.cam_abs = v.start_pos.lerp(showcase_pos, t);
                 let to_origin = origin_body_center.sub(self.cam_abs).normalize();
-                // Keep camera's current up continuity (no jarring DVec3::Y roll whip!)
                 let tq = continuous_q(to_origin, cur_up, DVec3::Y);
                 self.rotate_toward_smooth(tq, 0.38, dt);
                 if v.stage_t >= dur {
@@ -777,46 +791,55 @@ impl FlightSim {
                     v.start_pos = self.cam_abs;
                 }
             }
-            // Stage 2 (11.5s): Slow, graceful cislunar turn & transfer toward destination globe!
+            // Stage 2 (12.0s): Graceful cislunar transfer to curved glideslope entry, pre-aligning horizon roll!
             2 => {
-                let dur = 11.5;
+                let dur = 12.0;
                 let t = smooth(v.stage_t / dur);
-                let approach_pos = target_body_center.add(v.target_dir.scale(target_r * 2.2));
                 self.cam_abs = v.start_pos.lerp(approach_pos, t);
-                let to_dest = target_body_center.sub(self.cam_abs).normalize();
-                // Slow 22 deg/s pan across the starry sky so view never jumps abruptly!
-                let tq = continuous_q(to_dest, cur_up, DVec3::Y);
-                self.rotate_toward_smooth(tq, 0.38, dt);
+                let to_site = v.target_pos.sub(self.cam_abs).normalize();
+                // Gradually pre-align camera UP to `approach_dir` in deep space so we arrive 100% LEVEL
+                // with the lunar/Earth horizon and with Earth/Moon's bright half already straight UP!
+                let up_hint = cur_up.lerp(approach_dir, smooth((v.stage_t / dur - 0.15) / 0.85)).normalize();
+                let tq = continuous_q(to_site, up_hint, approach_dir);
+                self.rotate_toward_smooth(tq, 0.42, dt);
                 if v.stage_t >= dur {
                     v.stage = 3;
                     v.stage_t = 0.0;
                     v.start_pos = self.cam_abs;
                 }
             }
-            // Stage 3 (9.0s): Smooth exponential descent, continuously lifting gaze toward the half-lit origin world!
+            // Stage 3 (10.0s): Curved Apollo glideslope descent — always horizontally level along `+arrival_horiz`,
+            // smoothly flaring pitch from -46° (craters/surface) -> +9.5° so Earth/Moon rises DEAD-CENTER!
             3 => {
-                let dur = 9.0;
+                let dur = 10.0;
                 let u = (v.stage_t / dur).clamp(0.0, 1.0);
-                let k = 1.0 - (1.0 - u).powf(3.0);
-                self.cam_abs = v.start_pos.lerp(v.target_pos, k);
-                let local_up = self.cam_abs.sub(target_body_center).normalize();
+                let start_rel = v.start_pos.sub(target_body_center);
+                let start_dir = start_rel.normalize();
+                let start_alt = (start_rel.len() - target_r).max(100.0);
+                let end_alt = v.target_pos.sub(target_body_center).len() - target_r;
+
+                // Spherical horizontal glide + smooth exponential altitude flare (guaranteed above terrain!)
+                let cur_dir = start_dir.lerp(v.target_dir, smooth(u)).normalize();
+                let cur_alt = end_alt + (start_alt - end_alt) * (1.0 - u).powf(3.2);
+                self.cam_abs = target_body_center.add(cur_dir.scale(target_r + cur_alt));
+
+                let local_up = cur_dir;
                 let to_origin = origin_body_center.sub(self.cam_abs).normalize();
                 let horiz_orig = to_origin.sub(local_up.scale(to_origin.dot(local_up))).normalize();
-                let arrival_look = horiz_orig.scale(0.985).add(local_up.scale(0.16)).normalize();
-                let to_ground = v.target_pos.sub(self.cam_abs);
-                let ground_look = if to_ground.len() > 80.0 { to_ground.normalize() } else { arrival_look };
 
-                // Continuous smooth blend from ground approach -> arrival horizon (zero mid-stage snap!)
-                let lift_t = smooth((u - 0.25) / 0.65);
-                let look_dir = ground_look.lerp(arrival_look, lift_t).normalize();
-                // Smoothly blend up-vector from space up -> local_up over the descent
-                let up_blend = cur_up.lerp(local_up, smooth(u * 0.85)).normalize();
-                let tq = continuous_q(look_dir, up_blend, local_up);
-                self.rotate_toward_smooth(tq, 0.42, dt);
+                // Continuous smooth pitch-up flare: -46° (gliding over surface) -> +9.5° (Earth/Moon dead-center!)
+                let pitch_rad = (-46.0 + 55.5 * smooth(u)).to_radians();
+                let look_dir = horiz_orig
+                    .scale(pitch_rad.cos())
+                    .add(local_up.scale(pitch_rad.sin()))
+                    .normalize();
+                let tq = continuous_q(look_dir, local_up, cur_up);
+                self.rotate_toward_smooth(tq, 0.55, dt);
 
                 if u >= 1.0 {
                     self.cam_abs = v.target_pos;
                     self.origin = self.cam_abs;
+                    self.look_along(look_dir, local_up);
                     self.mode = FlightMode::Free;
                     self.voyage = None;
                     self.refresh_altitude();
