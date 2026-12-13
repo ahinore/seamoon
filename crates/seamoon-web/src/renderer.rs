@@ -440,9 +440,10 @@ impl WebGlRenderer {
         let sea_plan = self.sea_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
         self.sea_gpu.evict(gl, &sea_plan.evicted);
         if !near_moon && earth_alt_km < 140.0 {
+            let min_sea_guaranteed = if in_voyage { 1 } else { 2 };
             for (idx, &(k, _)) in sea_plan.build_queue.iter().enumerate() {
-                // Respect the SAME unified frame budget — skip sea builds if Earth already used the frame budget!
-                if idx >= max_sea_builds || (js_sys::Date::now() - t0) >= build_budget_ms {
+                // Guarantee at least 1-2 sea tiles per frame so ocean NEVER starves behind Earth LOD refinement!
+                if idx >= max_sea_builds || (idx >= min_sea_guaranteed && (js_sys::Date::now() - t0) >= build_budget_ms) {
                     break;
                 }
                 self.sea_gpu.build_and_upload(gl, k)?;
