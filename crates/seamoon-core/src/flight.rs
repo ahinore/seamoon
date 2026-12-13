@@ -747,13 +747,14 @@ impl FlightSim {
         let arrival_horiz = to_orig_land
             .sub(landing_up.scale(to_orig_land.dot(landing_up)))
             .normalize();
-        // Curved glideslope entry point: 40 deg behind landing site along `-arrival_horiz`, altitude 0.75 * R
-        let entry_ang = 40.0f64.to_radians();
+        // Curved glideslope entry point: 24 deg behind landing site along `-arrival_horiz`, altitude 0.45 * R
+        // (keeps approach strictly on the sunlit noon side of Moon/Earth with zero U-turn!)
+        let entry_ang = 24.0f64.to_radians();
         let approach_dir = landing_up
             .scale(entry_ang.cos())
             .sub(arrival_horiz.scale(entry_ang.sin()))
             .normalize();
-        let approach_pos = target_body_center.add(approach_dir.scale(target_r * 1.75));
+        let approach_pos = target_body_center.add(approach_dir.scale(target_r * 1.45));
 
         match v.stage {
             // Stage 0 (6.0s): Level coastal flight while smoothly climbing into upper atmosphere
@@ -791,17 +792,25 @@ impl FlightSim {
                     v.start_pos = self.cam_abs;
                 }
             }
-            // Stage 2 (12.0s): Graceful cislunar transfer to curved glideslope entry, pre-aligning horizon roll!
+            // Stage 2 (12.0s): Curved Bezier cislunar transfer onto sunlit glideslope entry, pre-aligning roll to 0 deg!
             2 => {
                 let dur = 12.0;
-                let t = smooth(v.stage_t / dur);
-                self.cam_abs = v.start_pos.lerp(approach_pos, t);
+                let u = (v.stage_t / dur).clamp(0.0, 1.0);
+                let s = smooth(u);
+                // Quadratic Bezier via high sunlit control point above `approach_dir` so we arrive
+                // gliding smoothly onto the sunlit hemisphere with zero U-turn and Moon/Earth always in view!
+                let ctrl_pos = target_body_center.add(approach_dir.scale(target_r * 18.0));
+                let omt = 1.0 - s;
+                self.cam_abs = v.start_pos
+                    .scale(omt * omt)
+                    .add(ctrl_pos.scale(2.0 * omt * s))
+                    .add(approach_pos.scale(s * s));
                 let to_site = v.target_pos.sub(self.cam_abs).normalize();
-                // Gradually pre-align camera UP to `approach_dir` in deep space so we arrive 100% LEVEL
-                // with the lunar/Earth horizon and with Earth/Moon's bright half already straight UP!
-                let up_hint = cur_up.lerp(approach_dir, smooth((v.stage_t / dur - 0.15) / 0.85)).normalize();
-                let tq = continuous_q(to_site, up_hint, approach_dir);
-                self.rotate_toward_smooth(tq, 0.42, dt);
+                // Pre-align camera UP directly to `approach_dir` via smooth speed-capped slerp so roll hits
+                // exact 0 deg WELL before Stage 3 entry and Earth/Moon's bright half is already straight UP!
+                let tq = continuous_q(to_site, approach_dir, cur_up);
+                let turn_rate = 0.30 + 0.38 * s;
+                self.rotate_toward_smooth(tq, turn_rate, dt);
                 if v.stage_t >= dur {
                     v.stage = 3;
                     v.stage_t = 0.0;
@@ -809,7 +818,7 @@ impl FlightSim {
                 }
             }
             // Stage 3 (10.0s): Curved Apollo glideslope descent — always horizontally level along `+arrival_horiz`,
-            // smoothly flaring pitch from -46° (craters/surface) -> +9.5° so Earth/Moon rises DEAD-CENTER!
+            // smoothly flaring pitch from -52.8° (matching Stage 2 exit seamlessly!) -> +9.5° so Earth/Moon rises DEAD-CENTER!
             3 => {
                 let dur = 10.0;
                 let u = (v.stage_t / dur).clamp(0.0, 1.0);
@@ -827,14 +836,14 @@ impl FlightSim {
                 let to_origin = origin_body_center.sub(self.cam_abs).normalize();
                 let horiz_orig = to_origin.sub(local_up.scale(to_origin.dot(local_up))).normalize();
 
-                // Continuous smooth pitch-up flare: -46° (gliding over surface) -> +9.5° (Earth/Moon dead-center!)
-                let pitch_rad = (-46.0 + 55.5 * smooth(u)).to_radians();
+                // Continuous smooth pitch-up flare: -52.8° (exact match to Stage 2 end) -> +9.5° (Earth/Moon dead-center!)
+                let pitch_rad = (-52.8 + 62.3 * smooth(u)).to_radians();
                 let look_dir = horiz_orig
                     .scale(pitch_rad.cos())
                     .add(local_up.scale(pitch_rad.sin()))
                     .normalize();
                 let tq = continuous_q(look_dir, local_up, cur_up);
-                self.rotate_toward_smooth(tq, 0.55, dt);
+                self.rotate_toward_smooth(tq, 0.65, dt);
 
                 if u >= 1.0 {
                     self.cam_abs = v.target_pos;
