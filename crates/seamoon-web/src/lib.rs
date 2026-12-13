@@ -111,7 +111,7 @@ impl SeamoonEngine {
     }
 
     pub fn set_sun_elev(&mut self, deg: f64) {
-        self.sim.sun_elev_deg = deg.clamp(-30.0, 85.0);
+        self.sim.set_local_sun_elev(deg);
     }
 
     pub fn cycle_sun_time(&mut self) {

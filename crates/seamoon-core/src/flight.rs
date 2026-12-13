@@ -49,7 +49,8 @@ pub struct FlightSim {
     pub moon_center: DVec3,
     /// Previous frame Moon center (for SOI co-moving lock).
     prev_moon_center: DVec3,
-    /// Sun direction unit vector (user-adjustable with `[` / `]` or Time button).
+    /// Fixed inertial 3D Sun direction in world space (NEVER flips when crossing Earth/Moon SOI!).
+    sun_dir_world: DVec3,
     pub sun_azimuth_deg: f64,
     pub sun_elev_deg: f64,
 
@@ -82,6 +83,7 @@ impl FlightSim {
             sim_time: 0.0,
             moon_center: moon_c,
             prev_moon_center: moon_c,
+            sun_dir_world: DVec3::new(0.12, 0.34, 0.93).normalize(),
             sun_azimuth_deg: 215.0,
             sun_elev_deg: 26.0,
             mode: FlightMode::Free,
@@ -106,14 +108,14 @@ impl FlightSim {
         s
     }
 
+    #[inline]
     pub fn sun_dir(&self) -> DVec3 {
-        // Compute Sun direction in local tangent frame of current/spawn anchor so sun_elev_deg
-        // ALWAYS represents true local Sun altitude above the horizon at any latitude/longitude!
-        let up = if self.on_moon {
-            self.cam_abs.sub(self.moon_center).normalize()
-        } else {
-            self.cam_abs.normalize()
-        };
+        self.sun_dir_world
+    }
+
+    /// Recompute inertial `sun_dir_world` from `(sun_azimuth_deg, sun_elev_deg)` in the CURRENT local tangent frame.
+    fn sync_world_sun_from_local(&mut self) {
+        let up = self.local_up();
         let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
         let east = ref_a.cross(up).normalize();
         let north = up.cross(east).normalize();
@@ -121,7 +123,12 @@ impl FlightSim {
         let el = self.sun_elev_deg.to_radians();
         let ce = el.cos();
         let horiz = north.scale(az.cos()).add(east.scale(az.sin()));
-        horiz.scale(ce).add(up.scale(el.sin())).normalize()
+        self.sun_dir_world = horiz.scale(ce).add(up.scale(el.sin())).normalize();
+    }
+
+    pub fn set_local_sun_elev(&mut self, deg: f64) {
+        self.sun_elev_deg = deg.clamp(-30.0, 85.0);
+        self.sync_world_sun_from_local();
     }
 
     /// Position camera at Earth `(lat_deg, lon_deg, alt_m)` looking upward toward the Moon.
@@ -172,8 +179,8 @@ impl FlightSim {
         self.aim_sun_half_lit(to_earth, 20.0);
     }
 
-    /// Set sun_azimuth_deg & sun_elev_deg so the Sun sits ~90° perpendicular to `target_dir`
-    /// -> renders the target world (Earth or Moon) cleanly HALF-LIT with crisp day/night terminator!
+    /// Set fixed inertial `sun_dir_world` ~90° perpendicular to `target_dir` at `elev_deg` above local horizon
+    /// -> renders BOTH the target world AND departure world cleanly HALF-LIT with ZERO mid-flight flipping!
     pub fn aim_sun_half_lit(&mut self, target_dir: DVec3, elev_deg: f64) {
         let up = self.local_up();
         let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
@@ -187,15 +194,10 @@ impl FlightSim {
         let az = side.dot(east).atan2(side.dot(north)).to_degrees().rem_euclid(360.0);
         self.sun_azimuth_deg = az;
         self.sun_elev_deg = elev_deg;
+        self.sync_world_sun_from_local();
     }
 
-    /// Returns true when horizon auto-leveling is actively engaged (enabled by user AND < 25 km altitude).
-    #[inline]
-    pub fn is_auto_level_active(&self) -> bool {
-        self.auto_level && self.altitude_m < 25_000.0
-    }
-
-    /// Position camera at explicit Earth `(lat, lon, alt_m)` with `(hdg_deg, pitch_deg)`.
+    /// Position camera at explicit Earth `(lat_deg, lon_deg, alt_m)` with `(hdg_deg, pitch_deg)`.
     pub fn teleport_earth(&mut self, lat_deg: f64, lon_deg: f64, alt_m: f64, hdg_deg: f64, pitch_deg: f64) {
         let lat = lat_deg.to_radians();
         let lon = lon_deg.to_radians();
@@ -214,6 +216,7 @@ impl FlightSim {
         let fwd = horiz.scale(pitch.cos()).add(up.scale(pitch.sin())).normalize();
         self.look_along(fwd, up);
         self.refresh_altitude();
+        self.sync_world_sun_from_local();
     }
 
     pub fn look_along(&mut self, fwd: DVec3, up_hint: DVec3) {
@@ -346,6 +349,33 @@ impl FlightSim {
         let next = presets[(best + 1) % presets.len()];
         self.sun_azimuth_deg = next.0;
         self.sun_elev_deg = next.1;
+        self.sync_world_sun_from_local();
+    }
+
+    /// Returns true when horizon auto-leveling is actively engaged (enabled by user AND < 25 km altitude).
+    #[inline]
+    pub fn is_auto_level_active(&self) -> bool {
+        self.auto_level && self.altitude_m < 25_000.0
+    }
+
+    /// Smoothly rotate `self.quat` toward `target_q` with a strict angular speed cap (`max_rad_s`),
+    /// preventing any abrupt camera whip or sudden visual jump during automated voyages!
+    fn rotate_toward_smooth(&mut self, target_q: DQuat, max_rad_s: f64, dt: f64) {
+        let dot = (self.quat.x * target_q.x
+            + self.quat.y * target_q.y
+            + self.quat.z * target_q.z
+            + self.quat.w * target_q.w)
+            .abs()
+            .clamp(0.0, 1.0);
+        let ang = 2.0 * dot.acos();
+        if ang < 1e-6 {
+            return;
+        }
+        // Gentle exponential ease-in-out bounded strictly by `max_rad_s * dt`
+        let exp_step = ang * (1.0 - (-dt * 1.45).exp());
+        let step = exp_step.min(max_rad_s * dt);
+        let t = (step / ang).clamp(0.0, 1.0);
+        self.quat = self.quat.slerp(target_q, t);
     }
 
     pub fn step(&mut self, dt_raw: f64, inp: &InputState) {
@@ -390,10 +420,17 @@ impl FlightSim {
 
     fn step_free(&mut self, dt: f64, inp: &InputState) {
         let up = self.local_up();
-        let level_active = self.is_auto_level_active();
+        let fwd0 = self.cam_fwd();
 
-        if level_active {
-            // Surface horizon-locked look (yaw around planet zenith, clamped pitch, smooth horizon level)
+        // Smooth altitude ramp (0.0 above 24 km -> 1.0 below 5 km) AND smooth zenith/nadir fade
+        // (0.0 when looking steeper than ~62° up/down -> 1.0 near horizon) so approaching Earth or Moon
+        // looking straight down NEVER hits a pole singularity or shakes the view!
+        let alt_w = 1.0 - crate::math::smoothstep(5_000.0, 24_000.0, self.altitude_m);
+        let pitch_w = 1.0 - crate::math::smoothstep(0.62, 0.88, fwd0.dot(up).abs());
+        let level_w = if self.auto_level { alt_w * pitch_w } else { 0.0 };
+
+        if level_w > 0.35 {
+            // Surface horizon-aligned look (yaw around planet zenith, pitch around camera right)
             if inp.look_dx.abs() > 1e-9 {
                 let q_yaw = DQuat::from_axis_angle(up, -inp.look_dx);
                 self.quat = q_yaw.mul(self.quat).normalize();
@@ -403,19 +440,13 @@ impl FlightSim {
                 let q_pitch = DQuat::from_axis_angle(right, -inp.look_dy);
                 let cand = q_pitch.mul(self.quat).normalize();
                 let new_fwd = cand.rotate_vec(DVec3::Z.neg());
-                if new_fwd.dot(up).abs() < 0.992 {
+                // Only prevent crossing exact zenith/nadir while near horizon mode
+                if new_fwd.dot(up).abs() < 0.992 || new_fwd.dot(up).abs() < fwd0.dot(up).abs() {
                     self.quat = cand;
                 }
             }
-            let fwd = self.cam_fwd();
-            if fwd.dot(up).abs() < 0.96 {
-                let desired_right = fwd.cross(up).normalize();
-                let desired_up = desired_right.cross(fwd).normalize();
-                let target_q = DQuat::from_basis(desired_right, desired_up, fwd.neg());
-                self.quat = self.quat.slerp(target_q, (dt * 4.0).min(1.0));
-            }
         } else {
-            // Unrestricted 6-DOF free space camera (automatic above 25 km OR when user toggles auto-level OFF!)
+            // Unrestricted 6-DOF free space camera (automatic above 24 km, when diving steeply, or L OFF!)
             if inp.look_dx.abs() > 1e-9 {
                 let cam_u = self.cam_up();
                 let q_yaw = DQuat::from_axis_angle(cam_u, -inp.look_dx);
@@ -433,6 +464,20 @@ impl FlightSim {
             }
         }
 
+        // Pure shortest-arc ROLL-ONLY auto-level around `fwd` (NEVER alters pitch/yaw, NEVER shakes near nadir!)
+        if level_w > 0.005 {
+            let fwd = self.cam_fwd();
+            let right_ref = fwd.cross(up);
+            if right_ref.len_sq() > 1e-4 {
+                let rr = right_ref.normalize();
+                let cr = self.cam_right();
+                let roll_err = cr.cross(rr).dot(fwd).atan2(cr.dot(rr));
+                let step = roll_err * (1.0 - (-dt * 2.8 * level_w).exp());
+                let q_roll = DQuat::from_axis_angle(fwd, step);
+                self.quat = q_roll.mul(self.quat).normalize();
+            }
+        }
+
         // Altitude-adaptive flight speed (comfortable 20 m/s on beach -> 80,000 km/s in cislunar space!)
         let alt_scale = (self.agl_m.abs().max(25.0) * 0.45).clamp(18.0, 2.8e7);
         let boost_k = if inp.boost { 5.0 } else { 1.0 };
@@ -440,7 +485,7 @@ impl FlightSim {
 
         let fwd = self.cam_fwd();
         let right = self.cam_right();
-        let vert_axis = if level_active { up } else { self.cam_up() };
+        let vert_axis = if level_w > 0.35 { up } else { self.cam_up() };
         let move_vec = fwd.scale(inp.forward)
             .add(right.scale(inp.strafe))
             .add(vert_axis.scale(inp.vertical));
@@ -620,90 +665,111 @@ impl FlightSim {
             x * x * (3.0 - 2.0 * x)
         };
 
+        // Gently align inertial Sun perpendicular to Earth-Moon axis over the voyage (ultra-slow, ZERO flip!)
+        // At 90° to the Earth-Moon axis, BOTH Earth and Moon are simultaneously half-lit!
+        let em_axis = self.moon_center.normalize();
+        let ideal_sun = {
+            let side = DVec3::Y.cross(em_axis).normalize();
+            // Pick whichever side hemisphere is already closer to the current Sun so it NEVER flips!
+            let s_hemi = if side.dot(self.sun_dir_world) >= 0.0 { side } else { side.neg() };
+            s_hemi.scale(0.92).add(DVec3::Y.scale(0.39)).normalize()
+        };
+        let sun_dot = self.sun_dir_world.dot(ideal_sun).clamp(-1.0, 1.0);
+        if sun_dot < 0.9999 {
+            let max_sun_turn = 0.04 * dt; // <= 2.3 deg/sec: completely imperceptible smooth drift!
+            self.sun_dir_world = self.sun_dir_world.lerp(ideal_sun, max_sun_turn).normalize();
+        }
+
+        // Helper to build a continuous camera quaternion that preserves current roll/up as much as possible
+        let continuous_q = |look: DVec3, up_hint: DVec3, cur_up: DVec3| -> DQuat {
+            let f = look.normalize();
+            let u_ref = if f.cross(up_hint).len_sq() > 0.02 { up_hint } else { cur_up };
+            let r = f.cross(u_ref).normalize();
+            let u = r.cross(f).normalize();
+            DQuat::from_basis(r, u, f.neg())
+        };
+        let cur_up = self.cam_up();
+
         match v.stage {
-            // Stage 0 (5.5s): Level flight over surface while smoothly climbing into upper atmosphere
+            // Stage 0 (6.0s): Level coastal flight while smoothly climbing into upper atmosphere
             0 => {
-                let dur = 5.5;
+                let dur = 6.0;
                 let t = (v.stage_t / dur).clamp(0.0, 1.0);
                 let up = self.cam_abs.sub(origin_body_center).normalize();
-                let horiz_speed = if v.to_moon { 350.0 + t * 28_000.0 } else { 180.0 + t * 12_000.0 };
-                let climb_speed = if v.to_moon { 120.0 + t * t * 180_000.0 } else { 80.0 + t * t * 90_000.0 };
+                let horiz_speed = if v.to_moon { 320.0 + t * 24_000.0 } else { 160.0 + t * 11_000.0 };
+                let climb_speed = if v.to_moon { 110.0 + t * t * 165_000.0 } else { 75.0 + t * t * 85_000.0 };
                 let tangent = v.coast_dir.sub(up.scale(v.coast_dir.dot(up))).normalize();
                 self.cam_abs = self.cam_abs.add(tangent.scale(horiz_speed * dt)).add(up.scale(climb_speed * dt));
-                let look_dir = tangent.scale(1.0 - t * 0.35).sub(up.scale(0.10 + t * 0.28)).normalize();
-                let target_right = look_dir.cross(up).normalize();
-                let target_up = target_right.cross(look_dir).normalize();
-                self.quat = self.quat.slerp(DQuat::from_basis(target_right, target_up, look_dir.neg()), (dt * 3.0).min(1.0));
+                let look_dir = tangent.scale(1.0 - t * 0.35).sub(up.scale(0.08 + t * 0.32)).normalize();
+                let tq = continuous_q(look_dir, up, cur_up);
+                self.rotate_toward_smooth(tq, 0.34, dt);
                 if t >= 1.0 {
                     v.stage = 1;
                     v.stage_t = 0.0;
                     v.start_pos = self.cam_abs;
                 }
             }
-            // Stage 1 (5.0s): Pull back to full-globe showcase of departure world!
+            // Stage 1 (6.5s): Pull back slowly to full-globe showcase of departure world!
             1 => {
-                let dur = 5.0;
+                let dur = 6.5;
                 let t = smooth(v.stage_t / dur);
                 let depart_dir = v.start_pos.sub(origin_body_center).normalize();
                 let showcase_dist = origin_r * 3.4;
                 let showcase_pos = origin_body_center.add(depart_dir.scale(showcase_dist));
                 self.cam_abs = v.start_pos.lerp(showcase_pos, t);
-                // Look back at full departure planet/Moon
                 let to_origin = origin_body_center.sub(self.cam_abs).normalize();
-                let target_right = to_origin.cross(DVec3::Y).normalize();
-                let target_up = target_right.cross(to_origin).normalize();
-                self.quat = self.quat.slerp(DQuat::from_basis(target_right, target_up, to_origin.neg()), (dt * 3.5).min(1.0));
+                // Keep camera's current up continuity (no jarring DVec3::Y roll whip!)
+                let tq = continuous_q(to_origin, cur_up, DVec3::Y);
+                self.rotate_toward_smooth(tq, 0.38, dt);
                 if v.stage_t >= dur {
                     v.stage = 2;
                     v.stage_t = 0.0;
                     v.start_pos = self.cam_abs;
                 }
             }
-            // Stage 2 (9.0s): High-speed cislunar transfer toward destination globe!
+            // Stage 2 (11.5s): Slow, graceful cislunar turn & transfer toward destination globe!
             2 => {
-                let dur = 9.0;
+                let dur = 11.5;
                 let t = smooth(v.stage_t / dur);
                 let approach_pos = target_body_center.add(v.target_dir.scale(target_r * 2.2));
                 self.cam_abs = v.start_pos.lerp(approach_pos, t);
                 let to_dest = target_body_center.sub(self.cam_abs).normalize();
-                let target_right = to_dest.cross(DVec3::Y).normalize();
-                let target_up = target_right.cross(to_dest).normalize();
-                self.quat = self.quat.slerp(DQuat::from_basis(target_right, target_up, to_dest.neg()), (dt * 3.0).min(1.0));
+                // Slow 22 deg/s pan across the starry sky so view never jumps abruptly!
+                let tq = continuous_q(to_dest, cur_up, DVec3::Y);
+                self.rotate_toward_smooth(tq, 0.38, dt);
                 if v.stage_t >= dur {
                     v.stage = 3;
                     v.stage_t = 0.0;
                     v.start_pos = self.cam_abs;
                 }
             }
-            // Stage 3 (6.5s): Smooth exponential descent to target surface, rotating to look up at origin world!
+            // Stage 3 (9.0s): Smooth exponential descent, continuously lifting gaze toward the half-lit origin world!
             3 => {
-                let dur = 6.5;
+                let dur = 9.0;
                 let u = (v.stage_t / dur).clamp(0.0, 1.0);
-                // Exponential altitude convergence (smooth slow approach near ground)
-                let k = 1.0 - (1.0 - u).powf(3.2);
+                let k = 1.0 - (1.0 - u).powf(3.0);
                 self.cam_abs = v.start_pos.lerp(v.target_pos, k);
                 let local_up = self.cam_abs.sub(target_body_center).normalize();
                 let to_origin = origin_body_center.sub(self.cam_abs).normalize();
+                let horiz_orig = to_origin.sub(local_up.scale(to_origin.dot(local_up))).normalize();
+                let arrival_look = horiz_orig.scale(0.985).add(local_up.scale(0.16)).normalize();
                 let to_ground = v.target_pos.sub(self.cam_abs);
-                let look_dir = if u < 0.55 && to_ground.len() > 200.0 {
-                    to_ground.normalize()
-                } else {
-                    // Tilt ~8° above horizon toward the world we came from so BOTH surface & Earth/Moon are visible!
-                    let horiz = to_origin.sub(local_up.scale(to_origin.dot(local_up))).normalize();
-                    horiz.scale(0.985).add(local_up.scale(0.16)).normalize()
-                };
-                let target_right = look_dir.cross(local_up).normalize();
-                let target_up = target_right.cross(look_dir).normalize();
-                self.quat = self.quat.slerp(DQuat::from_basis(target_right, target_up, look_dir.neg()), (dt * 4.0).min(1.0));
+                let ground_look = if to_ground.len() > 80.0 { to_ground.normalize() } else { arrival_look };
+
+                // Continuous smooth blend from ground approach -> arrival horizon (zero mid-stage snap!)
+                let lift_t = smooth((u - 0.25) / 0.65);
+                let look_dir = ground_look.lerp(arrival_look, lift_t).normalize();
+                // Smoothly blend up-vector from space up -> local_up over the descent
+                let up_blend = cur_up.lerp(local_up, smooth(u * 0.85)).normalize();
+                let tq = continuous_q(look_dir, up_blend, local_up);
+                self.rotate_toward_smooth(tq, 0.42, dt);
+
                 if u >= 1.0 {
                     self.cam_abs = v.target_pos;
                     self.origin = self.cam_abs;
                     self.mode = FlightMode::Free;
                     self.voyage = None;
                     self.refresh_altitude();
-                    // Position the Sun at ~90° phase so the origin world (Earth or Moon) appears HALF-LIT!
-                    let to_orig = origin_body_center.sub(self.cam_abs).normalize();
-                    self.aim_sun_half_lit(to_orig, if v.to_moon { 20.0 } else { 22.0 });
                     return;
                 }
             }
