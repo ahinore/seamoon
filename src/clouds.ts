@@ -125,6 +125,7 @@ const CLOUD_FS = /* glsl */ `
   uniform float uTime;
   uniform float uCover;
   uniform float uEnabled;
+  uniform float uMobile;
 
   ${atmosphereCommonGLSL}
 
@@ -258,16 +259,19 @@ const CLOUD_FS = /* glsl */ `
     return mix(p1, p2, 0.25);
   }
 
-  // Fast 3-step cone light march toward the sun + 3-octave Wrenninge multi-scattering
+  // Fast 3-step (2-step on mobile) cone light march toward the sun + Wrenninge multi-scattering
   vec2 lightMarch(vec3 pKm, float distKm, float spaceBlend, float cosTheta) {
     float od = 0.0;
     const float offsets[3] = float[3](0.28, 1.15, 3.20);
     const float weights[3] = float[3](0.55, 1.25, 2.38);
+    int nL = (uMobile > 0.5) ? 2 : 3;
+    float wScale = (uMobile > 0.5) ? 1.55 : 1.0;
     float hf;
     for (int i = 0; i < 3; i++) {
+      if (i >= nL) break;
       vec3 ps = pKm + uSunDir * offsets[i];
       float d = sampleCloudDensity(ps, distKm, spaceBlend, false, hf);
-      od += d * weights[i];
+      od += d * weights[i] * wScale;
     }
 
     float ph0 = cloudPhase(cosTheta, 0.78);
@@ -330,7 +334,9 @@ const CLOUD_FS = /* glsl */ `
 
     vec4 currOut = vec4(0.0);
     if (tEnd > tStart + 0.015) {
-      int maxSteps = int(mix(28.0, 20.0, spaceBlend));
+      int maxSteps = (uMobile > 0.5)
+        ? int(mix(14.0, 10.0, spaceBlend))
+        : int(mix(28.0, 20.0, spaceBlend));
       float span = tEnd - tStart;
       float baseDt = span / float(maxSteps);
 
@@ -366,7 +372,8 @@ const CLOUD_FS = /* glsl */ `
 
         vec3 p = roKm + rd * t;
         float hFrac;
-        float dens = sampleCloudDensity(p, t, spaceBlend, (stepMult < 1.1 && spaceBlend < 0.5), hFrac);
+        bool useFine = (uMobile < 0.5) && (stepMult < 1.1) && (spaceBlend < 0.5);
+        float dens = sampleCloudDensity(p, t, spaceBlend, useFine, hFrac);
 
         if (dens > 0.003) {
           if (stepMult > 1.1) {
@@ -570,6 +577,7 @@ export class VolumetricCloudPass {
         uTime: this.uniforms.uTime,
         uCover: this.uniforms.uCover,
         uEnabled: this.uniforms.uEnabled,
+        uMobile: { value: 0.0 },
       },
       vertexShader: CLOUD_VS,
       fragmentShader: CLOUD_FS,
@@ -594,8 +602,12 @@ export class VolumetricCloudPass {
     return this.mat.uniforms.uResolution.value;
   }
 
+  setMobile(mobile: boolean): void {
+    this.mat.uniforms.uMobile.value = mobile ? 1.0 : 0.0;
+  }
+
   setScale(scale: number): void {
-    const s = THREE.MathUtils.clamp(scale, 0.25, 0.65);
+    const s = THREE.MathUtils.clamp(scale, 0.18, 0.65);
     if (Math.abs(s - this.scale) < 1e-3) return;
     this.scale = s;
     this.resize(this.lastFullW, this.lastFullH);

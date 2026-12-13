@@ -9,6 +9,7 @@ export interface TouchActions {
   onToggleVehicleView: () => void;
   onCycleSun: () => void;
   onCycleQuality: () => void;
+  onToggleClouds: () => void;
   onToggleHud: () => void;
   onToggleMap: () => void;
 }
@@ -32,6 +33,7 @@ export class TouchControls {
   private readonly btnVoyage: HTMLButtonElement;
   private readonly btnCruise: HTMLButtonElement;
   private readonly btnVehicle: HTMLButtonElement;
+  private readonly btnClouds: HTMLButtonElement;
   private readonly btnHud: HTMLButtonElement;
 
   // Compact 1-line mobile telemetry pill shown when full #hud is collapsed
@@ -80,6 +82,7 @@ export class TouchControls {
     this.btnCruise = this.makeTapBtn('クルーズ', () => this.actions.onToggleCruise());
     this.btnVehicle = this.makeTapBtn('バギー', () => this.actions.onToggleVehicle());
     const btnSun = this.makeTapBtn('時間', () => this.actions.onCycleSun());
+    this.btnClouds = this.makeTapBtn('雲', () => this.actions.onToggleClouds());
     const btnQual = this.makeTapBtn('画質', () => this.actions.onCycleQuality());
     const btnMap = this.makeTapBtn('地図', () => this.actions.onToggleMap());
     this.btnHud = this.makeTapBtn('詳細', () => this.actions.onToggleHud());
@@ -87,6 +90,7 @@ export class TouchControls {
       this.btnVoyage,
       this.btnCruise,
       this.btnVehicle,
+      this.btnClouds,
       btnSun,
       btnQual,
       btnMap,
@@ -345,10 +349,11 @@ export class TouchControls {
   }
 
   /** Sync active mode highlights, context buttons, and compact telemetry text. */
-  sync(mode: ActiveControlMode, hudVisible: boolean, summaryText: string): void {
+  sync(mode: ActiveControlMode, hudVisible: boolean, cloudsOn: boolean, summaryText: string): void {
     this.miniHud.textContent = summaryText;
     this.miniHud.style.display = hudVisible ? 'none' : 'block';
     this.btnHud.classList.toggle('active', hudVisible);
+    this.btnClouds.classList.toggle('active', cloudsOn);
     this.btnVoyage.classList.toggle('active', mode === 'voyage');
     this.btnCruise.classList.toggle('active', mode === 'cruise');
     this.btnVehicle.classList.toggle('active', mode === 'vehicle');

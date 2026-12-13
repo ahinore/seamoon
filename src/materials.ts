@@ -21,6 +21,7 @@ export interface SurfaceEnvUniforms {
   uCloudTime: { value: number };
   uCloudCover: { value: number };
   uCloudShadow: { value: number };
+  uMobile?: { value: number };
 }
 
 // 4096 m periodic 3D value noise with exact analytic spatial gradient (sub-mm float32 precision)
@@ -183,6 +184,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       uCloudTime: env.uCloudTime,
       uCloudCover: env.uCloudCover,
       uCloudShadow: env.uCloudShadow,
+      uMobile: env.uMobile ?? { value: 0 },
       uTime: { value: 0 },
       uWire: { value: 0 },
       uDetail: { value: 1 },
@@ -229,6 +231,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
       uniform float uCloudTime;
       uniform float uCloudCover;
       uniform float uCloudShadow;
+      uniform float uMobile;
       uniform float uTime;
       uniform float uWire;
       uniform float uDetail;
@@ -284,9 +287,9 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec4 nMicro = vec4(0.5, 0.0, 0.0, 0.0);
         vec4 rRock  = vec4(0.5, 0.0, 0.0, 0.0);
 
-        // Orbital planetary macro variation (always active for Blue Marble richness from space!)
+        // Orbital planetary macro variation (mobile fast path skips second 3D noise pass)
         float orbMacro = pNoise3Grad(upN * 26.0 + vec3(4.1, 7.3, 2.9), 128.0).x;
-        float orbMeso  = pNoise3Grad(upN * 110.0 + vec3(9.2, 1.7, 6.4), 512.0).x;
+        float orbMeso  = (uMobile > 0.5) ? orbMacro : pNoise3Grad(upN * 110.0 + vec3(9.2, 1.7, 6.4), 512.0).x;
         float orbVar = (orbMacro - 0.5) * 0.65 + (orbMeso - 0.5) * 0.35;
 
         if (uDetail > 0.5) {
@@ -294,10 +297,12 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           if (wMid   > 0.001) nMid   = pNoise3Grad(detailP * (1.0 / 64.0),  64.0);
           if (wFine  > 0.001) nFine  = pNoise3Grad(detailP * (1.0 / 16.0),  256.0);
           if (wClose > 0.001) nClose = pNoise3Grad(detailP * (1.0 / 4.0),   1024.0);
-          if (wMicro > 0.001) nMicro = pNoise3Grad(detailP * (1.0 / 0.8),   5120.0);
-          // Only evaluate ridged rock fracture noise on steep slopes, canyons, or alpine rock!
-          if (wFine  > 0.001 && (slope > 0.22 || canyonFeat > 0.08 || h > 1400.0)) {
-            rRock = pRidged3Grad(detailP * (1.0 / 12.0), 341.0);
+          if (uMobile < 0.5) {
+            if (wMicro > 0.001) nMicro = pNoise3Grad(detailP * (1.0 / 0.8),   5120.0);
+            // Only evaluate ridged rock fracture noise on steep slopes, canyons, or alpine rock!
+            if (wFine  > 0.001 && (slope > 0.22 || canyonFeat > 0.08 || h > 1400.0)) {
+              rRock = pRidged3Grad(detailP * (1.0 / 12.0), 341.0);
+            }
           }
         }
 
@@ -509,8 +514,8 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
           float grit = (nFine.x - 0.5) * 0.26 * wFine
                      + (nClose.x - 0.5) * 0.36 * wClose
                      + (nMicro.x - 0.5) * 0.38 * wMicro;
-          // Crisp pebble / grass-tuft micro speckle within ~35 m of camera
-          if (wMicro > 0.02) {
+          // Crisp pebble / grass-tuft micro speckle within ~35 m of camera (desktop only)
+          if (wMicro > 0.02 && uMobile < 0.5) {
             float speck = pNoise3Grad(detailP * (1.0 / 0.22), 18618.0).x;
             grit += (speck - 0.5) * 0.28 * wMicro * (1.0 - urbanMask * 0.6);
           }
@@ -572,7 +577,7 @@ export function makePlanetMaterial(env: SurfaceEnvUniforms): THREE.ShaderMateria
         vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
         vec3 sunIrrad = sunTrans * uSunIntensity * 0.135;
 
-        float cShadow = (uCloudShadow > 0.5)
+        float cShadow = (uCloudShadow > 0.5 && uMobile < 0.5)
           ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
           : 1.0;
 
@@ -730,6 +735,7 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
       uCloudTime: env.uCloudTime,
       uCloudCover: env.uCloudCover,
       uCloudShadow: env.uCloudShadow,
+      uMobile: env.uMobile ?? { value: 0 },
       uTime: { value: 0 },
       uWire: { value: 0 },
       uFovTan: { value: Math.tan(THREE.MathUtils.degToRad(60) * 0.5) },
@@ -772,6 +778,7 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
       uniform float uCloudTime;
       uniform float uCloudCover;
       uniform float uCloudShadow;
+      uniform float uMobile;
       uniform float uTime;
       uniform float uWire;
 
@@ -846,12 +853,12 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
           g += o2.yzw * (0.26 * wMid * gustAmp);
           crest += smoothstep(0.48, 0.88, o2.x) * 0.18 * wMid * gustAmp;
         }
-        if (wFine > 0.001) {
+        if (wFine > 0.001 && uMobile < 0.5) {
           vec4 o3 = pNoise3Grad(detailP * (1.0 / 8.0) + windDir * (uTime * 0.24) - crossDir * (uTime * 0.14) + vec3(3.9, 8.2, 1.4), 512.0);
           g += o3.yzw * (0.22 * wFine * gustAmp);
           crest += smoothstep(0.52, 0.90, o3.x) * 0.12 * wFine * gustAmp;
         }
-        if (wMicro > 0.001) {
+        if (wMicro > 0.001 && uMobile < 0.5) {
           vec4 o4 = pNoise3Grad(detailP * (1.0 / 2.5) - windDir * (uTime * 0.42) + crossDir * (uTime * 0.28) + vec3(9.4, 5.1, 6.8), 1638.0);
           g += o4.yzw * (0.15 * wMicro * gustAmp);
         }
@@ -902,12 +909,12 @@ export function makeSeaMaterial(env: SurfaceEnvUniforms): THREE.ShaderMaterial {
         vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
         vec3 sunIrrad = sunTrans * uSunIntensity * 0.135;
 
-        float cShadow = (uCloudShadow > 0.5)
+        float cShadow = (uCloudShadow > 0.5 && uMobile < 0.5)
           ? evalCloudShadowMap(uWeatherMap, vWorld, uCamPos, uCamUp, uCamAltKm, uSunDir, uCloudTime, uCloudCover)
           : 1.0;
 
         // Rich Beer-Lambert Depth Absorption + subtle natural ocean-current color variation
-        float currVar = pNoise3Grad(up * 28.0 + vec3(2.1, 6.4, 3.8), 128.0).x;
+        float currVar = (uMobile > 0.5) ? 0.5 : pNoise3Grad(up * 28.0 + vec3(2.1, 6.4, 3.8), 128.0).x;
         vec3 ultraShallow = vec3(0.085, 0.36, 0.35);
         vec3 midTeal      = mix(vec3(0.014, 0.105, 0.155), vec3(0.022, 0.135, 0.165), currVar);
         vec3 deepSapphire = mix(vec3(0.0025, 0.015, 0.052), vec3(0.0055, 0.026, 0.068), currVar * 0.65 + windPatch * 0.35);

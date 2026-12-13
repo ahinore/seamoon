@@ -179,6 +179,9 @@ export class PlanetView {
   readonly buildingMaterial: ReturnType<typeof makeBuildingMaterial>;
   /** Number of tiles currently carrying scatter meshes (HUD). */
   vegTiles = 0;
+  /** Multiplier applied to per-bucket scatterMaxDist (mobile Fast mode trims distant instanced draw calls). */
+  scatterDistScale = 1.0;
+
   /** Shared sun-direction uniform the material must track (set by main). */
   readonly vegSunDir = { value: new THREE.Vector3(1, 0.3, 0.35).normalize() };
 
@@ -613,10 +616,14 @@ export class PlanetView {
       const dy = t.mesh.position.y - this._camRel.y;
       const dz = t.mesh.position.z - this._camRel.z;
       const d2 = dx * dx + dy * dy + dz * dz;
+      const sScale = this.scatterDistScale;
       for (let i = 0; i < kids.length; i++) {
         const c = kids[i];
         const maxD = c.userData.scatterMaxDist as number | undefined;
-        if (maxD !== undefined) c.visible = d2 < maxD * maxD;
+        if (maxD !== undefined) {
+          const effD = maxD * sScale;
+          c.visible = d2 < effD * effD;
+        }
       }
     }
     // M11h: re-attach if the mesh was detached while hidden (see visit())

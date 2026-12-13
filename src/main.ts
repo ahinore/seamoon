@@ -86,11 +86,17 @@ const renderer = new THREE.WebGLRenderer({
 // M10.9 procedural flight audio (?audio=0 disables; starts on first gesture)
 const audio = new FlightAudio(urlParams.get('audio') !== '0');
 
-const QUALITY_PRESETS = [
-  { name: 'Fast',     dprCap: 0.90, cloudScale: 0.28, bloom: false, capPx: 980, seaCapPx: 1100 },
-  { name: 'Balanced', dprCap: 1.25, cloudScale: 0.38, bloom: true,  capPx: 760, seaCapPx: 900  },
-  { name: 'High',     dprCap: 1.75, cloudScale: 0.50, bloom: true,  capPx: 540, seaCapPx: 640  },
-] as const;
+const QUALITY_PRESETS = isMobileTouch
+  ? ([
+      { name: 'Fast',     dprCap: 0.72, cloudScale: 0.22, bloom: false, capPx: 1350, seaCapPx: 1500, mobileShader: true,  scatterScale: 0.50 },
+      { name: 'Balanced', dprCap: 0.95, cloudScale: 0.30, bloom: false, capPx: 980,  seaCapPx: 1100, mobileShader: true,  scatterScale: 0.75 },
+      { name: 'High',     dprCap: 1.25, cloudScale: 0.38, bloom: true,  capPx: 760,  seaCapPx: 900,  mobileShader: false, scatterScale: 1.00 },
+    ] as const)
+  : ([
+      { name: 'Fast',     dprCap: 0.85, cloudScale: 0.28, bloom: false, capPx: 980,  seaCapPx: 1100, mobileShader: true,  scatterScale: 0.65 },
+      { name: 'Balanced', dprCap: 1.25, cloudScale: 0.38, bloom: true,  capPx: 760,  seaCapPx: 900,  mobileShader: false, scatterScale: 1.00 },
+      { name: 'High',     dprCap: 1.75, cloudScale: 0.50, bloom: true,  capPx: 540,  seaCapPx: 640,  mobileShader: false, scatterScale: 1.00 },
+    ] as const);
 const qParam = (urlParams.get('q') ?? '').toLowerCase();
 // Default to Fast preset on mobile phones (keeps iPhone cool, low RAM & silky smooth)
 let qualityIdx = qParam === 'fast' || qParam === 'low' ? 0
@@ -202,26 +208,27 @@ const envUniforms: SurfaceEnvUniforms = {
   uCloudTime: pipeline.cloudPass.uniforms.uTime,
   uCloudCover: pipeline.cloudPass.uniforms.uCover,
   uCloudShadow: { value: urlParams.get('cloudshadow') === '0' ? 0 : 1 },
+  uMobile: { value: isMobileTouch ? 1 : 0 },
 };
 
 const material = makePlanetMaterial(envUniforms);
 const planet = new PlanetView(scene, R, material, {
-  maxLevel: isMobileTouch ? 17 : 18,
-  tauPx: 7.2,
-  capPx: isMobileTouch ? 980 : 760,
-  res: 33,
-  cacheSize: isMobileTouch ? 180 : 300,
+  maxLevel: isMobileTouch ? 16 : 18,
+  tauPx: isMobileTouch ? 10.5 : 7.2,
+  capPx: isMobileTouch ? 1350 : 760,
+  res: isMobileTouch ? 25 : 33,
+  cacheSize: isMobileTouch ? 160 : 300,
   vegEnv: envUniforms,
 });
 
 // Phase 7: ocean shell — a second quadtree LOD at sea level with per-vertex water depth.
 const seaMaterial = makeSeaMaterial(envUniforms);
 const sea = new PlanetView(scene, R, seaMaterial, {
-  maxLevel: isMobileTouch ? 14 : 15,
-  tauPx: 6.5,
-  capPx: isMobileTouch ? 1100 : 900,
-  res: 25,
-  cacheSize: isMobileTouch ? 80 : 120,
+  maxLevel: isMobileTouch ? 13 : 15,
+  tauPx: isMobileTouch ? 10.0 : 6.5,
+  capPx: isMobileTouch ? 1500 : 900,
+  res: isMobileTouch ? 17 : 25,
+  cacheSize: isMobileTouch ? 64 : 120,
   seaMode: true,
 });
 if (urlParams.get('sea') === '0') {
@@ -272,12 +279,12 @@ const R_MOON = MOON.radius;
 const moonOriginMod = { value: new THREE.Vector3() };
 const moonMaterial = makeMoonMaterial(atmoUniforms.uSunDir, moonOriginMod);
 const moonView = new PlanetView(scene, R_MOON, moonMaterial, {
-  maxLevel: isMobileTouch ? 17 : 18,
-  tauPx: 4.8,
-  capPx: isMobileTouch ? 860 : 720,
-  res: 41,
-  cacheSize: isMobileTouch ? 380 : 700,
-  grazingBoost: 3,
+  maxLevel: isMobileTouch ? 16 : 18,
+  tauPx: isMobileTouch ? 7.5 : 4.8,
+  capPx: isMobileTouch ? 1150 : 720,
+  res: isMobileTouch ? 29 : 41,
+  cacheSize: isMobileTouch ? 320 : 700,
+  grazingBoost: isMobileTouch ? 2 : 3,
   }, MOON_BODY);
 if (urlParams.get('moon') === '0') moonView.root.visible = false;
 // M11n9r: global fallback sphere under the moon's tile quadtree — the
@@ -640,8 +647,11 @@ function applyQualityPreset(): void {
   const dprNow = currentDpr();
   renderer.setPixelRatio(dprNow);
   renderer.setSize(window.innerWidth, window.innerHeight);
+  pipeline.setMobile(qp.mobileShader);
   pipeline.setCloudScale(qp.cloudScale);
   pipeline.resize(Math.floor(window.innerWidth * dprNow), Math.floor(window.innerHeight * dprNow));
+  if (envUniforms.uMobile) envUniforms.uMobile.value = qp.mobileShader ? 1 : 0;
+  planet.scatterDistScale = qp.scatterScale;
   (planet as unknown as { o: { capPx: number } }).o.capPx = qp.capPx;
   (sea as unknown as { o: { capPx: number } }).o.capPx = qp.seaCapPx;
   if (!urlParams.has('bloom')) {
@@ -891,6 +901,10 @@ const touchControls = isMobileTouch
         qualityIdx = (qualityIdx + 1) % QUALITY_PRESETS.length;
         applyQualityPreset();
         hud.setNote(`quality: ${QUALITY_PRESETS[qualityIdx].name}`);
+      },
+      onToggleClouds: () => {
+        pipeline.cloudsEnabled = !pipeline.cloudsEnabled;
+        hud.setNote(pipeline.cloudsEnabled ? '雲 ON' : '雲 OFF（高速）');
       },
       onToggleHud: () => {
         mobileHudExpanded = !mobileHudExpanded;
@@ -1334,7 +1348,7 @@ for (let i = 0; i < speedup; i++) {
     const summary = voyage.active
       ? voyage.statusLine().replace('  [Pで中断]', '')
       : `${altStr}  ${Math.round(spdVal * 3.6)}km/h  ${QUALITY_PRESETS[qualityIdx].name}`;
-    touchControls.sync(activeMode, mobileHudExpanded, summary);
+    touchControls.sync(activeMode, mobileHudExpanded, pipeline.cloudsEnabled, summary);
   }
 
   hud.update([

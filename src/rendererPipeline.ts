@@ -16,6 +16,28 @@ import { VolumetricCloudPass } from './clouds';
 
 const FULLSCREEN_VS = /* glsl */ `
   varying vec2 vUv;
+  vec3 agxInline(vec3 val) {
+    const mat3 agx_mat = mat3(
+      0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+      0.0784335999999992, 0.878468636469772,  0.0784336,
+      0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agx_mat_inv = mat3(
+       1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+      -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+      -0.0990297440797205,-0.0989611768448433,  1.15107367264116
+    );
+    val = agx_mat * max(val, vec3(1e-6));
+    val = clamp(log2(val), -12.47393, 4.026069);
+    val = (val + 12.47393) / 16.5;
+    vec3 x2 = val * val;
+    vec3 x4 = x2 * x2;
+    val = + 15.5 * x4 * x2 - 40.14 * x4 * val + 31.96 * x4 - 6.868 * x2 * val + 0.4298 * x2 + 0.1191 * val - 0.00232;
+    float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
+    val = luma + 1.18 * (pow(max(val, vec3(0.0)), vec3(1.16)) - luma);
+    return clamp(agx_mat_inv * val, 0.0, 1.0);
+  }
+
   void main() {
     vUv = uv;
     gl_Position = vec4(position.xy, 0.0, 1.0);
@@ -52,6 +74,10 @@ const HDR_COMPOSITE_FS = /* glsl */ `
   uniform vec2 uCloudTexelSize;
   uniform float uUnderwaterDepthM;
   uniform float uTime;
+  uniform float uMobile;
+  uniform float uDirectTonemap;
+  uniform float uExposure;
+  uniform float uToneMap;
 
   ${atmosphereCommonGLSL}
 
@@ -70,6 +96,9 @@ const HDR_COMPOSITE_FS = /* glsl */ `
 
   // Depth-aware bilateral upsampling of half-resolution clouds (prevents halos around mountains)
   vec4 sampleCloudsBilateral(vec2 uv, float centerDistKm, vec3 rd) {
+    if (uMobile > 0.5) {
+      return texture2D(uCloudTex, uv);
+    }
     vec2 ts = uCloudTexelSize;
     vec2 offs[4];
     offs[0] = vec2(-0.5, -0.5) * ts;
@@ -89,6 +118,28 @@ const HDR_COMPOSITE_FS = /* glsl */ `
       wSum += w;
     }
     return sum / max(wSum, 1e-4);
+  }
+
+  vec3 agxInline(vec3 val) {
+    const mat3 agx_mat = mat3(
+      0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+      0.0784335999999992, 0.878468636469772,  0.0784336,
+      0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agx_mat_inv = mat3(
+       1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+      -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+      -0.0990297440797205,-0.0989611768448433,  1.15107367264116
+    );
+    val = agx_mat * max(val, vec3(1e-6));
+    val = clamp(log2(val), -12.47393, 4.026069);
+    val = (val + 12.47393) / 16.5;
+    vec3 x2 = val * val;
+    vec3 x4 = x2 * x2;
+    val = + 15.5 * x4 * x2 - 40.14 * x4 * val + 31.96 * x4 - 6.868 * x2 * val + 0.4298 * x2 + 0.1191 * val - 0.00232;
+    float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
+    val = luma + 1.18 * (pow(max(val, vec3(0.0)), vec3(1.16)) - luma);
+    return clamp(agx_mat_inv * val, 0.0, 1.0);
   }
 
   void main() {
@@ -139,8 +190,9 @@ const HDR_COMPOSITE_FS = /* glsl */ `
               col = col * trans + skyLum;
             }
           } else {
-            // Space / high-altitude view: high-precision 32-step LUT limb raymarch
+            // Space / high-altitude view: LUT limb raymarch (14 steps on mobile, 32 on desktop)
             vec3 trans;
+            int limbSteps = (uMobile > 0.5) ? 14 : 32;
             vec3 skyLum = integrateAtmosphere(
               uTransmittanceLut,
               uMultiScatterLut,
@@ -149,7 +201,7 @@ const HDR_COMPOSITE_FS = /* glsl */ `
               1e7,
               uSunDir,
               uSunIntensity,
-              32,
+              limbSteps,
               trans
             );
             col = col * trans + skyLum;
@@ -159,6 +211,7 @@ const HDR_COMPOSITE_FS = /* glsl */ `
         // Scene geometry (Earth terrain, sea, forests):
         // Physical Aerial Perspective over [tAtmoEnter, min(tAtmoExit, tSceneKm)]
         vec3 atmoT;
+        int apSteps = (uCamAltKm > 80.0) ? ((uMobile > 0.5) ? 6 : 12) : ((uMobile > 0.5) ? 3 : 6);
         vec3 atmoIn = integrateAtmosphere(
           uTransmittanceLut,
           uMultiScatterLut,
@@ -167,7 +220,7 @@ const HDR_COMPOSITE_FS = /* glsl */ `
           tSceneKm,
           uSunDir,
           uSunIntensity,
-          (uCamAltKm > 80.0) ? 12 : 6,
+          apSteps,
           atmoT
         );
         col = col * atmoT + atmoIn;
@@ -201,7 +254,22 @@ const HDR_COMPOSITE_FS = /* glsl */ `
       col = mix(col, uwCol, subBlend);
     }
 
-    gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+    col = max(col, vec3(0.0));
+    // Single-pass direct-to-screen AgX tonemapping when bloom is disabled (eliminates hdrRT write+read on iPhone!)
+    if (uDirectTonemap > 0.5) {
+      float spaceT = smoothstep(40.0, 600.0, uCamAltKm);
+      col *= mix(1.18, 1.02, spaceT) * uExposure;
+      if (uToneMap > 0.5) {
+        col = agxInline(col);
+      } else {
+        vec3 c = clamp(col, 0.0, 1.0);
+        col = mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+      }
+      vec2 centered = vUv * 2.0 - 1.0;
+      col *= clamp(1.0 - dot(centered, centered) * 0.055, 0.86, 1.0);
+    }
+
+    gl_FragColor = vec4(col, 1.0);
   }
 `;
 
@@ -493,6 +561,10 @@ export class RendererPipeline {
         },
         uUnderwaterDepthM: { value: 0.0 },
         uTime: { value: 0.0 },
+        uMobile: { value: 0.0 },
+        uDirectTonemap: { value: 0.0 },
+        uExposure: { value: 1.0 },
+        uToneMap: { value: 1.0 },
       },
       vertexShader: FULLSCREEN_VS,
       fragmentShader: HDR_COMPOSITE_FS,
@@ -555,6 +627,11 @@ export class RendererPipeline {
     this.quadMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.hdrCompositeMat);
     this.quadMesh.frustumCulled = false;
     this.quadScene.add(this.quadMesh);
+  }
+
+  setMobile(mobile: boolean): void {
+    this.hdrCompositeMat.uniforms.uMobile.value = mobile ? 1.0 : 0.0;
+    this.cloudPass.setMobile(mobile);
   }
 
   setCloudScale(scale: number): void {
@@ -656,15 +733,29 @@ export class RendererPipeline {
     u.uUnderwaterDepthM.value = underwaterDepthM;
     u.uTime.value = performance.now() * 0.001;
 
+    const doBloom = this.bloomEnabled && this.bloomStrength > 0.001;
+    u.uDirectTonemap.value = doBloom ? 0.0 : 1.0;
+    u.uExposure.value = this.exposure;
+    u.uToneMap.value = this.toneMapEnabled ? 1.0 : 0.0;
+
     const prevAutoClear = renderer.autoClear;
     renderer.autoClear = false;
+
+    if (!doBloom) {
+      // Fast single-pass path (mobile / Fast preset): composite + AgX directly to screen (zero hdrRT bandwidth!)
+      this.quadMesh.material = this.hdrCompositeMat;
+      renderer.setRenderTarget(null);
+      renderer.render(this.quadScene, this.quadCam);
+      renderer.autoClear = prevAutoClear;
+      return;
+    }
 
     this.quadMesh.material = this.hdrCompositeMat;
     renderer.setRenderTarget(this.hdrRT);
     renderer.render(this.quadScene, this.quadCam);
 
-    // 5. 5-Level Dual-Filter Kawase HDR Bloom
-    if (this.bloomEnabled && this.bloomStrength > 0.001) {
+    // 5. 3-Level Dual-Filter Kawase HDR Bloom
+    if (doBloom) {
       // Prefilter hdrRT -> bloomDownRTs[0]
       this.bloomPreMat.uniforms.uTex.value = this.hdrRT.texture;
       this.bloomPreMat.uniforms.uTexelSize.value.set(1 / this.hdrRT.width, 1 / this.hdrRT.height);
