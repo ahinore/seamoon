@@ -2,6 +2,14 @@ import init, { SeamoonEngine } from './pkg/seamoon_web.js';
 import { NavMapOverlay } from './navMap';
 
 const params = new URLSearchParams(location.search);
+const isLocalHost =
+  location.hostname === 'localhost' ||
+  location.hostname === '127.0.0.1' ||
+  location.hostname.endsWith('.local') ||
+  /^192\.168\./.test(location.hostname) ||
+  /^10\./.test(location.hostname) ||
+  /^172\.(1[6-9]|2\d|3[01])\./.test(location.hostname);
+const enableLocalProfiler = isLocalHost && params.get('profile') !== '0';
 const isTouchDevice =
   params.get('touch') === '1' ||
   (params.get('touch') !== '0' &&
@@ -48,7 +56,7 @@ async function boot() {
   applyCanvasSize();
 
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
-  const navMap = new NavMapOverlay(document.getElementById('nav-map') as HTMLCanvasElement);
+  const navMap = new NavMapOverlay(document.getElementById('nav-map') as HTMLCanvasElement, isTouchDevice);
 
   // URL test/spawn params
   if (params.has('lat') && params.has('lon')) {
@@ -238,13 +246,88 @@ async function boot() {
   bindHold('act-boost', (v) => { touchBoost = v; });
   document.getElementById('act-speed')!.addEventListener('click', () => engine.adjust_speed_mult(2.0));
 
-  // ---- Main rAF Loop ----
+  // ---- Main rAF Loop (+ Local-Only Frame Profiler) ----
   let lastTs = performance.now();
   let hudTick = 0;
 
+  interface ProfSample {
+    t: number;
+    dt: number;
+    jsMs: number;
+    navMs: number;
+    sim: number;
+    atmo: number;
+    eLod: number;
+    sLod: number;
+    mLod: number;
+    scat: number;
+    draw: number;
+    eB: number;
+    sB: number;
+    mB: number;
+    scB: number;
+    eT: number;
+    dc: number;
+    alt: number;
+    mode: number;
+  }
+  const profBuf: ProfSample[] = [];
+  let lastFlushMs = performance.now();
+  const sessionId = Math.random().toString(36).slice(2, 8);
+
+  function flushProfile(now: number) {
+    if (!enableLocalProfiler || profBuf.length === 0) return;
+    const dts = profBuf.map((x) => x.dt).sort((a, b) => a - b);
+    const p50 = dts[Math.floor(dts.length * 0.5)] ?? 0;
+    const p95 = dts[Math.floor(dts.length * 0.95)] ?? 0;
+    const maxDt = dts[dts.length - 1] ?? 0;
+    // Pick top 6 worst-frame spikes in this window so server sees exact culprit breakdown!
+    const spikes = [...profBuf]
+      .sort((a, b) => b.jsMs - a.jsMs)
+      .slice(0, 6)
+      .map((x) => ({
+        dt: +x.dt.toFixed(1),
+        js: +x.jsMs.toFixed(1),
+        nav: +x.navMs.toFixed(1),
+        eLod: +x.eLod.toFixed(1),
+        sLod: +x.sLod.toFixed(1),
+        scat: +x.scat.toFixed(1),
+        draw: +x.draw.toFixed(1),
+        eB: x.eB,
+        sB: x.sB,
+        scB: x.scB,
+        eT: x.eT,
+        dc: x.dc,
+        alt: Math.round(x.alt),
+        mode: x.mode,
+      }));
+    const payload = JSON.stringify({
+      sid: sessionId,
+      ua: navigator.userAgent.slice(0, 80),
+      touch: isTouchDevice,
+      w: canvas.width,
+      h: canvas.height,
+      q: quality,
+      n: profBuf.length,
+      p50Dt: +p50.toFixed(1),
+      p95Dt: +p95.toFixed(1),
+      maxDt: +maxDt.toFixed(1),
+      spikes,
+    });
+    profBuf.length = 0;
+    lastFlushMs = now;
+    try {
+      navigator.sendBeacon('/api/profile', new Blob([payload], { type: 'application/json' }));
+    } catch {
+      // ignore if endpoint unavailable
+    }
+  }
+
   function frame(now: number) {
-    const dt = Math.min((now - lastTs) * 0.001, 0.05);
+    const dtMs = now - lastTs;
+    const dt = Math.min(dtMs * 0.001, 0.05);
     lastTs = now;
+    const tFrame0 = performance.now();
 
     const kf = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
     const ks = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
@@ -268,11 +351,43 @@ async function boot() {
       return;
     }
 
+    let navMs = 0;
     hudTick++;
     if (hudTick % 6 === 0) {
       hudEl.textContent = showDetails ? engine.hud_details() : engine.hud_summary();
+      const tNav0 = performance.now();
       navMap.update(engine, now);
+      navMs = performance.now() - tNav0;
       syncButtons();
+    }
+
+    if (enableLocalProfiler) {
+      const jsMs = performance.now() - tFrame0;
+      const pf = engine.profile_frame();
+      profBuf.push({
+        t: now,
+        dt: dtMs,
+        jsMs,
+        navMs,
+        sim: pf[0],
+        atmo: pf[1],
+        eLod: pf[2],
+        sLod: pf[3],
+        mLod: pf[4],
+        scat: pf[5],
+        draw: pf[6],
+        eB: pf[7],
+        sB: pf[8],
+        mB: pf[9],
+        scB: pf[10],
+        eT: pf[11],
+        dc: pf[13],
+        alt: pf[14],
+        mode: pf[15],
+      });
+      if (now - lastFlushMs >= 1800) {
+        flushProfile(now);
+      }
     }
 
     requestAnimationFrame(frame);

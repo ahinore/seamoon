@@ -13,12 +13,13 @@ export class NavMapOverlay {
   private lastSampleLat = 999;
   private lastSampleLon = 999;
   private lastSampleMs = 0;
-  private readonly grid = 84;
+  private readonly grid: number;
   private readonly radiusM = 16000;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, isMobile = false) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
+    this.grid = isMobile ? 42 : 56;
     this.offscreen = document.createElement('canvas');
     this.offscreen.width = this.grid;
     this.offscreen.height = this.grid;
@@ -65,11 +66,13 @@ export class NavMapOverlay {
     const cy = h * 0.52;
     const r = Math.min(w, h) * 0.38;
 
-    const isSpace = altM > 200_000;
+    const inVoyage = engine.mode_id() === 3;
+    const isSpace = altM > 35_000 || inVoyage;
     if (!isSpace && !onMoon) {
-      // Refresh Rust WASM topographic bitmap only when moved > 400m or every 1.2s
-      const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > 0.004;
-      if (moved || nowMs - this.lastSampleMs > 1200) {
+      // Refresh Rust WASM topographic bitmap cleanly (at most every 550ms when moving, or 2.0s idle)
+      const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > 0.012;
+      const elapsed = nowMs - this.lastSampleMs;
+      if ((moved && elapsed > 550) || elapsed > 2000 || this.lastSampleMs === 0) {
         const bytes = engine.sample_surface_map(this.radiusM, this.grid);
         this.imgData.data.set(bytes);
         this.offCtx.putImageData(this.imgData, 0, 0);

@@ -133,7 +133,7 @@ impl GpuScatterSystem {
     }
 
     /// Map visible Earth tiles (any level 12..16!) to deduplicated canonical `SCATTER_LEVEL = 13` cells,
-    /// build lazily within frame budget, and pack into 2 flat GPU instance buffers!
+    /// build lazily within frame budget (`build_cap`), and pack into 2 flat GPU instance buffers!
     pub fn prepare_frame(
         &mut self,
         gl: &GL,
@@ -141,7 +141,8 @@ impl GpuScatterSystem {
         cam_abs: DVec3,
         origin: DVec3,
         quality: u8,
-    ) {
+        allow_new_builds: bool,
+    ) -> usize {
         self.frame += 1;
         self.trees.begin_frame();
         self.buildings.begin_frame();
@@ -192,7 +193,7 @@ impl GpuScatterSystem {
 
         let f = self.frame;
         let mut built_this_frame = 0usize;
-        let build_cap = if self.mobile { 3 } else { 5 };
+        let build_cap = if !allow_new_builds { 0 } else if self.mobile { 1 } else { 3 };
 
         for (ck, _) in cells {
             if !self.cache.contains_key(&ck) {
@@ -227,5 +228,6 @@ impl GpuScatterSystem {
 
         self.trees.upload(gl);
         self.buildings.upload(gl);
+        built_this_frame
     }
 }

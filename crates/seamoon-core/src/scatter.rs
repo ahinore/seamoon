@@ -193,9 +193,13 @@ pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
     (v, idx)
 }
 
-/// Sample a square 2D surface topographic map around `cam_abs` (for thin TS 2D NavMap overlay).
-/// Returns RGBA bytes (`grid * grid * 4`) + appends nearest city offset `(dx_km, dz_km, dist_km)`!
+/// Fast lightweight 2D surface topographic map sampler around `cam_abs` (for thin TS 2D NavMap overlay).
+/// Uses fast coarse elevation + direct urban/forest masks (~10x faster than full per-pixel river/canyon eval!).
 pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (Vec<u8>, f32, f32, f32) {
+    use crate::math::smoothstep;
+    use crate::noise::grad_fbm3;
+    use crate::terrain::SEED;
+
     let up = cam_abs.normalize();
     let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
     let east = ref_a.cross(up).normalize();
@@ -205,42 +209,49 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
     let mut best_city_dist = f64::INFINITY;
     let mut best_dx = 0.0f64;
     let mut best_dz = 0.0f64;
+    let map_spacing = (radius_m * 2.0) / (grid.max(1) as f64);
 
     for py in 0..grid {
-        let ny = 1.0 - 2.0 * (py as f64 + 0.5) / (grid as f64); // top = north
+        let ny = 1.0 - 2.0 * (py as f64 + 0.5) / (grid as f64);
         for px in 0..grid {
-            let nx = 2.0 * (px as f64 + 0.5) / (grid as f64) - 1.0; // right = east
+            let nx = 2.0 * (px as f64 + 0.5) / (grid as f64) - 1.0;
             let dx_m = nx * radius_m;
             let dz_m = ny * radius_m;
             let d = up.scale(R_EARTH).add(east.scale(dx_m)).add(north.scale(dz_m)).normalize();
-            let h = terrain_height(d.x, d.y, d.z, radius_m / (grid as f64));
-            let m = terrain_moisture(d.x, d.y, d.z);
-            let feat = if h > 1.0 {
-                terrain_features(d.x, d.y, d.z, h, 0.04, m)
-            } else {
-                Default::default()
-            };
+            let h = terrain_height(d.x, d.y, d.z, map_spacing);
 
             let (r, g, b): (f32, f32, f32) = if h <= 0.0 {
                 let t = ((-h) / 2000.0).clamp(0.0, 1.0) as f32;
                 (0.06 * (1.0 - t) + 0.02 * t, 0.24 * (1.0 - t) + 0.09 * t, 0.44 * (1.0 - t) + 0.22 * t)
-            } else if feat.urban > 0.22 {
-                let dist = (dx_m * dx_m + dz_m * dz_m).sqrt();
-                if dist < best_city_dist {
-                    best_city_dist = dist;
-                    best_dx = dx_m;
-                    best_dz = dz_m;
-                }
-                (0.95, 0.72, 0.24)
-            } else if feat.river > 0.35 {
-                (0.16, 0.52, 0.78)
-            } else if feat.forest > 0.25 {
-                (0.14, 0.38, 0.16)
-            } else if h > 2200.0 {
-                (0.86, 0.88, 0.92)
             } else {
-                let t = (h / 1800.0).clamp(0.0, 1.0) as f32;
-                (0.30 + 0.40 * t, 0.48 + 0.14 * t, 0.22 + 0.16 * t)
+                let m = terrain_moisture(d.x, d.y, d.z);
+                let lat_norm = d.y.clamp(-1.0, 1.0).asin().abs() / (std::f64::consts::PI * 0.5);
+                // Fast urban pocket check (matches terrain_features cities without redundant continent/river rebuild!)
+                let mut is_city = false;
+                if h >= 3.0 && h < 480.0 && lat_norm < 0.70 && m > -0.40 {
+                    let reg = grad_fbm3(d.x * 22.0, d.y * 22.0, d.z * 22.0, SEED + 911, 2, 0.0, 0.0);
+                    let blob = grad_fbm3(d.x * 175.0, d.y * 175.0, d.z * 175.0, SEED + 929, 2, 0.0, 0.0);
+                    let coast_b = 0.24 * (1.0 - smoothstep(6.0, 95.0, h));
+                    if (reg * 0.45 + blob * 0.55 + coast_b) > 0.30 {
+                        is_city = true;
+                        let dist = (dx_m * dx_m + dz_m * dz_m).sqrt();
+                        if dist < best_city_dist {
+                            best_city_dist = dist;
+                            best_dx = dx_m;
+                            best_dz = dz_m;
+                        }
+                    }
+                }
+                if is_city {
+                    (0.95, 0.72, 0.24)
+                } else if h > 2200.0 {
+                    (0.86, 0.88, 0.92)
+                } else if m > 0.04 && h < 1400.0 {
+                    (0.14, 0.38, 0.16)
+                } else {
+                    let t = (h / 1800.0).clamp(0.0, 1.0) as f32;
+                    (0.30 + 0.40 * t, 0.48 + 0.14 * t, 0.22 + 0.16 * t)
+                }
             };
 
             let off = (py * grid + px) * 4;

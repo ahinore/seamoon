@@ -23,6 +23,7 @@ pub struct SeamoonEngine {
     renderer: WebGlRenderer,
     input: InputState,
     last_stats: RenderStats,
+    last_sim_ms: f32,
     fps_ema: f32,
     last_city_info: [f32; 3], // [dx_km, dz_km, dist_km]
 }
@@ -64,6 +65,16 @@ impl SeamoonEngine {
             reversed_z: renderer.reversed_z,
             r11f_hdr: renderer.caps.r11f_renderable,
             build_ms: 0.0,
+            atmo_ms: 0.0,
+            earth_lod_ms: 0.0,
+            sea_lod_ms: 0.0,
+            moon_lod_ms: 0.0,
+            scatter_ms: 0.0,
+            draw_ms: 0.0,
+            earth_built: 0,
+            sea_built: 0,
+            moon_built: 0,
+            scatter_built: 0,
         };
 
         Ok(SeamoonEngine {
@@ -71,6 +82,7 @@ impl SeamoonEngine {
             renderer,
             input: InputState::default(),
             last_stats,
+            last_sim_ms: 0.0,
             fps_ema: 60.0,
             last_city_info: [0.0, 0.0, -1.0],
         })
@@ -168,12 +180,40 @@ impl SeamoonEngine {
         let inst_fps = if dt_sec > 1e-4 { (1.0 / dt_sec).min(240.0) as f32 } else { 60.0 };
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
+        let t_sim = js_sys::Date::now();
         self.sim.step(dt_sec, &self.input);
         self.input.look_dx = 0.0;
         self.input.look_dy = 0.0;
+        self.last_sim_ms = (js_sys::Date::now() - t_sim) as f32;
 
         self.last_stats = self.renderer.render(&self.sim).map_err(|e| JsValue::from_str(&e))?;
         Ok(())
+    }
+
+    /// Compact per-frame profile numbers for local-only profiler:
+    /// [simMs, atmoMs, earthLodMs, seaLodMs, moonLodMs, scatterMs, drawMs,
+    ///  earthBuilt, seaBuilt, moonBuilt, scatterBuilt,
+    ///  earthTiles, seaTiles, drawCalls, altM, modeId]
+    pub fn profile_frame(&self) -> Vec<f32> {
+        let s = &self.last_stats;
+        vec![
+            self.last_sim_ms,
+            s.atmo_ms,
+            s.earth_lod_ms,
+            s.sea_lod_ms,
+            s.moon_lod_ms,
+            s.scatter_ms,
+            s.draw_ms,
+            s.earth_built as f32,
+            s.sea_built as f32,
+            s.moon_built as f32,
+            s.scatter_built as f32,
+            s.earth_tiles as f32,
+            s.sea_tiles as f32,
+            s.draw_calls as f32,
+            self.sim.altitude_m as f32,
+            (self.sim.mode as u8) as f32,
+        ]
     }
 
     /// Sample a `grid x grid` RGBA surface topographic map in Rust WASM (<2 ms!).
