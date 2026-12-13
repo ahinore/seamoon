@@ -1,0 +1,274 @@
+import init, { SeamoonEngine } from './pkg/seamoon_web.js';
+import { NavMapOverlay } from './navMap';
+
+const params = new URLSearchParams(location.search);
+const isTouchDevice =
+  params.get('touch') === '1' ||
+  (params.get('touch') !== '0' &&
+    (('ontouchstart' in window) || navigator.maxTouchPoints > 0 || window.matchMedia('(pointer: coarse)').matches));
+
+if (isTouchDevice) {
+  document.body.classList.add('is-touch');
+}
+
+const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement;
+const hudEl = document.getElementById('hud') as HTMLDivElement;
+const reticleEl = document.getElementById('reticle') as SVGElement;
+const errBanner = document.getElementById('err-banner') as HTMLDivElement;
+
+function showError(err: unknown) {
+  errBanner.style.display = 'block';
+  errBanner.textContent = `Seamoon WebGL2/WASM Error:\n${String(err)}`;
+  console.error(err);
+}
+
+function getDprCap(mobile: boolean, quality: number): number {
+  if (mobile) {
+    return quality === 0 ? 0.78 : quality === 1 ? 1.0 : 1.35;
+  }
+  return quality === 0 ? 0.9 : quality === 1 ? 1.25 : Math.min(window.devicePixelRatio || 1, 2.0);
+}
+
+async function boot() {
+  await init();
+
+  const forceForwardZ = params.get('revz') === '0';
+  let quality = isTouchDevice ? 0 : 1;
+  const applyCanvasSize = (eng?: SeamoonEngine) => {
+    const cap = getDprCap(isTouchDevice, quality);
+    const dpr = Math.min(window.devicePixelRatio || 1, cap);
+    const w = Math.max(1, Math.round(window.innerWidth * dpr));
+    const h = Math.max(1, Math.round(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      eng?.resize(w, h);
+    }
+  };
+  applyCanvasSize();
+
+  const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
+  const navMap = new NavMapOverlay(document.getElementById('nav-map') as HTMLCanvasElement);
+
+  // URL test/spawn params
+  if (params.has('lat') && params.has('lon')) {
+    const lat = Number(params.get('lat'));
+    const lon = Number(params.get('lon'));
+    const alt = Number(params.get('alt') ?? '350');
+    const hdg = Number(params.get('hdg') ?? '0');
+    const pitch = Number(params.get('pitch') ?? '-10');
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      engine.teleport_earth(lat, lon, alt, hdg, pitch);
+    }
+  }
+  if (params.has('sunElev')) {
+    const se = Number(params.get('sunElev'));
+    if (Number.isFinite(se)) engine.set_sun_elev(se);
+  }
+  if (params.get('mode') === 'cruise') engine.toggle_cruise();
+  else if (params.get('mode') === 'buggy') engine.toggle_buggy();
+  else if (params.get('mode') === 'voyage') engine.toggle_voyage();
+
+  window.addEventListener('resize', () => applyCanvasSize(engine));
+
+  // ---- Input State ----
+  const keys = new Set<string>();
+  let showDetails = !isTouchDevice;
+  let stickX = 0;
+  let stickY = 0;
+  let touchUp = false;
+  let touchDown = false;
+  let touchBoost = false;
+
+  // Desktop keyboard & pointer lock
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    keys.add(e.code);
+    switch (e.code) {
+      case 'KeyC': engine.toggle_cruise(); syncButtons(); break;
+      case 'KeyB': engine.toggle_buggy(); syncButtons(); break;
+      case 'KeyP': engine.toggle_voyage(); syncButtons(); break;
+      case 'KeyT': engine.cycle_sun_time(); break;
+      case 'KeyV':
+        quality = engine.cycle_quality();
+        applyCanvasSize(engine);
+        break;
+      case 'KeyH': showDetails = !showDetails; break;
+      case 'KeyM': navMap.toggle(); syncButtons(); break;
+      case 'BracketLeft': engine.set_sun_elev(6.0); break;
+      case 'BracketRight': engine.set_sun_elev(38.0); break;
+    }
+  });
+  window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+  canvas.addEventListener('click', () => {
+    if (!isTouchDevice && document.pointerLockElement !== canvas) {
+      canvas.requestPointerLock?.();
+    }
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (document.pointerLockElement === canvas) {
+      engine.add_look(e.movementX * 0.0022, e.movementY * 0.0022);
+    }
+  });
+
+  window.addEventListener('wheel', (e) => {
+    engine.adjust_speed_mult(e.deltaY < 0 ? 1.25 : 0.8);
+  }, { passive: true });
+
+  // ---- Mobile Dual-Thumb Touch UI ----
+  const btnVoyage = document.getElementById('btn-voyage')!;
+  const btnCruise = document.getElementById('btn-cruise')!;
+  const btnBuggy = document.getElementById('btn-buggy')!;
+  const btnClouds = document.getElementById('btn-clouds')!;
+  const btnTime = document.getElementById('btn-time')!;
+  const btnQuality = document.getElementById('btn-quality')!;
+  const btnMap = document.getElementById('btn-map')!;
+  const btnDetails = document.getElementById('btn-details')!;
+
+  const syncButtons = () => {
+    const mode = engine.mode_id();
+    btnCruise.classList.toggle('active', mode === 1);
+    btnBuggy.classList.toggle('active', mode === 2);
+    btnVoyage.classList.toggle('active', mode === 3);
+    btnClouds.classList.toggle('active', engine.clouds_enabled());
+    btnMap.classList.toggle('active', navMap.isVisible());
+    btnDetails.classList.toggle('active', showDetails);
+    reticleEl.classList.toggle('show', mode === 1);
+  };
+  syncButtons();
+
+  btnVoyage.addEventListener('click', () => { engine.toggle_voyage(); syncButtons(); });
+  btnCruise.addEventListener('click', () => { engine.toggle_cruise(); syncButtons(); });
+  btnBuggy.addEventListener('click', () => { engine.toggle_buggy(); syncButtons(); });
+  btnClouds.addEventListener('click', () => { engine.toggle_clouds(); syncButtons(); });
+  btnTime.addEventListener('click', () => { engine.cycle_sun_time(); });
+  btnQuality.addEventListener('click', () => {
+    quality = engine.cycle_quality();
+    applyCanvasSize(engine);
+  });
+  btnMap.addEventListener('click', () => { navMap.toggle(); syncButtons(); });
+  btnDetails.addEventListener('click', () => { showDetails = !showDetails; syncButtons(); });
+
+  // Left Analog Stick
+  const stickZone = document.getElementById('stick-zone')!;
+  const stickKnob = document.getElementById('stick-knob')!;
+  let stickId: number | null = null;
+  let stickCx = 0;
+  let stickCy = 0;
+  const maxR = 42;
+
+  stickZone.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    stickZone.setPointerCapture(e.pointerId);
+    stickId = e.pointerId;
+    const rect = stickZone.getBoundingClientRect();
+    stickCx = rect.left + rect.width * 0.5;
+    stickCy = rect.top + rect.height * 0.5;
+    updateStick(e.clientX, e.clientY);
+  });
+  stickZone.addEventListener('pointermove', (e) => {
+    if (e.pointerId === stickId) updateStick(e.clientX, e.clientY);
+  });
+  const endStick = (e: PointerEvent) => {
+    if (e.pointerId === stickId) {
+      stickId = null;
+      stickX = 0;
+      stickY = 0;
+      stickKnob.style.transform = 'translate(0px, 0px)';
+    }
+  };
+  stickZone.addEventListener('pointerup', endStick);
+  stickZone.addEventListener('pointercancel', endStick);
+
+  function updateStick(x: number, y: number) {
+    let dx = x - stickCx;
+    let dy = y - stickCy;
+    const len = Math.hypot(dx, dy);
+    if (len > maxR) {
+      dx = (dx / len) * maxR;
+      dy = (dy / len) * maxR;
+    }
+    stickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+    stickX = dx / maxR;
+    stickY = -dy / maxR; // up = +forward
+  }
+
+  // Open-canvas touch drag look
+  let lookId: number | null = null;
+  let lastLookX = 0;
+  let lastLookY = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    if (!isTouchDevice || lookId !== null) return;
+    lookId = e.pointerId;
+    lastLookX = e.clientX;
+    lastLookY = e.clientY;
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== lookId) return;
+    const dx = e.clientX - lastLookX;
+    const dy = e.clientY - lastLookY;
+    lastLookX = e.clientX;
+    lastLookY = e.clientY;
+    engine.add_look(dx * 0.0055, dy * 0.0055);
+  });
+  const endLook = (e: PointerEvent) => { if (e.pointerId === lookId) lookId = null; };
+  canvas.addEventListener('pointerup', endLook);
+  canvas.addEventListener('pointercancel', endLook);
+
+  // Right Action Buttons
+  const bindHold = (id: string, setter: (v: boolean) => void) => {
+    const el = document.getElementById(id)!;
+    el.addEventListener('pointerdown', (e) => { e.stopPropagation(); el.classList.add('pressed'); setter(true); });
+    const off = () => { el.classList.remove('pressed'); setter(false); };
+    el.addEventListener('pointerup', off);
+    el.addEventListener('pointercancel', off);
+    el.addEventListener('pointerleave', off);
+  };
+  bindHold('act-up', (v) => { touchUp = v; });
+  bindHold('act-down', (v) => { touchDown = v; });
+  bindHold('act-boost', (v) => { touchBoost = v; });
+  document.getElementById('act-speed')!.addEventListener('click', () => engine.adjust_speed_mult(2.0));
+
+  // ---- Main rAF Loop ----
+  let lastTs = performance.now();
+  let hudTick = 0;
+
+  function frame(now: number) {
+    const dt = Math.min((now - lastTs) * 0.001, 0.05);
+    lastTs = now;
+
+    const kf = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+    const ks = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+    const kv = (keys.has('KeyE') || keys.has('Space') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
+             + (touchUp ? 1 : 0) - (touchDown ? 1 : 0);
+    const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || touchBoost;
+
+    engine.set_move_input(
+      Math.max(-1, Math.min(1, kf + stickY)),
+      Math.max(-1, Math.min(1, ks + stickX)),
+      Math.max(-1, Math.min(1, kv)),
+      boost,
+    );
+
+    try {
+      engine.step_and_render(dt);
+    } catch (err) {
+      showError(err);
+      return;
+    }
+
+    hudTick++;
+    if (hudTick % 6 === 0) {
+      hudEl.textContent = showDetails ? engine.hud_details() : engine.hud_summary();
+      navMap.update(engine, now);
+      syncButtons();
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+boot().catch(showError);

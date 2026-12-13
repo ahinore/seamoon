@@ -1,21 +1,16 @@
 {
   "name": "seamoon",
+  "version": "0.2.0",
   "private": true,
-  "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "three": "0.170.0"
+    "build:wasm": "cargo build --manifest-path Cargo.toml -p seamoon-web --target wasm32-unknown-unknown --release && wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknown-unknown/release/seamoon_web.wasm",
+    "dev": "vite --host",
+    "build": "npm run build:wasm && vite build",
+    "preview": "vite preview --host"
   },
   "devDependencies": {
-    "@types/three": "0.170.0",
-    "pngjs": "^7.0.0",
-    "puppeteer-core": "^25.12.0",
-    "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "typescript": "^5.7.2",
+    "vite": "^6.4.1"
   }
 }

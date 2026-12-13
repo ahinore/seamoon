@@ -1,0 +1,1243 @@
+//! Clean GLSL ES 3.00 (#version 300 es) shaders for Seamoon's Raw WebGL2 engine.
+//! Shared FrameUBO (std140, 52 floats = 208 bytes) eliminates per-mesh uniform uploads!
+
+pub const FULLSCREEN_TRI_VS: &str = r#"#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+  vUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+"#;
+
+const FRAME_UBO_GLSL: &str = r#"
+layout(std140) uniform FrameUBO {
+  mat4 uViewProj;
+  vec4 uCamPosAlt;       // xyz = camRel, w = camAltKm
+  vec4 uPlanetUpTime;    // xyz = earthUp (radial zenith), w = timeSec
+  vec4 uCamFwdFov;       // xyz = camFwd, w = tanHalfFov
+  vec4 uCamRightAspect;  // xyz = camRight, w = aspect
+  vec4 uCamUpPad;        // xyz = camUp (true camera basis up!), w = unused
+  vec4 uSunDirInt;       // xyz = sunDir, w = sunIntensity
+  vec4 uOriginModMobile; // xyz = originMod, w = mobileFlag (>0.5 mobile)
+  vec4 uProjParams;      // x = near, y = far, z = reversedZ (>0.5 revZ), w = viewportH
+  vec4 uFlags;           // x = atmoOn, y = cloudsOn, z = underwaterDepthM, w = exposure
+};
+"#;
+
+const ATMO_COMMON_GLSL: &str = r#"
+const float ATMO_RE = 6371.0;
+const float ATMO_RA = 6471.0;
+const float ATMO_PI = 3.14159265359;
+const vec3 ATMO_RAYLEIGH_S = vec3(5.802e-3, 13.558e-3, 33.100e-3);
+const float ATMO_MIE_S = 3.996e-3;
+const float ATMO_MIE_A = 4.400e-3;
+const float ATMO_MIE_E = ATMO_MIE_S + ATMO_MIE_A;
+const vec3 ATMO_OZONE_A = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+const float ATMO_HR = 8.0;
+const float ATMO_HM = 1.2;
+const float ATMO_MIE_G = 0.78;
+const vec3 ATMO_GROUND_ALBEDO = vec3(0.16, 0.20, 0.25);
+
+vec2 atmoRaySphere(vec3 ro, vec3 rd, float r) {
+  float tMid = -dot(ro, rd);
+  vec3 q = ro + rd * tMid;
+  float qLen = length(q);
+  float diff = r - qLen;
+  if (diff < 0.0) return vec2(-1.0);
+  float halfChord = sqrt(diff * (r + qLen));
+  return vec2(tMid - halfChord, tMid + halfChord);
+}
+
+void atmoMedium(float hKm, out vec3 scatterR, out float scatterM, out vec3 extinction) {
+  float h = max(hKm, 0.0);
+  float dR = exp(-h / ATMO_HR);
+  float dM = exp(-h / ATMO_HM);
+  float dO = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+  scatterR = ATMO_RAYLEIGH_S * dR;
+  scatterM = ATMO_MIE_S * dM;
+  extinction = scatterR + vec3(ATMO_MIE_E * dM) + ATMO_OZONE_A * dO;
+}
+
+float atmoPhaseR(float cosTheta) {
+  return (3.0 / (16.0 * ATMO_PI)) * (1.0 + cosTheta * cosTheta);
+}
+
+float atmoPhaseM(float cosTheta, float g) {
+  float g2 = g * g;
+  return (1.0 - g2) / (4.0 * ATMO_PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5));
+}
+
+vec2 atmoTransmittanceUv(float rKm, float mu) {
+  float r = clamp(rKm, ATMO_RE, ATMO_RA);
+  float H = sqrt(max(0.0, ATMO_RA * ATMO_RA - ATMO_RE * ATMO_RE));
+  float rho = sqrt(max(0.0, r * r - ATMO_RE * ATMO_RE));
+  float disc = max(0.0, r * r * (mu * mu - 1.0) + ATMO_RA * ATMO_RA);
+  float d = max(0.0, -r * mu + sqrt(disc));
+  float dMin = ATMO_RA - r;
+  float dMax = rho + H;
+  return vec2(clamp((d - dMin) / max(dMax - dMin, 1e-5), 0.0, 1.0), clamp(rho / max(H, 1e-5), 0.0, 1.0));
+}
+
+vec3 sampleTransmittance(sampler2D tLut, float rKm, float mu) {
+  return texture(tLut, atmoTransmittanceUv(rKm, mu)).rgb;
+}
+
+vec3 sampleMultiScatter(sampler2D msLut, float rKm, float muSun) {
+  vec2 uv = vec2(clamp(muSun * 0.5 + 0.5, 0.0, 1.0), clamp((rKm - ATMO_RE) / (ATMO_RA - ATMO_RE), 0.0, 1.0));
+  return texture(msLut, uv).rgb;
+}
+
+vec2 skyDirToUv(vec3 dir, vec3 up, vec3 sunDir) {
+  float elev = asin(clamp(dot(dir, up), -1.0, 1.0));
+  vec3 sunProj = sunDir - up * dot(sunDir, up);
+  float spLen = length(sunProj);
+  vec3 fwdH = spLen > 1e-4 ? sunProj / spLen
+                           : normalize(cross(abs(up.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
+  vec3 rightH = cross(up, fwdH);
+  vec3 dProj = dir - up * dot(dir, up);
+  float ax = dot(dProj, fwdH);
+  float ay = dot(dProj, rightH);
+  float azim = (abs(ax) + abs(ay) > 1e-6) ? atan(ay, ax) : 0.0;
+  float u = azim / (2.0 * ATMO_PI) + 0.5;
+  float sgn = elev >= 0.0 ? 1.0 : -1.0;
+  float v = 0.5 + 0.5 * sgn * sqrt(abs(elev) / (0.5 * ATMO_PI));
+  return vec2(fract(u), clamp(v, 0.002, 0.998));
+}
+
+vec3 integrateAtmosphere(
+  sampler2D tLut, sampler2D msLut,
+  vec3 roKm, vec3 rd, float tMaxKm, vec3 sunDir, float sunIntensity,
+  int numSteps, out vec3 outTransmittance
+) {
+  outTransmittance = vec3(1.0);
+  vec2 tAtmo = atmoRaySphere(roKm, rd, ATMO_RA);
+  if (tAtmo.y <= 0.0) return vec3(0.0);
+  float tStart = max(tAtmo.x, 0.0);
+  float tEnd = min(tAtmo.y, tMaxKm);
+  vec2 tPlanet = atmoRaySphere(roKm, rd, ATMO_RE);
+  if (tPlanet.x > 0.0 && tPlanet.x < tEnd) tEnd = tPlanet.x;
+  if (tEnd <= tStart) return vec3(0.0);
+
+  float cosTheta = dot(rd, sunDir);
+  float phR = atmoPhaseR(cosTheta);
+  float phM = atmoPhaseM(cosTheta, ATMO_MIE_G);
+  vec3 lum = vec3(0.0);
+  vec3 trans = vec3(1.0);
+  float span = tEnd - tStart;
+  float tPrev = 0.0;
+
+  for (int i = 1; i <= 24; i++) {
+    if (i > numSteps) break;
+    float s = float(i) / float(numSteps);
+    float tCurr = span * (0.3 * s + 0.7 * s * s);
+    float dt = tCurr - tPrev;
+    float tMid = tStart + 0.5 * (tPrev + tCurr);
+    tPrev = tCurr;
+
+    vec3 p = roKm + rd * tMid;
+    float r = length(p);
+    vec3 upP = p / max(r, 1e-4);
+    vec3 scatR; float scatM; vec3 ext;
+    atmoMedium(r - ATMO_RE, scatR, scatM, ext);
+
+    float muSun = dot(upP, sunDir);
+    vec2 tSunPlanet = atmoRaySphere(p, sunDir, ATMO_RE - 0.05);
+    float shadow = (tSunPlanet.x > 0.0) ? 0.0 : 1.0;
+    vec3 transSun = sampleTransmittance(tLut, r, muSun);
+    vec3 ms = sampleMultiScatter(msLut, r, muSun);
+    vec3 S = ((scatR * phR + vec3(scatM * phM)) * transSun * shadow + (scatR + vec3(scatM)) * ms) * sunIntensity;
+    vec3 stepTrans = exp(-ext * dt);
+    lum += trans * ((S - S * stepTrans) / max(ext, vec3(1e-7)));
+    trans *= stepTrans;
+  }
+  outTransmittance = trans;
+  return lum;
+}
+"#;
+
+const PERIODIC_NOISE_GLSL: &str = r#"
+float pHash3(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+
+vec4 pNoise3Grad(vec3 x, float period) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec3 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  vec3 i0 = mod(i, period);
+  vec3 i1 = mod(i + 1.0, period);
+
+  float a = pHash3(vec3(i0.x, i0.y, i0.z));
+  float b = pHash3(vec3(i1.x, i0.y, i0.z));
+  float c = pHash3(vec3(i0.x, i1.y, i0.z));
+  float d = pHash3(vec3(i1.x, i1.y, i0.z));
+  float e = pHash3(vec3(i0.x, i0.y, i1.z));
+  float g = pHash3(vec3(i1.x, i0.y, i1.z));
+  float h = pHash3(vec3(i0.x, i1.y, i1.z));
+  float k = pHash3(vec3(i1.x, i1.y, i1.z));
+
+  float k0 = a;
+  float k1 = b - a;
+  float k2 = c - a;
+  float k3 = e - a;
+  float k4 = a - b - c + d;
+  float k5 = a - c - e + h;
+  float k6 = a - b - e + g;
+  float k7 = -a + b + c - d + e - g - h + k;
+
+  float val = k0 + k1*u.x + k2*u.y + k3*u.z + k4*u.x*u.y + k5*u.y*u.z + k6*u.z*u.x + k7*u.x*u.y*u.z;
+  vec3 grad = du * vec3(
+    k1 + k4*u.y + k6*u.z + k7*u.y*u.z,
+    k2 + k5*u.z + k4*u.x + k7*u.z*u.x,
+    k3 + k6*u.x + k5*u.y + k7*u.x*u.y
+  );
+  return vec4(val, grad);
+}
+
+float evalOrbitalCloudCover(vec3 up, float timeSec) {
+  float a = timeSec * 0.00018;
+  float ca = cos(a), sa = sin(a);
+  vec3 p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
+  float lat = abs(p.y);
+  float latBelt = 0.72 + 0.40 * exp(-pow((lat - 0.56) / 0.24, 2.0))
+                + 0.36 * exp(-pow(lat / 0.14, 2.0))
+                - 0.28 * exp(-pow((lat - 0.30) / 0.11, 2.0));
+  vec3 w = vec3(
+    pNoise3Grad(p * 3.8 + vec3(1.7, 3.1, 2.3), 128.0).x - 0.5,
+    pNoise3Grad(p * 3.8 + vec3(5.3, 1.9, 7.1), 128.0).x - 0.5,
+    pNoise3Grad(p * 3.8 + vec3(8.9, 6.2, 4.4), 128.0).x - 0.5
+  );
+  vec3 q = p + w * 0.18;
+  float n1 = pNoise3Grad(q * 6.5, 128.0).x;
+  float n2 = pNoise3Grad(q * 15.0 + vec3(3.2, 7.8, 1.4), 256.0).x;
+  float n3 = pNoise3Grad(q * 34.0 + vec3(9.1, 2.5, 6.3), 512.0).x;
+  float f = n1 * 0.52 + n2 * 0.31 + n3 * 0.17;
+  return smoothstep(0.46, 0.74, f * latBelt);
+}
+"#;
+
+pub const TRANSMITTANCE_FS: &str = concat!(
+    "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\n",
+    r#"
+const float ATMO_RE = 6371.0;
+const float ATMO_RA = 6471.0;
+const vec3 ATMO_RAYLEIGH_S = vec3(5.802e-3, 13.558e-3, 33.100e-3);
+const float ATMO_MIE_E = 8.396e-3;
+const vec3 ATMO_OZONE_A = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+
+vec2 atmoRaySphere(vec3 ro, vec3 rd, float r) {
+  float tMid = -dot(ro, rd);
+  vec3 q = ro + rd * tMid;
+  float qLen = length(q);
+  float diff = r - qLen;
+  if (diff < 0.0) return vec2(-1.0);
+  float halfChord = sqrt(diff * (r + qLen));
+  return vec2(tMid - halfChord, tMid + halfChord);
+}
+
+void main() {
+  float H = sqrt(max(0.0, ATMO_RA * ATMO_RA - ATMO_RE * ATMO_RE));
+  float rho = H * vUv.y;
+  float r = sqrt(rho * rho + ATMO_RE * ATMO_RE);
+  float dMin = ATMO_RA - r;
+  float dMax = rho + H;
+  float d = dMin + vUv.x * (dMax - dMin);
+  float mu = clamp((d <= 1e-5) ? 1.0 : (H * H - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0);
+
+  vec3 ro = vec3(0.0, r, 0.0);
+  vec3 rd = vec3(sqrt(max(0.0, 1.0 - mu * mu)), mu, 0.0);
+  float tEnd = max(atmoRaySphere(ro, rd, ATMO_RA).y, 0.0);
+  const int N = 40;
+  float dt = tEnd / float(N);
+  vec3 od = vec3(0.0);
+  for (int i = 0; i < N; i++) {
+    vec3 p = ro + rd * ((float(i) + 0.5) * dt);
+    float h = max(length(p) - ATMO_RE, 0.0);
+    vec3 ext = ATMO_RAYLEIGH_S * exp(-h / 8.0)
+             + vec3(ATMO_MIE_E * exp(-h / 1.2))
+             + ATMO_OZONE_A * max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+    od += ext * dt;
+  }
+  fragColor = vec4(exp(-od), 1.0);
+}
+"#
+);
+
+pub const MULTISCATTER_FS: &str = concat!(
+    "#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform sampler2D uTransmittanceLut;\nout vec4 fragColor;\n",
+    r#"
+const float ATMO_RE = 6371.0;
+const float ATMO_RA = 6471.0;
+const float ATMO_PI = 3.14159265359;
+const vec3 ATMO_RAYLEIGH_S = vec3(5.802e-3, 13.558e-3, 33.100e-3);
+const float ATMO_MIE_S = 3.996e-3;
+const float ATMO_MIE_E = 8.396e-3;
+const vec3 ATMO_OZONE_A = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+const vec3 ATMO_GROUND_ALBEDO = vec3(0.16, 0.20, 0.25);
+
+vec2 atmoRaySphere(vec3 ro, vec3 rd, float r) {
+  float tMid = -dot(ro, rd);
+  vec3 q = ro + rd * tMid;
+  float qLen = length(q);
+  float diff = r - qLen;
+  if (diff < 0.0) return vec2(-1.0);
+  float halfChord = sqrt(diff * (r + qLen));
+  return vec2(tMid - halfChord, tMid + halfChord);
+}
+
+vec3 sampleTransmittance(sampler2D tLut, float rKm, float mu) {
+  float r = clamp(rKm, ATMO_RE, ATMO_RA);
+  float H = sqrt(max(0.0, ATMO_RA * ATMO_RA - ATMO_RE * ATMO_RE));
+  float rho = sqrt(max(0.0, r * r - ATMO_RE * ATMO_RE));
+  float disc = max(0.0, r * r * (mu * mu - 1.0) + ATMO_RA * ATMO_RA);
+  float d = max(0.0, -r * mu + sqrt(disc));
+  return texture(tLut, vec2(clamp((d - (ATMO_RA - r)) / max(rho + H - (ATMO_RA - r), 1e-5), 0.0, 1.0), clamp(rho / max(H, 1e-5), 0.0, 1.0))).rgb;
+}
+
+void main() {
+  float muSun = clamp(vUv.x * 2.0 - 1.0, -1.0, 1.0);
+  float r = mix(ATMO_RE + 0.02, ATMO_RA - 0.02, vUv.y);
+  vec3 ro = vec3(0.0, r, 0.0);
+  vec3 sunDir = vec3(sqrt(max(0.0, 1.0 - muSun * muSun)), muSun, 0.0);
+
+  const int DIRS = 48;
+  const int STEPS = 18;
+  const float GOLDEN_ANGLE = 2.39996323;
+  float isoPhase = 1.0 / (4.0 * ATMO_PI);
+  vec3 L2nd = vec3(0.0);
+  vec3 fMs = vec3(0.0);
+
+  for (int j = 0; j < DIRS; j++) {
+    float z = 1.0 - (float(j) + 0.5) * (2.0 / float(DIRS));
+    float rad = sqrt(max(0.0, 1.0 - z * z));
+    float phi = float(j) * GOLDEN_ANGLE;
+    vec3 rd = vec3(rad * cos(phi), z, rad * sin(phi));
+
+    vec2 tAtmo = atmoRaySphere(ro, rd, ATMO_RA);
+    vec2 tPlanet = atmoRaySphere(ro, rd, ATMO_RE);
+    bool hitGround = tPlanet.x > 0.0;
+    float tEnd = hitGround ? tPlanet.x : tAtmo.y;
+    float dt = tEnd / float(STEPS);
+
+    vec3 trans = vec3(1.0);
+    vec3 lum = vec3(0.0);
+    vec3 fStep = vec3(0.0);
+    for (int i = 0; i < STEPS; i++) {
+      vec3 p = ro + rd * ((float(i) + 0.5) * dt);
+      float rp = length(p);
+      vec3 upP = p / rp;
+      float h = max(rp - ATMO_RE, 0.0);
+      vec3 sR = ATMO_RAYLEIGH_S * exp(-h / 8.0);
+      float sM = ATMO_MIE_S * exp(-h / 1.2);
+      vec3 ext = sR + vec3(ATMO_MIE_E * exp(-h / 1.2)) + ATMO_OZONE_A * max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+      vec3 scat = sR + vec3(sM);
+
+      float muS = dot(upP, sunDir);
+      float shadow = (atmoRaySphere(p, sunDir, ATMO_RE).x > 0.0) ? 0.0 : 1.0;
+      vec3 tSun = sampleTransmittance(uTransmittanceLut, rp, muS);
+      vec3 stepTrans = exp(-ext * dt);
+      vec3 S = scat * isoPhase * tSun * shadow;
+      lum += trans * ((S - S * stepTrans) / max(ext, vec3(1e-7)));
+      fStep += trans * ((scat - scat * stepTrans) / max(ext, vec3(1e-7)));
+      trans *= stepTrans;
+    }
+    if (hitGround) {
+      vec3 upG = normalize(ro + rd * tEnd);
+      float ndl = max(dot(upG, sunDir), 0.0);
+      lum += trans * (ATMO_GROUND_ALBEDO / ATMO_PI) * sampleTransmittance(uTransmittanceLut, ATMO_RE, dot(upG, sunDir)) * ndl;
+    }
+    float dOmega = (4.0 * ATMO_PI) / float(DIRS);
+    L2nd += lum * dOmega * isoPhase;
+    fMs += fStep * dOmega * isoPhase;
+  }
+  fragColor = vec4(L2nd / max(vec3(1.0) - fMs, vec3(0.05)), 1.0);
+}
+"#
+);
+
+pub const SKYVIEW_FS: &str = concat!(
+    "#version 300 es\nprecision highp float;\nin vec2 vUv;\n",
+    "uniform sampler2D uTransmittanceLut;\nuniform sampler2D uMultiScatterLut;\n",
+    "uniform float uCamAltKm;\nuniform float uSunZenithCos;\nuniform float uSunIntensity;\n",
+    "out vec4 fragColor;\n",
+    r#"
+const float ATMO_RE = 6371.0;
+const float ATMO_RA = 6471.0;
+const float ATMO_PI = 3.14159265359;
+const vec3 ATMO_RAYLEIGH_S = vec3(5.802e-3, 13.558e-3, 33.100e-3);
+const float ATMO_MIE_S = 3.996e-3;
+const float ATMO_MIE_E = 8.396e-3;
+const vec3 ATMO_OZONE_A = vec3(0.650e-3, 1.881e-3, 0.085e-3);
+
+vec2 atmoRaySphere(vec3 ro, vec3 rd, float r) {
+  float tMid = -dot(ro, rd);
+  vec3 q = ro + rd * tMid;
+  float qLen = length(q);
+  float diff = r - qLen;
+  if (diff < 0.0) return vec2(-1.0);
+  float halfChord = sqrt(diff * (r + qLen));
+  return vec2(tMid - halfChord, tMid + halfChord);
+}
+float atmoPhaseR(float c) { return (3.0 / (16.0 * ATMO_PI)) * (1.0 + c * c); }
+float atmoPhaseM(float c, float g) {
+  float g2 = g * g;
+  return (1.0 - g2) / (4.0 * ATMO_PI * pow(max(1.0 + g2 - 2.0 * g * c, 1e-4), 1.5));
+}
+vec3 sampleTransmittance(sampler2D tLut, float rKm, float mu) {
+  float r = clamp(rKm, ATMO_RE, ATMO_RA);
+  float H = sqrt(max(0.0, ATMO_RA * ATMO_RA - ATMO_RE * ATMO_RE));
+  float rho = sqrt(max(0.0, r * r - ATMO_RE * ATMO_RE));
+  float disc = max(0.0, r * r * (mu * mu - 1.0) + ATMO_RA * ATMO_RA);
+  float d = max(0.0, -r * mu + sqrt(disc));
+  return texture(tLut, vec2(clamp((d - (ATMO_RA - r)) / max(rho + H - (ATMO_RA - r), 1e-5), 0.0, 1.0), clamp(rho / max(H, 1e-5), 0.0, 1.0))).rgb;
+}
+vec3 sampleMultiScatter(sampler2D msLut, float rKm, float muSun) {
+  return texture(msLut, vec2(clamp(muSun * 0.5 + 0.5, 0.0, 1.0), clamp((rKm - ATMO_RE) / (ATMO_RA - ATMO_RE), 0.0, 1.0))).rgb;
+}
+
+void main() {
+  float azim = (vUv.x - 0.5) * 2.0 * ATMO_PI;
+  float v = vUv.y * 2.0 - 1.0;
+  float elev = sign(v) * v * v * (0.5 * ATMO_PI);
+  float ce = cos(elev);
+  vec3 rd = normalize(vec3(ce * cos(azim), sin(elev), ce * sin(azim)));
+  vec3 ro = vec3(0.0, ATMO_RE + max(uCamAltKm, 0.002), 0.0);
+  vec3 sunDir = vec3(sqrt(max(0.0, 1.0 - uSunZenithCos * uSunZenithCos)), uSunZenithCos, 0.0);
+
+  vec2 tAtmo = atmoRaySphere(ro, rd, ATMO_RA);
+  vec2 tPlanet = atmoRaySphere(ro, rd, ATMO_RE);
+  float tEnd = (tPlanet.x > 0.0) ? min(tAtmo.y, tPlanet.x) : tAtmo.y;
+  if (tEnd <= 0.0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+  float cosT = dot(rd, sunDir);
+  float phR = atmoPhaseR(cosT);
+  float phM = atmoPhaseM(cosT, 0.78);
+  vec3 lum = vec3(0.0);
+  vec3 trans = vec3(1.0);
+  float tPrev = 0.0;
+  const int STEPS = 20;
+  for (int i = 1; i <= STEPS; i++) {
+    float s = float(i) / float(STEPS);
+    float tCurr = tEnd * (0.28 * s + 0.72 * s * s);
+    float dt = tCurr - tPrev;
+    float tMid = 0.5 * (tPrev + tCurr);
+    tPrev = tCurr;
+    vec3 p = ro + rd * tMid;
+    float r = length(p);
+    vec3 upP = p / r;
+    float h = max(r - ATMO_RE, 0.0);
+    vec3 sR = ATMO_RAYLEIGH_S * exp(-h / 8.0);
+    float sM = ATMO_MIE_S * exp(-h / 1.2);
+    vec3 ext = sR + vec3(ATMO_MIE_E * exp(-h / 1.2)) + ATMO_OZONE_A * max(0.0, 1.0 - abs(h - 25.0) / 15.0);
+    float muS = dot(upP, sunDir);
+    float shadow = (atmoRaySphere(p, sunDir, ATMO_RE - 0.05).x > 0.0) ? 0.0 : 1.0;
+    vec3 S = ((sR * phR + vec3(sM * phM)) * sampleTransmittance(uTransmittanceLut, r, muS) * shadow
+            + (sR + vec3(sM)) * sampleMultiScatter(uMultiScatterLut, r, muS)) * uSunIntensity;
+    vec3 stepTrans = exp(-ext * dt);
+    lum += trans * ((S - S * stepTrans) / max(ext, vec3(1e-7)));
+    trans *= stepTrans;
+  }
+  fragColor = vec4(max(lum, vec3(0.0)), 1.0);
+}
+"#
+);
+
+pub fn sky_stars_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\n{FRAME_UBO_GLSL}\n{}",
+        r#"
+float hash31(vec3 p) {
+  p = fract(p * vec3(443.897, 441.423, 437.195));
+  p += dot(p, p.yzx + 19.19);
+  return fract((p.x + p.y) * p.z);
+}
+
+void main() {
+  vec2 ndc = vUv * 2.0 - 1.0;
+  vec3 rd = normalize(
+    uCamFwdFov.xyz
+    + uCamRightAspect.xyz * (ndc.x * uCamFwdFov.w * uCamRightAspect.w)
+    + uCamUpPad.xyz * (ndc.y * uCamFwdFov.w)
+  );
+  vec3 cell = floor(rd * 260.0);
+  vec3 local = fract(rd * 260.0) - 0.5;
+  float h = hash31(cell);
+  vec3 col = vec3(0.0);
+  if (h > 0.992) {
+    float d = length(local);
+    float bright = smoothstep(0.32, 0.02, d) * pow((h - 0.992) / 0.008, 1.8) * 3.8;
+    float tint = hash31(cell + 17.3);
+    col += mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.88, 0.72), tint) * bright;
+  }
+  float sunCos = dot(rd, uSunDirInt.xyz);
+  col += vec3(1.0, 0.96, 0.88) * smoothstep(0.99978, 0.99993, sunCos) * 42.0;
+  fragColor = vec4(col, 1.0);
+}
+"#
+    )
+}
+
+pub fn earth_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec3 aColor;\n\
+         layout(location = 3) in vec4 aBiome;\n\
+         layout(location = 4) in vec4 aFeature;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform vec3 uTileRelCenter;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout float vPxPerM;\n{}",
+        r#"
+void main() {
+  vec3 wPos = aPos + uTileRelCenter;
+  vWorld = wPos;
+  vNormal = aNormal;
+  vColor = aColor;
+  vBiome = aBiome;
+  vFeature = aFeature;
+  float dist = distance(uCamPosAlt.xyz, wPos);
+  vPxPerM = dist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0);
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+pub fn earth_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         uniform sampler2D uSkyViewLut;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin float vPxPerM;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 camUp = uPlanetUpTime.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  float sunInt = uSunDirInt.w;
+  float mobile = uOriginModMobile.w;
+  float timeSec = uPlanetUpTime.w;
+
+  vec3 roKm = camUp * (ATMO_RE + camAltKm) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  vec3 up = roKm / max(rKm, 1e-4);
+
+  float elev = vBiome.x;
+  float slope = vBiome.y;
+  float riverW = vFeature.x;
+  float canyonW = vFeature.y;
+  float urbanW = vFeature.z;
+  float forestW = vFeature.w;
+
+  vec3 detailP = vWorld + uOriginModMobile.xyz;
+  float wMacro = 1.0 - smoothstep(14.0, 52.0, vPxPerM);
+  float wMid   = 1.0 - smoothstep(2.2, 10.0, vPxPerM);
+
+  vec4 nMacro = (wMacro > 0.001) ? pNoise3Grad(detailP * (1.0 / 96.0), 42.0) : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 nMid   = (wMid > 0.001 && mobile < 0.5) ? pNoise3Grad(detailP * (1.0 / 16.0), 256.0) : vec4(0.5, 0.0, 0.0, 0.0);
+
+  vec3 albedo = vColor;
+  float rough = 0.86;
+
+  if (elev > 2.0) {
+    float fieldMask = smoothstep(12.0, 40.0, elev) * (1.0 - smoothstep(260.0, 520.0, elev))
+                    * (1.0 - smoothstep(0.06, 0.16, slope)) * (1.0 - forestW) * (1.0 - urbanW);
+    if (fieldMask > 0.02 && wMacro > 0.01) {
+      vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
+      vec3 north = cross(up, east);
+      vec2 fuv = vec2(dot(detailP, east), dot(detailP, north)) * (1.0 / 320.0);
+      float fid = pHash3(vec3(floor(fuv), 7.0));
+      vec3 crop = mix(vec3(0.24, 0.34, 0.14), vec3(0.42, 0.38, 0.20), fid);
+      albedo = mix(albedo, crop, fieldMask * 0.42 * wMacro);
+    }
+
+    albedo = mix(albedo, vec3(0.075, 0.175, 0.065), forestW * 0.72);
+
+    float cliffW = max(canyonW, smoothstep(0.42, 0.72, slope));
+    if (cliffW > 0.02) {
+      float strata = 0.5 + 0.5 * sin(elev * 0.14 + nMacro.x * 5.0);
+      vec3 redRock = mix(vec3(0.48, 0.24, 0.15), vec3(0.68, 0.44, 0.28), strata);
+      vec3 alpineRock = mix(vec3(0.32, 0.31, 0.30), vec3(0.52, 0.50, 0.48), strata);
+      albedo = mix(albedo, mix(alpineRock, redRock, canyonW), cliffW * 0.80);
+    }
+
+    if (urbanW > 0.05) {
+      vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
+      vec3 north = cross(up, east);
+      vec2 guv = vec2(dot(detailP, east), dot(detailP, north)) * (1.0 / 120.0);
+      vec2 f = abs(fract(guv) - 0.5);
+      float road = 1.0 - smoothstep(0.38, 0.46, max(f.x, f.y));
+      albedo = mix(albedo, mix(vec3(0.28, 0.29, 0.30), vec3(0.14, 0.15, 0.16), road), urbanW * 0.85);
+      rough = mix(rough, 0.65, urbanW);
+    }
+
+    if (riverW > 0.35) {
+      float rw = smoothstep(0.35, 0.65, riverW);
+      albedo = mix(albedo, vec3(0.03, 0.12, 0.18), rw);
+      rough = mix(rough, 0.10, rw);
+      N = normalize(mix(N, up, rw * 0.92));
+    }
+  }
+
+  if (wMacro > 0.01 && riverW < 0.35) {
+    vec3 g = nMacro.yzw * (0.20 * wMacro) + nMid.yzw * (0.14 * wMid);
+    g -= N * dot(g, N);
+    N = normalize(N - g);
+  }
+
+  float sunH = dot(up, sunDir);
+  float planetLit = (atmoRaySphere(roKm, sunDir, ATMO_RE - 0.08).x > 0.0) ? 0.0 : 1.0;
+  vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
+  vec3 sunIrrad = sunTrans * sunInt * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * sunInt;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+
+  float ndl = max(dot(N, sunDir), 0.0);
+  vec3 H = normalize(sunDir + V);
+  float spec = pow(max(dot(N, H), 0.0), mix(96.0, 12.0, rough)) * mix(0.45, 0.03, rough) * ndl;
+
+  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt))
+           + sunIrrad * spec;
+
+  if (elev < -0.5 && uFlags.z > 0.01 && camAltKm < 0.5) {
+    float caust = pow(max(0.0, sin(detailP.x * 0.45 + timeSec * 1.9) * cos(detailP.z * 0.42 - timeSec * 1.5)), 2.0);
+    col += vec3(0.18, 0.48, 0.52) * caust * exp(elev / 22.0) * dayAmt * 0.65;
+  }
+
+  if (urbanW > 0.08) {
+    float night = smoothstep(0.06, -0.14, sunH);
+    col += vec3(1.0, 0.72, 0.34) * urbanW * night * 1.35;
+  }
+
+  float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
+  if (spaceCloudW > 0.01) {
+    float cov = evalOrbitalCloudCover(up, timeSec);
+    float cloudLit = smoothstep(-0.08, 0.18, sunH) * max(dot(up, sunDir), 0.0);
+    vec3 cloudCol = vec3(0.95, 0.97, 1.0) * (sunIrrad * cloudLit * 1.1 + skyMs * 0.35 * dayAmt);
+    col = mix(col, cloudCol, cov * spaceCloudW * 0.88);
+  }
+
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+pub fn sea_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in float aDepth;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform vec3 uTileRelCenter;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout float vDepth;\nout float vPxPerM;\n{}",
+        r#"
+void main() {
+  vec3 wPos = aPos + uTileRelCenter;
+  vWorld = wPos;
+  vNormal = aNormal;
+  vDepth = aDepth;
+  float dist = distance(uCamPosAlt.xyz, wPos);
+  vPxPerM = dist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0);
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+pub fn sea_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         uniform sampler2D uSkyViewLut;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin float vDepth;\nin float vPxPerM;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 N0 = normalize(vNormal);
+  vec3 camUp = uPlanetUpTime.xyz;
+  float camAltKm = uCamPosAlt.w;
+  float timeSec = uPlanetUpTime.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  float sunInt = uSunDirInt.w;
+  float mobile = uOriginModMobile.w;
+
+  vec3 roKm = camUp * (ATMO_RE + camAltKm) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  vec3 up = roKm / max(rKm, 1e-4);
+  vec3 detailP = vWorld + uOriginModMobile.xyz;
+
+  if (camAltKm < 0.002) {
+    vec3 faceN = cross(dFdx(vWorld), dFdy(vWorld));
+    float fnLen = length(faceN);
+    if (fnLen > 1e-9 && abs(dot(faceN / fnLen, up)) < 0.5) discard;
+  }
+
+  float viewCos = max(abs(dot(N0, V)), 0.12);
+  float pxFoot = vPxPerM / viewCos;
+  float wMacro = 1.0 - smoothstep(46.0, 140.0, pxFoot);
+  float wSwell = 1.0 - smoothstep(18.0, 62.0, pxFoot);
+  float wMid   = 1.0 - smoothstep(7.0, 24.0, pxFoot);
+  float wFine  = 1.0 - smoothstep(2.2, 8.0, pxFoot);
+
+  vec3 N = N0;
+  float waveCrest = 0.0;
+  float windPatch = 0.5;
+  float unresolvedVar = 0.25;
+
+  if (wMacro > 0.001) {
+    vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 east = normalize(cross(refA, up));
+    vec3 north = cross(up, east);
+    vec3 windDir = normalize(east * 0.82 + north * 0.57);
+    vec3 crossDir = normalize(cross(up, windDir));
+
+    vec4 gBig = pNoise3Grad(detailP * (1.0 / 512.0) + windDir * (timeSec * 0.012), 8.0);
+    vec4 gMed = pNoise3Grad(detailP * (1.0 / 128.0) + windDir * (timeSec * 0.025) + crossDir * 3.7, 32.0);
+    windPatch = smoothstep(0.18, 0.84, gBig.x * 0.62 + gMed.x * 0.38);
+
+    vec3 warp = gBig.yzw * 18.0 + gMed.yzw * 7.5;
+    warp -= up * dot(warp, up);
+    vec3 wp = detailP + warp;
+
+    float gustAmp = mix(0.28, 1.22, windPatch) * clamp(vDepth / 16.0, 0.22, 1.0);
+    vec3 g = vec3(0.0);
+    float sw1 = dot(wp, windDir) * (6.2831853 / 220.0) - timeSec * 0.55 + gBig.x * 2.8;
+    float e1 = exp(sin(sw1) - 1.0);
+    g += windDir * (cos(sw1) * e1 * 0.14 * wMacro * (0.55 + 0.45 * gustAmp));
+    waveCrest += e1 * 0.34 * wMacro * gustAmp;
+
+    if (wSwell > 0.001) {
+      vec4 o1 = pNoise3Grad(wp * (1.0 / 64.0) + windDir * (timeSec * 0.09) + vec3(1.3, 4.7, 2.1), 64.0);
+      g += o1.yzw * (0.28 * wSwell * gustAmp);
+      waveCrest += smoothstep(0.45, 0.85, o1.x) * 0.24 * wSwell * gustAmp;
+    }
+    if (wMid > 0.001) {
+      vec4 o2 = pNoise3Grad(wp * (1.0 / 24.0) - windDir * (timeSec * 0.15) + vec3(7.1, 2.3, 5.9), 170.0);
+      g += o2.yzw * (0.26 * wMid * gustAmp);
+      waveCrest += smoothstep(0.48, 0.88, o2.x) * 0.18 * wMid * gustAmp;
+    }
+    if (wFine > 0.001 && mobile < 0.5) {
+      vec4 o3 = pNoise3Grad(detailP * (1.0 / 8.0) + windDir * (timeSec * 0.24) + vec3(3.9, 8.2, 1.4), 512.0);
+      g += o3.yzw * (0.20 * wFine * gustAmp);
+    }
+
+    unresolvedVar = ((1.0 - wMid) * 0.28 + (1.0 - wFine) * 0.42) * gustAmp;
+    g -= N0 * dot(g, N0);
+    float gLen = length(g);
+    if (gLen > 0.46) g *= (0.46 / gLen);
+    N = normalize(N0 - g * 0.68);
+  }
+
+  float sunH = dot(up, sunDir);
+  float planetLit = (atmoRaySphere(roKm, sunDir, ATMO_RE - 0.08).x > 0.0) ? 0.0 : 1.0;
+  vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
+  vec3 sunIrrad = sunTrans * sunInt * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * sunInt;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+
+  if (!gl_FrontFacing) {
+    float cosUp = max(dot(-N, V), 0.0);
+    float snell = smoothstep(0.56, 0.74, cosUp);
+    vec3 refrDir = normalize(-V + N * 0.24);
+    if (dot(refrDir, up) < 0.02) refrDir = normalize(refrDir + up * (0.02 - dot(refrDir, up)));
+    vec3 refrSky = (camAltKm < 90.0) ? texture(uSkyViewLut, skyDirToUv(refrDir, camUp, sunDir)).rgb : skyMs * 0.55;
+    vec3 windowCol = (refrSky * vec3(0.62, 0.92, 1.0) + sunIrrad * pow(max(dot(-V, sunDir), 0.0), 20.0) * 2.8) * (0.20 + 0.80 * dayAmt);
+    vec3 tirCol = vec3(0.012, 0.085, 0.125) * (sunIrrad * max(sunH, 0.05) * 0.45 + max(skyMs * 0.35, vec3(0.003)) * dayAmt);
+    fragColor = vec4(max(mix(tirCol, windowCol, snell), vec3(0.0)), 1.0);
+    return;
+  }
+
+  vec3 ultraShallow = vec3(0.085, 0.36, 0.35);
+  vec3 midTeal      = vec3(0.016, 0.115, 0.160);
+  vec3 deepSapphire = mix(vec3(0.0025, 0.015, 0.052), vec3(0.0055, 0.026, 0.068), windPatch * 0.45);
+  vec3 bodyAlbedo = mix(mix(ultraShallow, midTeal, 1.0 - exp(-vDepth / 10.0)), deepSapphire, 1.0 - exp(-vDepth / 58.0));
+
+  float ndl = max(dot(N0, sunDir), 0.0);
+  vec3 waterCol = bodyAlbedo * (sunIrrad * ndl + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt));
+
+  float backScatter = pow(clamp(dot(V, -sunDir + N * 0.45), 0.0, 1.0), 3.0);
+  waterCol += vec3(0.02, 0.24, 0.22) * clamp(waveCrest * 1.4, 0.0, 1.0) * (0.35 + 0.65 * backScatter) * sunIrrad * 0.55;
+
+  float ndv = max(dot(N, V), 0.001);
+  float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+  vec3 R = reflect(-V, N);
+  if (dot(R, up) < 0.02) R = normalize(R + up * (0.02 - dot(R, up)));
+  vec3 envRefl = (camAltKm < 90.0) ? texture(uSkyViewLut, skyDirToUv(R, camUp, sunDir)).rgb : skyMs * 0.42;
+
+  float rough = clamp(0.065 + unresolvedVar * 0.24 + windPatch * 0.04, 0.05, 0.48);
+  vec3 H = normalize(sunDir + V);
+  float ndh = max(dot(N, H), 0.0);
+  float a2 = rough * rough * rough * rough;
+  float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  float D = a2 / max(ATMO_PI * denom * denom, 1e-5);
+  vec3 sunGlitter = sunIrrad * D * fresnel * ndl * 0.26;
+
+  float surfFoam = (1.0 - smoothstep(0.0, 4.5, vDepth)) * (0.55 + 0.45 * sin(vDepth * 2.4 - timeSec * 2.2));
+  vec3 col = mix(waterCol, envRefl, fresnel * 0.88) + sunGlitter;
+  col = mix(col, vec3(0.88, 0.92, 0.95) * (sunIrrad * ndl + skyMs * 0.45), clamp(surfFoam * 0.65, 0.0, 0.85));
+
+  float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
+  if (spaceCloudW > 0.01) {
+    float cov = evalOrbitalCloudCover(up, timeSec);
+    vec3 cloudCol = vec3(0.95, 0.97, 1.0) * (sunIrrad * max(dot(up, sunDir), 0.0) * 1.1 + skyMs * 0.35 * dayAmt);
+    col = mix(col, cloudCol, cov * spaceCloudW * 0.88);
+  }
+
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+pub fn moon_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin float vPxPerM;\n\
+         out vec4 fragColor;\n\
+         {PERIODIC_NOISE_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 L = uSunDirInt.xyz;
+  float mobile = uOriginModMobile.w;
+
+  float wGrain = 1.0 - smoothstep(1.5, 18.0, vPxPerM);
+  if (wGrain > 0.01 && mobile < 0.5) {
+    vec4 g = pNoise3Grad((vWorld + uOriginModMobile.xyz) * 0.14, 128.0);
+    vec3 tg = g.yzw - N * dot(g.yzw, N);
+    N = normalize(N - tg * (0.28 * wGrain));
+  }
+
+  float ndl = max(dot(N, L), 0.0);
+  float ndv = max(dot(N, V), 0.0);
+  float sigma2 = 0.64;
+  float A = 1.0 - 0.5 * (sigma2 / (sigma2 + 0.33));
+  float B = 0.45 * (sigma2 / (sigma2 + 0.09));
+  float cosPhi = dot(normalize(L - N * ndl + vec3(1e-5)), normalize(V - N * ndv + vec3(1e-5)));
+  float sinA = sqrt(max(0.0, 1.0 - min(ndl, ndv) * min(ndl, ndv)));
+  float tanB = sqrt(max(0.0, 1.0 - max(ndl, ndv) * max(ndl, ndv))) / max(max(ndl, ndv), 1e-4);
+  float oren = ndl * (A + B * max(0.0, cosPhi) * sinA * tanB);
+
+  vec3 col = vColor * (vec3(1.0, 0.98, 0.95) * oren * 2.45 + vec3(0.004, 0.006, 0.011));
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+/// Batched Instanced Vertex Shader (shared by Forest Trees & 3D Procedural City Buildings!).
+/// Aligns every instance's +Y axis cleanly along Earth's local radial up vector!
+pub fn scatter_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in float aPart;\n\
+         layout(location = 3) in vec4 iPosScaleXZ;\n\
+         layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
+         {FRAME_UBO_GLSL}\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout float vPart;\nout float vSeed;\nout float vKind;\n{}",
+        r#"
+void main() {
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, up));
+  vec3 north = cross(up, east);
+
+  float rot = iScaleYRotSeedKind.y;
+  float cs = cos(rot), sn = sin(rot);
+  vec3 rx = east * cs + north * sn;
+  vec3 rz = -east * sn + north * cs;
+
+  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
+  vec3 wNorm = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
+
+  vWorld = wPos;
+  vNormal = wNorm;
+  vLocal = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vPart = aPart;
+  vSeed = iScaleYRotSeedKind.z;
+  vKind = iScaleYRotSeedKind.w;
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+pub fn tree_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 up = uPlanetUpTime.xyz;
+  float rKm = ATMO_RE + max(uCamPosAlt.w, 0.01);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+
+  vec3 bark = vec3(0.20, 0.14, 0.09);
+  vec3 conifer = mix(vec3(0.055, 0.145, 0.055), vec3(0.095, 0.215, 0.075), vSeed);
+  vec3 broadleaf = mix(vec3(0.09, 0.22, 0.06), vec3(0.16, 0.28, 0.08), vSeed);
+  vec3 leaf = mix(broadleaf, conifer, vKind);
+  vec3 albedo = mix(bark, leaf, vPart);
+
+  // Soft canopy wrap lighting + ground-contact AO
+  float ndl = clamp((dot(N, sunDir) + 0.28) / 1.28, 0.0, 1.0);
+  float ao = clamp(0.45 + 0.55 * clamp(vLocal.y / 14.0, 0.0, 1.0), 0.35, 1.0);
+  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.45, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt)) * ao;
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+pub fn building_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{}",
+        r#"
+float bHash(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 up = uPlanetUpTime.xyz;
+  float rKm = ATMO_RE + max(uCamPosAlt.w, 0.01);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+
+  vec3 concrete = mix(vec3(0.32, 0.34, 0.37), vec3(0.52, 0.49, 0.45), vSeed);
+  vec3 glassCol = mix(vec3(0.14, 0.22, 0.30), vec3(0.24, 0.32, 0.40), vSeed);
+  vec3 roofCol = mix(vec3(0.24, 0.25, 0.27), vec3(0.36, 0.26, 0.21), vSeed * (1.0 - vKind));
+
+  vec3 albedo = mix(concrete, glassCol, vKind * 0.7);
+  vec3 emissive = vec3(0.0);
+
+  if (vPart < 0.5) {
+    // Procedural architectural window grid!
+    float horiz = (abs(N.x) > 0.5) ? vLocal.z : vLocal.x;
+    vec2 cell = vec2(horiz * 0.32, vLocal.y * 0.28);
+    vec2 f = fract(cell);
+    float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.24, f.y) * step(f.y, 0.78);
+    albedo = mix(albedo, vec3(0.09, 0.14, 0.20), win * 0.75);
+    float night = smoothstep(0.10, -0.10, sunH);
+    float lit = step(0.45, bHash(floor(cell) + vec2(vSeed * 41.0, vKind * 13.0)));
+    emissive = vec3(1.0, 0.82, 0.48) * win * lit * (0.04 + 1.85 * night);
+  } else {
+    albedo = roofCol;
+  }
+
+  float ndl = max(dot(N, sunDir), 0.0);
+  vec3 H = normalize(sunDir + V);
+  float spec = pow(max(dot(N, H), 0.0), 48.0) * (0.12 + 0.35 * vKind) * ndl;
+  float ao = clamp(0.48 + 0.52 * clamp(vLocal.y / 18.0, 0.0, 1.0), 0.40, 1.0);
+  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.46, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt)) * ao
+           + sunIrrad * spec + emissive;
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+/// Fast Low-Res Volumetric Cumulus Cloud Pass (14 steps mobile / 24 steps desktop, zero 3D texture memory!).
+pub fn clouds_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uDepthTex;\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         in vec2 vUv;\nout vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+        r#"
+float readDistKm(vec2 uv, vec3 rd, out bool isSky) {
+  float d = texture(uDepthTex, uv).r;
+  bool revZ = uProjParams.z > 0.5;
+  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-7);
+  if (isSky) return 1e9;
+  float n = uProjParams.x;
+  float f = uProjParams.y;
+  float vz = revZ ? (n * f) / max(n + d * (f - n), 1e-7) : (n * f) / max(f - d * (f - n), 1e-7);
+  return (vz / max(dot(rd, uCamFwdFov.xyz), 1e-4)) * 0.001;
+}
+
+float sampleCloudDensity(vec3 pKm, float timeSec, float mobile) {
+  float h = length(pKm) - ATMO_RE;
+  float hNorm = clamp((h - 1.6) / 2.6, 0.0, 1.0);
+  // Crisp cumulus profile: flat base, billowy rounded tops
+  float hGrad = smoothstep(0.0, 0.16, hNorm) * (1.0 - smoothstep(0.65, 1.0, hNorm));
+  if (hGrad <= 0.001) return 0.0;
+
+  vec3 wind = vec3(timeSec * 0.012, 0.0, timeSec * 0.007);
+  vec3 q = pKm * 0.24 + wind;
+  float c0 = pNoise3Grad(q, 128.0).x;
+  float c1 = pNoise3Grad(q * 2.4 + vec3(3.1, 7.2, 1.9), 256.0).x;
+  float base = c0 * 0.68 + c1 * 0.32;
+  if (mobile < 0.5) {
+    float c2 = pNoise3Grad(q * 5.4 + vec3(8.4, 2.1, 5.7), 512.0).x;
+    base = base * 0.80 + c2 * 0.20;
+  }
+  float d = smoothstep(0.51, 0.78, base) * hGrad;
+  return d * 0.95;
+}
+
+void main() {
+  float camAltKm = uCamPosAlt.w;
+  if (uFlags.y < 0.5 || camAltKm > 65.0 || uFlags.z > 0.45) {
+    fragColor = vec4(0.0);
+    return;
+  }
+
+  vec2 ndc = vUv * 2.0 - 1.0;
+  vec3 rd = normalize(
+    uCamFwdFov.xyz
+    + uCamRightAspect.xyz * (ndc.x * uCamFwdFov.w * uCamRightAspect.w)
+    + uCamUpPad.xyz * (ndc.y * uCamFwdFov.w)
+  );
+
+  bool isSky;
+  float tSceneKm = readDistKm(vUv, rd, isSky);
+  vec3 camUp = uPlanetUpTime.xyz;
+  vec3 roKm = camUp * (ATMO_RE + max(camAltKm, 0.005));
+
+  const float R_BOT = ATMO_RE + 1.6;
+  const float R_TOP = ATMO_RE + 4.2;
+  vec2 hitTop = atmoRaySphere(roKm, rd, R_TOP);
+  if (hitTop.y <= 0.0) { fragColor = vec4(0.0); return; }
+  vec2 hitBot = atmoRaySphere(roKm, rd, R_BOT);
+
+  float t0, t1;
+  if (camAltKm < 1.6) {
+    if (hitBot.y <= 0.0) { fragColor = vec4(0.0); return; }
+    t0 = max(hitBot.y, 0.0);
+    t1 = hitTop.y;
+  } else if (camAltKm <= 4.2) {
+    t0 = 0.0;
+    t1 = (hitBot.x > 0.0) ? min(hitBot.x, hitTop.y) : hitTop.y;
+  } else {
+    t0 = max(hitTop.x, 0.0);
+    t1 = (hitBot.x > 0.0) ? hitBot.x : hitTop.y;
+  }
+
+  t1 = min(t1, min(tSceneKm, t0 + 55.0));
+  if (t1 <= t0 + 0.05) { fragColor = vec4(0.0); return; }
+
+  float mobile = uOriginModMobile.w;
+  float timeSec = uPlanetUpTime.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  float sunInt = uSunDirInt.w;
+  int steps = (mobile > 0.5) ? 12 : 22;
+  float dt = (t1 - t0) / float(steps);
+  float jitter = pHash3(vec3(gl_FragCoord.xy, fract(timeSec) * 10.0));
+
+  float cosT = dot(rd, sunDir);
+  float hg = mix(atmoPhaseM(cosT, 0.72), atmoPhaseM(cosT, -0.25), 0.25) * 4.5 + 0.35;
+  float sunH = dot(camUp, sunDir);
+  vec3 sunCol = sampleTransmittance(uTransmittanceLut, ATMO_RE + 2.8, sunH) * sunInt * 0.14;
+  vec3 ambCol = sampleMultiScatter(uMultiScatterLut, ATMO_RE + 2.8, sunH) * sunInt * 0.42;
+
+  vec3 lightSum = vec3(0.0);
+  float trans = 1.0;
+
+  for (int i = 0; i < 24; i++) {
+    if (i >= steps || trans < 0.02) break;
+    float t = t0 + (float(i) + jitter) * dt;
+    vec3 p = roKm + rd * t;
+    float dens = sampleCloudDensity(p, timeSec, mobile);
+    if (dens > 0.002) {
+      // Fast 2-tap sun shadow self-extinction
+      float odSun = sampleCloudDensity(p + sunDir * 0.45, timeSec, mobile) * 0.55
+                  + sampleCloudDensity(p + sunDir * 1.15, timeSec, mobile) * 0.85;
+      float beer = exp(-odSun * 1.45);
+      float powder = 1.0 - 0.55 * exp(-dens * 3.0);
+      float hFrac = clamp((length(p) - R_BOT) / 2.6, 0.0, 1.0);
+      vec3 scat = sunCol * (beer * powder * hg) + ambCol * mix(0.45, 1.15, hFrac);
+
+      float stepExt = dens * dt * 0.90;
+      float stepTrans = exp(-stepExt);
+      lightSum += trans * scat * (1.0 - stepTrans);
+      trans *= stepTrans;
+    }
+  }
+
+  // Distance horizon fade + altitude transition fade into orbital shell
+  float distFade = exp(-t0 * 0.018) * (1.0 - smoothstep(38.0, 62.0, camAltKm));
+  float alpha = clamp((1.0 - trans) * distFade, 0.0, 1.0);
+  fragColor = vec4(lightSum * distFade, alpha);
+}
+"#
+    )
+}
+
+pub fn composite_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uSceneColor;\n\
+         uniform sampler2D uDepthTex;\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         uniform sampler2D uSkyViewLut;\n\
+         uniform sampler2D uCloudTex;\n\
+         in vec2 vUv;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{}",
+        r#"
+float readLinearDistKm(vec2 uv, vec3 rd, out bool isSky) {
+  float d = texture(uDepthTex, uv).r;
+  bool revZ = uProjParams.z > 0.5;
+  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-7);
+  if (isSky) return 1e9;
+  float n = uProjParams.x;
+  float f = uProjParams.y;
+  float viewZ = revZ
+    ? (n * f) / max(n + d * (f - n), 1e-7)
+    : (n * f) / max(f - d * (f - n), 1e-7);
+  float cosRay = max(dot(rd, uCamFwdFov.xyz), 1e-4);
+  return (viewZ / cosRay) * 0.001;
+}
+
+vec3 agxPunchy(vec3 val) {
+  const mat3 agx_mat = mat3(
+    0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+    0.0784335999999992, 0.878468636469772,  0.0784336,
+    0.0792237451477643, 0.0791661274605434, 0.879142973793104
+  );
+  const mat3 agx_mat_inv = mat3(
+     1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+    -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+    -0.0990297440797205,-0.0989611768448433,  1.15107367264116
+  );
+  val = agx_mat * max(val, vec3(1e-6));
+  val = clamp(log2(val), -12.47393, 4.026069);
+  val = (val + 12.47393) / 16.5;
+  vec3 x2 = val * val;
+  vec3 x4 = x2 * x2;
+  val = 15.5 * x4 * x2 - 40.14 * x4 * val + 31.96 * x4 - 6.868 * x2 * val + 0.4298 * x2 + 0.1191 * val - 0.00232;
+  float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
+  val = luma + 1.18 * (pow(max(val, vec3(0.0)), vec3(1.16)) - luma);
+  return clamp(agx_mat_inv * val, 0.0, 1.0);
+}
+
+void main() {
+  vec2 ndc = vUv * 2.0 - 1.0;
+  vec3 rd = normalize(
+    uCamFwdFov.xyz
+    + uCamRightAspect.xyz * (ndc.x * uCamFwdFov.w * uCamRightAspect.w)
+    + uCamUpPad.xyz * (ndc.y * uCamFwdFov.w)
+  );
+
+  vec3 col = texture(uSceneColor, vUv).rgb;
+  bool isSky;
+  float tSceneKm = readLinearDistKm(vUv, rd, isSky);
+
+  vec3 camUp = uPlanetUpTime.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  float sunInt = uSunDirInt.w;
+  float mobile = uOriginModMobile.w;
+  float underwaterDepthM = uFlags.z;
+  vec3 roKm = camUp * (ATMO_RE + camAltKm);
+
+  if (uFlags.x > 0.5 && underwaterDepthM < 0.45) {
+    bool beyondAtmo = isSky || (camAltKm < 90.0 && tSceneKm > 500.0);
+    if (beyondAtmo) {
+      vec2 tAtmo = atmoRaySphere(roKm, rd, ATMO_RA);
+      if (tAtmo.y > 0.0) {
+        if (camAltKm < 90.0) {
+          vec3 skyLum = texture(uSkyViewLut, skyDirToUv(rd, camUp, sunDir)).rgb;
+          vec2 tPlanet = atmoRaySphere(roKm, rd, ATMO_RE);
+          vec3 trans = (tPlanet.x > 0.0) ? vec3(0.0) : sampleTransmittance(uTransmittanceLut, ATMO_RE + max(camAltKm, 0.002), dot(rd, camUp));
+          if (isSky) {
+            float skyLuma = dot(skyLum, vec3(0.2126, 0.7152, 0.0722));
+            float isSunDisc = smoothstep(2.0, 4.5, max(col.r, max(col.g, col.b)));
+            float bgVis = mix(exp(-skyLuma * 22.0), 1.0, isSunDisc);
+            float sunCos = max(dot(rd, sunDir), 0.0);
+            vec3 sunCorona = trans * vec3(1.0, 0.90, 0.72)
+              * (pow(sunCos, 96.0) * 0.55 + pow(sunCos, 16.0) * 0.055)
+              * smoothstep(-0.08, 0.06, dot(camUp, sunDir));
+            col = col * trans * bgVis + skyLum + sunCorona;
+          } else {
+            col = col * trans + skyLum;
+          }
+        } else {
+          vec3 trans;
+          int limbSteps = (mobile > 0.5) ? 12 : 24;
+          vec3 skyLum = integrateAtmosphere(uTransmittanceLut, uMultiScatterLut, roKm, rd, 1e7, sunDir, sunInt, limbSteps, trans);
+          col = col * trans + skyLum;
+        }
+      }
+    } else {
+      vec3 atmoT;
+      int apSteps = (camAltKm > 80.0) ? ((mobile > 0.5) ? 6 : 10) : ((mobile > 0.5) ? 3 : 5);
+      vec3 atmoIn = integrateAtmosphere(uTransmittanceLut, uMultiScatterLut, roKm, rd, tSceneKm, sunDir, sunInt, apSteps, atmoT);
+      col = col * atmoT + atmoIn;
+    }
+  }
+
+  // Composite low-res Volumetric Cumulus Clouds
+  if (uFlags.y > 0.5 && camAltKm < 65.0 && underwaterDepthM < 0.45) {
+    vec4 cloud = texture(uCloudTex, vUv);
+    col = col * clamp(1.0 - cloud.a, 0.0, 1.0) + cloud.rgb;
+  }
+
+  // Beer-Lambert Underwater Optics
+  if (underwaterDepthM > 0.01) {
+    float distM = isSky ? 600.0 : min(tSceneKm * 1000.0, 600.0);
+    vec3 waterTrans = exp(-distM * vec3(0.048, 0.014, 0.0072));
+    float sunDay = smoothstep(-0.12, 0.18, dot(camUp, sunDir));
+    vec3 depthAtten = exp(-underwaterDepthM * vec3(0.026, 0.0090, 0.0045));
+    float lookUp = smoothstep(-0.35, 0.85, dot(rd, camUp));
+    vec3 shallowFog = mix(vec3(0.012, 0.145, 0.215), vec3(0.065, 0.39, 0.46), lookUp);
+    vec3 deepFog = mix(vec3(0.001, 0.006, 0.018), vec3(0.004, 0.025, 0.056), lookUp);
+    vec3 fogCol = mix(deepFog, shallowFog, depthAtten) * (0.08 + 0.92 * sunDay);
+    float sunShaft = pow(max(dot(rd, sunDir), 0.0), 7.0) * smoothstep(-0.05, 0.65, dot(rd, camUp));
+    vec3 godRays = vec3(0.16, 0.58, 0.66) * sunShaft * exp(-underwaterDepthM / 45.0) * sunDay * (1.0 - waterTrans.b);
+    col = mix(col, col * waterTrans + fogCol * (1.0 - waterTrans) + godRays, smoothstep(0.0, 0.40, underwaterDepthM));
+  }
+
+  // Single-Pass Direct-to-Screen Filmic AgX Punchy Tonemapping
+  float spaceT = smoothstep(40.0, 600.0, camAltKm);
+  col = agxPunchy(max(col, vec3(0.0)) * mix(1.18, 1.02, spaceT) * uFlags.w);
+  vec2 centered = vUv * 2.0 - 1.0;
+  col *= clamp(1.0 - dot(centered, centered) * 0.055, 0.86, 1.0);
+  fragColor = vec4(col, 1.0);
+}
+"#
+    )
+}

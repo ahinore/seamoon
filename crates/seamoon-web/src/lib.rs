@@ -1,0 +1,266 @@
+//! Seamoon WASM Entrypoint (Rust + Raw WebGL2, ZERO Three.js!).
+
+mod atmosphere;
+mod gl_utils;
+mod gpu_scatter;
+mod gpu_tiles;
+mod renderer;
+mod shaders;
+
+use seamoon_core::flight::{FlightMode, FlightSim, InputState};
+use seamoon_core::math::DVec3;
+use seamoon_core::moon::R_MOON;
+use seamoon_core::scatter::sample_surface_map_rgba;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use web_sys::{HtmlCanvasElement, WebGl2RenderingContext as GL};
+
+use crate::renderer::{RenderStats, WebGlRenderer};
+
+#[wasm_bindgen]
+pub struct SeamoonEngine {
+    sim: FlightSim,
+    renderer: WebGlRenderer,
+    input: InputState,
+    last_stats: RenderStats,
+    fps_ema: f32,
+    last_city_info: [f32; 3], // [dx_km, dz_km, dist_km]
+}
+
+#[wasm_bindgen]
+impl SeamoonEngine {
+    #[wasm_bindgen(constructor)]
+    pub fn new(canvas: HtmlCanvasElement, mobile: bool, force_forward_z: bool) -> Result<SeamoonEngine, JsValue> {
+        let opts = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&opts, &"antialias".into(), &JsValue::FALSE);
+        let _ = js_sys::Reflect::set(&opts, &"alpha".into(), &JsValue::FALSE);
+        let _ = js_sys::Reflect::set(&opts, &"depth".into(), &JsValue::FALSE);
+        let _ = js_sys::Reflect::set(&opts, &"stencil".into(), &JsValue::FALSE);
+        let _ = js_sys::Reflect::set(&opts, &"powerPreference".into(), &"high-performance".into());
+
+        let gl = canvas
+            .get_context_with_context_options("webgl2", &opts)?
+            .ok_or_else(|| JsValue::from_str("WebGL2 is not supported on this device/browser"))?
+            .dyn_into::<GL>()?;
+
+        let w = canvas.width().max(1) as i32;
+        let h = canvas.height().max(1) as i32;
+        let renderer = WebGlRenderer::new(gl, w, h, mobile, force_forward_z)
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        let sim = FlightSim::new();
+        let last_stats = RenderStats {
+            earth_tiles: 0,
+            earth_tris: 0,
+            earth_max_lvl: 0,
+            sea_tiles: 0,
+            sea_tris: 0,
+            moon_tiles: 0,
+            tree_inst: 0,
+            bldg_inst: 0,
+            draw_calls: 0,
+            reversed_z: renderer.reversed_z,
+            r11f_hdr: renderer.caps.r11f_renderable,
+            build_ms: 0.0,
+        };
+
+        Ok(SeamoonEngine {
+            sim,
+            renderer,
+            input: InputState::default(),
+            last_stats,
+            fps_ema: 60.0,
+            last_city_info: [0.0, 0.0, -1.0],
+        })
+    }
+
+    pub fn resize(&mut self, width: i32, height: i32) -> Result<(), JsValue> {
+        self.renderer.resize(width, height).map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn set_move_input(&mut self, forward: f64, strafe: f64, vertical: f64, boost: bool) {
+        self.input.forward = forward;
+        self.input.strafe = strafe;
+        self.input.vertical = vertical;
+        self.input.boost = boost;
+    }
+
+    pub fn add_look(&mut self, dx: f64, dy: f64) {
+        self.input.look_dx += dx;
+        self.input.look_dy += dy;
+    }
+
+    pub fn adjust_speed_mult(&mut self, factor: f64) {
+        self.sim.speed_mult = (self.sim.speed_mult * factor).clamp(0.1, 100.0);
+    }
+
+    pub fn set_sun_elev(&mut self, deg: f64) {
+        self.sim.sun_elev_deg = deg.clamp(-30.0, 85.0);
+    }
+
+    pub fn cycle_sun_time(&mut self) {
+        self.sim.cycle_sun_time();
+    }
+
+    pub fn toggle_cruise(&mut self) -> bool {
+        self.sim.toggle_mode(FlightMode::Cruise);
+        self.sim.mode == FlightMode::Cruise
+    }
+
+    pub fn toggle_buggy(&mut self) -> bool {
+        self.sim.toggle_mode(FlightMode::Buggy);
+        self.sim.mode == FlightMode::Buggy
+    }
+
+    pub fn toggle_voyage(&mut self) -> bool {
+        self.sim.toggle_mode(FlightMode::Voyage);
+        self.sim.mode == FlightMode::Voyage
+    }
+
+    pub fn toggle_clouds(&mut self) -> bool {
+        self.renderer.clouds_enabled = !self.renderer.clouds_enabled;
+        self.renderer.clouds_enabled
+    }
+
+    pub fn cycle_quality(&mut self) -> u8 {
+        let next = (self.renderer.quality + 1) % 3;
+        self.renderer.set_quality(next);
+        next
+    }
+
+    pub fn set_quality(&mut self, q: u8) {
+        self.renderer.set_quality(q);
+    }
+
+    pub fn mode_id(&self) -> u8 {
+        self.sim.mode as u8
+    }
+
+    pub fn clouds_enabled(&self) -> bool {
+        self.renderer.clouds_enabled
+    }
+
+    pub fn teleport_earth(&mut self, lat_deg: f64, lon_deg: f64, alt_m: f64, hdg_deg: f64, pitch_deg: f64) {
+        self.sim.teleport_earth(lat_deg, lon_deg, alt_m, hdg_deg, pitch_deg);
+    }
+
+    pub fn step_and_render(&mut self, dt_sec: f64) -> Result<(), JsValue> {
+        let inst_fps = if dt_sec > 1e-4 { (1.0 / dt_sec).min(240.0) as f32 } else { 60.0 };
+        self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
+
+        self.sim.step(dt_sec, &self.input);
+        self.input.look_dx = 0.0;
+        self.input.look_dy = 0.0;
+
+        self.last_stats = self.renderer.render(&self.sim).map_err(|e| JsValue::from_str(&e))?;
+        Ok(())
+    }
+
+    /// Sample a `grid x grid` RGBA surface topographic map in Rust WASM (<2 ms!).
+    pub fn sample_surface_map(&mut self, radius_m: f64, grid: usize) -> Vec<u8> {
+        let (rgba, dx_km, dz_km, dist_km) = sample_surface_map_rgba(self.sim.cam_abs, radius_m, grid);
+        self.last_city_info = [dx_km, dz_km, dist_km];
+        rgba
+    }
+
+    /// Compact navigation state for the 2D Surface / Space Map overlay:
+    /// [latDeg, lonDeg, hdgDeg, altM, onMoon(0/1), cityDxKm, cityDzKm, cityDistKm, moonX_Mm, moonZ_Mm, camX_Mm, camZ_Mm]
+    pub fn nav_state(&self) -> Vec<f32> {
+        let dir = self.sim.cam_abs.normalize();
+        let lat = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+        let lon = dir.z.atan2(dir.x).to_degrees();
+
+        let up = self.sim.local_up();
+        let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
+        let east = ref_a.cross(up).normalize();
+        let north = up.cross(east).normalize();
+        let fwd = self.sim.cam_fwd();
+        let hdg = fwd.dot(east).atan2(fwd.dot(north)).to_degrees().rem_euclid(360.0);
+
+        vec![
+            lat as f32,
+            lon as f32,
+            hdg as f32,
+            self.sim.altitude_m as f32,
+            if self.sim.on_moon { 1.0 } else { 0.0 },
+            self.last_city_info[0],
+            self.last_city_info[1],
+            self.last_city_info[2],
+            (self.sim.moon_center.x * 1e-6) as f32,
+            (self.sim.moon_center.z * 1e-6) as f32,
+            (self.sim.cam_abs.x * 1e-6) as f32,
+            (self.sim.cam_abs.z * 1e-6) as f32,
+        ]
+    }
+
+    pub fn hud_summary(&self) -> String {
+        let body = if self.sim.on_moon { "moon" } else { "earth" };
+        let qname = match self.renderer.quality {
+            0 => "Fast",
+            1 => "Balanced",
+            _ => "High",
+        };
+        let alt = self.sim.altitude_m;
+        let alt_str = if alt.abs() >= 1_000_000.0 {
+            format!("{:.1} Mm", alt * 1e-6)
+        } else if alt.abs() >= 10_000.0 {
+            format!("{:.1} km", alt * 1e-3)
+        } else {
+            format!("{:.1} m", alt)
+        };
+        let spd_str = if self.sim.cur_speed_mps >= 1000.0 {
+            format!("{:.1} km/s", self.sim.cur_speed_mps * 1e-3)
+        } else {
+            format!("{:.0} km/h", self.sim.cur_speed_mps * 3.6)
+        };
+        let voyage = self.sim.voyage_stage_label();
+        let mode_tag = match self.sim.mode {
+            FlightMode::Free => "",
+            FlightMode::Cruise => "CRUISE",
+            FlightMode::Buggy => "BUGGY",
+            FlightMode::Voyage => voyage,
+        };
+        format!(
+            "{:.0}fps | alt {alt_str} ({body}) | {spd_str} | {qname} | Rust+WASM{}",
+            self.fps_ema,
+            if mode_tag.is_empty() { String::new() } else { format!(" | {mode_tag}") }
+        )
+    }
+
+    pub fn hud_details(&self) -> String {
+        let s = &self.last_stats;
+        let moon_dist_mm = (self.sim.cam_abs.dist(self.sim.moon_center) - R_MOON) * 1e-6;
+        let body = if self.sim.on_moon { "moon" } else { "earth" };
+        let qname = match self.renderer.quality {
+            0 => "Fast",
+            1 => "Balanced",
+            _ => "High",
+        };
+        format!(
+            "fps {:.0} (Rust+WASM+WebGL2)\n\
+             alt {:.1} m ({body}) agl {:.1} m | speed {:.1} m/s\n\
+             moon dist {:.2} Mm | tiles {}\n\
+             revz {} | hdr {}\n\
+             earth tiles {} ({:.1}k tris, maxLvl {})\n\
+             sea tiles {} ({:.1}k tris) | trees {} bldgs {}\n\
+             drawcalls {} | tileBuild {:.2} ms | quality {qname}(V)",
+            self.fps_ema,
+            self.sim.altitude_m,
+            self.sim.agl_m,
+            self.sim.cur_speed_mps,
+            moon_dist_mm,
+            s.moon_tiles,
+            if s.reversed_z { "ON" } else { "off(FwdZ)" },
+            if s.r11f_hdr { "R11F_G11F_B10F(32b)" } else { "RGBA16F(64b)" },
+            s.earth_tiles,
+            (s.earth_tris as f32) * 0.001,
+            s.earth_max_lvl,
+            s.sea_tiles,
+            (s.sea_tris as f32) * 0.001,
+            s.tree_inst,
+            s.bldg_inst,
+            s.draw_calls,
+            s.build_ms,
+        )
+    }
+}

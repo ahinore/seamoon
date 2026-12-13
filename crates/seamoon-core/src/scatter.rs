@@ -1,0 +1,256 @@
+//! Procedural Batched Scatter Generator (Forest-only 3D Trees & 3D Procedural Cities)
+//! + 2D Surface Topographic / Nearest-City Map Sampler in pure Rust.
+
+use crate::math::DVec3;
+use crate::noise::hash3a;
+use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
+use crate::tiles::{cube_to_sphere_dir, TileKey};
+
+/// Per-instance GPU payload: 8 floats (32 bytes)
+/// [local_x, local_y, local_z, scale_xz, scale_y, rot_y, seed, kind]
+pub const INSTANCE_STRIDE_FLOATS: usize = 8;
+
+#[derive(Default)]
+pub struct TileScatter {
+    pub trees: Vec<f32>,
+    pub buildings: Vec<f32>,
+    pub tree_count: usize,
+    pub building_count: usize,
+}
+
+/// Generate forest-only 3D trees and 3D procedural city towers for a detailed Earth tile (`level >= 11`).
+/// Positions are stored relative to `tile_center` (double-precision subtraction -> zero float32 jitter!).
+pub fn build_tile_scatter(key: TileKey, tile_center: DVec3, mobile: bool) -> TileScatter {
+    let mut out = TileScatter::default();
+    if key.level < 11 || key.level > 15 {
+        return out;
+    }
+
+    let scale = 2.0 / ((1u64 << key.level) as f64);
+    let u0 = -1.0 + (key.ix as f64) * scale;
+    let v0 = -1.0 + (key.iy as f64) * scale;
+
+    // Quick center check to skip ocean / barren high-alpine tiles immediately
+    let cd = cube_to_sphere_dir(key.face, u0 + scale * 0.5, v0 + scale * 0.5);
+    let ch = terrain_height(cd.x, cd.y, cd.z, 0.0);
+    if ch < -60.0 || ch > 3200.0 {
+        return out;
+    }
+
+    let grid_n: usize = if mobile { 7 } else { 11 };
+    let cell_u = scale / (grid_n as f64);
+    let seed_base = ((key.face as i32) * 73856093) ^ ((key.level as i32) * 19349663)
+        ^ ((key.ix as i32).wrapping_mul(83492791)) ^ ((key.iy as i32).wrapping_mul(297121507));
+
+    for gy in 0..grid_n {
+        for gx in 0..grid_n {
+            let jx = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 11);
+            let jy = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 23);
+            let u = u0 + (gx as f64 + 0.15 + 0.70 * jx) * cell_u;
+            let v = v0 + (gy as f64 + 0.15 + 0.70 * jy) * cell_u;
+            let d = cube_to_sphere_dir(key.face, u, v);
+            let h = terrain_height(d.x, d.y, d.z, 0.0);
+            if h < 3.0 || h > 2900.0 {
+                continue;
+            }
+
+            // Finite-difference slope estimate (~25 m step)
+            let eps = 25.0 / R_EARTH;
+            let t1 = if d.y.abs() < 0.9 { DVec3::Y.cross(d).normalize() } else { DVec3::X.cross(d).normalize() };
+            let t2 = d.cross(t1).normalize();
+            let d1 = d.add(t1.scale(eps)).normalize();
+            let d2 = d.add(t2.scale(eps)).normalize();
+            let h1 = terrain_height(d1.x, d1.y, d1.z, 0.0);
+            let h2 = terrain_height(d2.x, d2.y, d2.z, 0.0);
+            let slope = (h1 - h).abs().max((h2 - h).abs()) / 25.0;
+
+            let m = terrain_moisture(d.x, d.y, d.z);
+            let feat = terrain_features(d.x, d.y, d.z, h, slope, m);
+
+            let h_pick = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 37);
+            let h_sz = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 53);
+            let rot = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 71) * std::f64::consts::TAU;
+
+            let world_p = d.scale(R_EARTH + h);
+            let rel = world_p.sub(tile_center);
+
+            // 1. Procedural 3D City Buildings (highrise downtown -> midrise -> residential)
+            if feat.urban > 0.16 && slope < 0.18 && h_pick < feat.urban * 0.92 {
+                let is_core = feat.urban > 0.55;
+                let width = if is_core { 18.0 + 22.0 * h_sz } else { 11.0 + 16.0 * h_sz };
+                let height = if is_core {
+                    38.0 + 135.0 * (feat.urban - 0.45).clamp(0.0, 1.0) * (0.4 + 0.6 * h_sz)
+                } else {
+                    10.0 + 26.0 * feat.urban * (0.5 + 0.5 * h_sz)
+                };
+                out.buildings.extend_from_slice(&[
+                    rel.x as f32, rel.y as f32, rel.z as f32,
+                    width as f32, height as f32, rot as f32,
+                    h_sz as f32, if is_core { 1.0 } else { 0.0 },
+                ]);
+                out.building_count += 1;
+                continue;
+            }
+
+            // 2. Strict Forest-Only 3D Trees (NEVER in open meadows, deserts, or cities!)
+            if feat.forest > 0.22 && feat.urban < 0.14 && h_pick < feat.forest * 0.95 {
+                let lat = d.y.abs();
+                let is_conifer = lat > 0.48 || h > 680.0;
+                let trunk_h = 11.0 + 18.0 * h_sz;
+                let crown_w = if is_conifer { trunk_h * 0.46 } else { trunk_h * 0.68 };
+                out.trees.extend_from_slice(&[
+                    rel.x as f32, rel.y as f32, rel.z as f32,
+                    crown_w as f32, trunk_h as f32, rot as f32,
+                    h_sz as f32, if is_conifer { 1.0 } else { 0.0 },
+                ]);
+                out.tree_count += 1;
+            }
+        }
+    }
+
+    out
+}
+
+/// Build procedural low-poly realistic conifer/broadleaf tree mesh (interleaved pos3 + norm3 + colorPart1).
+/// `colorPart`: 0.0 = bark trunk, 1.0 = sunlit canopy foliage.
+pub fn build_tree_unit_mesh() -> (Vec<f32>, Vec<u16>) {
+    let mut v: Vec<f32> = Vec::new();
+    let mut idx: Vec<u16> = Vec::new();
+
+    let push_v = |v: &mut Vec<f32>, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32, part: f32| -> u16 {
+        let id = (v.len() / 7) as u16;
+        v.extend_from_slice(&[x, y, z, nx, ny, nz, part]);
+        id
+    };
+
+    // Trunk (5-sided tapered cylinder from y=0..0.38)
+    let segs = 5;
+    let r0 = 0.14f32;
+    let r1 = 0.07f32;
+    let base = (v.len() / 7) as u16;
+    for i in 0..segs {
+        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
+        let (sa, ca) = a.sin_cos();
+        push_v(&mut v, ca * r0, -0.05, sa * r0, ca, 0.1, sa, 0.0);
+        push_v(&mut v, ca * r1, 0.38, sa * r1, ca, 0.1, sa, 0.0);
+    }
+    for i in 0..segs {
+        let n = (i + 1) % segs;
+        let a = base + (i * 2) as u16;
+        let b = base + (i * 2 + 1) as u16;
+        let c = base + (n * 2) as u16;
+        let d = base + (n * 2 + 1) as u16;
+        idx.extend_from_slice(&[a, c, b, b, c, d]);
+    }
+
+    // 3 stacked organic foliage tiers (y=0.28..1.05)
+    let tiers = [(0.26f32, 0.62f32, 0.54f32), (0.48, 0.84, 0.42), (0.68, 1.05, 0.28)];
+    for (yb, yt, rad) in tiers {
+        let tip = push_v(&mut v, 0.0, yt, 0.0, 0.0, 1.0, 0.0, 1.0);
+        let ring = (v.len() / 7) as u16;
+        let n_seg = 6;
+        for i in 0..n_seg {
+            let a = (i as f32) * std::f32::consts::TAU / (n_seg as f32) + yb * 2.1;
+            let (sa, ca) = a.sin_cos();
+            push_v(&mut v, ca * rad, yb, sa * rad, ca * 0.85, 0.52, sa * 0.85, 1.0);
+        }
+        for i in 0..n_seg {
+            let n = (i + 1) % n_seg;
+            idx.extend_from_slice(&[ring + i as u16, ring + n as u16, tip]);
+        }
+    }
+    (v, idx)
+}
+
+/// Build unit 3D architectural building mesh (box + rooftop mechanical penthouse, y=0..1, xz in [-0.5, 0.5]).
+/// `part`: 0.0 = facade walls (procedural lit windows!), 1.0 = roof slab.
+pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
+    let mut v: Vec<f32> = Vec::new();
+    let mut idx: Vec<u16> = Vec::new();
+
+    let mut add_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3], part: f32| {
+        let base = (v.len() / 7) as u16;
+        for p in [p0, p1, p2, p3] {
+            v.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], part]);
+        }
+        idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    let y0 = -0.06; // sink base slightly into slope so zero floating corners!
+    let y1 = 1.0;
+    let s = 0.5;
+    // 4 facade walls
+    add_quad([-s, y0,  s], [ s, y0,  s], [ s, y1,  s], [-s, y1,  s], [ 0.0, 0.0,  1.0], 0.0);
+    add_quad([ s, y0, -s], [-s, y0, -s], [-s, y1, -s], [ s, y1, -s], [ 0.0, 0.0, -1.0], 0.0);
+    add_quad([ s, y0,  s], [ s, y0, -s], [ s, y1, -s], [ s, y1,  s], [ 1.0, 0.0,  0.0], 0.0);
+    add_quad([-s, y0, -s], [-s, y0,  s], [-s, y1,  s], [-s, y1, -s], [-1.0, 0.0,  0.0], 0.0);
+    // Roof
+    add_quad([-s, y1,  s], [ s, y1,  s], [ s, y1, -s], [-s, y1, -s], [ 0.0, 1.0,  0.0], 1.0);
+
+    (v, idx)
+}
+
+/// Sample a square 2D surface topographic map around `cam_abs` (for thin TS 2D NavMap overlay).
+/// Returns RGBA bytes (`grid * grid * 4`) + appends nearest city offset `(dx_km, dz_km, dist_km)`!
+pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (Vec<u8>, f32, f32, f32) {
+    let up = cam_abs.normalize();
+    let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
+    let east = ref_a.cross(up).normalize();
+    let north = up.cross(east).normalize();
+
+    let mut rgba = vec![0u8; grid * grid * 4];
+    let mut best_city_dist = f64::INFINITY;
+    let mut best_dx = 0.0f64;
+    let mut best_dz = 0.0f64;
+
+    for py in 0..grid {
+        let ny = 1.0 - 2.0 * (py as f64 + 0.5) / (grid as f64); // top = north
+        for px in 0..grid {
+            let nx = 2.0 * (px as f64 + 0.5) / (grid as f64) - 1.0; // right = east
+            let dx_m = nx * radius_m;
+            let dz_m = ny * radius_m;
+            let d = up.scale(R_EARTH).add(east.scale(dx_m)).add(north.scale(dz_m)).normalize();
+            let h = terrain_height(d.x, d.y, d.z, radius_m / (grid as f64));
+            let m = terrain_moisture(d.x, d.y, d.z);
+            let feat = if h > 1.0 {
+                terrain_features(d.x, d.y, d.z, h, 0.04, m)
+            } else {
+                Default::default()
+            };
+
+            let (r, g, b): (f32, f32, f32) = if h <= 0.0 {
+                let t = ((-h) / 2000.0).clamp(0.0, 1.0) as f32;
+                (0.06 * (1.0 - t) + 0.02 * t, 0.24 * (1.0 - t) + 0.09 * t, 0.44 * (1.0 - t) + 0.22 * t)
+            } else if feat.urban > 0.22 {
+                let dist = (dx_m * dx_m + dz_m * dz_m).sqrt();
+                if dist < best_city_dist {
+                    best_city_dist = dist;
+                    best_dx = dx_m;
+                    best_dz = dz_m;
+                }
+                (0.95, 0.72, 0.24)
+            } else if feat.river > 0.35 {
+                (0.16, 0.52, 0.78)
+            } else if feat.forest > 0.25 {
+                (0.14, 0.38, 0.16)
+            } else if h > 2200.0 {
+                (0.86, 0.88, 0.92)
+            } else {
+                let t = (h / 1800.0).clamp(0.0, 1.0) as f32;
+                (0.30 + 0.40 * t, 0.48 + 0.14 * t, 0.22 + 0.16 * t)
+            };
+
+            let off = (py * grid + px) * 4;
+            rgba[off] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            rgba[off + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            rgba[off + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            rgba[off + 3] = 255;
+        }
+    }
+
+    if best_city_dist.is_finite() {
+        (rgba, (best_dx * 0.001) as f32, (best_dz * 0.001) as f32, (best_city_dist * 0.001) as f32)
+    } else {
+        (rgba, 0.0, 0.0, -1.0)
+    }
+}
