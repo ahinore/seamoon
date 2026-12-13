@@ -379,7 +379,6 @@ impl WebGlRenderer {
 
         let earth_plan = self.earth_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
         self.earth_gpu.evict(gl, &earth_plan.evicted);
-        self.scatter.evict(&earth_plan.evicted);
         for k in &earth_plan.evicted {
             self.earth_centers.remove(k);
         }
@@ -408,9 +407,9 @@ impl WebGlRenderer {
             }
         }
 
-        // Pack batched instanced Forest Trees & 3D Procedural Cities when near Earth surface
+        // Pack batched instanced Forest Trees & 3D Procedural Cities anchored to canonical L13 cells!
         if !sim.on_moon && earth_alt_km < 16.0 {
-            self.scatter.prepare_frame(gl, &earth_plan.draw_list, &self.earth_centers, sim.origin, self.quality);
+            self.scatter.prepare_frame(gl, &earth_plan.draw_list, sim.cam_abs, sim.origin, self.quality);
         } else {
             self.scatter.trees.begin_frame();
             self.scatter.buildings.begin_frame();
@@ -461,7 +460,8 @@ impl WebGlRenderer {
         self.ubo_data[20..24].copy_from_slice(&[earth_up.x as f32, earth_up.y as f32, earth_up.z as f32, sim.sim_time as f32]);
         self.ubo_data[24..28].copy_from_slice(&[fwd.x as f32, fwd.y as f32, fwd.z as f32, (fov_y * 0.5).tan() as f32]);
         self.ubo_data[28..32].copy_from_slice(&[right.x as f32, right.y as f32, right.z as f32, aspect as f32]);
-        self.ubo_data[32..36].copy_from_slice(&[cam_up.x as f32, cam_up.y as f32, cam_up.z as f32, 0.0]);
+        let scatter_max_dist = GpuScatterSystem::max_scatter_dist(self.mobile, self.quality) as f32;
+        self.ubo_data[32..36].copy_from_slice(&[cam_up.x as f32, cam_up.y as f32, cam_up.z as f32, scatter_max_dist]);
         self.ubo_data[36..40].copy_from_slice(&[sun_dir.x as f32, sun_dir.y as f32, sun_dir.z as f32, sun_intensity]);
         self.ubo_data[40..44].copy_from_slice(&[origin_mod[0], origin_mod[1], origin_mod[2], use_mobile_shader]);
         self.ubo_data[44..48].copy_from_slice(&[eff_near as f32, eff_far as f32, if self.reversed_z { 1.0 } else { 0.0 }, h as f32]);

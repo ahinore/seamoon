@@ -18,26 +18,29 @@ pub struct TileScatter {
     pub building_count: usize,
 }
 
-/// Generate forest-only 3D trees and 3D procedural city towers for a detailed Earth tile (`level >= 11`).
-/// Positions are stored relative to `tile_center` (double-precision subtraction -> zero float32 jitter!).
-pub fn build_tile_scatter(key: TileKey, tile_center: DVec3, mobile: bool) -> TileScatter {
-    let mut out = TileScatter::default();
-    if key.level < 11 || key.level > 15 {
-        return out;
-    }
+/// Canonical CubeSphere level for world-locked tree & building scatter (~1.22 km cells).
+/// Anchoring scatter to a single fixed level guarantees trees NEVER pop, jump, or vanish
+/// as the terrain QuadTree refines across levels 12 -> 13 -> 14 -> 15 -> 16!
+pub const SCATTER_LEVEL: u8 = 13;
 
+/// Generate forest-only 3D trees and 3D procedural city towers for a canonical `SCATTER_LEVEL` cell.
+/// Positions are stored relative to `cell_center` (double-precision subtraction -> zero float32 jitter!).
+pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
+    let mut out = TileScatter::default();
     let scale = 2.0 / ((1u64 << key.level) as f64);
     let u0 = -1.0 + (key.ix as f64) * scale;
     let v0 = -1.0 + (key.iy as f64) * scale;
 
-    // Quick center check to skip ocean / barren high-alpine tiles immediately
     let cd = cube_to_sphere_dir(key.face, u0 + scale * 0.5, v0 + scale * 0.5);
+    let cell_center = cd.scale(R_EARTH);
+
+    // Quick center check to skip deep ocean / high snow-only peaks immediately
     let ch = terrain_height(cd.x, cd.y, cd.z, 0.0);
-    if ch < -60.0 || ch > 3200.0 {
-        return out;
+    if ch < -180.0 || ch > 3200.0 {
+        return (cell_center, out);
     }
 
-    let grid_n: usize = if mobile { 7 } else { 11 };
+    let grid_n: usize = if mobile { 12 } else { 16 };
     let cell_u = scale / (grid_n as f64);
     let seed_base = ((key.face as i32) * 73856093) ^ ((key.level as i32) * 19349663)
         ^ ((key.ix as i32).wrapping_mul(83492791)) ^ ((key.iy as i32).wrapping_mul(297121507));
@@ -72,7 +75,7 @@ pub fn build_tile_scatter(key: TileKey, tile_center: DVec3, mobile: bool) -> Til
             let rot = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 71) * std::f64::consts::TAU;
 
             let world_p = d.scale(R_EARTH + h);
-            let rel = world_p.sub(tile_center);
+            let rel = world_p.sub(cell_center);
 
             // 1. Procedural 3D City Buildings (highrise downtown -> midrise -> residential)
             if feat.urban > 0.16 && slope < 0.18 && h_pick < feat.urban * 0.92 {
@@ -108,7 +111,7 @@ pub fn build_tile_scatter(key: TileKey, tile_center: DVec3, mobile: bool) -> Til
         }
     }
 
-    out
+    (cell_center, out)
 }
 
 /// Build procedural low-poly realistic conifer/broadleaf tree mesh (interleaved pos3 + norm3 + colorPart1).

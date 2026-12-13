@@ -1,11 +1,12 @@
 //! Batched GPU Instanced Renderer for Forest Trees & 3D Procedural Cities.
-//! Packs ALL visible nearby instances into 2 flat buffers -> literally 2 draw calls total!
+//! Anchored to canonical `SCATTER_LEVEL = 13` cells so trees & buildings NEVER pop, jump,
+//! or vanish when terrain LOD refines across levels 12..16!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use seamoon_core::math::DVec3;
 use seamoon_core::scatter::{
     build_building_unit_mesh, build_tile_scatter, build_tree_unit_mesh, TileScatter,
-    INSTANCE_STRIDE_FLOATS,
+    INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
 };
 use seamoon_core::tiles::TileKey;
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
@@ -32,8 +33,6 @@ impl BatchedInstMesh {
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, verts, GL::STATIC_DRAW);
         upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, indices, GL::STATIC_DRAW);
 
-        // Per-vertex attributes (stride 7 floats = 28 bytes):
-        // loc 0: aPos (vec3), loc 1: aNormal (vec3), loc 2: aPart (float)
         let v_stride = 7 * 4;
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, v_stride, 0);
@@ -42,9 +41,6 @@ impl BatchedInstMesh {
         gl.enable_vertex_attrib_array(2);
         gl.vertex_attrib_pointer_with_i32(2, 1, GL::FLOAT, false, v_stride, 24);
 
-        // Per-instance attributes (stride 8 floats = 32 bytes):
-        // loc 3: iPosScaleXZ (vec4: relX, relY, relZ, scaleXZ)
-        // loc 4: iScaleYRotSeedKind (vec4: scaleY, rotY, seed, kind)
         gl.bind_buffer(GL::ARRAY_BUFFER, Some(&inst_vbo));
         let i_stride = (INSTANCE_STRIDE_FLOATS * 4) as i32;
         gl.enable_vertex_attrib_array(3);
@@ -63,7 +59,7 @@ impl BatchedInstMesh {
             inst_vbo,
             index_count: indices.len() as i32,
             inst_count: 0,
-            scratch: Vec::with_capacity(4096 * INSTANCE_STRIDE_FLOATS),
+            scratch: Vec::with_capacity(6144 * INSTANCE_STRIDE_FLOATS),
         })
     }
 
@@ -98,11 +94,18 @@ impl BatchedInstMesh {
     }
 }
 
+struct CachedCell {
+    center: DVec3,
+    data: TileScatter,
+    last_used: u64,
+}
+
 pub struct GpuScatterSystem {
     pub trees: BatchedInstMesh,
     pub buildings: BatchedInstMesh,
-    cache: HashMap<TileKey, TileScatter>,
+    cache: HashMap<TileKey, CachedCell>,
     mobile: bool,
+    frame: u64,
 }
 
 impl GpuScatterSystem {
@@ -112,66 +115,114 @@ impl GpuScatterSystem {
         Ok(Self {
             trees: BatchedInstMesh::new(gl, &tv, &ti)?,
             buildings: BatchedInstMesh::new(gl, &bv, &bi)?,
-            cache: HashMap::with_capacity(128),
+            cache: HashMap::with_capacity(192),
             mobile,
+            frame: 0,
         })
     }
 
-    pub fn evict(&mut self, keys: &[TileKey]) {
-        for k in keys {
-            self.cache.remove(k);
+    pub fn max_scatter_dist(mobile: bool, quality: u8) -> f64 {
+        match (mobile, quality) {
+            (true, 0) => 5_200.0,
+            (true, 1) => 7_500.0,
+            (true, _) => 10_500.0,
+            (false, 0) => 7_000.0,
+            (false, 1) => 10_500.0,
+            (false, _) => 14_000.0,
         }
     }
 
-    /// Build scatter lazily for up to 3 newly visible close tiles per frame & pack all visible instances!
+    /// Map visible Earth tiles (any level 12..16!) to deduplicated canonical `SCATTER_LEVEL = 13` cells,
+    /// build lazily within frame budget, and pack into 2 flat GPU instance buffers!
     pub fn prepare_frame(
         &mut self,
         gl: &GL,
         draw_list: &[(TileKey, f64)],
-        tile_centers: &HashMap<TileKey, DVec3>,
+        cam_abs: DVec3,
         origin: DVec3,
         quality: u8,
     ) {
+        self.frame += 1;
         self.trees.begin_frame();
         self.buildings.begin_frame();
 
-        let max_dist = match (self.mobile, quality) {
-            (true, 0) => 5_500.0,
-            (true, 1) => 8_500.0,
-            (true, _) => 12_000.0,
-            (false, 0) => 9_000.0,
-            (false, 1) => 14_000.0,
-            (false, _) => 20_000.0,
-        };
-        let max_trees = if self.mobile { 1200 } else { 3500 };
-        let max_bldgs = if self.mobile { 900 } else { 2800 };
+        let max_dist = Self::max_scatter_dist(self.mobile, quality);
+        let max_trees = if self.mobile { 3600 } else { 7500 };
+        let max_bldgs = if self.mobile { 2400 } else { 5500 };
 
-        let mut built_this_frame = 0usize;
+        // Deduplicate canonical SCATTER_LEVEL (13) cells covering all visible nearby terrain tiles!
+        let mut seen: HashSet<TileKey> = HashSet::with_capacity(64);
+        let mut cells: Vec<(TileKey, f64)> = Vec::with_capacity(64);
 
         for &(key, dist_surf) in draw_list {
-            if key.level < 11 || dist_surf > max_dist {
+            if dist_surf > max_dist + 1400.0 || key.level < SCATTER_LEVEL - 1 {
                 continue;
             }
-            let Some(&center) = tile_centers.get(&key) else {
-                continue;
-            };
-            if !self.cache.contains_key(&key) {
-                if built_this_frame >= 4 {
+            if key.level >= SCATTER_LEVEL {
+                let shift = key.level - SCATTER_LEVEL;
+                let ck = TileKey {
+                    face: key.face,
+                    level: SCATTER_LEVEL,
+                    ix: key.ix >> shift,
+                    iy: key.iy >> shift,
+                };
+                if seen.insert(ck) {
+                    cells.push((ck, dist_surf));
+                }
+            } else {
+                // key.level == SCATTER_LEVEL - 1 (level 12): expand to its 4 canonical L13 children
+                for dy in 0..2u32 {
+                    for dx in 0..2u32 {
+                        let ck = TileKey {
+                            face: key.face,
+                            level: SCATTER_LEVEL,
+                            ix: key.ix * 2 + dx,
+                            iy: key.iy * 2 + dy,
+                        };
+                        if seen.insert(ck) {
+                            cells.push((ck, dist_surf));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Nearest canonical cells first
+        cells.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+
+        let f = self.frame;
+        let mut built_this_frame = 0usize;
+        let build_cap = if self.mobile { 3 } else { 5 };
+
+        for (ck, _) in cells {
+            if !self.cache.contains_key(&ck) {
+                if built_this_frame >= build_cap {
                     continue;
                 }
-                let sc = build_tile_scatter(key, center, self.mobile);
-                self.cache.insert(key, sc);
+                let (center, data) = build_tile_scatter(ck, self.mobile);
+                self.cache.insert(ck, CachedCell { center, data, last_used: f });
                 built_this_frame += 1;
             }
-            if let Some(sc) = self.cache.get(&key) {
-                let rel = center.sub(origin).to_f32();
-                if sc.tree_count > 0 {
-                    self.trees.push_tile(&sc.trees, rel, max_trees);
+            if let Some(cell) = self.cache.get_mut(&ck) {
+                cell.last_used = f;
+                // Accurate cell center distance check (with 1.2 km cell half-diagonal padding)
+                if cell.center.dist(cam_abs) > max_dist + 1300.0 {
+                    continue;
                 }
-                if sc.building_count > 0 {
-                    self.buildings.push_tile(&sc.buildings, rel, max_bldgs);
+                let rel = cell.center.sub(origin).to_f32();
+                if cell.data.tree_count > 0 {
+                    self.trees.push_tile(&cell.data.trees, rel, max_trees);
+                }
+                if cell.data.building_count > 0 {
+                    self.buildings.push_tile(&cell.data.buildings, rel, max_bldgs);
                 }
             }
+        }
+
+        // Gentle LRU eviction only when cache exceeds 240 canonical L13 cells (~350 km^2!)
+        if self.cache.len() > 240 {
+            let cutoff = f.saturating_sub(60);
+            self.cache.retain(|_, v| v.last_used >= cutoff);
         }
 
         self.trees.upload(gl);

@@ -867,6 +867,15 @@ pub fn scatter_vs() -> String {
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout float vPart;\nout float vSeed;\nout float vKind;\n{}",
         r#"
 void main() {
+  // Smooth distance scale-in/fade-out (uCamUpPad.w = maxScatterDistM) -> ZERO abrupt popping at horizon!
+  float maxDist = max(uCamUpPad.w, 1000.0);
+  float instDist = distance(uCamPosAlt.xyz, iPosScaleXZ.xyz);
+  float distFade = 1.0 - smoothstep(maxDist * 0.68, maxDist, instDist);
+  if (distFade <= 0.005) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
   vec3 up = uPlanetUpTime.xyz;
   vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
   vec3 east = normalize(cross(refA, up));
@@ -877,7 +886,7 @@ void main() {
   vec3 rx = east * cs + north * sn;
   vec3 rz = -east * sn + north * cs;
 
-  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w) * distFade;
   vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
   vec3 wNorm = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
 
