@@ -147,16 +147,22 @@ impl FlightSim {
         self.refresh_altitude();
     }
 
-    /// Position camera on the Earth-facing lunar surface looking back up at Earth (same spot as Voyage arrival).
+    /// Position camera on the Earth-facing lunar limb so Earth rises ~15° above the lunar horizon (Apollo Earthrise!).
     pub fn spawn_moon_looking_at_earth(&mut self) {
-        let dir = self.moon_center.neg().normalize().add(DVec3::new(0.18, 0.28, 0.12)).normalize();
+        let to_e = self.moon_center.neg().normalize();
+        let side = DVec3::Y.cross(to_e).normalize();
+        // ~15 deg elevation of Earth above local lunar horizon: dot(dir, to_e) ~ sin(15°) = 0.26
+        let dir = to_e.scale(0.26).add(DVec3::Y.scale(0.90)).add(side.scale(0.35)).normalize();
         let mh = moon_height(dir.x, dir.y, dir.z, 0.0);
         self.cam_abs = self.moon_center.add(dir.scale(R_MOON + mh + 65.0));
         self.origin = self.cam_abs;
         self.mode = FlightMode::Free;
         self.voyage = None;
         let to_earth = self.cam_abs.neg().normalize();
-        self.look_along(to_earth, dir);
+        // Aim ~7° above horizon toward Earth so BOTH lunar craters AND Earth fill the frame together!
+        let horiz = to_earth.sub(dir.scale(to_earth.dot(dir))).normalize();
+        let look = horiz.scale(0.99).add(dir.scale(0.14)).normalize();
+        self.look_along(look, dir);
         self.refresh_altitude();
     }
 
@@ -264,8 +270,10 @@ impl FlightSim {
         coast = coast.normalize();
 
         let target_dir = if to_moon {
-            // Land on Earth-facing hemisphere of Moon so Earth is high in the sky!
-            self.moon_center.neg().normalize().add(DVec3::new(0.18, 0.28, 0.12)).normalize()
+            // Land near Earth-facing lunar limb so Earth hangs ~15° above the lunar horizon (Apollo Earthrise!)
+            let to_e = self.moon_center.neg().normalize();
+            let side = DVec3::Y.cross(to_e).normalize();
+            to_e.scale(0.26).add(DVec3::Y.scale(0.90)).add(side.scale(0.35)).normalize()
         } else {
             // Return to scenic sunlit coastal ridge on Earth facing the Moon!
             let lat = 61.70f64.to_radians();
@@ -630,13 +638,9 @@ impl FlightSim {
                 let look_dir = if u < 0.55 && to_ground.len() > 200.0 {
                     to_ground.normalize()
                 } else {
-                    // Tilt upward toward the world we came from!
-                    let sky_target = if to_origin.dot(local_up) > 0.05 {
-                        to_origin
-                    } else {
-                        to_origin.sub(local_up.scale(to_origin.dot(local_up))).normalize().scale(0.92).add(local_up.scale(0.38)).normalize()
-                    };
-                    sky_target
+                    // Tilt ~8° above horizon toward the world we came from so BOTH surface & Earth/Moon are visible!
+                    let horiz = to_origin.sub(local_up.scale(to_origin.dot(local_up))).normalize();
+                    horiz.scale(0.985).add(local_up.scale(0.16)).normalize()
                 };
                 let target_right = look_dir.cross(local_up).normalize();
                 let target_up = target_right.cross(look_dir).normalize();
