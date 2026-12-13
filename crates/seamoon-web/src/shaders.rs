@@ -492,10 +492,11 @@ pub fn earth_vs() -> String {
          layout(location = 4) in vec4 aFeature;\n\
          {FRAME_UBO_GLSL}\n\
          uniform vec3 uTileRelCenter;\n\
+         uniform float uTileScale;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout float vPxPerM;\n{}",
         r#"
 void main() {
-  vec3 wPos = aPos + uTileRelCenter;
+  vec3 wPos = aPos * uTileScale + uTileRelCenter;
   vWorld = wPos;
   vNormal = aNormal;
   vColor = aColor;
@@ -989,7 +990,7 @@ pub fn clouds_fs() -> String {
 float readDistKm(vec2 uv, vec3 rd, out bool isSky) {
   float d = texture(uDepthTex, uv).r;
   bool revZ = uProjParams.z > 0.5;
-  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-7);
+  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-6);
   if (isSky) return 1e9;
   float n = uProjParams.x;
   float f = uProjParams.y;
@@ -1121,7 +1122,7 @@ pub fn composite_fs() -> String {
 float readLinearDistKm(vec2 uv, vec3 rd, out bool isSky) {
   float d = texture(uDepthTex, uv).r;
   bool revZ = uProjParams.z > 0.5;
-  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-7);
+  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-6);
   if (isSky) return 1e9;
   float n = uProjParams.x;
   float f = uProjParams.y;

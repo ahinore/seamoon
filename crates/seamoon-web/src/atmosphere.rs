@@ -98,6 +98,9 @@ impl AtmosphereLuts {
 
         gl.disable(GL::DEPTH_TEST);
         gl.disable(GL::CULL_FACE);
+        // Unbind TEXTURE2 before rendering into skyview.fbo so WebGL2 NEVER hits a feedback loop!
+        gl.active_texture(GL::TEXTURE2);
+        gl.bind_texture(GL::TEXTURE_2D, None);
         gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.skyview.fbo));
         gl.viewport(0, 0, self.skyview.width, self.skyview.height);
         gl.use_program(Some(&self.skyview_prog));

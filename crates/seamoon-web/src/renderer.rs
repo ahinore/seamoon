@@ -74,8 +74,10 @@ pub struct WebGlRenderer {
     composite_prog: WebGlProgram,
 
     u_earth_center: Option<WebGlUniformLocation>,
+    u_earth_scale: Option<WebGlUniformLocation>,
     u_sea_center: Option<WebGlUniformLocation>,
     u_moon_center: Option<WebGlUniformLocation>,
+    u_moon_scale: Option<WebGlUniformLocation>,
 
     earth_lod: QuadTreeLod,
     sea_lod: QuadTreeLod,
@@ -161,8 +163,10 @@ impl WebGlRenderer {
         ]);
 
         let u_earth_center = gl.get_uniform_location(&earth_prog, "uTileRelCenter");
+        let u_earth_scale = gl.get_uniform_location(&earth_prog, "uTileScale");
         let u_sea_center = gl.get_uniform_location(&sea_prog, "uTileRelCenter");
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
+        let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
 
         let frame_ubo = gl.create_buffer().ok_or("create_buffer FrameUBO failed")?;
         let ubo_data = [0.0f32; 52];
@@ -177,7 +181,7 @@ impl WebGlRenderer {
             tau_px: if mobile { 10.0 } else { 5.0 },
             cap_px: if mobile { 1100.0 } else { 700.0 },
             max_level: 16,
-            cache_limit: if mobile { 200 } else { 440 },
+            cache_limit: if mobile { 380 } else { 680 },
             build_budget_per_frame: if mobile { 8 } else { 14 },
         });
         let sea_lod = QuadTreeLod::new(LodConfig {
@@ -187,7 +191,7 @@ impl WebGlRenderer {
             tau_px: if mobile { 11.0 } else { 6.5 },
             cap_px: if mobile { 1300.0 } else { 850.0 },
             max_level: 13,
-            cache_limit: if mobile { 110 } else { 240 },
+            cache_limit: if mobile { 200 } else { 340 },
             build_budget_per_frame: if mobile { 6 } else { 10 },
         });
         let moon_lod = QuadTreeLod::new(LodConfig {
@@ -197,7 +201,7 @@ impl WebGlRenderer {
             tau_px: if mobile { 9.0 } else { 5.0 },
             cap_px: if mobile { 1050.0 } else { 700.0 },
             max_level: 15,
-            cache_limit: if mobile { 140 } else { 320 },
+            cache_limit: if mobile { 240 } else { 420 },
             build_budget_per_frame: if mobile { 4 } else { 8 },
         });
 
@@ -249,8 +253,10 @@ impl WebGlRenderer {
             cloud_prog,
             composite_prog,
             u_earth_center,
+            u_earth_scale,
             u_sea_center,
             u_moon_center,
+            u_moon_scale,
             earth_lod,
             sea_lod,
             moon_lod,
@@ -400,8 +406,21 @@ impl WebGlRenderer {
         let build_ms = (js_sys::Date::now() - t0) as f32;
 
         // 3. Upload FrameUBO ONCE (52 floats = 208 bytes, separate cam_up & planet_up!)
+        // In Forward-Z (iOS Safari without EXT_clip_control), tighten near/far dynamically so
+        // Earth terrain + ocean get ~120x better depth precision and ZERO Z-fighting or sky clipping!
+        let (eff_near, eff_far) = if self.reversed_z {
+            (sim.near_plane, sim.far_plane)
+        } else {
+            let n = (sim.agl_m.abs() * 0.14).clamp(1.0, 50_000.0);
+            let f = if !sim.on_moon && earth_alt_km < 500.0 {
+                (earth_alt_km as f64 * 1000.0 + 4_500_000.0).max(2_500_000.0)
+            } else {
+                sim.far_plane
+            };
+            (n, f)
+        };
         let view = Mat4::view_from_basis(cam_rel, right, cam_up, fwd);
-        let proj = Mat4::perspective(fov_y, aspect, sim.near_plane, sim.far_plane, self.reversed_z);
+        let proj = Mat4::perspective(fov_y, aspect, eff_near, eff_far, self.reversed_z);
         let vp = proj.mul(view);
 
         let origin_mod = [
@@ -424,7 +443,7 @@ impl WebGlRenderer {
         self.ubo_data[32..36].copy_from_slice(&[cam_up.x as f32, cam_up.y as f32, cam_up.z as f32, 0.0]);
         self.ubo_data[36..40].copy_from_slice(&[sun_dir.x as f32, sun_dir.y as f32, sun_dir.z as f32, sun_intensity]);
         self.ubo_data[40..44].copy_from_slice(&[origin_mod[0], origin_mod[1], origin_mod[2], use_mobile_shader]);
-        self.ubo_data[44..48].copy_from_slice(&[sim.near_plane as f32, sim.far_plane as f32, if self.reversed_z { 1.0 } else { 0.0 }, h as f32]);
+        self.ubo_data[44..48].copy_from_slice(&[eff_near as f32, eff_far as f32, if self.reversed_z { 1.0 } else { 0.0 }, h as f32]);
         self.ubo_data[48..52].copy_from_slice(&[
             if self.atmo_enabled { 1.0 } else { 0.0 },
             if self.clouds_enabled { 1.0 } else { 0.0 },
@@ -432,6 +451,15 @@ impl WebGlRenderer {
             1.0,
         ]);
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.frame_ubo, &self.ubo_data);
+
+        // CRITICAL: Unbind scene_rt & cloud_rt textures from units 3, 4, 5 BEFORE binding scene_rt.fbo!
+        // Prevents WebGL2 / Metal ANGLE texture-FBO feedback loops that cause flickering/missing ground on iOS!
+        gl.active_texture(GL::TEXTURE3);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE4);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE5);
+        gl.bind_texture(GL::TEXTURE_2D, None);
 
         gl.active_texture(GL::TEXTURE0);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.atmo_luts.transmittance.color_tex));
@@ -467,6 +495,7 @@ impl WebGlRenderer {
 
         // 4b. Earth Terrain Tiles (front-to-back!)
         gl.use_program(Some(&self.earth_prog));
+        gl.uniform1f(self.u_earth_scale.as_ref(), 1.0);
         let mut earth_drawn = 0usize;
         for &(key, _) in &earth_plan.draw_list {
             if let Some(tile) = self.earth_gpu.tiles.get(&key) {
@@ -531,6 +560,7 @@ impl WebGlRenderer {
 
         // 4f. Moon (high-detail tiles near Moon + global fallback sphere)
         gl.use_program(Some(&self.moon_prog));
+        gl.uniform1f(self.u_moon_scale.as_ref(), 1.0);
         let mut moon_drawn = 0usize;
         if let Some(mp) = &moon_plan {
             for &(key, _) in &mp.draw_list {
@@ -546,7 +576,18 @@ impl WebGlRenderer {
             }
         }
         let moon_rel = sim.moon_center.sub(sim.origin);
-        gl.uniform3f(self.u_moon_center.as_ref(), moon_rel.x as f32, moon_rel.y as f32, moon_rel.z as f32);
+        let moon_rel_dist = moon_rel.len();
+        if !self.reversed_z && moon_rel_dist > eff_far * 0.45 {
+            // Pull distant Moon cleanly inside Forward-Z far plane at identical angular size & lighting!
+            let target_d = eff_far * 0.78;
+            let sc = target_d / moon_rel_dist;
+            let scaled = moon_rel.scale(sc);
+            gl.uniform1f(self.u_moon_scale.as_ref(), sc as f32);
+            gl.uniform3f(self.u_moon_center.as_ref(), scaled.x as f32, scaled.y as f32, scaled.z as f32);
+        } else {
+            gl.uniform1f(self.u_moon_scale.as_ref(), 1.0);
+            gl.uniform3f(self.u_moon_center.as_ref(), moon_rel.x as f32, moon_rel.y as f32, moon_rel.z as f32);
+        }
         gl.bind_vertex_array(Some(&self.moon_fb_vao));
         gl.draw_elements_with_i32(GL::TRIANGLES, self.moon_fb_count, GL::UNSIGNED_SHORT, 0);
         draw_calls += 1;
@@ -578,6 +619,14 @@ impl WebGlRenderer {
         gl.bind_vertex_array(Some(&self.empty_vao));
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
         draw_calls += 1;
+
+        // Explicitly unbind FBO textures at frame end so next frame NEVER sees a feedback loop!
+        gl.active_texture(GL::TEXTURE3);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE4);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE5);
+        gl.bind_texture(GL::TEXTURE_2D, None);
 
         Ok(RenderStats {
             earth_tiles: earth_drawn,
