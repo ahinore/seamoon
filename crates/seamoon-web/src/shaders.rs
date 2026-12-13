@@ -1018,6 +1018,14 @@ float sampleCloudDensity(vec3 pKm, float timeSec, float mobile) {
   return d * 0.95;
 }
 
+// Static 4x4 Bayer ordered dither in [0, 1) — breaks raymarch banding with ZERO temporal flicker!
+float bayer4(vec2 fragCoord) {
+  ivec2 p = ivec2(fragCoord) & 3;
+  int d = p.x ^ p.y;
+  int v = ((d & 1) << 3) | ((p.y & 1) << 2) | (d & 2) | ((p.y >> 1) & 1);
+  return (float(v) + 0.5) * (1.0 / 16.0);
+}
+
 void main() {
   float camAltKm = uCamPosAlt.w;
   if (uFlags.y < 0.5 || camAltKm > 65.0 || uFlags.z > 0.45) {
@@ -1063,9 +1071,10 @@ void main() {
   float timeSec = uPlanetUpTime.w;
   vec3 sunDir = uSunDirInt.xyz;
   float sunInt = uSunDirInt.w;
-  int steps = (mobile > 0.5) ? 12 : 22;
+  int steps = (mobile > 0.5) ? 14 : 26;
   float dt = (t1 - t0) / float(steps);
-  float jitter = pHash3(vec3(gl_FragCoord.xy, fract(timeSec) * 10.0));
+  // Static ordered dither (no timeSec noise -> 100% flicker-free clouds!)
+  float jitter = bayer4(gl_FragCoord.xy);
 
   float cosT = dot(rd, sunDir);
   float hg = mix(atmoPhaseM(cosT, 0.72), atmoPhaseM(cosT, -0.25), 0.25) * 4.5 + 0.35;
@@ -1076,7 +1085,7 @@ void main() {
   vec3 lightSum = vec3(0.0);
   float trans = 1.0;
 
-  for (int i = 0; i < 24; i++) {
+  for (int i = 0; i < 26; i++) {
     if (i >= steps || trans < 0.02) break;
     float t = t0 + (float(i) + jitter) * dt;
     vec3 p = roKm + rd * t;
