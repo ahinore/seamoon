@@ -200,10 +200,10 @@ impl WebGlRenderer {
             radius: R_MOON,
             max_elev: MOON_MAX_ELEV,
             res: m_res,
-            tau_px: if mobile { 9.0 } else { 5.0 },
-            cap_px: if mobile { 950.0 } else { 650.0 },
+            tau_px: if mobile { 6.5 } else { 4.0 },
+            cap_px: if mobile { 780.0 } else { 540.0 },
             max_level: 15,
-            cache_limit: if mobile { 320 } else { 520 },
+            cache_limit: if mobile { 360 } else { 580 },
             build_budget_per_frame: if mobile { 10 } else { 14 },
         });
 
@@ -566,9 +566,9 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 4e. Spherical Ocean Tiles (skip from Moon at 384 Mm where Earth terrain shader already shows ocean + orbital clouds!)
+        // 4e. Spherical Ocean Tiles (skip from high orbit >140 km where earth_fs renders smooth orbital ocean + sun glint + clouds with ZERO mesh sagitta grid!)
         let mut sea_drawn = 0usize;
-        if !sim.on_moon {
+        if !sim.on_moon && earth_alt_km < 140.0 {
             if underwater_depth > 0.0 {
                 gl.disable(GL::CULL_FACE);
             }

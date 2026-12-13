@@ -550,6 +550,14 @@ void main() {
 
   vec3 albedo = vColor;
   float rough = 0.86;
+  bool isOrbitalOcean = (elev <= 0.0) && (camAltKm > 80.0);
+  if (isOrbitalOcean) {
+    // Rich NASA Blue Marble orbital ocean color & smooth specular sun-glint (ZERO sea-mesh grid!)
+    float depthT = clamp(-elev / 3200.0, 0.0, 1.0);
+    albedo = mix(vec3(0.014, 0.115, 0.210), vec3(0.003, 0.022, 0.072), depthT);
+    rough = 0.22;
+    N = up;
+  }
 
   if (elev > 2.0) {
     float fieldMask = smoothstep(12.0, 40.0, elev) * (1.0 - smoothstep(260.0, 520.0, elev))
@@ -813,17 +821,79 @@ pub fn moon_fs() -> String {
          out vec4 fragColor;\n\
          {PERIODIC_NOISE_GLSL}\n{}",
         r#"
+vec3 mHash33(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+// Continuous 3D spherical crater normal + rim brightening layer (100% LOD-independent!)
+// Evaluates crisp crater rims & shadowed bowls at any distance from 384,000 km down to 1 m!
+void evalPixelCraterLayer(vec3 p, float freq, float strength, float pxPerM, inout vec3 gradOut, inout float rimOut) {
+  float cellM = 1737000.0 / freq;
+  // Nyquist anti-aliasing: smooth fade-out when craters shrink below ~2.5 pixels on screen
+  float nyq = 1.0 - smoothstep(cellM * 0.08, cellM * 0.35, pxPerM);
+  if (nyq <= 0.005) return;
+
+  vec3 q = p * freq;
+  vec3 i = floor(q);
+  vec3 f = fract(q);
+  for (int dz = -1; dz <= 1; dz++) {
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        vec3 off = vec3(float(dx), float(dy), float(dz));
+        vec3 cell = i + off;
+        vec3 h = mHash33(cell);
+        if (h.x > 0.58) continue;
+        vec3 center = off + 0.18 + 0.64 * h;
+        vec3 diff = f - center;
+        float dist = length(diff);
+        float rad = mix(0.16, 0.44, h.y * h.y);
+        if (dist >= rad * 1.45 || dist < 1e-4) continue;
+        float r = dist / rad;
+        // Smooth radial derivative of bowl + raised rim (dh/dr)
+        float dBowl = smoothstep(0.50, 0.95, r) * (1.0 - smoothstep(0.92, 1.05, r)) * 2.2;
+        float dRim  = -exp(-pow((r - 1.02) / 0.18, 2.0)) * ((r - 1.02) / 0.18) * 0.95;
+        float slope = (dBowl + dRim) * strength * nyq * (0.55 + 0.45 * h.z);
+        gradOut += (diff / dist) * slope;
+        // Subtle bright ejecta rim halo & slightly darker floor
+        rimOut += (exp(-pow((r - 1.0) / 0.16, 2.0)) * 0.16 - (1.0 - smoothstep(0.0, 0.82, r)) * 0.10) * nyq;
+      }
+    }
+  }
+}
+
 void main() {
   vec3 N = normalize(vNormal);
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
   vec3 L = uSunDirInt.xyz;
   float mobile = uOriginModMobile.w;
 
-  // Crisp Moon-local regolith micro-relief & boulder grit (locked to lunar frame -> zero drift!)
+  // Exact Moon-centered unit sphere direction passed in vFeature.xyz (100% locked to Moon!)
+  vec3 moonDir = (length(vFeature.xyz) > 0.1) ? normalize(vFeature.xyz) : N;
+  vec3 regAlbedo = vColor;
+
+  // Multi-scale pixel-space lunar craters (visible from orbit & Earth, seamless across all LOD levels!)
+  vec3 cGrad = vec3(0.0);
+  float cRim = 0.0;
+  evalPixelCraterLayer(moonDir, 10.0,  0.42, vPxPerM, cGrad, cRim); // Giant ~170 km basins & major craters
+  evalPixelCraterLayer(moonDir, 36.0,  0.34, vPxPerM, cGrad, cRim); // Medium ~48 km craters
+  if (mobile < 0.5 || vPxPerM < 180.0) {
+    evalPixelCraterLayer(moonDir, 140.0, 0.28, vPxPerM, cGrad, cRim); // ~12 km craters
+  }
+  if (mobile < 0.5 && vPxPerM < 40.0) {
+    evalPixelCraterLayer(moonDir, 540.0, 0.22, vPxPerM, cGrad, cRim); // ~3 km craterlets
+  }
+  cGrad -= N * dot(cGrad, N);
+  float cgLen = length(cGrad);
+  if (cgLen > 0.85) cGrad *= (0.85 / cgLen);
+  N = normalize(N - cGrad);
+  regAlbedo *= clamp(1.0 + cRim, 0.72, 1.32);
+
+  // Close-up Moon-local regolith micro-relief & boulder grit (locked to lunar frame -> zero drift!)
   vec3 detailP = vWorld + uOriginModMobile.xyz;
   float wMacro = 1.0 - smoothstep(4.0, 36.0, vPxPerM);
   float wGrain = 1.0 - smoothstep(0.6, 8.0, vPxPerM);
-  vec3 regAlbedo = vColor;
   if (wMacro > 0.01) {
     vec4 gm = pNoise3Grad(detailP * (1.0 / 28.0), 128.0);
     vec3 tg = gm.yzw - N * dot(gm.yzw, N);
@@ -836,6 +906,7 @@ void main() {
     N = normalize(N - tg * (0.26 * wGrain));
   }
 
+  // Oren-Nayar dusty lunar regolith diffuse (crisp shadow terminators + opposition backscatter!)
   float ndl = max(dot(N, L), 0.0);
   float ndv = max(dot(N, V), 0.0);
   float sigma2 = 0.64;

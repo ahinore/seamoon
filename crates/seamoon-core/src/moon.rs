@@ -39,8 +39,8 @@ pub fn crater_scale(
     cell_m: f64, d_scale: f64, occupy: f64,
     spacing: f64, seed_base: i32,
 ) -> f64 {
-    // Skip entire crater scale when even the largest possible crater (0.40 * cell_m) is below min_rad
-    let min_rad = if spacing > 0.0 { 3.0 * spacing } else { 0.0 };
+    // Wider, gentler LOD fade window (1.8..12 * spacing) so geometric craters emerge gradually without popping!
+    let min_rad = if spacing > 0.0 { 1.8 * spacing } else { 0.0 };
     if 0.40 * cell_m <= min_rad {
         return 0.0;
     }
@@ -91,7 +91,7 @@ pub fn crater_scale(
                     let dz1 = pz - bz;
                     if dz1 >= rr || dz1 <= -rr { continue; }
                     let s = (dx1 * dx1 + dy1 * dy1 + dz1 * dz1).sqrt();
-                    let w = if spacing > 0.0 { smoothstep(3.0 * spacing, 8.0 * spacing, rad) } else { 1.0 };
+                    let w = if spacing > 0.0 { smoothstep(1.8 * spacing, 12.0 * spacing, rad) } else { 1.0 };
                     if w > 0.0 {
                         let depth = rad * (0.04 + 0.14 * hash3a(ix, iy, iz, sb + 2)) * d_scale;
                         sum += crater_profile(s, rad, depth) * w;

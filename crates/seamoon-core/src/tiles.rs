@@ -159,7 +159,14 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 d
             };
 
-            let r = if skirt { radius + h - skirt_depth } else { radius + h };
+            let r = if skirt {
+                radius + h - skirt_depth
+            } else if kind == BodyKind::Earth && h < 0.0 && spacing > 4000.0 {
+                // Sink coarse orbital seabed well below sea-mesh chord sagitta so seabed NEVER pokes through ocean!
+                radius + h - (spacing * spacing / (2.5 * radius)).max(3500.0)
+            } else {
+                radius + h
+            };
             let px = s_dir.x * r - center.x;
             let py = s_dir.y * r - center.y;
             let pz = s_dir.z * r - center.z;
@@ -199,7 +206,8 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
 
             let (col, moist, ft) = match kind {
                 BodyKind::Moon => {
-                    (moon_color(d.x, d.y, d.z, h, slope), 0.0, [0.0f32; 4])
+                    // Store exact Moon-centered unit direction in aFeature.xyz for seamless orbital-to-surface crater shading!
+                    (moon_color(d.x, d.y, d.z, h, slope), 0.0, [d.x as f32, d.y as f32, d.z as f32, 1.0])
                 }
                 _ => {
                     let m = terrain_moisture(d.x, d.y, d.z);
@@ -362,10 +370,10 @@ pub fn build_moon_fallback_mesh(res_per_face: usize, inset: f64) -> (Vec<f32>, V
                 vertices.push(0.0);
                 vertices.push(0.0);
                 vertices.push(lat_rad);
-                vertices.push(0.0);
-                vertices.push(0.0);
-                vertices.push(0.0);
-                vertices.push(0.0);
+                vertices.push(d.x as f32);
+                vertices.push(d.y as f32);
+                vertices.push(d.z as f32);
+                vertices.push(1.0);
             }
         }
         for j in 0..res {
