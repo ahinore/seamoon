@@ -1244,12 +1244,13 @@ for (let i = 0; i < speedup; i++) {
   if (cruiseHudEl) {
     cruiseHudEl.style.display = rig.cruiseMode ? 'block' : 'none';
     if (rig.cruiseMode) {
+      // Align artificial horizon bars with the real outside horizon (+bankDeg clockwise when banked left!)
       const bankDeg = THREE.MathUtils.radToDeg(rig.cruiseBank);
-      cruiseHudEl.style.transform = `translate(-50%, -50%) rotate(${(-bankDeg).toFixed(1)}deg)`;
+      cruiseHudEl.style.transform = `translate(-50%, -50%) rotate(${bankDeg.toFixed(1)}deg)`;
     }
   }
   const cruiseLine = rig.cruiseMode
-    ? `CRUISE FLIGHT  ${Math.round(rig.currentSpeed * 3.6)} km/h (${fmtDist(rig.currentSpeed)}/s)  bank ${THREE.MathUtils.radToDeg(rig.cruiseBank).toFixed(0)}°`
+    ? `CRUISE FLIGHT  ${Math.round(rig.currentSpeed * 3.6)} km/h (${fmtDist(rig.currentSpeed)}/s)  bank ${(-THREE.MathUtils.radToDeg(rig.cruiseBank)).toFixed(0)}°`
     : null;
 
   hud.update([

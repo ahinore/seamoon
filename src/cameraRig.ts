@@ -43,8 +43,10 @@ export class CameraRig {
   vehicleMode = false;
   /** Current forward cruise speed in m/s (adjustable via W/S in cruiseMode). */
   cruiseSpeed = 120;
-  /** Smoothed visual bank angle (rad) during coordinated turns in cruiseMode. */
+  /** Smoothed visual bank angle (rad, + = left wing down / left turn, - = right wing down). */
   cruiseBank = 0;
+  private cruiseYawVel = 0;
+  private cruisePitchVel = 0;
   /** M11w20f: the scripted autopilot owns the pose while this is true —
    * auto-level must not fight it. Exiting the nadir skip cone with a scripted
    * orientation up to a half-roll away from level read as a sudden clunk
@@ -241,6 +243,8 @@ export class CameraRig {
     const agl = Math.max(this.getAltitude(), 0);
     this.cruiseSpeed = clamp(agl * 0.35, 75, 1200);
     this.cruiseBank = 0;
+    this.cruiseYawVel = 0;
+    this.cruisePitchVel = 0;
   }
 
   update(dt: number): void {
@@ -284,7 +288,7 @@ export class CameraRig {
     // ---- Airplane Cruise Auto-Forward Mode (C key) ----
     if (this.cruiseMode) {
       if (Math.abs(this.smoothYaw) > 1e-6 || Math.abs(this.smoothPitch) > 1e-6) {
-        const alpha = 1 - Math.exp(-dt * 36);
+        const alpha = 1 - Math.exp(-dt * 24);
         const dyaw = this.smoothYaw * alpha;
         const dpitch = this.smoothPitch * alpha;
         this.pendingYaw += dyaw;
@@ -292,11 +296,24 @@ export class CameraRig {
         this.smoothYaw -= dyaw;
         this.smoothPitch -= dpitch;
       }
-      const turnRate = 1.05 * dt;
-      if (k.has('ArrowLeft') || k.has('KeyA')) this.pendingYaw += turnRate;
-      if (k.has('ArrowRight') || k.has('KeyD')) this.pendingYaw -= turnRate;
-      if (k.has('ArrowUp')) this.pendingPitch += turnRate * 0.85;
-      if (k.has('ArrowDown')) this.pendingPitch -= turnRate * 0.85;
+      const keyTurnRate = 0.95; // rad/s
+      let keyYaw = 0;
+      let keyPitch = 0;
+      if (k.has('ArrowLeft') || k.has('KeyA')) keyYaw += keyTurnRate;
+      if (k.has('ArrowRight') || k.has('KeyD')) keyYaw -= keyTurnRate;
+      if (k.has('ArrowUp')) keyPitch += keyTurnRate * 0.78;
+      if (k.has('ArrowDown')) keyPitch -= keyTurnRate * 0.78;
+
+      // Combine mouse impulse + keyboard turn into smooth aerodynamic angular rates
+      const mouseYawRate = dt > 1e-4 ? clamp(this.pendingYaw / dt, -2.2, 2.2) : 0;
+      const mousePitchRate = dt > 1e-4 ? clamp(this.pendingPitch / dt, -1.8, 1.8) : 0;
+      const targetYawRate = keyYaw + mouseYawRate;
+      const targetPitchRate = keyPitch + mousePitchRate;
+      const resp = 1 - Math.exp(-dt * 8.5);
+      this.cruiseYawVel += (targetYawRate - this.cruiseYawVel) * resp;
+      this.cruisePitchVel += (targetPitchRate - this.cruisePitchVel) * resp;
+      const stepYaw = this.cruiseYawVel * dt;
+      const stepPitch = this.cruisePitchVel * dt;
 
       const alt = Math.max(this.getAltitude(), 0);
       // Smooth throttle adjustment: W speeds up, S brakes, Shift gives afterburner boost
@@ -306,26 +323,27 @@ export class CameraRig {
       const effSpeed = this.cruiseSpeed * this.speedMultiplier * (this.boost ? 2.5 : 1);
       this.currentSpeed = effSpeed;
 
-      // Coordinated aircraft bank angle proportional to current turn rate
-      const yawRate = dt > 1e-4 ? this.pendingYaw / dt : 0;
-      const targetBank = clamp(-yawRate * 0.62, -0.82, 0.82); // up to ~47 deg bank into turn
-      this.cruiseBank += (targetBank - this.cruiseBank) * (1 - Math.exp(-dt * 6.0));
+      // Coordinated aircraft bank INTO the turn:
+      // In Three.js camera space (-Z forward, +Z backward), positive rotation around +Z
+      // lowers the left wing (-X) and raises the right wing (+X) -> LEFT BANK for LEFT turn (+yawVel)!
+      const targetBank = clamp(this.cruiseYawVel * 0.58, -0.78, 0.78); // up to ~45 deg bank into turn
+      this.cruiseBank += (targetBank - this.cruiseBank) * (1 - Math.exp(-dt * 5.5));
 
       // Apply yaw around local zenith + pitch around local horizontal right, then apply coordinated bank!
       const q = this.camera.quaternion;
       this.fwd.set(0, 0, -1).applyQuaternion(q);
       this.zenith.copy(this.getUp()).normalize();
       if (this.zenith.lengthSq() > 0.5) {
-        if (this.pendingYaw !== 0) {
-          this.tmpQ.setFromAxisAngle(this.zenith, this.pendingYaw);
+        if (Math.abs(stepYaw) > 1e-6) {
+          this.tmpQ.setFromAxisAngle(this.zenith, stepYaw);
           this.fwd.applyQuaternion(this.tmpQ).normalize();
         }
         this.rightH.crossVectors(this.fwd, this.zenith);
         if (this.rightH.lengthSq() > 1e-4) {
           this.rightH.normalize();
-          if (this.pendingPitch !== 0) {
+          if (Math.abs(stepPitch) > 1e-6) {
             const curPitch = Math.asin(clamp(this.fwd.dot(this.zenith), -1, 1));
-            const nextPitch = clamp(curPitch + this.pendingPitch, -1.42, 1.42);
+            const nextPitch = clamp(curPitch + stepPitch, -1.42, 1.42);
             const dp = nextPitch - curPitch;
             this.tmpQ.setFromAxisAngle(this.rightH, dp);
             this.fwd.applyQuaternion(this.tmpQ).normalize();
