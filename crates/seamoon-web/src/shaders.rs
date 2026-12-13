@@ -1223,7 +1223,8 @@ void main() {
 }
 
 /// Batched Instanced Vertex Shader (shared by Forest Trees & 3D Procedural City Buildings!).
-/// Aligns every instance's +Y axis cleanly along Earth's local radial up vector!
+/// Uses a strictly RIGHT-HANDED local tangent frame (east, up, south = east x up) so CCW building meshes
+/// never invert winding under GL_CULL_FACE!
 pub fn scatter_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n\
@@ -1233,7 +1234,7 @@ pub fn scatter_vs() -> String {
          layout(location = 3) in vec4 iPosScaleXZ;\n\
          layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
          {FRAME_UBO_GLSL}\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout float vPart;\nout float vSeed;\nout float vKind;\n{}",
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec2 vWallUv;\nout float vPart;\nout float vSeed;\nout float vKind;\n{}",
         r#"
 void main() {
   // Smooth distance scale-in/fade-out (uCamUpPad.w = maxScatterDistM) -> ZERO abrupt popping at horizon!
@@ -1248,20 +1249,24 @@ void main() {
   vec3 up = uPlanetUpTime.xyz;
   vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
   vec3 east = normalize(cross(refA, up));
-  vec3 north = cross(up, east);
+  vec3 south = cross(east, up); // RIGHT-HANDED: det(east, up, south) = +1!
 
   float rot = iScaleYRotSeedKind.y;
   float cs = cos(rot), sn = sin(rot);
-  vec3 rx = east * cs + north * sn;
-  vec3 rz = -east * sn + north * cs;
+  vec3 rx = east * cs + south * sn;
+  vec3 rz = -east * sn + south * cs;
 
-  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w) * distFade;
+  vec3 localScaled = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vec3 sp = localScaled * distFade;
   vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
   vec3 wNorm = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
 
   vWorld = wPos;
   vNormal = wNorm;
-  vLocal = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vLocal = localScaled;
+  // Exact local-space facade meters UV (100% independent of latitude, longitude & rotation!)
+  float wallH = (abs(aNormal.x) > 0.5) ? localScaled.z : localScaled.x;
+  vWallUv = vec2(wallH + iPosScaleXZ.w * 0.5, max(localScaled.y, 0.0));
   vPart = aPart;
   vSeed = iScaleYRotSeedKind.z;
   vKind = iScaleYRotSeedKind.w;
@@ -1276,7 +1281,7 @@ pub fn tree_fs() -> String {
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vWallUv;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{}",
         r#"
@@ -1311,7 +1316,7 @@ pub fn building_fs() -> String {
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vWallUv;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{}",
         r#"
@@ -1332,33 +1337,47 @@ void main() {
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
 
-  vec3 concrete = mix(vec3(0.32, 0.34, 0.37), vec3(0.52, 0.49, 0.45), vSeed);
-  vec3 glassCol = mix(vec3(0.14, 0.22, 0.30), vec3(0.24, 0.32, 0.40), vSeed);
-  vec3 roofCol = mix(vec3(0.24, 0.25, 0.27), vec3(0.36, 0.26, 0.21), vSeed * (1.0 - vKind));
+  vec3 concrete = mix(vec3(0.36, 0.38, 0.41), vec3(0.58, 0.54, 0.49), vSeed);
+  vec3 glassFrame = mix(vec3(0.18, 0.24, 0.32), vec3(0.28, 0.34, 0.40), vSeed);
+  vec3 roofCol = mix(vec3(0.24, 0.25, 0.27), vec3(0.38, 0.27, 0.21), vSeed * (1.0 - vKind));
+  vec3 pentCol = mix(vec3(0.26, 0.28, 0.30), vec3(0.34, 0.36, 0.38), vSeed);
 
-  vec3 albedo = mix(concrete, glassCol, vKind * 0.7);
+  vec3 albedo = mix(concrete, glassFrame, vKind * 0.65);
   vec3 emissive = vec3(0.0);
+  float glassMask = 0.0;
 
   if (vPart < 0.5) {
-    // Procedural architectural window grid!
-    float horiz = (abs(N.x) > 0.5) ? vLocal.z : vLocal.x;
-    vec2 cell = vec2(horiz * 0.32, vLocal.y * 0.28);
+    // Crisp architectural floor-by-floor window grid (3.4m floor height, 2.8m bay width)
+    vec2 cell = vec2(vWallUv.x / 2.8, vWallUv.y / 3.4);
     vec2 f = fract(cell);
-    float win = step(0.18, f.x) * step(f.x, 0.82) * step(0.24, f.y) * step(f.y, 0.78);
-    albedo = mix(albedo, vec3(0.09, 0.14, 0.20), win * 0.75);
-    float night = smoothstep(0.10, -0.10, sunH);
-    float lit = step(0.45, bHash(floor(cell) + vec2(vSeed * 41.0, vKind * 13.0)));
-    emissive = vec3(1.0, 0.82, 0.48) * win * lit * (0.04 + 1.85 * night);
-  } else {
+    float marginX = mix(0.20, 0.10, vKind);
+    float marginY = mix(0.24, 0.16, vKind);
+    float win = step(marginX, f.x) * step(f.x, 1.0 - marginX) * step(marginY, f.y) * step(f.y, 1.0 - marginY);
+    // Ground-floor lobby band
+    float lobby = 1.0 - smoothstep(3.2, 4.4, vWallUv.y);
+    glassMask = clamp(win + lobby * 0.6, 0.0, 1.0);
+    float roomRnd = bHash(floor(cell) + vec2(vSeed * 41.0, vKind * 13.0));
+    vec3 winTint = mix(vec3(0.07, 0.12, 0.19), vec3(0.14, 0.24, 0.34), vKind * (0.4 + 0.6 * roomRnd));
+    albedo = mix(albedo, winTint, glassMask * 0.82);
+
+    float night = smoothstep(0.12, -0.08, sunH);
+    float lit = step(mix(0.52, 0.38, vKind), roomRnd);
+    vec3 warmLamp = mix(vec3(1.0, 0.80, 0.46), vec3(0.82, 0.90, 1.0), step(0.84, roomRnd));
+    emissive = warmLamp * win * lit * (0.04 + 2.1 * night);
+  } else if (vPart < 1.5) {
     albedo = roofCol;
+  } else {
+    albedo = pentCol;
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
   vec3 H = normalize(sunDir + V);
-  float spec = pow(max(dot(N, H), 0.0), 48.0) * (0.12 + 0.35 * vKind) * ndl;
-  float ao = clamp(0.48 + 0.52 * clamp(vLocal.y / 18.0, 0.0, 1.0), 0.40, 1.0);
-  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.46, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt)) * ao
-           + sunIrrad * spec + emissive;
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+  float spec = pow(max(dot(N, H), 0.0), mix(24.0, 84.0, glassMask)) * (0.08 + 0.55 * glassMask) * ndl;
+  vec3 skyRefl = skyMs * (0.18 + 0.55 * fresnel) * glassMask * (0.25 + 0.75 * dayAmt);
+  float ao = clamp(0.46 + 0.54 * clamp(vLocal.y / 16.0, 0.0, 1.0), 0.38, 1.0);
+  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt)) * ao
+           + sunIrrad * spec + skyRefl + emissive;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#

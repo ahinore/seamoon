@@ -77,21 +77,49 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let world_p = d.scale(R_EARTH + h);
             let rel = world_p.sub(cell_center);
 
-            // 1. Procedural 3D City Buildings (highrise downtown -> midrise -> residential)
-            if feat.urban > 0.16 && slope < 0.18 && h_pick < feat.urban * 0.92 {
-                let is_core = feat.urban > 0.55;
-                let width = if is_core { 18.0 + 22.0 * h_sz } else { 11.0 + 16.0 * h_sz };
-                let height = if is_core {
-                    38.0 + 135.0 * (feat.urban - 0.45).clamp(0.0, 1.0) * (0.4 + 0.6 * h_sz)
-                } else {
-                    10.0 + 26.0 * feat.urban * (0.5 + 0.5 * h_sz)
-                };
-                out.buildings.extend_from_slice(&[
-                    rel.x as f32, rel.y as f32, rel.z as f32,
-                    width as f32, height as f32, rot as f32,
-                    h_sz as f32, if is_core { 1.0 } else { 0.0 },
-                ]);
-                out.building_count += 1;
+            // 1. Procedural 3D City Buildings (street-grid aligned downtown skyscrapers -> midrise -> residential!)
+            // Subdivide urban cells into a crisp 2x2 city-block cluster (~34-40 m spacing) for authentic skylines!
+            if feat.urban > 0.14 && slope < 0.24 {
+                let sub_n: usize = if mobile { 1 } else { 2 };
+                for sy in 0..sub_n {
+                    for sx in 0..sub_n {
+                        let sub_seed = seed_base + 101 * (sx as i32) + 211 * (sy as i32);
+                        let hp = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 37);
+                        let density_gate = (0.35 + feat.urban * 0.72).min(0.95);
+                        if hp > density_gate {
+                            continue;
+                        }
+                        let sjx = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 13);
+                        let sjy = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 29);
+                        let su = u0 + (gx as f64 + (sx as f64 + 0.18 + 0.64 * sjx) / (sub_n as f64)) * cell_u;
+                        let sv = v0 + (gy as f64 + (sy as f64 + 0.18 + 0.64 * sjy) / (sub_n as f64)) * cell_u;
+                        let sd = cube_to_sphere_dir(key.face, su, sv);
+                        let sh = terrain_height(sd.x, sd.y, sd.z, 0.0);
+                        if sh < 3.0 || sh > 520.0 {
+                            continue;
+                        }
+                        let s_sz = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 53);
+                        let s_var = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 79);
+                        let is_core = feat.urban > 0.44 || (feat.urban > 0.30 && s_var > 0.55);
+                        let width = if is_core { 16.0 + 20.0 * s_sz } else { 11.0 + 14.0 * s_sz };
+                        let height = if is_core {
+                            42.0 + 148.0 * ((feat.urban - 0.28) / 0.72).clamp(0.0, 1.0) * (0.35 + 0.65 * s_var * s_var)
+                        } else {
+                            11.0 + 28.0 * feat.urban * (0.45 + 0.55 * s_var)
+                        };
+                        // Snap downtown & midrise buildings to street-grid cardinal angles (0/90/180/270 deg)
+                        let q_rot = ((s_var * 4.0).floor() as f64) * std::f64::consts::FRAC_PI_2
+                            + if is_core { 0.0 } else { (sjx - 0.5) * 0.16 };
+                        let swp = sd.scale(R_EARTH + sh);
+                        let srel = swp.sub(cell_center);
+                        out.buildings.extend_from_slice(&[
+                            srel.x as f32, srel.y as f32, srel.z as f32,
+                            width as f32, height as f32, q_rot as f32,
+                            s_sz as f32, if is_core { 1.0 } else { 0.0 },
+                        ]);
+                        out.building_count += 1;
+                    }
+                }
                 continue;
             }
 
@@ -165,8 +193,9 @@ pub fn build_tree_unit_mesh() -> (Vec<f32>, Vec<u16>) {
     (v, idx)
 }
 
-/// Build unit 3D architectural building mesh (box + rooftop mechanical penthouse, y=0..1, xz in [-0.5, 0.5]).
-/// `part`: 0.0 = facade walls (procedural lit windows!), 1.0 = roof slab.
+/// Build unit 3D architectural building mesh (main tower + rooftop mechanical penthouse, y=-0.22..1.08, xz in [-0.5, 0.5]).
+/// Strictly CCW outward-facing winding in right-handed (east, up, south) space!
+/// `part`: 0.0 = facade walls (procedural lit windows!), 1.0 = roof slab, 2.0 = rooftop mechanical penthouse.
 pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
     let mut v: Vec<f32> = Vec::new();
     let mut idx: Vec<u16> = Vec::new();
@@ -179,16 +208,24 @@ pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
         idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     };
 
-    let y0 = -0.06; // sink base slightly into slope so zero floating corners!
+    let y0 = -0.22; // sink foundation cleanly into slopes so zero floating corners!
     let y1 = 1.0;
     let s = 0.5;
-    // 4 facade walls
+    // Main tower: 4 CCW outward-facing facade walls + roof
     add_quad([-s, y0,  s], [ s, y0,  s], [ s, y1,  s], [-s, y1,  s], [ 0.0, 0.0,  1.0], 0.0);
     add_quad([ s, y0, -s], [-s, y0, -s], [-s, y1, -s], [ s, y1, -s], [ 0.0, 0.0, -1.0], 0.0);
     add_quad([ s, y0,  s], [ s, y0, -s], [ s, y1, -s], [ s, y1,  s], [ 1.0, 0.0,  0.0], 0.0);
     add_quad([-s, y0, -s], [-s, y0,  s], [-s, y1,  s], [-s, y1, -s], [-1.0, 0.0,  0.0], 0.0);
-    // Roof
     add_quad([-s, y1,  s], [ s, y1,  s], [ s, y1, -s], [-s, y1, -s], [ 0.0, 1.0,  0.0], 1.0);
+
+    // Rooftop mechanical penthouse / architectural crown (inset 0.28, height +0.08)
+    let ps = 0.26;
+    let py1 = 1.08;
+    add_quad([-ps, y1,  ps], [ ps, y1,  ps], [ ps, py1,  ps], [-ps, py1,  ps], [ 0.0, 0.0,  1.0], 2.0);
+    add_quad([ ps, y1, -ps], [-ps, y1, -ps], [-ps, py1, -ps], [ ps, py1, -ps], [ 0.0, 0.0, -1.0], 2.0);
+    add_quad([ ps, y1,  ps], [ ps, y1, -ps], [ ps, py1, -ps], [ ps, py1,  ps], [ 1.0, 0.0,  0.0], 2.0);
+    add_quad([-ps, y1, -ps], [-ps, y1,  ps], [-ps, py1,  ps], [-ps, py1, -ps], [-1.0, 0.0,  0.0], 2.0);
+    add_quad([-ps, py1,  ps], [ ps, py1,  ps], [ ps, py1, -ps], [-ps, py1, -ps], [ 0.0, 1.0,  0.0], 1.0);
 
     (v, idx)
 }
@@ -226,19 +263,31 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
             } else {
                 let m = terrain_moisture(d.x, d.y, d.z);
                 let lat_norm = d.y.clamp(-1.0, 1.0).asin().abs() / (std::f64::consts::PI * 0.5);
-                // Fast urban pocket check (matches terrain_features cities without redundant continent/river rebuild!)
+                // Exact urban pocket check matching `terrain_features` + `build_tile_scatter` (incl. slope check!)
                 let mut is_city = false;
                 if h >= 3.0 && h < 480.0 && lat_norm < 0.70 && m > -0.40 {
-                    let reg = grad_fbm3(d.x * 22.0, d.y * 22.0, d.z * 22.0, SEED + 911, 2, 0.0, 0.0);
-                    let blob = grad_fbm3(d.x * 175.0, d.y * 175.0, d.z * 175.0, SEED + 929, 2, 0.0, 0.0);
+                    let reg = grad_fbm3(d.x * 22.0, d.y * 22.0, d.z * 22.0, SEED + 911, 3, 0.0, 0.0);
+                    let blob = grad_fbm3(d.x * 175.0, d.y * 175.0, d.z * 175.0, SEED + 929, 3, 0.0, 0.0);
                     let coast_b = 0.24 * (1.0 - smoothstep(6.0, 95.0, h));
-                    if (reg * 0.45 + blob * 0.55 + coast_b) > 0.30 {
-                        is_city = true;
-                        let dist = (dx_m * dx_m + dz_m * dz_m).sqrt();
-                        if dist < best_city_dist {
-                            best_city_dist = dist;
-                            best_dx = dx_m;
-                            best_dz = dz_m;
+                    let raw_m = reg * 0.45 + blob * 0.55 + coast_b;
+                    if raw_m > 0.26 {
+                        let d_e = up.scale(R_EARTH).add(east.scale(dx_m + 35.0)).add(north.scale(dz_m)).normalize();
+                        let d_n = up.scale(R_EARTH).add(east.scale(dx_m)).add(north.scale(dz_m + 35.0)).normalize();
+                        let h_e = terrain_height(d_e.x, d_e.y, d_e.z, map_spacing);
+                        let h_n = terrain_height(d_n.x, d_n.y, d_n.z, map_spacing);
+                        let sl = (h_e - h).abs().max((h_n - h).abs()) / 35.0;
+                        let hab_lat = 1.0 - smoothstep(0.56, 0.72, lat_norm);
+                        let hab_sl = 1.0 - smoothstep(0.08, 0.20, sl);
+                        let hab_el = smoothstep(3.0, 8.0, h) * (1.0 - smoothstep(260.0, 520.0, h));
+                        let urb = smoothstep(0.18, 0.52, raw_m) * hab_lat * hab_sl * hab_el;
+                        if urb > 0.16 && sl < 0.20 {
+                            is_city = true;
+                            let dist = (dx_m * dx_m + dz_m * dz_m).sqrt();
+                            if dist < best_city_dist {
+                                best_city_dist = dist;
+                                best_dx = dx_m;
+                                best_dz = dz_m;
+                            }
                         }
                     }
                 }
