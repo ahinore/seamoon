@@ -17,7 +17,7 @@ Seamoon is a real-scale procedural Earth–Moon flight simulator built with **Ru
 ## Highlights
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Zero-Framework Rust + WASM + Raw WebGL2 Engine.** The entire terrain/moon/LOD/physics engine (`seamoon-core`) and GLSL ES 3.00 renderer (`seamoon-web`) compile to a ~`103 kB` gzipped WASM binary + ~`9 kB` TypeScript shell, driving a `R11F_G11F_B10F` 32-bit HDR pipeline with single-pass Filmic AgX tonemapping.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~115 KB Total Transfer).** The entire terrain/moon/LOD/physics engine (`seamoon-core`), GLSL ES 3.00 renderer (`seamoon-web`), and TypeScript shell load in just **3 files (~`115.5 KB` gzipped / ~`329.6 KB` uncompressed)** with zero external textures, models, or CDN assets — driving a `R11F_G11F_B10F` 32-bit HDR pipeline with single-pass Filmic AgX tonemapping.
 - **Apollo-Style Automatic Earth ⇄ Moon Voyage (`P`).** One button launches a continuous 4-stage cinematic flight:
   1. Coastal climb through volumetric cumulus clouds into the stratosphere
   2. Full-globe showcase of the departure world
@@ -27,6 +27,17 @@ Seamoon is a real-scale procedural Earth–Moon flight simulator built with **Ru
 - **Procedural World & Batched GPU Instancing.** Continents, alpine ridges, canyons, slope-aware rivers, coastal plains, forests, and 3D procedural cities are generated deterministically from noise; trees and buildings render in 2 batched `drawElementsInstanced` calls anchored to canonical LOD cells.
 - **High-Detail Lunar Surface.** Multi-scale orbital craters visible from Earth seamlessly blend into 5-octave Moon-anchored dusty regolith grit (`64 m` → `0.25 m`), rock flecks, and 3-octave 4096 m-periodic 3D Voronoi micro-craters (`256 m` / `32 m` / `6.4 m`) shaded with Hapke / Lommel–Seeliger lunar reflectance.
 - **Desktop & Mobile Touch Ready.** Includes Free Flight (6-DOF in space, auto-leveling below `25 km`), Cruise aircraft mode (`C`), terrain-tilting Surface Buggy (`B`), a live 2D Topographic Surface / Space Map (`M`), and a dual-thumb mobile touch HUD for iPhone / Android.
+
+### Runtime Download Size
+
+Everything — planets, atmosphere, volumetric clouds, oceans, forests, cities, and lunar craters — is generated procedurally at runtime from just **3 files** (smaller than a single typical web photo):
+
+| File | Transfer Size (gzip) | Uncompressed |
+|---|---:|---:|
+| `index.html` (HTML + CSS) | `2.4 KB` | `7.1 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `8.8 KB` | `26.1 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust engine, physics, LOD & all GLSL shaders) | `104.3 KB` | `296.4 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~115.5 KB` (`0.11 MB`)** | **`~329.6 KB` (`0.32 MB`)** |
 
 ---
 
