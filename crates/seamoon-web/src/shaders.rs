@@ -831,11 +831,9 @@ vec3 mHash33(vec3 p) {
   return fract((p.xxy + p.yxx) * p.zyx);
 }
 
-// Continuous 3D spherical crater normal + rim brightening layer (100% LOD-independent!)
-// Evaluates crisp crater rims & shadowed bowls at any distance from 384,000 km down to 1 m!
-void evalPixelCraterLayer(vec3 p, float freq, float strength, float pxPerM, inout vec3 gradOut, inout float rimOut) {
+// Continuous 3D spherical orbital crater normal + rim layer (100% LOD-independent, Earth-to-Moon orbit!)
+void evalOrbitalCraterLayer(vec3 p, float freq, float strength, float pxPerM, inout vec3 gradOut, inout float rimOut) {
   float cellM = 1737000.0 / freq;
-  // Nyquist anti-aliasing: smooth fade-out when craters shrink below ~2.5 pixels on screen
   float nyq = 1.0 - smoothstep(cellM * 0.08, cellM * 0.35, pxPerM);
   if (nyq <= 0.005) return;
 
@@ -855,73 +853,204 @@ void evalPixelCraterLayer(vec3 p, float freq, float strength, float pxPerM, inou
         float rad = mix(0.16, 0.44, h.y * h.y);
         if (dist >= rad * 1.45 || dist < 1e-4) continue;
         float r = dist / rad;
-        // Smooth radial derivative of bowl + raised rim (dh/dr)
         float dBowl = smoothstep(0.50, 0.95, r) * (1.0 - smoothstep(0.92, 1.05, r)) * 2.2;
         float dRim  = -exp(-pow((r - 1.02) / 0.18, 2.0)) * ((r - 1.02) / 0.18) * 0.95;
         float slope = (dBowl + dRim) * strength * nyq * (0.55 + 0.45 * h.z);
         gradOut += (diff / dist) * slope;
-        // Subtle bright ejecta rim halo & slightly darker floor
         rimOut += (exp(-pow((r - 1.0) / 0.16, 2.0)) * 0.16 - (1.0 - smoothstep(0.0, 0.82, r)) * 0.10) * nyq;
       }
     }
   }
 }
 
+// 4096m-periodic 3D Voronoi distance field for crisp close-up lunar micro-craters (256m / 32m / 4m)
+vec4 mVoroDist(vec3 p, float period, out float rnd) {
+  vec3 base = floor(p);
+  float best = 1e20;
+  vec3 bd = vec3(0.0, 0.0, 1.0);
+  vec3 bc = base;
+  for (int k = -1; k <= 1; ++k) {
+    for (int j = -1; j <= 1; ++j) {
+      for (int i = -1; i <= 1; ++i) {
+        vec3 cell = base + vec3(float(i), float(j), float(k));
+        vec3 cc = mod(cell, period);
+        vec3 h = mHash33(cc);
+        vec3 fp = cell + h;
+        vec3 d = p - fp;
+        float dd = dot(d, d);
+        if (dd < best) {
+          best = dd;
+          bd = d;
+          bc = cell;
+        }
+      }
+    }
+  }
+  float r = sqrt(best);
+  rnd = pHash3(mod(bc, period) + vec3(53.1, 11.7, 91.3));
+  return vec4(r, bd / max(r, 1e-5));
+}
+
+// Analytic parabolic crater bowl + raised rim profile: returns vec2(height, dHeight/dr)
+vec2 mCraterProfile(float r, float R, float D, float H) {
+  float Rr = 1.4 * R;
+  if (r < R) {
+    float t = r / R;
+    return vec2(D * (t * t - 1.0), 2.0 * D * r / (R * R));
+  }
+  if (r < Rr) {
+    float Rm = 1.2 * R;
+    float W = 0.2 * R;
+    float u = (r - Rm) / W;
+    return vec2(H * (1.0 - u * u), -2.0 * H * u / W);
+  }
+  return vec2(0.0, 0.0);
+}
+
+// One octave of 4096m-periodic micro-craters: tangent-plane slope + cavity AO + bright ejecta rim halo
+vec3 mCraterOctave(
+  vec3 p, float period, float baseR, float depthK, float rimK,
+  out float ao, out float rimGlow
+) {
+  float rnd;
+  vec4 v = mVoroDist(p, period, rnd);
+  float r = v.x;
+  vec3 rad = v.yzw;
+  float R = baseR * (0.45 + 0.85 * rnd);
+  float D = R * depthK * (0.7 + 0.6 * fract(rnd * 7.13));
+  float H = R * rimK;
+  vec2 pr = mCraterProfile(r, R, D, H);
+
+  float t = clamp(r / max(R, 1e-5), 0.0, 1.0);
+  ao = (r < R) ? -(1.0 - t * t) : 0.0;
+  float ring = exp(-pow((r - 1.18 * R) / (0.20 * R), 2.0));
+  float halo = 0.30 * exp(-max(r - R, 0.0) / (0.6 * R));
+  rimGlow = ring + halo;
+  return rad * pr.y;
+}
+
 void main() {
-  vec3 N = normalize(vNormal);
+  vec3 N0 = normalize(gl_FrontFacing ? vNormal : -vNormal);
+  vec3 N = N0;
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  float dist = distance(uCamPosAlt.xyz, vWorld);
   vec3 L = uSunDirInt.xyz;
   float mobile = uOriginModMobile.w;
 
   // Exact Moon-centered unit sphere direction passed in vFeature.xyz (100% locked to Moon!)
-  vec3 moonDir = (length(vFeature.xyz) > 0.1) ? normalize(vFeature.xyz) : N;
-  vec3 regAlbedo = vColor;
+  vec3 moonDir = (length(vFeature.xyz) > 0.1) ? normalize(vFeature.xyz) : N0;
+  vec3 albedo = vColor;
 
-  // Multi-scale pixel-space lunar craters (visible from orbit & Earth, seamless across all LOD levels!)
+  // 1. Orbital & long-range 3D spherical craters (visible from Earth & high orbit, seamless into surface!)
+  float wOrb = smoothstep(8000.0, 48000.0, dist);
   vec3 cGrad = vec3(0.0);
   float cRim = 0.0;
-  evalPixelCraterLayer(moonDir, 10.0,  0.42, vPxPerM, cGrad, cRim); // Giant ~170 km basins & major craters
-  evalPixelCraterLayer(moonDir, 36.0,  0.34, vPxPerM, cGrad, cRim); // Medium ~48 km craters
-  if (mobile < 0.5 || vPxPerM < 180.0) {
-    evalPixelCraterLayer(moonDir, 140.0, 0.28, vPxPerM, cGrad, cRim); // ~12 km craters
+  if (wOrb > 0.005) {
+    evalOrbitalCraterLayer(moonDir, 10.0,  0.44 * wOrb, vPxPerM, cGrad, cRim); // ~170 km basins
+    evalOrbitalCraterLayer(moonDir, 36.0,  0.36 * wOrb, vPxPerM, cGrad, cRim); // ~48 km craters
   }
-  if (mobile < 0.5 && vPxPerM < 40.0) {
-    evalPixelCraterLayer(moonDir, 540.0, 0.22, vPxPerM, cGrad, cRim); // ~3 km craterlets
+  if (dist > 1500.0 && (mobile < 0.5 || vPxPerM < 180.0)) {
+    float wMidOrb = smoothstep(1500.0, 14000.0, dist);
+    evalOrbitalCraterLayer(moonDir, 140.0, 0.30 * wMidOrb, vPxPerM, cGrad, cRim); // ~12 km craters
   }
-  cGrad -= N * dot(cGrad, N);
-  float cgLen = length(cGrad);
-  if (cgLen > 0.85) cGrad *= (0.85 / cgLen);
-  N = normalize(N - cGrad);
-  regAlbedo *= clamp(1.0 + cRim, 0.72, 1.32);
-
-  // Close-up Moon-local regolith micro-relief & boulder grit (locked to lunar frame -> zero drift!)
-  vec3 detailP = vWorld + uOriginModMobile.xyz;
-  float wMacro = 1.0 - smoothstep(4.0, 36.0, vPxPerM);
-  float wGrain = 1.0 - smoothstep(0.6, 8.0, vPxPerM);
-  if (wMacro > 0.01) {
-    vec4 gm = pNoise3Grad(detailP * (1.0 / 28.0), 128.0);
-    vec3 tg = gm.yzw - N * dot(gm.yzw, N);
-    N = normalize(N - tg * (0.22 * wMacro));
-    regAlbedo *= mix(0.86, 1.14, gm.x);
+  if (mobile < 0.5 && dist > 600.0 && vPxPerM < 45.0) {
+    float wSubOrb = smoothstep(600.0, 5000.0, dist);
+    evalOrbitalCraterLayer(moonDir, 540.0, 0.24 * wSubOrb, vPxPerM, cGrad, cRim); // ~3.2 km craters
   }
-  if (wGrain > 0.01 && mobile < 0.5) {
-    vec4 gf = pNoise3Grad(detailP * (1.0 / 4.5), 512.0);
-    vec3 tg = gf.yzw - N * dot(gf.yzw, N);
-    N = normalize(N - tg * (0.26 * wGrain));
+  if (abs(cGrad.x) + abs(cGrad.y) + abs(cGrad.z) > 1e-6) {
+    cGrad -= N0 * dot(cGrad, N0);
+    float cgLen = length(cGrad);
+    if (cgLen > 0.85) cGrad *= (0.85 / cgLen);
+    N = normalize(N - cGrad);
+    albedo *= clamp(1.0 + cRim, 0.72, 1.32);
   }
 
-  // Oren-Nayar dusty lunar regolith diffuse (crisp shadow terminators + opposition backscatter!)
-  float ndl = max(dot(N, L), 0.0);
-  float ndv = max(dot(N, V), 0.0);
-  float sigma2 = 0.64;
-  float A = 1.0 - 0.5 * (sigma2 / (sigma2 + 0.33));
-  float B = 0.45 * (sigma2 / (sigma2 + 0.09));
-  float cosPhi = dot(normalize(L - N * ndl + vec3(1e-5)), normalize(V - N * ndv + vec3(1e-5)));
-  float sinA = sqrt(max(0.0, 1.0 - min(ndl, ndv) * min(ndl, ndv)));
-  float tanB = sqrt(max(0.0, 1.0 - max(ndl, ndv) * max(ndl, ndv))) / max(max(ndl, ndv), 1e-4);
-  float oren = ndl * (A + B * max(0.0, cosPhi) * sinA * tanB);
+  // 2. Precision-safe 4096m-periodic Moon-anchored micro-regolith grit (4 octaves: 64m -> 16m -> 2.56m -> 0.4m)
+  // Exact screen-space footprint `fwidth(dp)` provides true anisotropic Nyquist anti-aliasing!
+  vec3 dp = vWorld + uOriginModMobile.xyz;
+  float pxM = max(length(fwidth(dp)), 1e-4);
 
-  vec3 col = regAlbedo * (vec3(1.0, 0.98, 0.95) * oren * 2.45 + vec3(0.005, 0.008, 0.014));
+  float wMacro = (1.0 - smoothstep(16000.0, 140000.0, dist)) * smoothstep(32.0, 10.0, pxM);
+  float wFine  = (1.0 - smoothstep(2500.0, 24000.0, dist))   * smoothstep(8.0,  2.5,  pxM);
+  float wMic   = (1.0 - smoothstep(180.0, 2200.0, dist))     * smoothstep(1.3,  0.4,  pxM);
+  float wUltra = (1.0 - smoothstep(12.0, mobile > 0.5 ? 95.0 : 180.0, dist)) * smoothstep(0.22, 0.06, pxM);
+  float sparkle = 0.0;
+  if (wMacro > 0.001) {
+    vec4 n64 = pNoise3Grad(dp * (1.0 / 64.0), 64.0);
+    vec3 g = n64.yzw * (0.50 * wMacro);
+    float grit = (n64.x - 0.5) * 0.28 * wMacro;
+    if (wFine > 0.001) {
+      vec4 n16 = pNoise3Grad(dp * (1.0 / 16.0), 256.0);
+      g += n16.yzw * (0.55 * wFine);
+      grit += (n16.x - 0.5) * 0.26 * wFine;
+    }
+    if (wMic > 0.001) {
+      vec4 n25 = pNoise3Grad(dp * (1.0 / 2.56), 1600.0);
+      g += n25.yzw * (0.46 * wMic);
+      grit += (n25.x - 0.5) * 0.20 * wMic;
+    }
+    if (wUltra > 0.001) {
+      vec4 n04 = pNoise3Grad(dp * (1.0 / 0.4), 10240.0);
+      g += n04.yzw * (0.32 * wUltra);
+      grit += (n04.x - 0.5) * 0.14 * wUltra;
+      sparkle = pow(max(0.0, n04.x - 0.65) / 0.35, 6.0);
+    }
+    g -= N0 * dot(g, N0);
+    N = normalize(N - g);
+    albedo *= clamp(1.0 + grit, 0.55, 1.48);
+  }
+
+  // 3. Multi-scale 4096m-periodic 3D Voronoi micro-craters (256m -> 32m -> 4m, AA-filtered!)
+  float wC256 = (1.0 - smoothstep(12000.0, 95000.0, dist)) * smoothstep(90.0, 24.0, pxM);
+  float wC32  = (1.0 - smoothstep(1400.0, 12000.0, dist))  * smoothstep(11.0,  3.0, pxM);
+  float wC4   = (1.0 - smoothstep(60.0, mobile > 0.5 ? 280.0 : 650.0, dist)) * smoothstep(1.4, 0.35, pxM);
+  float aoSum = 0.0;
+  float rimSum = 0.0;
+  vec3 gCrater = vec3(0.0);
+  if (wC256 > 0.002) {
+    float ao, rim;
+    vec3 gc = mCraterOctave(dp * (1.0 / 256.0), 16.0, 0.36, 0.32, 0.070, ao, rim);
+    gCrater += gc * (0.90 * wC256);
+    aoSum += ao * 0.92 * wC256;
+    rimSum += rim * 0.78 * wC256;
+  }
+  if (wC32 > 0.002) {
+    float ao, rim;
+    vec3 gc = mCraterOctave(dp * (1.0 / 32.0), 128.0, 0.34, 0.30, 0.065, ao, rim);
+    gCrater += gc * (0.78 * wC32);
+    aoSum += ao * wC32;
+    rimSum += rim * wC32;
+  }
+  if (wC4 > 0.002) {
+    float ao, rim;
+    vec3 gc = mCraterOctave(dp * (1.0 / 4.0), 1024.0, 0.34, 0.32, 0.075, ao, rim);
+    gCrater += gc * (0.64 * wC4);
+    aoSum += ao * 0.85 * wC4;
+    rimSum += rim * 0.85 * wC4;
+  }
+  if (abs(gCrater.x) + abs(gCrater.y) + abs(gCrater.z) > 1e-6) {
+    gCrater -= N0 * dot(gCrater, N0);
+    N = normalize(N - gCrater);
+  }
+  albedo *= clamp(1.0 + aoSum * 0.44 + rimSum * 0.36, 0.44, 1.62);
+
+  // 4. Hapke / Lommel-Seeliger dusty lunar reflectance + razor-sharp vacuum terminator & opposition surge!
+  float ndlS = dot(N, L);
+  float ndl = max(ndlS, 0.0);
+  float ndv = max(dot(N, V), 0.05);
+  float ls = (ndl / max(ndl + ndv, 0.08)) * 1.45;
+  float diff = mix(ndl, ls, 0.34);
+  diff *= smoothstep(-0.005, 0.045, ndlS);
+  float opp = pow(max(dot(V, L), 0.0), 10.0) * 0.28 * ndl;
+
+  // Balanced Linear HDR sunlit regolith (preserves full micro-contrast under AgX!) + subtle cool earthshine
+  vec3 col = albedo * (0.004 + (diff + opp) * 1.48) + vec3(0.002, 0.003, 0.006);
+
+  // Sunlit mineral micro-glint right up close
+  if (sparkle > 0.001) {
+    float lobe = pow(max(dot(reflect(-L, N), V), 0.0), 8.0);
+    col += vec3(1.0, 0.98, 0.94) * sparkle * lobe * wUltra * ndl * 0.55;
+  }
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
