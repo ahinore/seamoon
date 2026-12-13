@@ -1018,12 +1018,9 @@ float sampleCloudDensity(vec3 pKm, float timeSec, float mobile) {
   return d * 0.95;
 }
 
-// Static 4x4 Bayer ordered dither in [0, 1) — breaks raymarch banding with ZERO temporal flicker!
-float bayer4(vec2 fragCoord) {
-  ivec2 p = ivec2(fragCoord) & 3;
-  int d = p.x ^ p.y;
-  int v = ((d & 1) << 3) | ((p.y & 1) << 2) | (d & 2) | ((p.y >> 1) & 1);
-  return (float(v) + 0.5) * (1.0 / 16.0);
+// Static Interleaved Gradient Noise (Jimenez) — zero grid periodicity, zero temporal flicker!
+float ign(vec2 fragCoord) {
+  return fract(52.9829189 * fract(dot(fragCoord, vec2(0.06711056, 0.00583715))));
 }
 
 void main() {
@@ -1064,17 +1061,16 @@ void main() {
     t1 = (hitBot.x > 0.0) ? hitBot.x : hitTop.y;
   }
 
-  t1 = min(t1, min(tSceneKm, t0 + 55.0));
+  t1 = min(t1, min(tSceneKm, t0 + 42.0));
   if (t1 <= t0 + 0.05) { fragColor = vec4(0.0); return; }
 
   float mobile = uOriginModMobile.w;
   float timeSec = uPlanetUpTime.w;
   vec3 sunDir = uSunDirInt.xyz;
   float sunInt = uSunDirInt.w;
-  int steps = (mobile > 0.5) ? 14 : 26;
-  float dt = (t1 - t0) / float(steps);
-  // Static ordered dither (no timeSec noise -> 100% flicker-free clouds!)
-  float jitter = bayer4(gl_FragCoord.xy);
+  int steps = (mobile > 0.5) ? 18 : 28;
+  float span = t1 - t0;
+  float jitter = ign(gl_FragCoord.xy);
 
   float cosT = dot(rd, sunDir);
   float hg = mix(atmoPhaseM(cosT, 0.72), atmoPhaseM(cosT, -0.25), 0.25) * 4.5 + 0.35;
@@ -1084,14 +1080,18 @@ void main() {
 
   vec3 lightSum = vec3(0.0);
   float trans = 1.0;
+  float tPrev = t0;
 
-  for (int i = 0; i < 26; i++) {
+  for (int i = 0; i < 28; i++) {
     if (i >= steps || trans < 0.02) break;
-    float t = t0 + (float(i) + jitter) * dt;
+    float sNext = float(i + 1) / float(steps);
+    float tNext = t0 + span * (0.48 * sNext + 0.52 * sNext * sNext);
+    float dt = tNext - tPrev;
+    float t = tPrev + dt * jitter;
+    tPrev = tNext;
     vec3 p = roKm + rd * t;
     float dens = sampleCloudDensity(p, timeSec, mobile);
     if (dens > 0.002) {
-      // Fast 2-tap sun shadow self-extinction
       float odSun = sampleCloudDensity(p + sunDir * 0.45, timeSec, mobile) * 0.55
                   + sampleCloudDensity(p + sunDir * 1.15, timeSec, mobile) * 0.85;
       float beer = exp(-odSun * 1.45);
@@ -1220,9 +1220,15 @@ void main() {
     }
   }
 
-  // Composite low-res Volumetric Cumulus Clouds
+  // Composite low-res Volumetric Cumulus Clouds with 4-tap soft tent filter (zero dither stripes!)
   if (uFlags.y > 0.5 && camAltKm < 65.0 && underwaterDepthM < 0.45) {
-    vec4 cloud = texture(uCloudTex, vUv);
+    vec2 ct = 0.70 / max(vec2(textureSize(uCloudTex, 0)), vec2(1.0));
+    vec4 cloud = 0.25 * (
+      texture(uCloudTex, vUv + vec2(-ct.x, -ct.y)) +
+      texture(uCloudTex, vUv + vec2( ct.x, -ct.y)) +
+      texture(uCloudTex, vUv + vec2(-ct.x,  ct.y)) +
+      texture(uCloudTex, vUv + vec2( ct.x,  ct.y))
+    );
     col = col * clamp(1.0 - cloud.a, 0.0, 1.0) + cloud.rgb;
   }
 
