@@ -553,18 +553,23 @@ void main() {
   float pxFw  = length(fwidth(detailP));
   float pxM   = max(mix(pxMin * 1.25, pxFw * 0.42, 0.45), 1e-4);
 
-  // 5 exact-integer 4096m-periodic octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m
+  // 6 exact-integer 4096m-periodic octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m -> 0.0625m (6.25 cm!)
   float w64  = (1.0 - smoothstep(14000.0, 95000.0, dist)) * smoothstep(42.0, 12.0, pxM);
   float w16  = (1.0 - smoothstep(3200.0, 24000.0, dist))  * smoothstep(12.0,  3.0, pxM);
   float w4   = (1.0 - smoothstep(550.0, 4200.0, dist))    * smoothstep(3.2,   0.7, pxM);
   float w1   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 450.0 : 1050.0, dist)) * smoothstep(1.0, 0.22, pxM);
-  float w025 = (1.0 - smoothstep(18.0,  mobile > 0.5 ? 95.0  : 210.0, dist))  * smoothstep(0.32, 0.08, pxM);
+  float w025 = (1.0 - smoothstep(22.0,  mobile > 0.5 ? 110.0 : 240.0, dist))  * smoothstep(0.32, 0.08, pxM);
+  float w006 = (1.0 - smoothstep(5.0,   mobile > 0.5 ? 24.0  : 52.0, dist))   * smoothstep(0.085, 0.018, pxM);
 
   vec4 n64  = (w64  > 0.002) ? pNoise3Grad(detailP * (1.0 / 64.0),   64.0)    : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n16  = (w16  > 0.002) ? pNoise3Grad(detailP * (1.0 / 16.0),   256.0)   : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n4   = (w4   > 0.002) ? pNoise3Grad(detailP * (1.0 / 4.0),    1024.0)  : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n1   = (w1   > 0.002) ? pNoise3Grad(detailP * (1.0 / 1.0),    4096.0)  : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n025 = (w025 > 0.002) ? pNoise3Grad(detailP * (1.0 / 0.25),   16384.0) : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n006 = (w006 > 0.002) ? pNoise3Grad(detailP * 16.0,           65536.0) : vec4(0.5, 0.0, 0.0, 0.0);
+  // Crisp 2cm blade/sand micro-grain right beneath buggy wheels & low hovers
+  float w002 = (1.0 - smoothstep(1.5, mobile > 0.5 ? 7.0 : 16.0, dist)) * smoothstep(0.025, 0.006, pxM);
+  float g002 = (w002 > 0.002) ? (pNoise3Grad(detailP * 48.0, 196608.0).x - 0.5) * w002 : 0.0;
 
   vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
   vec3 north = cross(up, east);
@@ -601,21 +606,25 @@ void main() {
                   * (1.0 - forestW) * (1.0 - urbanW);
     float cliffW = max(canyonW, smoothstep(0.32, 0.66, slope)) * (1.0 - urbanW * 0.6);
 
-    // 1. Broad natural land mottling (eliminates smooth vertex-color interpolation!)
-    float macroVar = (n64.x - 0.5) * 0.24 * w64 + (n16.x - 0.5) * 0.22 * w16;
-    float microVar = (n4.x - 0.5) * 0.22 * w4 + (n1.x - 0.5) * 0.24 * w1 + (n025.x - 0.5) * 0.18 * w025;
+    // 1. Broad natural land mottling + crisp multi-scale micro-grain
+    float macroVar = (n64.x - 0.5) * 0.22 * w64 + (n16.x - 0.5) * 0.18 * w16;
+    float microVar = (n4.x - 0.5) * 0.18 * w4 + (n1.x - 0.5) * 0.20 * w1
+                   + (n025.x - 0.5) * 0.24 * w025 + (n006.x - 0.5) * 0.34 * w006 + g002 * 0.42;
 
-    // 2. Grasslands / Meadows: organic clumps, olive/emerald tufts & fine soil specks
+    // 2. Grasslands / Meadows: organic clumps, crisp grass blades & fine soil texture
     float grassMask = (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
     if (grassMask > 0.02 && w64 > 0.005) {
-      vec3 lushGrass = vec3(0.14, 0.27, 0.08);
-      vec3 dryGrass  = vec3(0.30, 0.32, 0.13);
-      vec3 soilSpeck = vec3(0.20, 0.16, 0.10);
-      float tuft = smoothstep(0.25, 0.78, n4.x * 0.58 + n1.x * 0.42);
-      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.9 + (n16.x - 0.5) * 0.45, 0.0, 1.0));
-      grassTex = mix(soilSpeck, grassTex, 0.52 + 0.48 * tuft);
-      grassTex *= clamp(1.0 + (n1.x - 0.5) * 0.32 * w1 + (n025.x - 0.5) * 0.26 * w025, 0.62, 1.42);
-      albedo = mix(albedo, grassTex, grassMask * (0.42 * w16 + 0.30 * w4));
+      vec3 lushGrass  = vec3(0.145, 0.275, 0.078);
+      vec3 dryGrass   = vec3(0.295, 0.315, 0.130);
+      vec3 bladeTip   = vec3(0.240, 0.355, 0.115);
+      vec3 soilSpeck  = vec3(0.185, 0.155, 0.105);
+      float tuft = smoothstep(0.24, 0.76, n4.x * 0.50 + n1.x * 0.32 + n025.x * 0.18);
+      float blade = smoothstep(0.42, 0.78, n006.x + g002 * 0.55);
+      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.9 + (n16.x - 0.5) * 0.40, 0.0, 1.0));
+      grassTex = mix(soilSpeck, grassTex, 0.62 + 0.38 * tuft);
+      grassTex = mix(grassTex, bladeTip, blade * 0.36 * w006);
+      grassTex *= clamp(1.0 + (n025.x - 0.5) * 0.26 * w025 + (n006.x - 0.5) * 0.36 * w006 + g002 * 0.46, 0.58, 1.48);
+      albedo = mix(albedo, grassTex, grassMask * (0.42 * w16 + 0.32 * w4));
     }
 
     // 3. Farmland patches with fine plowed crop furrows
@@ -723,17 +732,18 @@ void main() {
     }
   }
 
-  // Apply 5-octave tangent-plane micro-normal relief (crisp rock crags, grass bumps, sand & gravel!)
+  // Apply 6-octave tangent-plane micro-normal relief (crisp rock crags, grass blades, sand & gravel!)
   if (w64 > 0.002 && normalGain > 0.01) {
-    vec3 g = n64.yzw  * (0.28 * w64)
-           + n16.yzw  * (0.36 * w16)
-           + n4.yzw   * (0.42 * w4)
-           + n1.yzw   * (0.38 * w1)
-           + n025.yzw * (0.28 * w025);
+    vec3 g = n64.yzw  * (0.26 * w64)
+           + n16.yzw  * (0.34 * w16)
+           + n4.yzw   * (0.38 * w4)
+           + n1.yzw   * (0.36 * w1)
+           + n025.yzw * (0.34 * w025)
+           + n006.yzw * (0.44 * w006);
     g *= normalGain;
     g -= N0 * dot(g, N0);
     float gLen = length(g);
-    if (gLen > 0.85) g *= (0.85 / gLen);
+    if (gLen > 0.88) g *= (0.88 / gLen);
     N = normalize(N - g);
   }
 
