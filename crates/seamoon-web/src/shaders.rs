@@ -521,8 +521,10 @@ pub fn earth_fs() -> String {
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
         r#"
 void main() {
-  vec3 N = normalize(vNormal);
+  vec3 N0 = normalize(vNormal);
+  vec3 N = N0;
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  float dist = distance(uCamPosAlt.xyz, vWorld);
   vec3 camUp = uPlanetUpTime.xyz;
   float camAltKm = uCamPosAlt.w;
   vec3 sunDir = uSunDirInt.xyz;
@@ -538,20 +540,41 @@ void main() {
 
   float elev = vBiome.x;
   float slope = vBiome.y;
+  float moist = vBiome.z;
+  float absLat = clamp(abs(vBiome.w) / 1.5707963, 0.0, 1.0);
   float riverW = vFeature.x;
   float canyonW = vFeature.y;
   float urbanW = vFeature.z;
   float forestW = vFeature.w;
 
+  // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic screen footprint (zero shimmer!)
   vec3 detailP = vWorld + uOriginModMobile.xyz;
-  float wMacro = 1.0 - smoothstep(14.0, 52.0, vPxPerM);
-  float wMid   = 1.0 - smoothstep(2.2, 10.0, vPxPerM);
+  float pxMin = min(length(dFdx(detailP)), length(dFdy(detailP)));
+  float pxFw  = length(fwidth(detailP));
+  float pxM   = max(mix(pxMin * 1.25, pxFw * 0.42, 0.45), 1e-4);
 
-  vec4 nMacro = (wMacro > 0.001) ? pNoise3Grad(detailP * (1.0 / 96.0), 42.0) : vec4(0.5, 0.0, 0.0, 0.0);
-  vec4 nMid   = (wMid > 0.001 && mobile < 0.5) ? pNoise3Grad(detailP * (1.0 / 16.0), 256.0) : vec4(0.5, 0.0, 0.0, 0.0);
+  // 5 exact-integer 4096m-periodic octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m
+  float w64  = (1.0 - smoothstep(14000.0, 95000.0, dist)) * smoothstep(42.0, 12.0, pxM);
+  float w16  = (1.0 - smoothstep(3200.0, 24000.0, dist))  * smoothstep(12.0,  3.0, pxM);
+  float w4   = (1.0 - smoothstep(550.0, 4200.0, dist))    * smoothstep(3.2,   0.7, pxM);
+  float w1   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 450.0 : 1050.0, dist)) * smoothstep(1.0, 0.22, pxM);
+  float w025 = (1.0 - smoothstep(18.0,  mobile > 0.5 ? 95.0  : 210.0, dist))  * smoothstep(0.32, 0.08, pxM);
+
+  vec4 n64  = (w64  > 0.002) ? pNoise3Grad(detailP * (1.0 / 64.0),   64.0)    : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n16  = (w16  > 0.002) ? pNoise3Grad(detailP * (1.0 / 16.0),   256.0)   : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n4   = (w4   > 0.002) ? pNoise3Grad(detailP * (1.0 / 4.0),    1024.0)  : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n1   = (w1   > 0.002) ? pNoise3Grad(detailP * (1.0 / 1.0),    4096.0)  : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n025 = (w025 > 0.002) ? pNoise3Grad(detailP * (1.0 / 0.25),   16384.0) : vec4(0.5, 0.0, 0.0, 0.0);
+
+  vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
+  vec3 north = cross(up, east);
+  vec2 surfXY = vec2(dot(detailP, east), dot(detailP, north));
 
   vec3 albedo = vColor;
   float rough = 0.86;
+  float microSparkle = 0.0;
+  float normalGain = 1.0;
+
   bool isOrbitalOcean = (elev <= 0.0) && (camAltKm > 80.0);
   if (isOrbitalOcean) {
     // Rich NASA Blue Marble orbital ocean color & smooth specular sun-glint (ZERO sea-mesh grid!)
@@ -559,51 +582,158 @@ void main() {
     albedo = mix(vec3(0.014, 0.115, 0.210), vec3(0.003, 0.022, 0.072), depthT);
     rough = 0.22;
     N = up;
-  }
+    normalGain = 0.0;
+  } else if (elev <= 0.0) {
+    // Detailed shallow seabed: rippled coastal sand & rocky reef patches
+    float ripple = 0.5 + 0.5 * sin(surfXY.x * 1.9 + surfXY.y * 0.7 + n4.x * 4.5);
+    float grit = (n16.x - 0.5) * 0.24 * w16 + (n4.x - 0.5) * 0.20 * w4 + (ripple - 0.5) * 0.14 * w4
+               + (n1.x - 0.5) * 0.18 * w1;
+    albedo *= clamp(1.0 + grit, 0.58, 1.42);
+    normalGain = 0.95;
+  } else {
+    // ---- Biome-specific procedural surface textures ----
+    float snowLine = mix(2750.0, 320.0, smoothstep(0.55, 0.92, absLat));
+    float snowW = smoothstep(snowLine - 220.0, snowLine + 260.0, elev + (n64.x - 0.5) * 280.0)
+                * (1.0 - smoothstep(0.40, 0.68, slope));
+    float beachW = (1.0 - smoothstep(4.0, 18.0, elev + (n16.x - 0.5) * 5.0))
+                 * (1.0 - smoothstep(0.14, 0.30, slope)) * (1.0 - urbanW);
+    float desertW = (1.0 - smoothstep(0.24, 0.44, moist)) * (1.0 - snowW) * (1.0 - beachW)
+                  * (1.0 - forestW) * (1.0 - urbanW);
+    float cliffW = max(canyonW, smoothstep(0.32, 0.66, slope)) * (1.0 - urbanW * 0.6);
 
-  if (elev > 2.0) {
+    // 1. Broad natural land mottling (eliminates smooth vertex-color interpolation!)
+    float macroVar = (n64.x - 0.5) * 0.24 * w64 + (n16.x - 0.5) * 0.22 * w16;
+    float microVar = (n4.x - 0.5) * 0.22 * w4 + (n1.x - 0.5) * 0.24 * w1 + (n025.x - 0.5) * 0.18 * w025;
+
+    // 2. Grasslands / Meadows: organic clumps, olive/emerald tufts & fine soil specks
+    float grassMask = (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
+    if (grassMask > 0.02 && w64 > 0.005) {
+      vec3 lushGrass = vec3(0.14, 0.27, 0.08);
+      vec3 dryGrass  = vec3(0.30, 0.32, 0.13);
+      vec3 soilSpeck = vec3(0.20, 0.16, 0.10);
+      float tuft = smoothstep(0.25, 0.78, n4.x * 0.58 + n1.x * 0.42);
+      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.9 + (n16.x - 0.5) * 0.45, 0.0, 1.0));
+      grassTex = mix(soilSpeck, grassTex, 0.52 + 0.48 * tuft);
+      grassTex *= clamp(1.0 + (n1.x - 0.5) * 0.32 * w1 + (n025.x - 0.5) * 0.26 * w025, 0.62, 1.42);
+      albedo = mix(albedo, grassTex, grassMask * (0.42 * w16 + 0.30 * w4));
+    }
+
+    // 3. Farmland patches with fine plowed crop furrows
     float fieldMask = smoothstep(12.0, 40.0, elev) * (1.0 - smoothstep(260.0, 520.0, elev))
-                    * (1.0 - smoothstep(0.06, 0.16, slope)) * (1.0 - forestW) * (1.0 - urbanW);
-    if (fieldMask > 0.02 && wMacro > 0.01) {
-      vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
-      vec3 north = cross(up, east);
-      vec2 fuv = vec2(dot(detailP, east), dot(detailP, north)) * (1.0 / 320.0);
+                    * (1.0 - smoothstep(0.06, 0.16, slope)) * (1.0 - forestW) * (1.0 - urbanW) * (1.0 - desertW);
+    if (fieldMask > 0.02 && w64 > 0.01) {
+      vec2 fuv = surfXY * (1.0 / 320.0);
       float fid = pHash3(vec3(floor(fuv), 7.0));
-      vec3 crop = mix(vec3(0.24, 0.34, 0.14), vec3(0.42, 0.38, 0.20), fid);
-      albedo = mix(albedo, crop, fieldMask * 0.42 * wMacro);
+      vec3 crop = mix(vec3(0.22, 0.33, 0.12), vec3(0.44, 0.38, 0.18), fid);
+      float axis = (fid > 0.5) ? surfXY.x : surfXY.y;
+      float furrow = 0.5 + 0.5 * sin(axis * 1.85 + n4.x * 1.4);
+      crop *= 1.0 + (furrow - 0.5) * 0.24 * w4 + (n1.x - 0.5) * 0.22 * w1;
+      albedo = mix(albedo, crop, fieldMask * 0.46 * w64);
     }
 
-    albedo = mix(albedo, vec3(0.075, 0.175, 0.065), forestW * 0.72);
+    // 4. Forest floor: dappled mossy humus, leaf litter & fern patches under the canopy
+    if (forestW > 0.02) {
+      vec3 moss = vec3(0.065, 0.165, 0.055);
+      vec3 humus = vec3(0.11, 0.085, 0.050);
+      float dapple = smoothstep(0.28, 0.76, n16.x * 0.5 + n4.x * 0.5);
+      vec3 floorCol = mix(humus, moss, dapple) * clamp(1.0 + microVar * 1.15, 0.58, 1.45);
+      albedo = mix(albedo, floorCol, forestW * 0.78);
+      normalGain = mix(normalGain, 1.15, forestW);
+    }
 
-    float cliffW = max(canyonW, smoothstep(0.42, 0.72, slope));
+    // 5. Beaches & wet shoreline: wind sand ripples + glossy wet sand + quartz sparkle
+    if (beachW > 0.02) {
+      float wetW = 1.0 - smoothstep(0.4, 3.0, elev + (n4.x - 0.5) * 0.9);
+      float ripple = 0.5 + 0.5 * sin((surfXY.x * 0.82 + surfXY.y * 0.57) * 2.8 + n4.x * 3.6);
+      vec3 drySand = vec3(0.66, 0.59, 0.44) * (1.0 + (ripple - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.18 * w1 + (n025.x - 0.5) * 0.16 * w025);
+      vec3 wetSand = vec3(0.32, 0.28, 0.20) * (1.0 + (n1.x - 0.5) * 0.12 * w1);
+      albedo = mix(albedo, mix(drySand, wetSand, wetW), beachW * 0.85);
+      rough = mix(rough, mix(0.84, 0.24, wetW), beachW);
+      microSparkle += beachW * (1.0 - wetW) * pow(max(0.0, n025.x - 0.66) / 0.34, 5.5) * w025 * 0.55;
+      normalGain = mix(normalGain, 0.72, beachW);
+    }
+
+    // 6. Desert / arid plains: wind-blown ripples & rocky ochre scree
+    if (desertW > 0.02) {
+      float duneRip = 0.5 + 0.5 * sin((surfXY.x * 0.75 - surfXY.y * 0.66) * 1.4 + n16.x * 4.2);
+      float pebble = smoothstep(0.66, 0.86, n1.x) * 0.20 - smoothstep(0.34, 0.14, n1.x) * 0.22;
+      albedo *= mix(1.0, clamp(1.0 + (duneRip - 0.5) * 0.18 * w4 + pebble * w1 + microVar * 0.8, 0.60, 1.42), desertW);
+      normalGain = mix(normalGain, 1.15, desertW);
+    }
+
+    // 7. Cliffs, canyons & alpine rock: crisp strata + fractured crevices + coarse scree
     if (cliffW > 0.02) {
-      float strata = 0.5 + 0.5 * sin(elev * 0.14 + nMacro.x * 5.0);
-      vec3 redRock = mix(vec3(0.48, 0.24, 0.15), vec3(0.68, 0.44, 0.28), strata);
-      vec3 alpineRock = mix(vec3(0.32, 0.31, 0.30), vec3(0.52, 0.50, 0.48), strata);
-      albedo = mix(albedo, mix(alpineRock, redRock, canyonW), cliffW * 0.80);
+      float strata = 0.5 + 0.5 * sin(elev * 0.22 + n64.x * 4.5 + n16.x * 2.4 + n4.x * 0.9);
+      float crack = 1.0 - smoothstep(0.02, 0.16, abs(n4.x * 2.0 - 1.0));
+      float scree = smoothstep(0.65, 0.86, n1.x) * 0.24 - smoothstep(0.34, 0.14, n1.x) * 0.26;
+      vec3 redRock = mix(vec3(0.46, 0.22, 0.13), vec3(0.70, 0.44, 0.27), strata);
+      vec3 alpineRock = mix(vec3(0.24, 0.24, 0.25), vec3(0.50, 0.49, 0.47), strata);
+      vec3 rockCol = mix(alpineRock, redRock, canyonW);
+      rockCol *= clamp(1.0 - crack * 0.36 * w4 + scree * w1 + (n025.x - 0.5) * 0.24 * w025, 0.45, 1.48);
+      albedo = mix(albedo, rockCol, cliffW * 0.86);
+      rough = mix(rough, 0.92, cliffW);
+      normalGain = mix(normalGain, 1.65, cliffW);
     }
 
+    // 8. Alpine snow & polar ice: wind-carved sastrugi + sunlit ice crystal micro-sparkle
+    if (snowW > 0.02) {
+      float drift = 0.5 + 0.5 * sin((surfXY.x * 0.62 + surfXY.y * 0.78) * 0.95 + n16.x * 3.8);
+      vec3 snowCol = mix(vec3(0.74, 0.81, 0.90), vec3(0.95, 0.97, 1.0), 0.55 + 0.45 * drift);
+      snowCol *= clamp(1.0 + (n4.x - 0.5) * 0.12 * w4 + (n1.x - 0.5) * 0.10 * w1, 0.82, 1.12);
+      albedo = mix(albedo, snowCol, snowW * 0.88);
+      rough = mix(rough, 0.48, snowW);
+      microSparkle += snowW * pow(max(0.0, n025.x - 0.62) / 0.38, 6.0) * w025 * 1.15;
+      normalGain = mix(normalGain, 0.78, snowW);
+    }
+
+    // 9. Urban ground: arterial roads, sidewalks, plaza blocks & asphalt micro-grit
     if (urbanW > 0.05) {
-      vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
-      vec3 north = cross(up, east);
-      vec2 guv = vec2(dot(detailP, east), dot(detailP, north)) * (1.0 / 120.0);
+      vec2 guv = surfXY * (1.0 / 120.0);
       vec2 f = abs(fract(guv) - 0.5);
-      float road = 1.0 - smoothstep(0.38, 0.46, max(f.x, f.y));
-      albedo = mix(albedo, mix(vec3(0.28, 0.29, 0.30), vec3(0.14, 0.15, 0.16), road), urbanW * 0.85);
-      rough = mix(rough, 0.65, urbanW);
+      float road = 1.0 - smoothstep(0.39, 0.45, max(f.x, f.y));
+      float curb = smoothstep(0.37, 0.395, max(f.x, f.y)) * (1.0 - smoothstep(0.395, 0.415, max(f.x, f.y)));
+      vec2 lotUv = abs(fract(surfXY * (1.0 / 16.0)) - 0.5);
+      float pave = 1.0 - smoothstep(0.45, 0.49, max(lotUv.x, lotUv.y)) * 0.18 * w4;
+      vec3 concrete = vec3(0.28, 0.29, 0.30) * pave * (1.0 + (n16.x - 0.5) * 0.20 * w16 + (n1.x - 0.5) * 0.18 * w1);
+      vec3 asphalt = vec3(0.11, 0.12, 0.13) * (1.0 + (n1.x - 0.5) * 0.22 * w1 + (n025.x - 0.5) * 0.20 * w025);
+      vec3 uCol = mix(concrete, asphalt, road);
+      uCol = mix(uCol, vec3(0.42, 0.43, 0.42), curb * 0.55 * w4);
+      albedo = mix(albedo, uCol, urbanW * 0.88);
+      rough = mix(rough, mix(0.74, 0.56, road), urbanW);
+      normalGain = mix(normalGain, 0.55, urbanW);
     }
 
-    if (riverW > 0.35) {
-      float rw = smoothstep(0.35, 0.65, riverW);
-      albedo = mix(albedo, vec3(0.03, 0.12, 0.18), rw);
-      rough = mix(rough, 0.10, rw);
-      N = normalize(mix(N, up, rw * 0.92));
+    // Global multi-scale albedo crispness for remaining blended terrain
+    albedo *= clamp(1.0 + macroVar * 0.55 + microVar * 0.50, 0.62, 1.42);
+
+    // 10. Rivers & wet muddy/gravel riverbanks + animated river micro-ripples
+    if (riverW > 0.18) {
+      float bankW = smoothstep(0.18, 0.38, riverW) * (1.0 - smoothstep(0.38, 0.58, riverW));
+      albedo = mix(albedo, vec3(0.14, 0.12, 0.09) * (1.0 + (n1.x - 0.5) * 0.30 * w1), bankW * 0.72);
+      rough = mix(rough, 0.35, bankW);
+      if (riverW > 0.35) {
+        float rw = smoothstep(0.35, 0.65, riverW);
+        albedo = mix(albedo, vec3(0.025, 0.115, 0.175), rw);
+        rough = mix(rough, 0.09, rw);
+        vec4 wr = (w4 > 0.01) ? pNoise3Grad(detailP * (1.0 / 4.0) + east * (timeSec * 0.35), 1024.0) : vec4(0.5, 0.0, 0.0, 0.0);
+        vec3 rN = normalize(up - (wr.yzw - up * dot(wr.yzw, up)) * (0.14 * w4));
+        N = normalize(mix(N, rN, rw * 0.94));
+        normalGain *= (1.0 - rw);
+      }
     }
   }
 
-  if (wMacro > 0.01 && riverW < 0.35) {
-    vec3 g = nMacro.yzw * (0.20 * wMacro) + nMid.yzw * (0.14 * wMid);
-    g -= N * dot(g, N);
+  // Apply 5-octave tangent-plane micro-normal relief (crisp rock crags, grass bumps, sand & gravel!)
+  if (w64 > 0.002 && normalGain > 0.01) {
+    vec3 g = n64.yzw  * (0.28 * w64)
+           + n16.yzw  * (0.36 * w16)
+           + n4.yzw   * (0.42 * w4)
+           + n1.yzw   * (0.38 * w1)
+           + n025.yzw * (0.28 * w025);
+    g *= normalGain;
+    g -= N0 * dot(g, N0);
+    float gLen = length(g);
+    if (gLen > 0.85) g *= (0.85 / gLen);
     N = normalize(N - g);
   }
 
@@ -616,7 +746,11 @@ void main() {
 
   float ndl = max(dot(N, sunDir), 0.0);
   vec3 H = normalize(sunDir + V);
-  float spec = pow(max(dot(N, H), 0.0), mix(96.0, 12.0, rough)) * mix(0.45, 0.03, rough) * ndl;
+  float spec = pow(max(dot(N, H), 0.0), mix(96.0, 14.0, rough)) * mix(0.48, 0.04, rough) * ndl;
+  if (microSparkle > 0.001) {
+    float spLobe = pow(max(dot(reflect(-sunDir, N), V), 0.0), 12.0);
+    spec += microSparkle * spLobe * ndl * 0.85;
+  }
 
   vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt))
            + sunIrrad * spec;
