@@ -146,6 +146,10 @@ impl SeamoonEngine {
         self.sim.teleport_earth(lat_deg, lon_deg, alt_m, hdg_deg, pitch_deg);
     }
 
+    pub fn spawn_moon(&mut self) {
+        self.sim.spawn_moon_looking_at_earth();
+    }
+
     pub fn step_and_render(&mut self, dt_sec: f64) -> Result<(), JsValue> {
         let inst_fps = if dt_sec > 1e-4 { (1.0 / dt_sec).min(240.0) as f32 } else { 60.0 };
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;

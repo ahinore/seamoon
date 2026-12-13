@@ -147,6 +147,19 @@ impl FlightSim {
         self.refresh_altitude();
     }
 
+    /// Position camera on the Earth-facing lunar surface looking back up at Earth (same spot as Voyage arrival).
+    pub fn spawn_moon_looking_at_earth(&mut self) {
+        let dir = self.moon_center.neg().normalize().add(DVec3::new(0.18, 0.28, 0.12)).normalize();
+        let mh = moon_height(dir.x, dir.y, dir.z, 0.0);
+        self.cam_abs = self.moon_center.add(dir.scale(R_MOON + mh + 65.0));
+        self.origin = self.cam_abs;
+        self.mode = FlightMode::Free;
+        self.voyage = None;
+        let to_earth = self.cam_abs.neg().normalize();
+        self.look_along(to_earth, dir);
+        self.refresh_altitude();
+    }
+
     /// Position camera at explicit Earth `(lat, lon, alt_m)` with `(hdg_deg, pitch_deg)`.
     pub fn teleport_earth(&mut self, lat_deg: f64, lon_deg: f64, alt_m: f64, hdg_deg: f64, pitch_deg: f64) {
         let lat = lat_deg.to_radians();
@@ -630,6 +643,7 @@ impl FlightSim {
                 self.quat = self.quat.slerp(DQuat::from_basis(target_right, target_up, look_dir.neg()), (dt * 4.0).min(1.0));
                 if u >= 1.0 {
                     self.cam_abs = v.target_pos;
+                    self.origin = self.cam_abs;
                     self.mode = FlightMode::Free;
                     self.voyage = None;
                     return;

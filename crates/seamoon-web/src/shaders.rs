@@ -819,11 +819,21 @@ void main() {
   vec3 L = uSunDirInt.xyz;
   float mobile = uOriginModMobile.w;
 
-  float wGrain = 1.0 - smoothstep(1.5, 18.0, vPxPerM);
+  // Crisp Moon-local regolith micro-relief & boulder grit (locked to lunar frame -> zero drift!)
+  vec3 detailP = vWorld + uOriginModMobile.xyz;
+  float wMacro = 1.0 - smoothstep(4.0, 36.0, vPxPerM);
+  float wGrain = 1.0 - smoothstep(0.6, 8.0, vPxPerM);
+  vec3 regAlbedo = vColor;
+  if (wMacro > 0.01) {
+    vec4 gm = pNoise3Grad(detailP * (1.0 / 28.0), 128.0);
+    vec3 tg = gm.yzw - N * dot(gm.yzw, N);
+    N = normalize(N - tg * (0.22 * wMacro));
+    regAlbedo *= mix(0.86, 1.14, gm.x);
+  }
   if (wGrain > 0.01 && mobile < 0.5) {
-    vec4 g = pNoise3Grad((vWorld + uOriginModMobile.xyz) * 0.14, 128.0);
-    vec3 tg = g.yzw - N * dot(g.yzw, N);
-    N = normalize(N - tg * (0.28 * wGrain));
+    vec4 gf = pNoise3Grad(detailP * (1.0 / 4.5), 512.0);
+    vec3 tg = gf.yzw - N * dot(gf.yzw, N);
+    N = normalize(N - tg * (0.26 * wGrain));
   }
 
   float ndl = max(dot(N, L), 0.0);
@@ -836,7 +846,7 @@ void main() {
   float tanB = sqrt(max(0.0, 1.0 - max(ndl, ndv) * max(ndl, ndv))) / max(max(ndl, ndv), 1e-4);
   float oren = ndl * (A + B * max(0.0, cosPhi) * sinA * tanB);
 
-  vec3 col = vColor * (vec3(1.0, 0.98, 0.95) * oren * 2.45 + vec3(0.004, 0.006, 0.011));
+  vec3 col = regAlbedo * (vec3(1.0, 0.98, 0.95) * oren * 2.45 + vec3(0.005, 0.008, 0.014));
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#

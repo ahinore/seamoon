@@ -61,6 +61,9 @@ async function boot() {
       engine.teleport_earth(lat, lon, alt, hdg, pitch);
     }
   }
+  if (params.get('moon') === '1') {
+    engine.spawn_moon();
+  }
   if (params.has('sunElev')) {
     const se = Number(params.get('sunElev'));
     if (Number.isFinite(se)) engine.set_sun_elev(se);

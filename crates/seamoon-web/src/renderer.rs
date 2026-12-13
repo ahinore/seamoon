@@ -201,10 +201,10 @@ impl WebGlRenderer {
             max_elev: MOON_MAX_ELEV,
             res: m_res,
             tau_px: if mobile { 9.0 } else { 5.0 },
-            cap_px: if mobile { 1050.0 } else { 700.0 },
+            cap_px: if mobile { 950.0 } else { 650.0 },
             max_level: 15,
-            cache_limit: if mobile { 240 } else { 420 },
-            build_budget_per_frame: if mobile { 4 } else { 8 },
+            cache_limit: if mobile { 320 } else { 520 },
+            build_budget_per_frame: if mobile { 10 } else { 14 },
         });
 
         let earth_gpu = GpuTileLayer::new(&gl, BodyKind::Earth, e_res)?;
@@ -286,6 +286,8 @@ impl WebGlRenderer {
             self.earth_lod.mark_resident(k);
             self.sea_gpu.build_and_upload(&self.gl, k)?;
             self.sea_lod.mark_resident(k);
+            self.moon_gpu.build_and_upload(&self.gl, k)?;
+            self.moon_lod.mark_resident(k);
         }
         Ok(())
     }
@@ -352,42 +354,19 @@ impl WebGlRenderer {
             sun_intensity,
         );
 
-        // 2. Update QuadTree LOD & build missing tiles within strict frame-time budget (4ms mobile / 8ms desktop)
+        // 2. Update QuadTree LOD & build missing tiles within strict frame-time budget
+        // Prioritize Moon builds when in lunar SOI, Earth builds when in Earth SOI!
         let t0 = js_sys::Date::now();
         let build_budget_ms = if self.mobile { 4.5 } else { 8.5 };
-        let earth_plan = self.earth_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
-        self.earth_gpu.evict(gl, &earth_plan.evicted);
-        self.scatter.evict(&earth_plan.evicted);
-        for k in &earth_plan.evicted {
-            self.earth_centers.remove(k);
-        }
-        for (idx, &(k, _)) in earth_plan.build_queue.iter().enumerate() {
-            if idx > 0 && (js_sys::Date::now() - t0) > build_budget_ms {
-                break;
-            }
-            self.earth_gpu.build_and_upload(gl, k)?;
-            if let Some(t) = self.earth_gpu.tiles.get(&k) {
-                self.earth_centers.insert(k, t.center);
-            }
-            self.earth_lod.mark_resident(k);
-        }
-
-        let sea_plan = self.sea_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
-        self.sea_gpu.evict(gl, &sea_plan.evicted);
-        for (idx, &(k, _)) in sea_plan.build_queue.iter().enumerate() {
-            if idx > 0 && (js_sys::Date::now() - t0) > build_budget_ms + 1.5 {
-                break;
-            }
-            self.sea_gpu.build_and_upload(gl, k)?;
-            self.sea_lod.mark_resident(k);
-        }
-
         let cam_moon = sim.cam_abs.sub(sim.moon_center);
+        let moon_alt_km = ((cam_moon.len() - R_MOON) * 0.001) as f32;
+        let near_moon = sim.on_moon || cam_moon.len() < 18.0e6;
+
         let moon_plan = if cam_moon.len() < 80.0e6 {
             let mp = self.moon_lod.update(cam_moon, right, cam_up, fwd, fov_y, aspect, h as f64);
             self.moon_gpu.evict(gl, &mp.evicted);
             for (idx, &(k, _)) in mp.build_queue.iter().enumerate() {
-                if idx > 0 && (js_sys::Date::now() - t0) > build_budget_ms + 2.0 {
+                if idx > 0 && (js_sys::Date::now() - t0) > build_budget_ms {
                     break;
                 }
                 self.moon_gpu.build_and_upload(gl, k)?;
@@ -397,6 +376,37 @@ impl WebGlRenderer {
         } else {
             None
         };
+
+        let earth_plan = self.earth_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
+        self.earth_gpu.evict(gl, &earth_plan.evicted);
+        self.scatter.evict(&earth_plan.evicted);
+        for k in &earth_plan.evicted {
+            self.earth_centers.remove(k);
+        }
+        if !near_moon {
+            for (idx, &(k, _)) in earth_plan.build_queue.iter().enumerate() {
+                if idx > 0 && (js_sys::Date::now() - t0) > build_budget_ms {
+                    break;
+                }
+                self.earth_gpu.build_and_upload(gl, k)?;
+                if let Some(t) = self.earth_gpu.tiles.get(&k) {
+                    self.earth_centers.insert(k, t.center);
+                }
+                self.earth_lod.mark_resident(k);
+            }
+        }
+
+        let sea_plan = self.sea_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
+        self.sea_gpu.evict(gl, &sea_plan.evicted);
+        if !near_moon {
+            for (idx, &(k, _)) in sea_plan.build_queue.iter().enumerate() {
+                if idx > 0 && (js_sys::Date::now() - t0) > build_budget_ms + 1.5 {
+                    break;
+                }
+                self.sea_gpu.build_and_upload(gl, k)?;
+                self.sea_lod.mark_resident(k);
+            }
+        }
 
         // Pack batched instanced Forest Trees & 3D Procedural Cities when near Earth surface
         if !sim.on_moon && earth_alt_km < 16.0 {
@@ -416,6 +426,8 @@ impl WebGlRenderer {
             let n = (sim.agl_m.abs() * 0.14).clamp(1.0, 50_000.0);
             let f = if !sim.on_moon && earth_alt_km < 500.0 {
                 (earth_alt_km as f64 * 1000.0 + 4_500_000.0).max(2_500_000.0)
+            } else if sim.on_moon && moon_alt_km < 500.0 {
+                (moon_alt_km as f64 * 1000.0 + 3_500_000.0).max(2_000_000.0)
             } else {
                 sim.far_plane
             };
@@ -425,10 +437,17 @@ impl WebGlRenderer {
         let proj = Mat4::perspective(fov_y, aspect, eff_near, eff_far, self.reversed_z);
         let vp = proj.mul(view);
 
+        // CRITICAL: Use Moon-centered origin_mod when on/near the Moon so lunar surface micro-textures
+        // stay 100% locked to the Moon instead of streaming at 1,022 m/s lunar orbital velocity!
+        let origin_ref = if sim.on_moon {
+            sim.origin.sub(sim.moon_center)
+        } else {
+            sim.origin
+        };
         let origin_mod = [
-            (sim.origin.x.rem_euclid(4096.0)) as f32,
-            (sim.origin.y.rem_euclid(4096.0)) as f32,
-            (sim.origin.z.rem_euclid(4096.0)) as f32,
+            (origin_ref.x.rem_euclid(4096.0)) as f32,
+            (origin_ref.y.rem_euclid(4096.0)) as f32,
+            (origin_ref.z.rem_euclid(4096.0)) as f32,
         ];
         let underwater_depth = if !sim.on_moon && sim.altitude_m < 0.0 {
             (-sim.altitude_m) as f32
@@ -495,14 +514,20 @@ impl WebGlRenderer {
         gl.enable(GL::CULL_FACE);
         gl.cull_face(GL::BACK);
 
-        // 4b. Earth Terrain Tiles (front-to-back!)
+        // 4b. Earth Terrain Tiles (front-to-back! Pull distant Earth inside Forward-Z far plane when on Moon!)
         gl.use_program(Some(&self.earth_prog));
-        gl.uniform1f(self.u_earth_scale.as_ref(), 1.0);
+        let earth_dist = sim.origin.len();
+        let earth_scale = if !self.reversed_z && sim.on_moon && earth_dist > eff_far * 0.45 {
+            (eff_far * 0.78) / earth_dist
+        } else {
+            1.0
+        };
+        gl.uniform1f(self.u_earth_scale.as_ref(), earth_scale as f32);
         let mut earth_drawn = 0usize;
         for &(key, _) in &earth_plan.draw_list {
             if let Some(tile) = self.earth_gpu.tiles.get(&key) {
                 if !tile.drawable { continue; }
-                let rel = tile.center.sub(sim.origin);
+                let rel = tile.center.sub(sim.origin).scale(earth_scale);
                 gl.uniform3f(self.u_earth_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                 gl.bind_vertex_array(Some(&tile.vao));
                 gl.draw_elements_with_i32(GL::TRIANGLES, self.earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
@@ -541,24 +566,26 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 4e. Spherical Ocean Tiles
-        if underwater_depth > 0.0 {
-            gl.disable(GL::CULL_FACE);
-        }
-        gl.use_program(Some(&self.sea_prog));
+        // 4e. Spherical Ocean Tiles (skip from Moon at 384 Mm where Earth terrain shader already shows ocean + orbital clouds!)
         let mut sea_drawn = 0usize;
-        for &(key, _) in &sea_plan.draw_list {
-            if let Some(tile) = self.sea_gpu.tiles.get(&key) {
-                if !tile.drawable { continue; }
-                let rel = tile.center.sub(sim.origin);
-                gl.uniform3f(self.u_sea_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
-                gl.bind_vertex_array(Some(&tile.vao));
-                gl.draw_elements_with_i32(GL::TRIANGLES, self.sea_gpu.index_count, GL::UNSIGNED_SHORT, 0);
-                sea_drawn += 1;
-                draw_calls += 1;
+        if !sim.on_moon {
+            if underwater_depth > 0.0 {
+                gl.disable(GL::CULL_FACE);
             }
+            gl.use_program(Some(&self.sea_prog));
+            for &(key, _) in &sea_plan.draw_list {
+                if let Some(tile) = self.sea_gpu.tiles.get(&key) {
+                    if !tile.drawable { continue; }
+                    let rel = tile.center.sub(sim.origin);
+                    gl.uniform3f(self.u_sea_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                    gl.bind_vertex_array(Some(&tile.vao));
+                    gl.draw_elements_with_i32(GL::TRIANGLES, self.sea_gpu.index_count, GL::UNSIGNED_SHORT, 0);
+                    sea_drawn += 1;
+                    draw_calls += 1;
+                }
+            }
+            gl.enable(GL::CULL_FACE);
         }
-        gl.enable(GL::CULL_FACE);
 
         // 4f. Moon (high-detail tiles near Moon + global fallback sphere)
         gl.use_program(Some(&self.moon_prog));
@@ -577,22 +604,24 @@ impl WebGlRenderer {
                 }
             }
         }
-        let moon_rel = sim.moon_center.sub(sim.origin);
-        let moon_rel_dist = moon_rel.len();
-        if !self.reversed_z && moon_rel_dist > eff_far * 0.45 {
-            // Pull distant Moon cleanly inside Forward-Z far plane at identical angular size & lighting!
-            let target_d = eff_far * 0.78;
-            let sc = target_d / moon_rel_dist;
-            let scaled = moon_rel.scale(sc);
-            gl.uniform1f(self.u_moon_scale.as_ref(), sc as f32);
-            gl.uniform3f(self.u_moon_center.as_ref(), scaled.x as f32, scaled.y as f32, scaled.z as f32);
-        } else {
-            gl.uniform1f(self.u_moon_scale.as_ref(), 1.0);
-            gl.uniform3f(self.u_moon_center.as_ref(), moon_rel.x as f32, moon_rel.y as f32, moon_rel.z as f32);
+        // Draw coarse fallback Moon sphere ONLY from space/Earth (>50 km alt) so it never z-fights near surface!
+        if moon_alt_km > 50.0 || moon_drawn == 0 {
+            let moon_rel = sim.moon_center.sub(sim.origin);
+            let moon_rel_dist = moon_rel.len();
+            if !self.reversed_z && moon_rel_dist > eff_far * 0.45 {
+                let target_d = eff_far * 0.78;
+                let sc = target_d / moon_rel_dist;
+                let scaled = moon_rel.scale(sc);
+                gl.uniform1f(self.u_moon_scale.as_ref(), sc as f32);
+                gl.uniform3f(self.u_moon_center.as_ref(), scaled.x as f32, scaled.y as f32, scaled.z as f32);
+            } else {
+                gl.uniform1f(self.u_moon_scale.as_ref(), 1.0);
+                gl.uniform3f(self.u_moon_center.as_ref(), moon_rel.x as f32, moon_rel.y as f32, moon_rel.z as f32);
+            }
+            gl.bind_vertex_array(Some(&self.moon_fb_vao));
+            gl.draw_elements_with_i32(GL::TRIANGLES, self.moon_fb_count, GL::UNSIGNED_SHORT, 0);
+            draw_calls += 1;
         }
-        gl.bind_vertex_array(Some(&self.moon_fb_vao));
-        gl.draw_elements_with_i32(GL::TRIANGLES, self.moon_fb_count, GL::UNSIGNED_SHORT, 0);
-        draw_calls += 1;
 
         // 5. Low-Res Volumetric Cumulus Cloud Pass (skipped completely when clouds OFF or in space!)
         gl.disable(GL::DEPTH_TEST);
