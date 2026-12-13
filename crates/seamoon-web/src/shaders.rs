@@ -914,18 +914,27 @@ vec3 mCraterOctave(
 ) {
   float rnd;
   vec4 v = mVoroDist(p, period, rnd);
+  // Natural sparse lunar crater occupancy (~58% of cells) avoids uniform "bubble-wrap" packing!
+  float occ = fract(rnd * 13.71);
+  if (occ > 0.58) {
+    ao = 0.0;
+    rimGlow = 0.0;
+    return vec3(0.0);
+  }
   float r = v.x;
   vec3 rad = v.yzw;
-  float R = baseR * (0.45 + 0.85 * rnd);
-  float D = R * depthK * (0.7 + 0.6 * fract(rnd * 7.13));
+  // Power-law size distribution (many small sharp craterlets, fewer large bowls)
+  float sizeRnd = fract(rnd * 3.91);
+  float R = baseR * (0.28 + 0.92 * sizeRnd * sizeRnd);
+  float D = R * depthK * (0.75 + 0.65 * fract(rnd * 7.13));
   float H = R * rimK;
   vec2 pr = mCraterProfile(r, R, D, H);
 
   float t = clamp(r / max(R, 1e-5), 0.0, 1.0);
   ao = (r < R) ? -(1.0 - t * t) : 0.0;
-  float ring = exp(-pow((r - 1.18 * R) / (0.20 * R), 2.0));
-  float halo = 0.30 * exp(-max(r - R, 0.0) / (0.6 * R));
-  rimGlow = ring + halo;
+  float ring = exp(-pow((r - 1.14 * R) / (0.16 * R), 2.0));
+  float halo = 0.22 * exp(-max(r - R, 0.0) / (0.45 * R));
+  rimGlow = (ring + halo) * (0.65 + 0.55 * fract(rnd * 19.3));
   return rad * pr.y;
 }
 
@@ -965,74 +974,86 @@ void main() {
     albedo *= clamp(1.0 + cRim, 0.72, 1.32);
   }
 
-  // 2. Precision-safe 4096m-periodic Moon-anchored micro-regolith grit (4 octaves: 64m -> 16m -> 2.56m -> 0.4m)
-  // Exact screen-space footprint `fwidth(dp)` provides true anisotropic Nyquist anti-aliasing!
+  // 2. Precision-safe 4096m-periodic Moon-anchored micro-regolith grit (5 octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m)
+  // Blended anisotropic screen footprint preserves crisp foreground grit even at grazing horizon angles without shimmer!
   vec3 dp = vWorld + uOriginModMobile.xyz;
-  float pxM = max(length(fwidth(dp)), 1e-4);
+  float pxMin = min(length(dFdx(dp)), length(dFdy(dp)));
+  float pxFw  = length(fwidth(dp));
+  float pxM = max(mix(pxMin * 1.25, pxFw * 0.42, 0.45), 1e-4);
 
-  float wMacro = (1.0 - smoothstep(16000.0, 140000.0, dist)) * smoothstep(32.0, 10.0, pxM);
-  float wFine  = (1.0 - smoothstep(2500.0, 24000.0, dist))   * smoothstep(8.0,  2.5,  pxM);
-  float wMic   = (1.0 - smoothstep(180.0, 2200.0, dist))     * smoothstep(1.3,  0.4,  pxM);
-  float wUltra = (1.0 - smoothstep(12.0, mobile > 0.5 ? 95.0 : 180.0, dist)) * smoothstep(0.22, 0.06, pxM);
+  float wMacro = (1.0 - smoothstep(16000.0, 140000.0, dist)) * smoothstep(42.0, 12.0, pxM);
+  float wFine  = (1.0 - smoothstep(3200.0, 28000.0, dist))   * smoothstep(12.0,  3.0, pxM);
+  float wMic   = (1.0 - smoothstep(450.0, 4200.0, dist))     * smoothstep(3.2,   0.7, pxM);
+  float wPeb   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 520.0 : 1200.0, dist)) * smoothstep(1.0, 0.22, pxM);
+  float wUltra = (1.0 - smoothstep(18.0,  mobile > 0.5 ? 110.0 : 240.0, dist))  * smoothstep(0.32, 0.08, pxM);
   float sparkle = 0.0;
+  vec3 warpCrater = vec3(0.0);
   if (wMacro > 0.001) {
     vec4 n64 = pNoise3Grad(dp * (1.0 / 64.0), 64.0);
-    vec3 g = n64.yzw * (0.50 * wMacro);
-    float grit = (n64.x - 0.5) * 0.28 * wMacro;
+    vec3 g = n64.yzw * (0.58 * wMacro);
+    float grit = (n64.x - 0.5) * 0.34 * wMacro;
     if (wFine > 0.001) {
       vec4 n16 = pNoise3Grad(dp * (1.0 / 16.0), 256.0);
-      g += n16.yzw * (0.55 * wFine);
-      grit += (n16.x - 0.5) * 0.26 * wFine;
+      g += n16.yzw * (0.68 * wFine);
+      grit += (n16.x - 0.5) * 0.32 * wFine;
+      warpCrater = n16.yzw * (0.10 * wFine);
     }
     if (wMic > 0.001) {
-      vec4 n25 = pNoise3Grad(dp * (1.0 / 2.56), 1600.0);
-      g += n25.yzw * (0.46 * wMic);
-      grit += (n25.x - 0.5) * 0.20 * wMic;
+      vec4 n4 = pNoise3Grad(dp * (1.0 / 4.0), 1024.0);
+      g += n4.yzw * (0.64 * wMic);
+      grit += (n4.x - 0.5) * 0.28 * wMic;
+    }
+    if (wPeb > 0.001) {
+      vec4 n1 = pNoise3Grad(dp * (1.0 / 1.0), 4096.0);
+      // Sharp basaltic pebble & fractured rock flecks
+      float rockFleck = smoothstep(0.66, 0.86, n1.x) * 0.26 - smoothstep(0.34, 0.14, n1.x) * 0.28;
+      g += n1.yzw * (0.58 * wPeb);
+      grit += ((n1.x - 0.5) * 0.24 + rockFleck) * wPeb;
     }
     if (wUltra > 0.001) {
-      vec4 n04 = pNoise3Grad(dp * (1.0 / 0.4), 10240.0);
-      g += n04.yzw * (0.32 * wUltra);
-      grit += (n04.x - 0.5) * 0.14 * wUltra;
-      sparkle = pow(max(0.0, n04.x - 0.65) / 0.35, 6.0);
+      vec4 n025 = pNoise3Grad(dp * (1.0 / 0.25), 16384.0);
+      g += n025.yzw * (0.42 * wUltra);
+      grit += (n025.x - 0.5) * 0.18 * wUltra;
+      sparkle = pow(max(0.0, n025.x - 0.64) / 0.36, 5.5);
     }
     g -= N0 * dot(g, N0);
     N = normalize(N - g);
-    albedo *= clamp(1.0 + grit, 0.55, 1.48);
+    albedo *= clamp(1.0 + grit, 0.48, 1.56);
   }
 
-  // 3. Multi-scale 4096m-periodic 3D Voronoi micro-craters (256m -> 32m -> 4m, AA-filtered!)
-  float wC256 = (1.0 - smoothstep(12000.0, 95000.0, dist)) * smoothstep(90.0, 24.0, pxM);
-  float wC32  = (1.0 - smoothstep(1400.0, 12000.0, dist))  * smoothstep(11.0,  3.0, pxM);
-  float wC4   = (1.0 - smoothstep(60.0, mobile > 0.5 ? 280.0 : 650.0, dist)) * smoothstep(1.4, 0.35, pxM);
+  // 3. Multi-scale 4096m-periodic 3D Voronoi micro-craters (256m -> 32m -> 6.4m, organic warped rims!)
+  float wC256 = (1.0 - smoothstep(12000.0, 95000.0, dist)) * smoothstep(95.0, 24.0, pxM);
+  float wC32  = (1.0 - smoothstep(1800.0, 14000.0, dist))  * smoothstep(14.0,  3.2, pxM);
+  float wC6   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 480.0 : 1200.0, dist)) * smoothstep(2.6, 0.55, pxM);
   float aoSum = 0.0;
   float rimSum = 0.0;
   vec3 gCrater = vec3(0.0);
   if (wC256 > 0.002) {
     float ao, rim;
-    vec3 gc = mCraterOctave(dp * (1.0 / 256.0), 16.0, 0.36, 0.32, 0.070, ao, rim);
-    gCrater += gc * (0.90 * wC256);
+    vec3 gc = mCraterOctave(dp * (1.0 / 256.0) + warpCrater * 0.35, 16.0, 0.36, 0.34, 0.072, ao, rim);
+    gCrater += gc * (0.95 * wC256);
     aoSum += ao * 0.92 * wC256;
-    rimSum += rim * 0.78 * wC256;
+    rimSum += rim * 0.65 * wC256;
   }
   if (wC32 > 0.002) {
     float ao, rim;
-    vec3 gc = mCraterOctave(dp * (1.0 / 32.0), 128.0, 0.34, 0.30, 0.065, ao, rim);
-    gCrater += gc * (0.78 * wC32);
-    aoSum += ao * wC32;
-    rimSum += rim * wC32;
+    vec3 gc = mCraterOctave(dp * (1.0 / 32.0) + warpCrater * 0.55, 128.0, 0.34, 0.32, 0.068, ao, rim);
+    gCrater += gc * (0.85 * wC32);
+    aoSum += ao * 0.95 * wC32;
+    rimSum += rim * 0.58 * wC32;
   }
-  if (wC4 > 0.002) {
+  if (wC6 > 0.002) {
     float ao, rim;
-    vec3 gc = mCraterOctave(dp * (1.0 / 4.0), 1024.0, 0.34, 0.32, 0.075, ao, rim);
-    gCrater += gc * (0.64 * wC4);
-    aoSum += ao * 0.85 * wC4;
-    rimSum += rim * 0.85 * wC4;
+    vec3 gc = mCraterOctave(dp * (1.0 / 6.4) + warpCrater * 0.40, 640.0, 0.34, 0.34, 0.075, ao, rim);
+    gCrater += gc * (0.72 * wC6);
+    aoSum += ao * 0.88 * wC6;
+    rimSum += rim * 0.52 * wC6;
   }
   if (abs(gCrater.x) + abs(gCrater.y) + abs(gCrater.z) > 1e-6) {
     gCrater -= N0 * dot(gCrater, N0);
     N = normalize(N - gCrater);
   }
-  albedo *= clamp(1.0 + aoSum * 0.44 + rimSum * 0.36, 0.44, 1.62);
+  albedo *= clamp(1.0 + aoSum * 0.46 + rimSum * 0.28, 0.42, 1.52);
 
   // 4. Hapke / Lommel-Seeliger dusty lunar reflectance + razor-sharp vacuum terminator & opposition surge!
   float ndlS = dot(N, L);
