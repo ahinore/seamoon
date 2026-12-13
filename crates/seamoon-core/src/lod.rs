@@ -1,5 +1,5 @@
 //! High-speed CubeSphere QuadTree LOD selector with frustum/horizon culling,
-//! ancestor-preserving LRU cache (ZERO disappearing ground!), hysteresis, and Early-Z sort.
+//! ZERO-THRASH ancestor+sibling protection, split hysteresis, and Early-Z sort.
 
 use std::collections::HashMap;
 use crate::math::DVec3;
@@ -31,7 +31,7 @@ pub fn build_frustum_planes(
     fov_y: f64,
     aspect: f64,
 ) -> [FrustumPlane; 5] {
-    let tan_v = (fov_y * 0.5).tan() * 1.22; // generous margin so fast turns never pop tiles
+    let tan_v = (fov_y * 0.5).tan() * 1.25;
     let tan_h = tan_v * aspect.max(0.2);
 
     let make = |n: DVec3| {
@@ -63,6 +63,7 @@ pub struct LodFramePlan {
     pub build_queue: Vec<(TileKey, f64)>,
     pub evicted: Vec<TileKey>,
     pub max_drawn_level: u8,
+    pub resident_count: usize,
 }
 
 pub struct QuadTreeLod {
@@ -74,7 +75,7 @@ pub struct QuadTreeLod {
 impl QuadTreeLod {
     pub fn new(cfg: LodConfig) -> Self {
         Self {
-            resident: HashMap::with_capacity(cfg.cache_limit + 64),
+            resident: HashMap::with_capacity(cfg.cache_limit + 128),
             cfg,
             frame: 0,
         }
@@ -108,7 +109,7 @@ impl QuadTreeLod {
         let proj_scale = viewport_h / (2.0 * (fov_y * 0.5).tan());
 
         let mut draw_list: Vec<(TileKey, f64)> = Vec::with_capacity(256);
-        let mut touched_ancestors: Vec<TileKey> = Vec::with_capacity(256);
+        let mut protected: Vec<TileKey> = Vec::with_capacity(512);
         let mut build_candidates: Vec<(TileKey, f64)> = Vec::with_capacity(64);
         let mut max_drawn_level: u8 = 0;
 
@@ -122,7 +123,7 @@ impl QuadTreeLod {
                 &planes,
                 proj_scale,
                 &mut draw_list,
-                &mut touched_ancestors,
+                &mut protected,
                 &mut build_candidates,
                 &mut max_drawn_level,
             );
@@ -135,24 +136,27 @@ impl QuadTreeLod {
         build_candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         build_candidates.truncate(self.cfg.build_budget_per_frame);
 
-        // CRITICAL: Mark BOTH drawn tiles AND all traversed ancestor tiles as active this frame!
-        // This guarantees a parent tile is NEVER evicted while its children are in use (zero disappearing ground!).
+        // CRITICAL FIX: Protect drawn leaves, ALL traversed ancestors, AND ALL 4 siblings of every active split!
+        // This makes off-frustum sibling eviction IMPOSSIBLE, completely eliminating frame-by-frame LOD collapse!
         let f = self.frame;
         for (k, _) in &draw_list {
             if let Some(slot) = self.resident.get_mut(k) {
                 *slot = f;
             }
         }
-        for k in &touched_ancestors {
+        for k in &protected {
             if let Some(slot) = self.resident.get_mut(k) {
                 *slot = f;
             }
         }
 
-        // Safe LRU eviction: NEVER evict level <= 3 or any tile touched in the last 8 frames!
+        // Dynamic cache floor: NEVER shrink below active working set + generous buffer -> ZERO cache thrashing!
+        let active_floor = draw_list.len() + protected.len() + 192;
+        let effective_limit = self.cfg.cache_limit.max(active_floor);
+
         let mut evicted = Vec::new();
-        if self.resident.len() > self.cfg.cache_limit {
-            let min_keep_frame = f.saturating_sub(8);
+        if self.resident.len() > effective_limit {
+            let min_keep_frame = f.saturating_sub(30);
             let mut lru: Vec<(TileKey, u64)> = self
                 .resident
                 .iter()
@@ -160,7 +164,7 @@ impl QuadTreeLod {
                 .map(|(&k, &used)| (k, used))
                 .collect();
             lru.sort_unstable_by_key(|&(_, used)| used);
-            let excess = self.resident.len().saturating_sub(self.cfg.cache_limit);
+            let excess = self.resident.len().saturating_sub(effective_limit);
             for (k, _) in lru.into_iter().take(excess) {
                 self.resident.remove(&k);
                 evicted.push(k);
@@ -172,6 +176,7 @@ impl QuadTreeLod {
             build_queue: build_candidates,
             evicted,
             max_drawn_level,
+            resident_count: self.resident.len(),
         }
     }
 
@@ -185,7 +190,7 @@ impl QuadTreeLod {
         planes: &[FrustumPlane; 5],
         proj_scale: f64,
         draw_list: &mut Vec<(TileKey, f64)>,
-        touched_ancestors: &mut Vec<TileKey>,
+        protected: &mut Vec<TileKey>,
         build_candidates: &mut Vec<(TileKey, f64)>,
         max_drawn_level: &mut u8,
     ) {
@@ -210,11 +215,14 @@ impl QuadTreeLod {
         }
 
         let dist_center = cam_body.dist(tile_center);
-        let dist_surf = (dist_center - bound_r * 0.65).max(1.0);
+        // Use geometric tile radius (NOT max_elev=9200m!) for LOD distance,
+        // otherwise every tile within 5.5 km clamps to dist_surf=1m and explodes to 2000 L16 tiles!
+        let dist_surf = (dist_center - chord_edge * 0.72).max(1.0);
 
         let tile_px = (chord_edge / dist_surf) * proj_scale;
         let spacing = chord_edge / ((self.cfg.res.saturating_sub(1)).max(1) as f64);
-        let geom_err = (spacing * spacing) / (8.0 * self.cfg.radius) + spacing * 0.06;
+        // Pure curvature sagitta + gentle terrain error so tiles refine crisply nearby and converge cleanly!
+        let geom_err = (spacing * spacing) / (8.0 * self.cfg.radius) + spacing * 0.025;
         let err_px = (geom_err / dist_surf) * proj_scale;
 
         let c0 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2, iy: key.iy * 2 };
@@ -228,24 +236,33 @@ impl QuadTreeLod {
             && self.resident.contains_key(&c2)
             && self.resident.contains_key(&c3);
 
-        // Hysteresis: split at 1.0x threshold, keep already-built children down to 0.82x threshold!
-        let hyst = if all_children_ready { 0.82 } else { 1.0 };
+        // Strong hysteresis (0.75x) prevents split/merge chattering when hovering near a threshold
+        let hyst = if all_children_ready { 0.75 } else { 1.0 };
         let want_split = key.level < self.cfg.max_level
             && (tile_px > self.cfg.cap_px * hyst || err_px > self.cfg.tau_px * hyst);
 
         if want_split {
             if all_children_ready {
-                touched_ancestors.push(key);
+                // Protect BOTH the parent AND all 4 children (even any sibling outside the frustum!)
+                protected.push(key);
+                protected.push(c0);
+                protected.push(c1);
+                protected.push(c2);
+                protected.push(c3);
                 for c in [c0, c1, c2, c3] {
                     self.visit(
                         c, cam_body, cam_dir, horizon_cos, planes, proj_scale,
-                        draw_list, touched_ancestors, build_candidates, max_drawn_level,
+                        draw_list, protected, build_candidates, max_drawn_level,
                     );
                 }
                 return;
             } else {
+                // Protect already-built children while waiting for the remaining sibling(s)
+                protected.push(key);
                 for c in [c0, c1, c2, c3] {
-                    if !self.resident.contains_key(&c) {
+                    if self.resident.contains_key(&c) {
+                        protected.push(c);
+                    } else {
                         build_candidates.push((c, tile_px));
                     }
                 }

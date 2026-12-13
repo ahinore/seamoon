@@ -53,6 +53,8 @@ impl SeamoonEngine {
             earth_tiles: 0,
             earth_tris: 0,
             earth_max_lvl: 0,
+            earth_resident: 0,
+            earth_evicted: 0,
             sea_tiles: 0,
             sea_tris: 0,
             moon_tiles: 0,
@@ -241,7 +243,7 @@ impl SeamoonEngine {
              alt {:.1} m ({body}) agl {:.1} m | speed {:.1} m/s\n\
              moon dist {:.2} Mm | tiles {}\n\
              revz {} | hdr {}\n\
-             earth tiles {} ({:.1}k tris, maxLvl {})\n\
+             earth tiles {} ({:.1}k tris, maxLvl {}, res {}, evict {})\n\
              sea tiles {} ({:.1}k tris) | trees {} bldgs {}\n\
              drawcalls {} | tileBuild {:.2} ms | quality {qname}(V)",
             self.fps_ema,
@@ -255,6 +257,8 @@ impl SeamoonEngine {
             s.earth_tiles,
             (s.earth_tris as f32) * 0.001,
             s.earth_max_lvl,
+            s.earth_resident,
+            s.earth_evicted,
             s.sea_tiles,
             (s.sea_tris as f32) * 0.001,
             s.tree_inst,
