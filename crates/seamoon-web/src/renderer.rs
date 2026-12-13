@@ -453,9 +453,10 @@ impl WebGlRenderer {
         let sea_lod_ms = (js_sys::Date::now() - t_s0) as f32;
 
         // Pack batched instanced Forest Trees & 3D Procedural Cities anchored to canonical L13 cells!
-        // Skip generating NEW scatter cells during high-speed Voyage takeoff or when budget is already spent.
+        // Skip generating NEW scatter cells during high-speed Voyage takeoff, but always allow fast streaming
+        // when cruising/hovering near Earth so cities & forests appear immediately!
         let t_sc0 = js_sys::Date::now();
-        let allow_new_scatter = !in_voyage && (js_sys::Date::now() - t0) < build_budget_ms;
+        let allow_new_scatter = !in_voyage && (js_sys::Date::now() - t0) < build_budget_ms + 3.0;
         let scatter_built = if !sim.on_moon && earth_alt_km < 16.0 {
             self.scatter.prepare_frame(
                 gl,

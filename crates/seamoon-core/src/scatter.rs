@@ -77,22 +77,25 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let world_p = d.scale(R_EARTH + h);
             let rel = world_p.sub(cell_center);
 
-            // 1. Procedural 3D City Buildings (street-grid aligned downtown skyscrapers -> midrise -> residential!)
-            // Subdivide urban cells into a crisp 2x2 city-block cluster (~34-40 m spacing) for authentic skylines!
+            // 1. Procedural 3D City Buildings (street-grid blocks with open avenues + dramatic skyline!)
             if feat.urban > 0.14 && slope < 0.24 {
                 let sub_n: usize = if mobile { 1 } else { 2 };
                 for sy in 0..sub_n {
                     for sx in 0..sub_n {
+                        // Carve clean orthogonal avenues & cross-streets every 3rd block so sunlit roads stay visible!
+                        if sub_n == 2 && ((gx % 3 == 0 && sx == 0) || (gy % 3 == 0 && sy == 0)) {
+                            continue;
+                        }
                         let sub_seed = seed_base + 101 * (sx as i32) + 211 * (sy as i32);
                         let hp = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 37);
-                        let density_gate = (0.35 + feat.urban * 0.72).min(0.95);
+                        let density_gate = (0.30 + feat.urban * 0.65).min(0.88);
                         if hp > density_gate {
                             continue;
                         }
                         let sjx = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 13);
                         let sjy = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 29);
-                        let su = u0 + (gx as f64 + (sx as f64 + 0.18 + 0.64 * sjx) / (sub_n as f64)) * cell_u;
-                        let sv = v0 + (gy as f64 + (sy as f64 + 0.18 + 0.64 * sjy) / (sub_n as f64)) * cell_u;
+                        let su = u0 + (gx as f64 + (sx as f64 + 0.22 + 0.56 * sjx) / (sub_n as f64)) * cell_u;
+                        let sv = v0 + (gy as f64 + (sy as f64 + 0.22 + 0.56 * sjy) / (sub_n as f64)) * cell_u;
                         let sd = cube_to_sphere_dir(key.face, su, sv);
                         let sh = terrain_height(sd.x, sd.y, sd.z, 0.0);
                         if sh < 3.0 || sh > 520.0 {
@@ -100,16 +103,24 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         }
                         let s_sz = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 53);
                         let s_var = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 79);
-                        let is_core = feat.urban > 0.44 || (feat.urban > 0.30 && s_var > 0.55);
-                        let width = if is_core { 16.0 + 20.0 * s_sz } else { 11.0 + 14.0 * s_sz };
-                        let height = if is_core {
-                            42.0 + 148.0 * ((feat.urban - 0.28) / 0.72).clamp(0.0, 1.0) * (0.35 + 0.65 * s_var * s_var)
+                        let is_landmark = feat.urban > 0.62 && s_var > 0.86;
+                        let is_core = is_landmark || feat.urban > 0.52 || (feat.urban > 0.34 && s_var > 0.62);
+                        let width = if is_landmark {
+                            22.0 + 14.0 * s_sz
+                        } else if is_core {
+                            14.0 + 16.0 * s_sz
                         } else {
-                            11.0 + 28.0 * feat.urban * (0.45 + 0.55 * s_var)
+                            10.0 + 13.0 * s_sz
                         };
-                        // Snap downtown & midrise buildings to street-grid cardinal angles (0/90/180/270 deg)
+                        let height = if is_landmark {
+                            135.0 + 115.0 * s_sz
+                        } else if is_core {
+                            32.0 + 95.0 * ((feat.urban - 0.30) / 0.70).clamp(0.0, 1.0) * (0.25 + 0.75 * s_var * s_var)
+                        } else {
+                            9.0 + 24.0 * feat.urban * (0.40 + 0.60 * s_var)
+                        };
                         let q_rot = ((s_var * 4.0).floor() as f64) * std::f64::consts::FRAC_PI_2
-                            + if is_core { 0.0 } else { (sjx - 0.5) * 0.16 };
+                            + if is_core { 0.0 } else { (sjx - 0.5) * 0.14 };
                         let swp = sd.scale(R_EARTH + sh);
                         let srel = swp.sub(cell_center);
                         out.buildings.extend_from_slice(&[
