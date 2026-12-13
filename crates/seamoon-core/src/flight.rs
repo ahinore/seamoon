@@ -158,25 +158,91 @@ impl FlightSim {
         self.aim_sun_half_lit(to_moon, 22.0);
     }
 
-    /// Position camera on the Earth-facing lunar limb so Earth rises ~15° above the lunar horizon (Apollo Earthrise!).
+    /// Canonical fixed inertial Sun direction strictly perpendicular (~90°) to the Earth–Moon axis,
+    /// keeping the same side hemisphere as the current Sun so lighting NEVER flips mid-voyage!
+    fn canonical_voyage_sun(&self) -> DVec3 {
+        let em_axis = self.moon_center.normalize();
+        let ref_a = if em_axis.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+        let side = ref_a.cross(em_axis).normalize();
+        // Pick whichever hemisphere is already closer to `sun_dir_world` (never flips!)
+        let s_hemi = if side.dot(self.sun_dir_world) >= 0.0 { side } else { side.neg() };
+        // Combine with slight +Y tilt while staying strictly orthogonal to `em_axis`
+        let raw = s_hemi.scale(0.88).add(DVec3::Y.scale(0.47)).normalize();
+        raw.sub(em_axis.scale(raw.dot(em_axis))).normalize()
+    }
+
+    /// Compute a bright sunlit landing site normal on the destination globe (`to_moon`) such that:
+    /// 1. The landing site is brightly illuminated by `sun_dir` (dot(dir, sun_dir) > 0.85 -> daytime!).
+    /// 2. The origin world (`to_orig`) sits ~16° above the local horizon.
+    /// 3. Looking toward `to_orig` with camera up = `dir`, the bright sunlit half of `to_orig` is
+    ///    strictly on the TOP side ("上側") of the sphere!
+    /// For Earth landings (`!to_moon`), searches nearby angles within ±14° to guarantee dry land/coast.
+    fn compute_bright_top_landing_dir(&self, to_moon: bool, sun_dir: DVec3) -> DVec3 {
+        let to_orig = if to_moon {
+            self.moon_center.neg().normalize()
+        } else {
+            self.moon_center.normalize()
+        };
+        let mut s_perp = sun_dir.sub(to_orig.scale(sun_dir.dot(to_orig)));
+        if s_perp.len_sq() < 1e-6 {
+            let ref_a = if to_orig.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+            s_perp = ref_a.cross(to_orig);
+        }
+        s_perp = s_perp.normalize();
+        let lateral = to_orig.cross(s_perp).normalize();
+
+        // Ideal normal: ~16° elevation of origin world (0.28) + strongly sunlit (+0.96 * s_perp)
+        // -> bright sunlit ground + origin world's bright half points STRAIGHT UP!
+        let base_dir = to_orig.scale(0.28).add(s_perp.scale(0.96)).normalize();
+        if to_moon {
+            return base_dir;
+        }
+
+        // On Earth, search a compact bright-top patch around `base_dir` to pick scenic dry land/coast!
+        let mut best_dir = base_dir;
+        let mut best_score = f64::NEG_INFINITY;
+        for ei in 0..5 {
+            // Origin elevation component in [0.22, 0.36] (~13°..21° above horizon)
+            let w_orig = 0.22 + (ei as f64) * 0.035;
+            for li in -6..=6 {
+                // Small lateral offset keeps sunlit hemisphere cleanly on top (|tilt| <= ~12°)
+                let w_lat = (li as f64) * 0.035;
+                let w_sun = (1.0 - w_orig * w_orig - w_lat * w_lat).max(0.1).sqrt();
+                let cand = to_orig.scale(w_orig).add(s_perp.scale(w_sun)).add(lateral.scale(w_lat)).normalize();
+                let h = terrain_height(cand.x, cand.y, cand.z, 0.0);
+                // Prefer scenic dry land (15..750 m) as close as possible to dead-center top-lit (w_lat = 0)
+                let land_bonus = if h >= 15.0 && h <= 850.0 {
+                    200.0 - (h - 140.0).abs() * 0.12
+                } else if h > 0.0 {
+                    80.0 - (h - 850.0).abs() * 0.03
+                } else {
+                    -500.0 + h * 0.01
+                };
+                let score = land_bonus - w_lat.abs() * 60.0 - (w_orig - 0.28).abs() * 80.0;
+                if score > best_score {
+                    best_score = score;
+                    best_dir = cand;
+                }
+            }
+        }
+        best_dir
+    }
+
+    /// Position camera on the bright sunlit lunar surface looking at half-lit Earth with bright side on TOP!
     pub fn spawn_moon_looking_at_earth(&mut self) {
-        let to_e = self.moon_center.neg().normalize();
-        let side = DVec3::Y.cross(to_e).normalize();
-        // ~15 deg elevation of Earth above local lunar horizon: dot(dir, to_e) ~ sin(15°) = 0.26
-        let dir = to_e.scale(0.26).add(DVec3::Y.scale(0.90)).add(side.scale(0.35)).normalize();
+        self.sun_dir_world = self.canonical_voyage_sun();
+        let dir = self.compute_bright_top_landing_dir(true, self.sun_dir_world);
         let mh = moon_height(dir.x, dir.y, dir.z, 0.0);
         self.cam_abs = self.moon_center.add(dir.scale(R_MOON + mh + 65.0));
         self.origin = self.cam_abs;
         self.mode = FlightMode::Free;
         self.voyage = None;
         let to_earth = self.cam_abs.neg().normalize();
-        // Aim ~8° above horizon toward Earth so BOTH lunar craters AND half-lit Earth fill the frame together!
+        // Aim ~9° above horizon toward Earth so BOTH bright lunar craters AND top-lit Earth fill the frame!
         let horiz = to_earth.sub(dir.scale(to_earth.dot(dir))).normalize();
-        let look = horiz.scale(0.99).add(dir.scale(0.14)).normalize();
+        let look = horiz.scale(0.985).add(dir.scale(0.16)).normalize();
         self.look_along(look, dir);
         self.refresh_altitude();
-        // Side-light Earth at ~90 deg solar phase so half of Earth is brightly lit (Half-Earth)!
-        self.aim_sun_half_lit(to_earth, 20.0);
     }
 
     /// Set fixed inertial `sun_dir_world` ~90° perpendicular to `target_dir` at `elev_deg` above local horizon
@@ -301,18 +367,8 @@ impl FlightSim {
         }
         coast = coast.normalize();
 
-        let target_dir = if to_moon {
-            // Land near Earth-facing lunar limb so Earth hangs ~15° above the lunar horizon (Apollo Earthrise!)
-            let to_e = self.moon_center.neg().normalize();
-            let side = DVec3::Y.cross(to_e).normalize();
-            to_e.scale(0.26).add(DVec3::Y.scale(0.90)).add(side.scale(0.35)).normalize()
-        } else {
-            // Return to Earth coastal ridge where the Moon rises ~18° above the local horizon!
-            let m_dir = self.moon_center.normalize();
-            let side = DVec3::Y.cross(m_dir).normalize();
-            // Pick a coastal-adjacent spot at ~18° lunar elevation (dot(dir, m_dir) ~ 0.31)
-            m_dir.scale(0.32).add(DVec3::Y.scale(0.86)).add(side.scale(0.39)).normalize()
-        };
+        let voyage_sun = self.canonical_voyage_sun();
+        let target_dir = self.compute_bright_top_landing_dir(to_moon, voyage_sun);
 
         let target_pos = if to_moon {
             let mh = moon_height(target_dir.x, target_dir.y, target_dir.z, 0.0);
@@ -665,18 +721,12 @@ impl FlightSim {
             x * x * (3.0 - 2.0 * x)
         };
 
-        // Gently align inertial Sun perpendicular to Earth-Moon axis over the voyage (ultra-slow, ZERO flip!)
-        // At 90° to the Earth-Moon axis, BOTH Earth and Moon are simultaneously half-lit!
-        let em_axis = self.moon_center.normalize();
-        let ideal_sun = {
-            let side = DVec3::Y.cross(em_axis).normalize();
-            // Pick whichever side hemisphere is already closer to the current Sun so it NEVER flips!
-            let s_hemi = if side.dot(self.sun_dir_world) >= 0.0 { side } else { side.neg() };
-            s_hemi.scale(0.92).add(DVec3::Y.scale(0.39)).normalize()
-        };
+        // Gently align inertial Sun strictly perpendicular to Earth-Moon axis over the voyage (ultra-slow, ZERO flip!)
+        // Matches `compute_bright_top_landing_dir` so arrival is brightly sunlit & origin world's bright half is on TOP!
+        let ideal_sun = self.canonical_voyage_sun();
         let sun_dot = self.sun_dir_world.dot(ideal_sun).clamp(-1.0, 1.0);
         if sun_dot < 0.9999 {
-            let max_sun_turn = 0.04 * dt; // <= 2.3 deg/sec: completely imperceptible smooth drift!
+            let max_sun_turn = 0.05 * dt; // <= 2.8 deg/sec: imperceptible smooth alignment!
             self.sun_dir_world = self.sun_dir_world.lerp(ideal_sun, max_sun_turn).normalize();
         }
 
