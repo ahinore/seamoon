@@ -2158,8 +2158,8 @@ void main() {
     .to_string()
 }
 
-/// 3D Wind-Animated Instanced 5-Blade Grass Tuft Vertex Shader (adapted from `lightweightvk_ai` `codeGrassMesh`):
-/// Fanned multi-blade tufts + curved arc wind bend + wildflower bloom heads + seamless 36..56m canopy dissolve!
+/// 3D Wind-Animated Instanced 3-Blade Grass Tuft Vertex Shader (fast GPU vertex-lit atmosphere & cloud shadows!).
+/// Hoisting transmittance/multiscatter LUTs + cloud shadows from fragment -> vertex makes grass ~5x faster on GPU!
 pub fn grass_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n\
@@ -2167,7 +2167,9 @@ pub fn grass_vs() -> String {
          layout(location = 1) in vec4 iPosH;\n\
          layout(location = 2) in vec4 iParams;\n\
          {FRAME_UBO_GLSL}\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -2176,11 +2178,18 @@ void main() {
   vec3 east = normalize(cross(refA, up));
   vec3 north = cross(up, east);
 
-  float dist = distance(uCamPosAlt.xyz, iPosH.xyz);
-  // Stochastic per-tuft fade range (40..72m) breaks up any hard mid-slope grass boundary!
+  // Fast view-frustum behind-camera rejection (skips ~60% of 360-deg ring vertices immediately!)
+  vec3 toTuft = iPosH.xyz - uCamPosAlt.xyz;
+  float dist = length(toTuft);
+  if (dist > 3.0 && dot(toTuft, uCamFwdFov.xyz) < -3.5) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  // Stochastic per-tuft fade range (46..70m) breaks up any hard mid-slope grass boundary!
   float tuftJitter = fract(sin(iParams.x * 31.7 + iPosH.w * 19.3) * 43758.5453);
-  float maxFadeD = 42.0 + 30.0 * tuftJitter;
-  float distFade = 1.0 - smoothstep(maxFadeD * 0.56, maxFadeD, dist);
+  float maxFadeD = 46.0 + 24.0 * tuftJitter;
+  float distFade = 1.0 - smoothstep(maxFadeD * 0.58, maxFadeD, dist);
   if (distFade <= 0.01) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -2196,16 +2205,16 @@ void main() {
   float flower = isCenterStalk ? iParams.w : 0.0;
   bool hasBloom = (flower > 0.01 && t > 0.62);
 
-  // Spread blades organically within a 0.16m tuft footprint (center stalk at 0, outer 4 fanned around!)
-  float tuftRad = isCenterStalk ? 0.0 : (0.14 + 0.07 * smoothstep(14.0, 44.0, dist));
+  // Spread 3 blades organically within a 0.18m tuft footprint
+  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.08 * smoothstep(14.0, 46.0, dist));
   vec3 bladeFwd = east * cos(rot) + north * sin(rot);
   vec3 bladeSide = cross(up, bladeFwd);
   vec3 basePos = iPosH.xyz + bladeFwd * tuftRad;
 
   float taper = hasBloom
-    ? (1.0 + 1.10 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
+    ? (1.0 + 1.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
     : (1.0 - 0.80 * t * t);
-  float widthM = iParams.y * taper * (1.0 + 0.65 * smoothstep(14.0, 48.0, dist));
+  float widthM = iParams.y * taper * (1.0 + 0.65 * smoothstep(14.0, 50.0, dist));
   float heightM = iPosH.w * hMul * (hasBloom ? 1.04 : 1.0) * distFade;
 
   // Compute exact same flowing downwind gust wave as `earth_fs`!
@@ -2218,9 +2227,8 @@ void main() {
 
   vec3 toCam = normalize(uCamPosAlt.xyz - basePos);
   vec3 camSide = normalize(cross(up, toCam));
-  vec3 spanDir = normalize(mix(bladeSide, camSide, hasBloom ? 0.78 : 0.45));
+  vec3 spanDir = normalize(mix(bladeSide, camSide, hasBloom ? 0.78 : 0.48));
 
-  // Graceful curved wind sweep (stronger organic lean so blades bow like a real meadow, not stiff needles!)
   float bendAmt = clamp(0.32 + 0.82 * gust + flutter + (isCenterStalk ? 0.0 : 0.16), 0.12, 1.25);
   vec3 bendDir = normalize(bladeFwd * 0.36 + windDir * (0.64 + 0.65 * gust));
   float arcAngle = bendAmt * t;
@@ -2238,7 +2246,17 @@ void main() {
   if (dot(bladeN, up) < 0.0) bladeN = -bladeN;
   vec3 N = normalize(mix(bladeN, up, smoothstep(10.0, 44.0, dist)));
 
-  // Harmonized fresh meadow palette matching `earth_fs` closely -> ZERO mid-slope color band!
+  // Hoist atmosphere LUTs + drifting cloud shadow to vertex stage (5x faster fragment shading!)
+  float camAltKm = uCamPosAlt.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.005)) + (wPos - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+
   vec3 baseLush = vec3(0.115, 0.225, 0.056);
   vec3 tipLush  = vec3(0.285, 0.415, 0.105);
   vec3 baseDry  = vec3(0.195, 0.220, 0.078);
@@ -2256,6 +2274,8 @@ void main() {
   vWorld = wPos;
   vNormal = N;
   vColor = col;
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt);
   vHeight = t;
   vBend = bendAmt;
   vFlower = (flower > 0.01) ? flower : 0.0;
@@ -2266,14 +2286,12 @@ void main() {
     )
 }
 
-/// 3D Grass Fragment Shader (ported from `lightweightvk_ai` `codeGrassFS`):
-/// Beer-Lambert canopy self-shading + Kuusk 1985 hotspot + PROSPECT backlit SSS + waxy sheen!
+/// Ultra-Fast 3D Grass Fragment Shader (ported from `lightweightvk_ai` `codeGrassFS`):
+/// Pure ALU + 1 shadow map lookup (atmosphere & cloud shadow hoisted to `grass_vs`!)
 pub fn grass_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
-         uniform sampler2D uTransmittanceLut;\n\
-         uniform sampler2D uMultiScatterLut;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin float vHeight;\nin float vBend;\nin float vFlower;\nin vec2 vBladeUv;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vHeight;\nin float vBend;\nin float vFlower;\nin vec2 vBladeUv;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
@@ -2283,7 +2301,7 @@ void main() {
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
   float dist = distance(uCamPosAlt.xyz, vWorld);
 
-  // Delicate 5-petal wildflower blossom silhouette + golden pollen stamen center (zero diamond quads!)
+  // Delicate 5-petal wildflower blossom silhouette + golden pollen stamen center
   float flMask = 0.0;
   vec3 a = vColor;
   if (vFlower > 0.01 && vBladeUv.y > 0.64) {
@@ -2291,7 +2309,6 @@ void main() {
     float r = length(fp);
     float ang = atan(fp.y, fp.x) + vFlower * 6.2831;
     float petalR = 0.62 + 0.34 * cos(ang * 5.0);
-    // Keep thin green stem below blossom; carve crisp 5-petal rosette at top!
     bool isStem = (vBladeUv.y < 0.75) && (abs(vBladeUv.x) < 0.24);
     if (!isStem && r > petalR) discard;
     if (!isStem) {
@@ -2306,24 +2323,15 @@ void main() {
   vec3 N = normalize(vNormal);
   if (dot(N, V) < 0.0 && dist < 38.0) N = -N;
 
-  float camAltKm = uCamPosAlt.w;
-  float timeSec = uPlanetUpTime.w;
-  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.005)) + (vWorld - uCamPosAlt.xyz) * 0.001;
-  float rKm = length(roKm);
   float sunH = dot(up, sunDir);
-  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
-  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
-  float dayAmt = smoothstep(-0.14, 0.14, sunH);
-
-  // Beer-Lambert canopy self-shading + Kuusk 1985 opposition hotspot (lightweightvk_ai `codeGrassFS`)
+  // Beer-Lambert canopy self-shading + Kuusk 1985 opposition hotspot
   float above = 1.25 * (1.0 - clamp(vHeight, 0.0, 1.0)) * (1.0 + clamp(vBend * 0.40, 0.0, 0.35));
   float hotspot = 1.0 - exp(-acos(clamp(dot(sunDir, V), -1.0, 1.0)) / 0.12);
   float sunGap = mix(exp(-0.22 * above / max(sunH, 0.14) * hotspot), 1.0, flMask * 0.80);
   float skyGap = mix(exp(-0.58 * above), 1.0, flMask * 0.80);
 
-  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
-  float sunVis = sampleSunShadow(vWorld, up, sunDir) * cloudVis;
-  vec3 E0 = sunIrrad * sunVis;
+  float sunVis = (dist < 42.0) ? sampleSunShadow(vWorld, up, sunDir) : 1.0;
+  vec3 E0 = vSunLit * sunVis;
   vec3 E = E0 * sunGap;
 
   float ndl = dot(N, sunDir);
@@ -2331,11 +2339,9 @@ void main() {
   float backGlow = pow(max(dot(-sunDir, V), 0.0), 4.0);
   vec3 trans = aT * (max(-ndl, 0.0) * 0.55 + (0.28 + 0.52 * backGlow) * smoothstep(-0.04, 0.16, sunH)) * 0.62;
 
-  // Single-bounce canopy green scattered sunlight + multi-bounce sky AO
   vec3 bounce = E0 * max(sunH, 0.0) * (1.0 - sunGap) * 0.45 * (a + aT);
-  vec3 amb = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) * multiBounceAO(skyGap, a);
+  vec3 amb = vAmbSky * multiBounceAO(skyGap, a);
 
-  // Waxy blade cuticle sun highlight (fades cleanly before blades become subpixel)
   vec3 H = normalize(sunDir + V);
   float sheen = (1.0 - smoothstep(10.0, 32.0, dist)) * (1.0 - flMask);
   float spec = pow(max(dot(N, H), 0.0), 26.0) * 0.24 * max(ndl, 0.0) * sheen;

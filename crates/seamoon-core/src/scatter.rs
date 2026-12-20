@@ -188,16 +188,14 @@ pub fn build_tree_unit_mesh() -> (Vec<f32>, Vec<u16>) {
         }
     }
 
-    // 5 staggered, organically jagged drooping bough whorls (breaks up geometric cone silhouette!)
-    // (y_outer_droop, y_top_apex, outer_rad, twist_rad, droop_amount)
+    // 4 staggered, organically jagged drooping bough whorls (~2x fewer tris than 5x12 while keeping crisp pine silhouette!)
     let tiers = [
-        (0.21f32, 0.46f32, 0.56f32, 0.15f32, 0.055f32),
-        (0.35,    0.61,    0.50,    0.82,    0.048),
-        (0.50,    0.75,    0.42,    1.54,    0.040),
-        (0.65,    0.89,    0.32,    2.21,    0.032),
-        (0.80,    1.05,    0.20,    2.95,    0.022),
+        (0.22f32, 0.50f32, 0.56f32, 0.15f32, 0.055f32),
+        (0.40,    0.68,    0.47,    0.94,    0.046),
+        (0.58,    0.86,    0.36,    1.78,    0.036),
+        (0.76,    1.05,    0.22,    2.62,    0.024),
     ];
-    let n_ring = 12usize; // alternating outer bough tips & tucked inner notches -> rich jagged silhouette!
+    let n_ring = 8usize; // alternating outer bough tips & tucked inner notches -> rich jagged silhouette!
     for (ti, &(yb, yt, rad, twist, droop)) in tiers.iter().enumerate() {
         let apex = push_v(&mut v, 0.0, yt, 0.0, 0.0, 1.0, 0.0, 1.0);
         let under = push_v(&mut v, 0.0, yb + 0.06, 0.0, 0.0, -0.85, 0.0, 0.58);

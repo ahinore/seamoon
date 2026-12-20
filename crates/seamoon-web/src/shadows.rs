@@ -251,10 +251,10 @@ impl ShadowCascades {
                 gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.fbos[c]));
                 gl.clear(GL::DEPTH_BUFFER_BIT);
 
-                // 1. Draw Terrain Tiles (Earth or Moon) within cascade bounds
+                // 1. Draw Terrain Tiles (Earth or Moon) tightly culled to cascade ortho box
                 gl.use_program(Some(&self.terrain_prog));
                 gl.uniform_matrix4fv_with_f32_array(self.u_terrain_vp.as_ref(), false, &l_vp_draw.0);
-                let max_tile_dist = r * 2.6 + 600.0;
+                let max_tile_dist = r * 1.95 + 450.0;
 
                 if sim.on_moon {
                     if let Some(m_list) = moon_draw {
@@ -265,7 +265,14 @@ impl ShadowCascades {
                             }
                             if let Some(tile) = moon_gpu.tiles.get(&key) {
                                 if !tile.drawable { continue; }
-                                let rel = sim.moon_center.add(tile.center).sub(sim.origin);
+                                let tile_abs = sim.moon_center.add(tile.center);
+                                let d_snap = tile_abs.sub(snap_abs);
+                                let chord = (std::f64::consts::FRAC_PI_2 * seamoon_core::moon::R_MOON) / ((1u64 << key.level) as f64);
+                                let pad = r + chord * 0.85;
+                                if d_snap.dot(l_right).abs() > pad || d_snap.dot(l_up).abs() > pad {
+                                    continue;
+                                }
+                                let rel = tile_abs.sub(sim.origin);
                                 gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                                 gl.uniform1f(self.u_terrain_morph.as_ref(), m_morphs.get(idx).copied().unwrap_or(1.0));
                                 gl.bind_vertex_array(Some(&tile.vao));
@@ -281,6 +288,12 @@ impl ShadowCascades {
                         }
                         if let Some(tile) = earth_gpu.tiles.get(&key) {
                             if !tile.drawable { continue; }
+                            let d_snap = tile.center.sub(snap_abs);
+                            let chord = (std::f64::consts::FRAC_PI_2 * seamoon_core::terrain::R_EARTH) / ((1u64 << key.level) as f64);
+                            let pad = r + chord * 0.85;
+                            if d_snap.dot(l_right).abs() > pad || d_snap.dot(l_up).abs() > pad {
+                                continue;
+                            }
                             let rel = tile.center.sub(sim.origin);
                             gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                             gl.uniform1f(self.u_terrain_morph.as_ref(), earth_morph.get(idx).copied().unwrap_or(1.0));

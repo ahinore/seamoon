@@ -355,7 +355,7 @@ impl WebGlRenderer {
             max_level: 16,
             cache_limit: if mobile { 380 } else { 720 },
             build_budget_per_frame: if mobile { 8 } else { 14 },
-            min_split_k: if mobile { 2.85 } else { 3.2 },
+            min_split_k: if mobile { 2.48 } else { 2.68 },
         });
         let sea_lod = QuadTreeLod::new(LodConfig {
             radius: R_EARTH,
@@ -377,7 +377,7 @@ impl WebGlRenderer {
             max_level: 15,
             cache_limit: if mobile { 360 } else { 580 },
             build_budget_per_frame: if mobile { 10 } else { 14 },
-            min_split_k: if mobile { 2.85 } else { 3.2 },
+            min_split_k: if mobile { 2.48 } else { 2.68 },
         });
 
         let earth_gpu = GpuTileLayer::new(&gl, BodyKind::Earth, e_res)?;

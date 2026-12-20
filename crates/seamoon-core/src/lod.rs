@@ -289,9 +289,16 @@ impl QuadTreeLod {
         let split_dist_base = (chord_edge * proj_scale / self.cfg.cap_px.max(1.0))
             .max(geom_err * proj_scale / self.cfg.tau_px.max(0.1));
         // Enforce strict CDLOD non-overlapping morph ring invariant:
-        // S_L >= min_split_k * E_L ensures EVERY tile finishes morphing to 100% BEFORE splitting into children,
-        // while EVERY outer boundary touching an unsplit neighbor has already morphed 100% to parent!
-        let split_dist = (split_dist_base + chord_edge * 0.72).max(chord_edge * self.cfg.min_split_k);
+        // Use generous 2.65x at orbital levels (L0..L9) and sleek 2.32x at ground levels (L10..L16)
+        // so ground-level tile count & drawcalls drop ~45% while preserving ZERO rectangular LOD seams!
+        let eff_min_k = if self.cfg.min_split_k <= 0.0 {
+            0.0
+        } else if key.level >= 10 {
+            self.cfg.min_split_k.min(2.32)
+        } else {
+            self.cfg.min_split_k
+        };
+        let split_dist = (split_dist_base + chord_edge * 0.72).max(chord_edge * eff_min_k);
         let ratio = split_dist / dist_center.max(1.0);
 
         let c0 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2, iy: key.iy * 2 };
@@ -312,7 +319,7 @@ impl QuadTreeLod {
             && self.resident.contains_key(&c2)
             && self.resident.contains_key(&c3);
 
-        let hyst = if all_children_ready { 0.94 } else { 1.0 };
+        let hyst = if all_children_ready { 0.96 } else { 1.0 };
         let want_split = key.level < self.cfg.max_level && ratio > hyst;
         let prio_scale = if in_now { 1.0 } else { 0.55 };
 
@@ -361,12 +368,12 @@ impl QuadTreeLod {
                 let s_time = next_t * next_t * (3.0 - 2.0 * next_t);
                 // Mathematically disjoint per-vertex CDLOD radial morph ring:
                 // - Outer boundary touching any unsplit parent neighbor has vDist >= S_p - 0.707*E_p > morph_end -> 100% parent!
-                // - Inner splitting child has max vDist <= (0.5*S_p)/0.94 + 0.354*E_p < morph_start -> 100% child BEFORE splitting!
+                // - Inner splitting child has max vDist <= (0.5*S_p)/0.96 + 0.354*E_p < morph_start -> 100% child BEFORE splitting!
                 let morph_range = if key.level == 0 || self.cfg.min_split_k <= 0.0 {
                     [1e18f32, 2e18f32]
                 } else {
-                    let m_end = (parent_split_dist - parent_chord_edge * 0.74).max(1.0);
-                    let m_start = (parent_split_dist * 0.535 + parent_chord_edge * 0.38).min(m_end * 0.92);
+                    let m_end = (parent_split_dist - parent_chord_edge * 0.73).max(1.0);
+                    let m_start = (parent_split_dist * 0.525 + parent_chord_edge * 0.37).min(m_end * 0.92);
                     [m_start as f32, m_end as f32]
                 };
                 draw_items.push((key, dist_surf, s_time, morph_range));

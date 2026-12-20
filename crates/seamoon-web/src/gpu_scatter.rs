@@ -106,6 +106,10 @@ pub struct GpuScatterSystem {
     cache: HashMap<TileKey, CachedCell>,
     mobile: bool,
     frame: u64,
+    last_pack_cam: DVec3,
+    last_pack_origin: DVec3,
+    last_cell_count: usize,
+    has_packed: bool,
 }
 
 impl GpuScatterSystem {
@@ -118,6 +122,10 @@ impl GpuScatterSystem {
             cache: HashMap::with_capacity(192),
             mobile,
             frame: 0,
+            last_pack_cam: DVec3::ZERO,
+            last_pack_origin: DVec3::ZERO,
+            last_cell_count: 0,
+            has_packed: false,
         })
     }
 
@@ -144,12 +152,9 @@ impl GpuScatterSystem {
         allow_new_builds: bool,
     ) -> usize {
         self.frame += 1;
-        self.trees.begin_frame();
-        self.buildings.begin_frame();
-
         let max_dist = Self::max_scatter_dist(self.mobile, quality);
-        let max_trees = if self.mobile { 3600 } else { 7500 };
-        let max_bldgs = if self.mobile { 2400 } else { 5500 };
+        let max_trees = if self.mobile { 3200 } else { 6400 };
+        let max_bldgs = if self.mobile { 2400 } else { 5200 };
 
         // Deduplicate canonical SCATTER_LEVEL (13) cells covering all visible nearby terrain tiles!
         let mut seen: HashSet<TileKey> = HashSet::with_capacity(64);
@@ -193,9 +198,10 @@ impl GpuScatterSystem {
 
         let f = self.frame;
         let mut built_this_frame = 0usize;
-        let build_cap = if !allow_new_builds { 0 } else if self.mobile { 1 } else { 3 };
+        // Build at most 1 L13 cell/frame -> ZERO multi-cell 25ms freeze spikes when distant forests appear!
+        let build_cap = if !allow_new_builds { 0 } else { 1 };
 
-        for (ck, _) in cells {
+        for &(ck, _) in &cells {
             if !self.cache.contains_key(&ck) {
                 if built_this_frame >= build_cap {
                     continue;
@@ -206,18 +212,42 @@ impl GpuScatterSystem {
             }
             if let Some(cell) = self.cache.get_mut(&ck) {
                 cell.last_used = f;
-                // Accurate cell center distance check (with 1.2 km cell half-diagonal padding)
-                if cell.center.dist(cam_abs) > max_dist + 1300.0 {
-                    continue;
-                }
-                let rel = cell.center.sub(origin).to_f32();
-                if cell.data.tree_count > 0 {
-                    self.trees.push_tile(&cell.data.trees, rel, max_trees);
-                }
-                if cell.data.building_count > 0 {
-                    self.buildings.push_tile(&cell.data.buildings, rel, max_bldgs);
+            }
+        }
+
+        // Only repack & re-upload GPU instance VBOs when new cells arrived, origin rebased, or camera moved > 35m!
+        let origin_changed = origin.dist(self.last_pack_origin) > 1e-3;
+        let moved = cam_abs.dist(self.last_pack_cam) > 35.0;
+        let need_repack = !self.has_packed
+            || built_this_frame > 0
+            || origin_changed
+            || moved
+            || cells.len() != self.last_cell_count
+            || (self.trees.inst_count == 0 && self.buildings.inst_count == 0 && !cells.is_empty());
+
+        if need_repack {
+            self.trees.begin_frame();
+            self.buildings.begin_frame();
+            for &(ck, _) in &cells {
+                if let Some(cell) = self.cache.get(&ck) {
+                    if cell.center.dist(cam_abs) > max_dist + 1300.0 {
+                        continue;
+                    }
+                    let rel = cell.center.sub(origin).to_f32();
+                    if cell.data.tree_count > 0 {
+                        self.trees.push_tile(&cell.data.trees, rel, max_trees);
+                    }
+                    if cell.data.building_count > 0 {
+                        self.buildings.push_tile(&cell.data.buildings, rel, max_bldgs);
+                    }
                 }
             }
+            self.trees.upload(gl);
+            self.buildings.upload(gl);
+            self.last_pack_cam = cam_abs;
+            self.last_pack_origin = origin;
+            self.last_cell_count = cells.len();
+            self.has_packed = true;
         }
 
         // Gentle LRU eviction only when cache exceeds 240 canonical L13 cells (~350 km^2!)
@@ -226,8 +256,6 @@ impl GpuScatterSystem {
             self.cache.retain(|_, v| v.last_used >= cutoff);
         }
 
-        self.trees.upload(gl);
-        self.buildings.upload(gl);
         built_this_frame
     }
 }
