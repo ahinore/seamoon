@@ -561,16 +561,23 @@ pub fn earth_vs() -> String {
          layout(location = 2) in vec3 aColor;\n\
          layout(location = 3) in vec4 aBiome;\n\
          layout(location = 4) in vec4 aFeature;\n\
+         layout(location = 5) in vec3 aMorphPos;\n\
+         layout(location = 6) in vec3 aMorphNorm;\n\
+         layout(location = 7) in vec3 aMorphCol;\n\
          {FRAME_UBO_GLSL}\n\
          uniform vec3 uTileRelCenter;\n\
          uniform float uTileScale;\n\
+         uniform float uTileMorph;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout float vPxPerM;\n{}",
         r#"
 void main() {
-  vec3 wPos = aPos * uTileScale + uTileRelCenter;
+  // Continuous parent-to-child morph: m=1 -> exact parent triangle/normal/color, m=0 -> full child!
+  float m = clamp(1.0 - uTileMorph, 0.0, 1.0);
+  vec3 pos = aPos + aMorphPos * m;
+  vec3 wPos = pos * uTileScale + uTileRelCenter;
   vWorld = wPos;
-  vNormal = aNormal;
-  vColor = aColor;
+  vNormal = normalize(aNormal + aMorphNorm * m);
+  vColor = aColor + aMorphCol * m;
   vBiome = aBiome;
   vFeature = aFeature;
   float dist = distance(uCamPosAlt.xyz, wPos);
@@ -1741,15 +1748,18 @@ void main() {
     )
 }
 
-/// Depth-only vertex shader for Earth & Moon terrain tiles in Cascaded Shadow Maps.
+/// Depth-only vertex shader for Earth & Moon terrain tiles in Cascaded Shadow Maps (morph-locked!).
 pub fn shadow_terrain_vs() -> String {
     r#"#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
+layout(location = 5) in vec3 aMorphPos;
 uniform mat4 uLightVP;
 uniform vec3 uTileRelCenter;
+uniform float uTileMorph;
 void main() {
-  gl_Position = uLightVP * vec4(aPos + uTileRelCenter, 1.0);
+  float m = clamp(1.0 - uTileMorph, 0.0, 1.0);
+  gl_Position = uLightVP * vec4(aPos + aMorphPos * m + uTileRelCenter, 1.0);
 }
 "#
     .to_string()

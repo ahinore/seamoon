@@ -34,12 +34,15 @@ pub fn cube_to_sphere_dir(face: u8, u: f64, v: f64) -> DVec3 {
 }
 
 /// Terrain / Moon interleaved vertex stride:
-/// - loc 0: aPos (vec3)     offset 0
-/// - loc 1: aNormal (vec3)  offset 3
-/// - loc 2: aColor (vec3)   offset 6
-/// - loc 3: aBiome (vec4)   offset 9  (elev_m, slope, moisture, lat_rad)
-/// - loc 4: aFeature (vec4) offset 13 (river, canyon, urban, forest)
-pub const TERRAIN_STRIDE_FLOATS: usize = 17;
+/// - loc 0: aPos (vec3)       offset 0
+/// - loc 1: aNormal (vec3)    offset 3
+/// - loc 2: aColor (vec3)     offset 6
+/// - loc 3: aBiome (vec4)     offset 9  (elev_m, slope, moisture, lat_rad)
+/// - loc 4: aFeature (vec4)   offset 13 (river, canyon, urban, forest)
+/// - loc 5: aMorphPos (vec3)  offset 17 (parentPos - childPos for seamless zero-pop LOD morph!)
+/// - loc 6: aMorphNorm (vec3) offset 20 (parentNorm - childNorm)
+/// - loc 7: aMorphCol (vec3)  offset 23 (parentCol - childCol)
+pub const TERRAIN_STRIDE_FLOATS: usize = 26;
 
 /// Sea interleaved vertex stride:
 /// - loc 0: aPos (vec3)     offset 0
@@ -135,6 +138,83 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
         }
     }
 
+    // Build exact parent-level coarse grid (spacing * 2.0) so every child vertex stores exact
+    // parent-triangle (position, normal, color) morph deltas -> 100% INVISIBLE LOD swap at morph = 0!
+    let has_parent = key.level > 0 && (n % 2 == 1);
+    let pn = (n - 1) / 2 + 1;
+    let mut par_pos: Vec<DVec3> = Vec::new();
+    let mut par_nrm: Vec<DVec3> = Vec::new();
+    let mut par_col: Vec<[f32; 3]> = Vec::new();
+
+    if has_parent {
+        let p_spacing = spacing * 2.0;
+        let p_lat = pn + 2;
+        let mut ph_lat = vec![0.0f64; p_lat * p_lat];
+        let mut pd_lat = vec![DVec3::ZERO; p_lat * p_lat];
+        for pj_i in 0..p_lat {
+            let pj = pj_i as isize - 1;
+            let v = v0 + (scale * (2 * pj) as f64) / ((n - 1) as f64);
+            for pi_i in 0..p_lat {
+                let pi = pi_i as isize - 1;
+                let u = u0 + (scale * (2 * pi) as f64) / ((n - 1) as f64);
+                let d = cube_to_sphere_dir(key.face, u, v);
+                let pk = pj_i * p_lat + pi_i;
+                ph_lat[pk] = match kind {
+                    BodyKind::Moon => moon_height(d.x, d.y, d.z, p_spacing),
+                    _ => terrain_height(d.x, d.y, d.z, p_spacing),
+                };
+                pd_lat[pk] = d;
+            }
+        }
+        par_pos.reserve(pn * pn);
+        par_nrm.reserve(pn * pn);
+        par_col.reserve(pn * pn);
+        for pj in 0..pn {
+            let lj = pj + 1;
+            for pi in 0..pn {
+                let li = pi + 1;
+                let pk = lj * p_lat + li;
+                let d = pd_lat[pk];
+                let h = ph_lat[pk];
+                let r = if kind == BodyKind::Earth && h < 0.0 && p_spacing > 4000.0 {
+                    radius + h - (p_spacing * p_spacing / (2.5 * radius)).max(3500.0)
+                } else {
+                    radius + h
+                };
+                let p0 = d.scale(r);
+                par_pos.push(p0.sub(center));
+
+                let k_r = lj * p_lat + (li + 1);
+                let k_l = lj * p_lat + (li - 1);
+                let k_u = (lj + 1) * p_lat + li;
+                let k_d = (lj - 1) * p_lat + li;
+                let p_r = pd_lat[k_r].scale(radius + ph_lat[k_r]);
+                let p_l = pd_lat[k_l].scale(radius + ph_lat[k_l]);
+                let p_u = pd_lat[k_u].scale(radius + ph_lat[k_u]);
+                let p_d = pd_lat[k_d].scale(radius + ph_lat[k_d]);
+                let mut n_vec = p_r.sub(p_l).cross(p_u.sub(p_d)).normalize();
+                if n_vec.dot(p0) < 0.0 {
+                    n_vec = n_vec.neg();
+                }
+                par_nrm.push(n_vec);
+
+                let dr = (ph_lat[k_r] - h).abs();
+                let dl = (h - ph_lat[k_l]).abs();
+                let du = (ph_lat[k_u] - h).abs();
+                let dd = (h - ph_lat[k_d]).abs();
+                let p_slope = dr.max(dl).max(du).max(dd) / p_spacing;
+                let pc = match kind {
+                    BodyKind::Moon => moon_color(d.x, d.y, d.z, h, p_slope),
+                    _ => {
+                        let m = terrain_moisture(d.x, d.y, d.z);
+                        terrain_color(d.x, d.y, d.z, h, p_slope, m)
+                    }
+                };
+                par_col.push(pc);
+            }
+        }
+    }
+
     let mut vertices = Vec::with_capacity(nu * nu * TERRAIN_STRIDE_FLOATS);
     let mut max_r2 = 0.0f64;
 
@@ -223,6 +303,77 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 }
             };
 
+            // Compute exact parent-surface delta (using the exact `a -> d` diagonal of `build_shared_indices`)
+            let (m_pos, m_nrm, m_col) = if has_parent {
+                let pi = ii / 2;
+                let pj = jj / 2;
+                let odd_i = (ii & 1) != 0;
+                let odd_j = (jj & 1) != 0;
+                let (pp, pn_v, pc) = match (odd_i, odd_j) {
+                    (false, false) => {
+                        let q = pj * pn + pi;
+                        (par_pos[q], par_nrm[q], par_col[q])
+                    }
+                    (true, false) => {
+                        let q0 = pj * pn + pi;
+                        let q1 = pj * pn + (pi + 1).min(pn - 1);
+                        (
+                            par_pos[q0].add(par_pos[q1]).scale(0.5),
+                            par_nrm[q0].add(par_nrm[q1]).normalize(),
+                            [
+                                (par_col[q0][0] + par_col[q1][0]) * 0.5,
+                                (par_col[q0][1] + par_col[q1][1]) * 0.5,
+                                (par_col[q0][2] + par_col[q1][2]) * 0.5,
+                            ],
+                        )
+                    }
+                    (false, true) => {
+                        let q0 = pj * pn + pi;
+                        let q1 = (pj + 1).min(pn - 1) * pn + pi;
+                        (
+                            par_pos[q0].add(par_pos[q1]).scale(0.5),
+                            par_nrm[q0].add(par_nrm[q1]).normalize(),
+                            [
+                                (par_col[q0][0] + par_col[q1][0]) * 0.5,
+                                (par_col[q0][1] + par_col[q1][1]) * 0.5,
+                                (par_col[q0][2] + par_col[q1][2]) * 0.5,
+                            ],
+                        )
+                    }
+                    (true, true) => {
+                        // Diagonal `a -> d` = (pi, pj) to (pi + 1, pj + 1) matching `build_shared_indices`!
+                        let q0 = pj * pn + pi;
+                        let q1 = (pj + 1).min(pn - 1) * pn + (pi + 1).min(pn - 1);
+                        (
+                            par_pos[q0].add(par_pos[q1]).scale(0.5),
+                            par_nrm[q0].add(par_nrm[q1]).normalize(),
+                            [
+                                (par_col[q0][0] + par_col[q1][0]) * 0.5,
+                                (par_col[q0][1] + par_col[q1][1]) * 0.5,
+                                (par_col[q0][2] + par_col[q1][2]) * 0.5,
+                            ],
+                        )
+                    }
+                };
+                // Keep skirts glued to the morphing rim position (zero cracks along tile edges!)
+                let rim_pos = if skirt {
+                    let rim_r = if kind == BodyKind::Earth && h < 0.0 && spacing > 4000.0 {
+                        radius + h - (spacing * spacing / (2.5 * radius)).max(3500.0)
+                    } else {
+                        radius + h
+                    };
+                    d.scale(rim_r).sub(center)
+                } else {
+                    DVec3::new(px, py, pz)
+                };
+                let dp = pp.sub(rim_pos);
+                let dn = if skirt { DVec3::ZERO } else { pn_v.sub(nrm) };
+                let dc = [pc[0] - col[0], pc[1] - col[1], pc[2] - col[2]];
+                ([dp.x as f32, dp.y as f32, dp.z as f32], [dn.x as f32, dn.y as f32, dn.z as f32], dc)
+            } else {
+                ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+            };
+
             let lat_rad = d.y.clamp(-1.0, 1.0).asin() as f32;
             vertices.push(px as f32);
             vertices.push(py as f32);
@@ -241,6 +392,15 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             vertices.push(ft[1]);
             vertices.push(ft[2]);
             vertices.push(ft[3]);
+            vertices.push(m_pos[0]);
+            vertices.push(m_pos[1]);
+            vertices.push(m_pos[2]);
+            vertices.push(m_nrm[0]);
+            vertices.push(m_nrm[1]);
+            vertices.push(m_nrm[2]);
+            vertices.push(m_col[0]);
+            vertices.push(m_col[1]);
+            vertices.push(m_col[2]);
         }
     }
 
@@ -374,6 +534,8 @@ pub fn build_moon_fallback_mesh(res_per_face: usize, inset: f64) -> (Vec<f32>, V
                 vertices.push(d.y as f32);
                 vertices.push(d.z as f32);
                 vertices.push(1.0);
+                // Zero morph deltas on global fallback sphere
+                vertices.extend_from_slice(&[0.0f32; 9]);
             }
         }
         for j in 0..res {

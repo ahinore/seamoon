@@ -34,6 +34,7 @@ pub struct ShadowCascades {
     terrain_prog: WebGlProgram,
     u_terrain_vp: Option<WebGlUniformLocation>,
     u_terrain_center: Option<WebGlUniformLocation>,
+    u_terrain_morph: Option<WebGlUniformLocation>,
     inst_prog: WebGlProgram,
     u_inst_vp: Option<WebGlUniformLocation>,
 
@@ -110,6 +111,7 @@ impl ShadowCascades {
 
         let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
         let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
+        let u_terrain_morph = gl.get_uniform_location(&terrain_prog, "uTileMorph");
         let u_inst_vp = gl.get_uniform_location(&inst_prog, "uLightVP");
 
         Ok(Self {
@@ -121,6 +123,7 @@ impl ShadowCascades {
             terrain_prog,
             u_terrain_vp,
             u_terrain_center,
+            u_terrain_morph,
             inst_prog,
             u_inst_vp,
             saved_snap_abs: [DVec3::ZERO; CASCADE_COUNT],
@@ -153,8 +156,10 @@ impl ShadowCascades {
         moon_alt_km: f32,
         reversed_z: bool,
         earth_draw: &[(TileKey, f64)],
+        earth_morph: &[f32],
         earth_gpu: &GpuTileLayer,
         moon_draw: Option<&[(TileKey, f64)]>,
+        moon_morph: Option<&[f32]>,
         moon_gpu: &GpuTileLayer,
         scatter: &GpuScatterSystem,
         quality: u8,
@@ -253,7 +258,8 @@ impl ShadowCascades {
 
                 if sim.on_moon {
                     if let Some(m_list) = moon_draw {
-                        for &(key, dist_surf) in m_list {
+                        let m_morphs = moon_morph.unwrap_or(&[]);
+                        for (idx, &(key, dist_surf)) in m_list.iter().enumerate() {
                             if dist_surf > max_tile_dist {
                                 break; // draw_list is sorted front-to-back!
                             }
@@ -261,6 +267,7 @@ impl ShadowCascades {
                                 if !tile.drawable { continue; }
                                 let rel = sim.moon_center.add(tile.center).sub(sim.origin);
                                 gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                                gl.uniform1f(self.u_terrain_morph.as_ref(), m_morphs.get(idx).copied().unwrap_or(1.0));
                                 gl.bind_vertex_array(Some(&tile.vao));
                                 gl.draw_elements_with_i32(GL::TRIANGLES, moon_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                                 draw_calls += 1;
@@ -268,7 +275,7 @@ impl ShadowCascades {
                         }
                     }
                 } else {
-                    for &(key, dist_surf) in earth_draw {
+                    for (idx, &(key, dist_surf)) in earth_draw.iter().enumerate() {
                         if dist_surf > max_tile_dist {
                             break;
                         }
@@ -276,6 +283,7 @@ impl ShadowCascades {
                             if !tile.drawable { continue; }
                             let rel = tile.center.sub(sim.origin);
                             gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                            gl.uniform1f(self.u_terrain_morph.as_ref(), earth_morph.get(idx).copied().unwrap_or(1.0));
                             gl.bind_vertex_array(Some(&tile.vao));
                             gl.draw_elements_with_i32(GL::TRIANGLES, earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                             draw_calls += 1;

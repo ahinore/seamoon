@@ -158,7 +158,7 @@ pub fn grad_fbm3(
     for o in 0..octaves {
         let mut a = amp;
         if spacing > 0.0 && base_wl > 0.0 {
-            a *= smoothstep(2.0 * spacing, 4.0 * spacing, base_wl / freq);
+            a *= smoothstep(2.5 * spacing, 10.0 * spacing, base_wl / freq);
         }
         if a > 1e-6 {
             sum += a * grad_noise3(x * freq, y * freq, z * freq, seed + o * 1013);
@@ -185,7 +185,7 @@ pub fn grad_ridged3(
     for o in 0..octaves {
         let mut a = amp;
         if spacing > 0.0 && base_wl > 0.0 {
-            a *= smoothstep(2.0 * spacing, 4.0 * spacing, base_wl / freq);
+            a *= smoothstep(2.5 * spacing, 10.0 * spacing, base_wl / freq);
         }
         if a > 1e-6 {
             let n = 1.0 - grad_noise3(x * freq, y * freq, z * freq, seed + o * 1013).abs().min(1.0);

@@ -182,9 +182,11 @@ pub struct WebGlRenderer {
 
     u_earth_center: Option<WebGlUniformLocation>,
     u_earth_scale: Option<WebGlUniformLocation>,
+    u_earth_morph: Option<WebGlUniformLocation>,
     u_sea_center: Option<WebGlUniformLocation>,
     u_moon_center: Option<WebGlUniformLocation>,
     u_moon_scale: Option<WebGlUniformLocation>,
+    u_moon_morph: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
     u_taa_delta_org: Option<WebGlUniformLocation>,
     u_taa_jitter_uv: Option<WebGlUniformLocation>,
@@ -287,9 +289,11 @@ impl WebGlRenderer {
 
         let u_earth_center = gl.get_uniform_location(&earth_prog, "uTileRelCenter");
         let u_earth_scale = gl.get_uniform_location(&earth_prog, "uTileScale");
+        let u_earth_morph = gl.get_uniform_location(&earth_prog, "uTileMorph");
         let u_sea_center = gl.get_uniform_location(&sea_prog, "uTileRelCenter");
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
         let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
+        let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
         let u_taa_delta_org = gl.get_uniform_location(&taa_prog, "uDeltaOrigin");
         let u_taa_jitter_uv = gl.get_uniform_location(&taa_prog, "uJitterUv");
@@ -306,10 +310,10 @@ impl WebGlRenderer {
             radius: R_EARTH,
             max_elev: MAX_ELEV,
             res: e_res,
-            tau_px: if mobile { 10.0 } else { 5.0 },
-            cap_px: if mobile { 1100.0 } else { 700.0 },
+            tau_px: if mobile { 9.0 } else { 3.8 },
+            cap_px: if mobile { 1050.0 } else { 580.0 },
             max_level: 16,
-            cache_limit: if mobile { 380 } else { 680 },
+            cache_limit: if mobile { 380 } else { 720 },
             build_budget_per_frame: if mobile { 8 } else { 14 },
         });
         let sea_lod = QuadTreeLod::new(LodConfig {
@@ -356,6 +360,12 @@ impl WebGlRenderer {
         gl.vertex_attrib_pointer_with_i32(3, 4, GL::FLOAT, false, stride, 36);
         gl.enable_vertex_attrib_array(4);
         gl.vertex_attrib_pointer_with_i32(4, 4, GL::FLOAT, false, stride, 52);
+        gl.enable_vertex_attrib_array(5);
+        gl.vertex_attrib_pointer_with_i32(5, 3, GL::FLOAT, false, stride, 68);
+        gl.enable_vertex_attrib_array(6);
+        gl.vertex_attrib_pointer_with_i32(6, 3, GL::FLOAT, false, stride, 80);
+        gl.enable_vertex_attrib_array(7);
+        gl.vertex_attrib_pointer_with_i32(7, 3, GL::FLOAT, false, stride, 92);
         gl.bind_vertex_array(None);
 
         let mut r = Self {
@@ -395,9 +405,11 @@ impl WebGlRenderer {
             present_prog,
             u_earth_center,
             u_earth_scale,
+            u_earth_morph,
             u_sea_center,
             u_moon_center,
             u_moon_scale,
+            u_moon_morph,
             u_taa_prev_vp,
             u_taa_delta_org,
             u_taa_jitter_uv,
@@ -472,9 +484,9 @@ impl WebGlRenderer {
             (true, 0) => { self.earth_lod.cfg.cap_px = 1150.0; self.earth_lod.cfg.tau_px = 10.5; self.sea_lod.cfg.cap_px = 1350.0; }
             (true, 1) => { self.earth_lod.cfg.cap_px = 900.0; self.earth_lod.cfg.tau_px = 7.5; self.sea_lod.cfg.cap_px = 1060.0; }
             (true, _) => { self.earth_lod.cfg.cap_px = 700.0; self.earth_lod.cfg.tau_px = 5.5; self.sea_lod.cfg.cap_px = 860.0; }
-            (false, 0) => { self.earth_lod.cfg.cap_px = 980.0; self.earth_lod.cfg.tau_px = 8.0; self.sea_lod.cfg.cap_px = 1120.0; }
-            (false, 1) => { self.earth_lod.cfg.cap_px = 700.0; self.earth_lod.cfg.tau_px = 5.0; self.sea_lod.cfg.cap_px = 850.0; }
-            (false, _) => { self.earth_lod.cfg.cap_px = 520.0; self.earth_lod.cfg.tau_px = 3.5; self.sea_lod.cfg.cap_px = 680.0; }
+            (false, 0) => { self.earth_lod.cfg.cap_px = 860.0; self.earth_lod.cfg.tau_px = 6.5; self.sea_lod.cfg.cap_px = 1040.0; }
+            (false, 1) => { self.earth_lod.cfg.cap_px = 580.0; self.earth_lod.cfg.tau_px = 3.8; self.sea_lod.cfg.cap_px = 780.0; }
+            (false, _) => { self.earth_lod.cfg.cap_px = 460.0; self.earth_lod.cfg.tau_px = 2.8; self.sea_lod.cfg.cap_px = 640.0; }
         }
         let _ = self.rebuild_cloud_rt();
     }
@@ -689,8 +701,10 @@ impl WebGlRenderer {
             moon_alt_km,
             self.reversed_z,
             &earth_plan.draw_list,
+            &earth_plan.draw_morph,
             &self.earth_gpu,
             moon_plan.as_ref().map(|m| m.draw_list.as_slice()),
+            moon_plan.as_ref().map(|m| m.draw_morph.as_slice()),
             &self.moon_gpu,
             &self.scatter,
             self.quality,
@@ -749,11 +763,12 @@ impl WebGlRenderer {
         };
         gl.uniform1f(self.u_earth_scale.as_ref(), earth_scale as f32);
         let mut earth_drawn = 0usize;
-        for &(key, _) in &earth_plan.draw_list {
+        for (idx, &(key, _)) in earth_plan.draw_list.iter().enumerate() {
             if let Some(tile) = self.earth_gpu.tiles.get(&key) {
                 if !tile.drawable { continue; }
                 let rel = tile.center.sub(sim.origin).scale(earth_scale);
                 gl.uniform3f(self.u_earth_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                gl.uniform1f(self.u_earth_morph.as_ref(), earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0));
                 gl.bind_vertex_array(Some(&tile.vao));
                 gl.draw_elements_with_i32(GL::TRIANGLES, self.earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                 earth_drawn += 1;
@@ -817,11 +832,12 @@ impl WebGlRenderer {
         gl.uniform1f(self.u_moon_scale.as_ref(), 1.0);
         let mut moon_drawn = 0usize;
         if let Some(mp) = &moon_plan {
-            for &(key, _) in &mp.draw_list {
+            for (idx, &(key, _)) in mp.draw_list.iter().enumerate() {
                 if let Some(tile) = self.moon_gpu.tiles.get(&key) {
                     if !tile.drawable { continue; }
                     let rel = sim.moon_center.add(tile.center).sub(sim.origin);
                     gl.uniform3f(self.u_moon_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                    gl.uniform1f(self.u_moon_morph.as_ref(), mp.draw_morph.get(idx).copied().unwrap_or(1.0));
                     gl.bind_vertex_array(Some(&tile.vao));
                     gl.draw_elements_with_i32(GL::TRIANGLES, self.moon_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                     moon_drawn += 1;
@@ -831,6 +847,7 @@ impl WebGlRenderer {
         }
         // Draw coarse fallback Moon sphere ONLY from space/Earth (>50 km alt) so it never z-fights near surface!
         if moon_alt_km > 50.0 || moon_drawn == 0 {
+            gl.uniform1f(self.u_moon_morph.as_ref(), 1.0);
             let moon_rel = sim.moon_center.sub(sim.origin);
             let moon_rel_dist = moon_rel.len();
             if !self.reversed_z && moon_rel_dist > eff_far * 0.45 {

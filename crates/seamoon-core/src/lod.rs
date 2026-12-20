@@ -60,6 +60,8 @@ fn sphere_in_frustum(planes: &[FrustumPlane; 5], center: DVec3, radius: f64) -> 
 
 pub struct LodFramePlan {
     pub draw_list: Vec<(TileKey, f64)>,
+    /// Per-drawn-tile continuous LOD morph factor in [0.0 (exact parent) .. 1.0 (full child)], parallel to `draw_list`.
+    pub draw_morph: Vec<f32>,
     pub build_queue: Vec<(TileKey, f64)>,
     pub evicted: Vec<TileKey>,
     pub max_drawn_level: u8,
@@ -71,6 +73,7 @@ pub struct LodFramePlan {
 pub struct QuadTreeLod {
     pub cfg: LodConfig,
     resident: HashMap<TileKey, u64>,
+    morph_t: HashMap<TileKey, f32>,
     frame: u64,
 }
 
@@ -78,6 +81,7 @@ impl QuadTreeLod {
     pub fn new(cfg: LodConfig) -> Self {
         Self {
             resident: HashMap::with_capacity(cfg.cache_limit + 128),
+            morph_t: HashMap::with_capacity(cfg.cache_limit + 128),
             cfg,
             frame: 0,
         }
@@ -85,6 +89,7 @@ impl QuadTreeLod {
 
     pub fn mark_resident(&mut self, key: TileKey) {
         self.resident.insert(key, self.frame);
+        self.morph_t.entry(key).or_insert(if key.level == 0 { 1.0 } else { 0.0 });
     }
 
     pub fn update(
@@ -134,7 +139,8 @@ impl QuadTreeLod {
 
         let proj_scale = viewport_h / (2.0 * (fov_y * 0.5).tan());
 
-        let mut draw_list: Vec<(TileKey, f64)> = Vec::with_capacity(256);
+        let mut draw_items: Vec<(TileKey, f64, f32)> = Vec::with_capacity(256);
+        let mut morph_updates: Vec<(TileKey, f32)> = Vec::with_capacity(256);
         let mut protected: Vec<TileKey> = Vec::with_capacity(512);
         let mut build_candidates: Vec<(TileKey, f64)> = Vec::with_capacity(64);
         let mut max_drawn_level: u8 = 0;
@@ -150,7 +156,9 @@ impl QuadTreeLod {
                 &planes,
                 planes_soon.as_ref(),
                 proj_scale,
-                &mut draw_list,
+                2.5,
+                &mut draw_items,
+                &mut morph_updates,
                 &mut protected,
                 &mut build_candidates,
                 &mut max_drawn_level,
@@ -158,8 +166,19 @@ impl QuadTreeLod {
             );
         }
 
-        // Sort draw list front-to-back for Early-Z rejection
-        draw_list.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        // Apply smooth temporal morph advances for drawn tiles
+        for (k, next_t) in morph_updates {
+            self.morph_t.insert(k, next_t);
+        }
+
+        // Sort draw items front-to-back for Early-Z rejection (keeping morph paired with each tile!)
+        draw_items.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mut draw_list: Vec<(TileKey, f64)> = Vec::with_capacity(draw_items.len());
+        let mut draw_morph: Vec<f32> = Vec::with_capacity(draw_items.len());
+        for (k, d, m) in draw_items {
+            draw_list.push((k, d));
+            draw_morph.push(m);
+        }
 
         // Sort build candidates by screen-space priority (largest on screen first)
         build_candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
@@ -196,12 +215,14 @@ impl QuadTreeLod {
             let excess = self.resident.len().saturating_sub(effective_limit);
             for (k, _) in lru.into_iter().take(excess) {
                 self.resident.remove(&k);
+                self.morph_t.remove(&k);
                 evicted.push(k);
             }
         }
 
         LodFramePlan {
             draw_list,
+            draw_morph,
             build_queue: build_candidates,
             evicted,
             max_drawn_level,
@@ -220,7 +241,9 @@ impl QuadTreeLod {
         planes: &[FrustumPlane; 5],
         planes_soon: Option<&[FrustumPlane; 5]>,
         proj_scale: f64,
-        draw_list: &mut Vec<(TileKey, f64)>,
+        parent_ratio: f64,
+        draw_items: &mut Vec<(TileKey, f64, f32)>,
+        morph_updates: &mut Vec<(TileKey, f32)>,
         protected: &mut Vec<TileKey>,
         build_candidates: &mut Vec<(TileKey, f64)>,
         max_drawn_level: &mut u8,
@@ -255,21 +278,28 @@ impl QuadTreeLod {
         let spacing = chord_edge / ((self.cfg.res.saturating_sub(1)).max(1) as f64);
         let geom_err = (spacing * spacing) / (8.0 * self.cfg.radius) + spacing * 0.025;
         let err_px = (geom_err / dist_surf) * proj_scale;
+        let ratio = (tile_px / self.cfg.cap_px.max(1.0)).max(err_px / self.cfg.tau_px.max(0.1));
 
         let c0 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2, iy: key.iy * 2 };
         let c1 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2 + 1, iy: key.iy * 2 };
         let c2 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2, iy: key.iy * 2 + 1 };
         let c3 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2 + 1, iy: key.iy * 2 + 1 };
 
-        let all_children_ready = key.level < self.cfg.max_level
+        let cur_t = self.morph_t.get(&key).copied().unwrap_or(if key.level == 0 { 1.0 } else { 0.0 });
+        // `mote` rule: a family opens into grandchildren ONLY after its parent has finished sliding!
+        // (Faster slide when >2x coarser than target so initial spawn still reaches L16 quickly!)
+        let need_t = if ratio > 2.2 { 0.65 } else { 0.96 };
+        let parent_ready = key.level == 0 || cur_t >= need_t;
+
+        let all_children_ready = parent_ready
+            && key.level < self.cfg.max_level
             && self.resident.contains_key(&c0)
             && self.resident.contains_key(&c1)
             && self.resident.contains_key(&c2)
             && self.resident.contains_key(&c3);
 
         let hyst = if all_children_ready { 0.75 } else { 1.0 };
-        let want_split = key.level < self.cfg.max_level
-            && (tile_px > self.cfg.cap_px * hyst || err_px > self.cfg.tau_px * hyst);
+        let want_split = key.level < self.cfg.max_level && ratio > hyst;
         let prio_scale = if in_now { 1.0 } else { 0.55 };
 
         if want_split {
@@ -281,8 +311,8 @@ impl QuadTreeLod {
                 protected.push(c3);
                 for c in [c0, c1, c2, c3] {
                     self.visit(
-                        c, cam_body, cam_dir, horizon_cos, planes, planes_soon, proj_scale,
-                        draw_list, protected, build_candidates, max_drawn_level, late_count,
+                        c, cam_body, cam_dir, horizon_cos, planes, planes_soon, proj_scale, ratio,
+                        draw_items, morph_updates, protected, build_candidates, max_drawn_level, late_count,
                     );
                 }
                 return;
@@ -299,11 +329,30 @@ impl QuadTreeLod {
                     }
                 }
             }
+        } else if key.level < self.cfg.max_level {
+            // Merged back: reset hidden children's temporal morph to 0 so next approach slides smoothly in!
+            for c in [c0, c1, c2, c3] {
+                if self.morph_t.contains_key(&c) {
+                    morph_updates.push((c, 0.0));
+                }
+            }
         }
 
         if self.resident.contains_key(&key) {
             if in_now {
-                draw_list.push((key, dist_surf));
+                // Smooth temporal birth slide (0 -> 1 over ~0.42s normal, ~0.14s when very coarse)
+                let step_t = if ratio > 2.2 { 0.14 } else { 0.045 };
+                let next_t = if key.level == 0 { 1.0 } else { (cur_t + step_t).min(1.0) };
+                morph_updates.push((key, next_t));
+                let s_time = next_t * next_t * (3.0 - 2.0 * next_t);
+                // Smooth spatial zoom-out morph: glides 1.0 -> 0.0 right before parent merges at ratio=0.75!
+                let s_dist = if key.level == 0 {
+                    1.0
+                } else {
+                    crate::math::smoothstep(0.75, 0.98, parent_ratio) as f32
+                };
+                let eff_morph = s_time.min(s_dist);
+                draw_items.push((key, dist_surf, eff_morph));
                 if key.level > *max_drawn_level {
                     *max_drawn_level = key.level;
                 }
