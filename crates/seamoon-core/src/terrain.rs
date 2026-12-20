@@ -121,8 +121,10 @@ fn coastal_breakup(x: f64, y: f64, z: f64, c: f64, spacing: f64) -> f64 {
 
     let r_coarse = grad_ridged3(qx * 90.0, qy * 90.0, qz * 90.0, SEED + 1211, 3, R_EARTH / 90.0, spacing);
     let r_fine = grad_ridged3(qx * 265.0, qy * 265.0, qz * 265.0, SEED + 1217, 1, R_EARTH / 265.0, spacing);
-    let breakup = (r_coarse - 0.54) * 1.30 + (r_fine - 0.55) * 0.55;
-    breakup * band * 0.038
+    // Zero-mean coastal indentation around RIDGED_MEAN (0.55) so shorelines refine smoothly with distance
+    // without breaking peninsulas apart or shifting macro coastlines across LOD levels!
+    let breakup = (r_coarse - 0.55) * 1.05 + (r_fine - 0.55) * 0.32;
+    breakup * band * 0.032
 }
 
 pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {

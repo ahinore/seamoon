@@ -561,7 +561,7 @@ pub fn earth_vs() -> String {
          layout(location = 2) in vec3 aColor;\n\
          layout(location = 3) in vec4 aBiome;\n\
          layout(location = 4) in vec4 aFeature;\n\
-         layout(location = 5) in vec3 aMorphPos;\n\
+         layout(location = 5) in vec4 aMorphPos;\n\
          layout(location = 6) in vec3 aMorphNorm;\n\
          layout(location = 7) in vec3 aMorphCol;\n\
          {FRAME_UBO_GLSL}\n\
@@ -578,12 +578,12 @@ void main() {
   float radialMorph = 1.0 - smoothstep(uTileMorph.y, uTileMorph.z, vDist);
   float effMorph = min(uTileMorph.x, radialMorph);
   float m = clamp(1.0 - effMorph, 0.0, 1.0);
-  vec3 pos = aPos + aMorphPos * m;
+  vec3 pos = aPos + aMorphPos.xyz * m;
   vec3 wPos = pos * uTileScale + uTileRelCenter;
   vWorld = wPos;
   vNormal = normalize(aNormal + aMorphNorm * m);
   vColor = aColor + aMorphCol * m;
-  vBiome = aBiome;
+  vBiome = vec4(aBiome.x + aMorphPos.w * m, aBiome.yzw);
   vFeature = aFeature;
   float dist = distance(uCamPosAlt.xyz, wPos);
   vPxPerM = dist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0);
@@ -1801,13 +1801,13 @@ pub fn shadow_terrain_vs() -> String {
     r#"#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
-layout(location = 5) in vec3 aMorphPos;
+layout(location = 5) in vec4 aMorphPos;
 uniform mat4 uLightVP;
 uniform vec3 uTileRelCenter;
 uniform float uTileMorph;
 void main() {
   float m = clamp(1.0 - uTileMorph, 0.0, 1.0);
-  gl_Position = uLightVP * vec4(aPos + aMorphPos * m + uTileRelCenter, 1.0);
+  gl_Position = uLightVP * vec4(aPos + aMorphPos.xyz * m + uTileRelCenter, 1.0);
 }
 "#
     .to_string()

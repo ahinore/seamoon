@@ -91,15 +91,15 @@ impl GpuTileLayer {
                     // loc 4: aFeature (vec4)
                     gl.enable_vertex_attrib_array(4);
                     gl.vertex_attrib_pointer_with_i32(4, 4, GL::FLOAT, false, stride, 52);
-                    // loc 5: aMorphPos (vec3)
+                    // loc 5: aMorphPos (vec4: dPos.xyz, dElev)
                     gl.enable_vertex_attrib_array(5);
-                    gl.vertex_attrib_pointer_with_i32(5, 3, GL::FLOAT, false, stride, 68);
+                    gl.vertex_attrib_pointer_with_i32(5, 4, GL::FLOAT, false, stride, 68);
                     // loc 6: aMorphNorm (vec3)
                     gl.enable_vertex_attrib_array(6);
-                    gl.vertex_attrib_pointer_with_i32(6, 3, GL::FLOAT, false, stride, 80);
+                    gl.vertex_attrib_pointer_with_i32(6, 3, GL::FLOAT, false, stride, 84);
                     // loc 7: aMorphCol (vec3)
                     gl.enable_vertex_attrib_array(7);
-                    gl.vertex_attrib_pointer_with_i32(7, 3, GL::FLOAT, false, stride, 92);
+                    gl.vertex_attrib_pointer_with_i32(7, 3, GL::FLOAT, false, stride, 96);
                 }
             }
             gl.bind_vertex_array(None);

@@ -364,11 +364,11 @@ impl WebGlRenderer {
         gl.enable_vertex_attrib_array(4);
         gl.vertex_attrib_pointer_with_i32(4, 4, GL::FLOAT, false, stride, 52);
         gl.enable_vertex_attrib_array(5);
-        gl.vertex_attrib_pointer_with_i32(5, 3, GL::FLOAT, false, stride, 68);
+        gl.vertex_attrib_pointer_with_i32(5, 4, GL::FLOAT, false, stride, 68);
         gl.enable_vertex_attrib_array(6);
-        gl.vertex_attrib_pointer_with_i32(6, 3, GL::FLOAT, false, stride, 80);
+        gl.vertex_attrib_pointer_with_i32(6, 3, GL::FLOAT, false, stride, 84);
         gl.enable_vertex_attrib_array(7);
-        gl.vertex_attrib_pointer_with_i32(7, 3, GL::FLOAT, false, stride, 92);
+        gl.vertex_attrib_pointer_with_i32(7, 3, GL::FLOAT, false, stride, 96);
         gl.bind_vertex_array(None);
 
         let mut r = Self {

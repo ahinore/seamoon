@@ -178,18 +178,25 @@ pub fn grad_ridged3(
     base_wl: f64,
     spacing: f64,
 ) -> f64 {
+    // Analytical mean of (1 - |grad_noise3|)^2 is ~0.55.
+    // Fading high-frequency octaves toward RIDGED_MEAN (instead of 0.0!) eliminates
+    // LOD-dependent DC bias so coastlines & mountain ridges NEVER shift or break apart with distance!
+    const RIDGED_MEAN: f64 = 0.55;
     let mut amp = 1.0;
     let mut freq = 1.0;
     let mut sum = 0.0;
     let mut norm = 0.0;
     for o in 0..octaves {
-        let mut a = amp;
-        if spacing > 0.0 && base_wl > 0.0 {
-            a *= smoothstep(2.0 * spacing, 4.5 * spacing, base_wl / freq);
-        }
-        if a > 1e-6 {
+        let w = if spacing > 0.0 && base_wl > 0.0 {
+            smoothstep(2.0 * spacing, 4.5 * spacing, base_wl / freq)
+        } else {
+            1.0
+        };
+        if w > 1e-6 {
             let n = 1.0 - grad_noise3(x * freq, y * freq, z * freq, seed + o * 1013).abs().min(1.0);
-            sum += a * n * n;
+            sum += amp * (RIDGED_MEAN + w * (n * n - RIDGED_MEAN));
+        } else {
+            sum += amp * RIDGED_MEAN;
         }
         norm += amp;
         amp *= 0.5;

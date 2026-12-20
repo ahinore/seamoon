@@ -39,10 +39,10 @@ pub fn cube_to_sphere_dir(face: u8, u: f64, v: f64) -> DVec3 {
 /// - loc 2: aColor (vec3)     offset 6
 /// - loc 3: aBiome (vec4)     offset 9  (elev_m, slope, moisture, lat_rad)
 /// - loc 4: aFeature (vec4)   offset 13 (river, canyon, urban, forest)
-/// - loc 5: aMorphPos (vec3)  offset 17 (parentPos - childPos for seamless zero-pop LOD morph!)
-/// - loc 6: aMorphNorm (vec3) offset 20 (parentNorm - childNorm)
-/// - loc 7: aMorphCol (vec3)  offset 23 (parentCol - childCol)
-pub const TERRAIN_STRIDE_FLOATS: usize = 26;
+/// - loc 5: aMorphPos (vec4)  offset 17 (parentPos - childPos, parentElev - childElev for seamless zero-pop LOD morph!)
+/// - loc 6: aMorphNorm (vec3) offset 21 (parentNorm - childNorm)
+/// - loc 7: aMorphCol (vec3)  offset 24 (parentCol - childCol)
+pub const TERRAIN_STRIDE_FLOATS: usize = 27;
 
 /// Sea interleaved vertex stride:
 /// - loc 0: aPos (vec3)     offset 0
@@ -153,6 +153,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
     let has_parent = key.level > 0 && (n % 2 == 1);
     let pn = (n - 1) / 2 + 1;
     let mut par_pos: Vec<DVec3> = Vec::new();
+    let mut par_h: Vec<f64> = Vec::new();
     let mut par_nrm: Vec<DVec3> = Vec::new();
     let mut par_col: Vec<[f32; 3]> = Vec::new();
 
@@ -177,6 +178,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             }
         }
         par_pos.reserve(pn * pn);
+        par_h.reserve(pn * pn);
         par_nrm.reserve(pn * pn);
         par_col.reserve(pn * pn);
         for pj in 0..pn {
@@ -189,6 +191,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 let r = radius + h - orbital_seabed_sink(kind, h, p_spacing, radius);
                 let p0 = d.scale(r);
                 par_pos.push(p0.sub(center));
+                par_h.push(h);
 
                 let k_r = lj * p_lat + (li + 1);
                 let k_l = lj * p_lat + (li - 1);
@@ -318,16 +321,17 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 let pj = jj / 2;
                 let odd_i = (ii & 1) != 0;
                 let odd_j = (jj & 1) != 0;
-                let (pp, pn_v, pc) = match (odd_i, odd_j) {
+                let (pp, ph_v, pn_v, pc) = match (odd_i, odd_j) {
                     (false, false) => {
                         let q = pj * pn + pi;
-                        (par_pos[q], par_nrm[q], par_col[q])
+                        (par_pos[q], par_h[q], par_nrm[q], par_col[q])
                     }
                     (true, false) => {
                         let q0 = pj * pn + pi;
                         let q1 = pj * pn + (pi + 1).min(pn - 1);
                         (
                             par_pos[q0].add(par_pos[q1]).scale(0.5),
+                            (par_h[q0] + par_h[q1]) * 0.5,
                             par_nrm[q0].add(par_nrm[q1]).normalize(),
                             [
                                 (par_col[q0][0] + par_col[q1][0]) * 0.5,
@@ -341,6 +345,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                         let q1 = (pj + 1).min(pn - 1) * pn + pi;
                         (
                             par_pos[q0].add(par_pos[q1]).scale(0.5),
+                            (par_h[q0] + par_h[q1]) * 0.5,
                             par_nrm[q0].add(par_nrm[q1]).normalize(),
                             [
                                 (par_col[q0][0] + par_col[q1][0]) * 0.5,
@@ -355,6 +360,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                         let q1 = (pj + 1).min(pn - 1) * pn + (pi + 1).min(pn - 1);
                         (
                             par_pos[q0].add(par_pos[q1]).scale(0.5),
+                            (par_h[q0] + par_h[q1]) * 0.5,
                             par_nrm[q0].add(par_nrm[q1]).normalize(),
                             [
                                 (par_col[q0][0] + par_col[q1][0]) * 0.5,
@@ -372,11 +378,12 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                     DVec3::new(px, py, pz)
                 };
                 let dp = pp.sub(rim_pos);
+                let dh = (ph_v - h) as f32;
                 let dn = if skirt { DVec3::ZERO } else { pn_v.sub(nrm) };
                 let dc = [pc[0] - col[0], pc[1] - col[1], pc[2] - col[2]];
-                ([dp.x as f32, dp.y as f32, dp.z as f32], [dn.x as f32, dn.y as f32, dn.z as f32], dc)
+                ([dp.x as f32, dp.y as f32, dp.z as f32, dh], [dn.x as f32, dn.y as f32, dn.z as f32], dc)
             } else {
-                ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3])
+                ([0.0f32; 4], [0.0f32; 3], [0.0f32; 3])
             };
 
             let lat_rad = d.y.clamp(-1.0, 1.0).asin() as f32;
@@ -400,6 +407,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             vertices.push(m_pos[0]);
             vertices.push(m_pos[1]);
             vertices.push(m_pos[2]);
+            vertices.push(m_pos[3]);
             vertices.push(m_nrm[0]);
             vertices.push(m_nrm[1]);
             vertices.push(m_nrm[2]);
@@ -539,8 +547,8 @@ pub fn build_moon_fallback_mesh(res_per_face: usize, inset: f64) -> (Vec<f32>, V
                 vertices.push(d.y as f32);
                 vertices.push(d.z as f32);
                 vertices.push(1.0);
-                // Zero morph deltas on global fallback sphere
-                vertices.extend_from_slice(&[0.0f32; 9]);
+                // Zero morph deltas on global fallback sphere (4 + 3 + 3 = 10 floats)
+                vertices.extend_from_slice(&[0.0f32; 10]);
             }
         }
         for j in 0..res {
