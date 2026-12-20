@@ -2319,6 +2319,7 @@ pub fn grass_vs() -> String {
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
+         uniform float uGrassMaxDist;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
@@ -2336,10 +2337,11 @@ void main() {
     return;
   }
 
-  // Stochastic per-tuft fade range (46..70m) breaks up any hard mid-slope grass boundary!
+  // Stochastic per-tuft horizon fade (76%..100% of uGrassMaxDist) -> lush continuous meadow to 185-220m!
+  float maxD = max(uGrassMaxDist, 60.0);
   float tuftJitter = fract(sin(iParams.x * 31.7 + iPosH.w * 19.3) * 43758.5453);
-  float maxFadeD = 46.0 + 24.0 * tuftJitter;
-  float distFade = 1.0 - smoothstep(maxFadeD * 0.58, maxFadeD, dist);
+  float maxFadeD = maxD * (0.76 + 0.24 * tuftJitter);
+  float distFade = 1.0 - smoothstep(maxFadeD * 0.62, maxFadeD, dist);
   if (distFade <= 0.01) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -2352,11 +2354,11 @@ void main() {
   float hMul = abs(aBlade.w);
   float rot = iParams.x + subAng;
   float moist = iParams.z;
-  float flower = isCenterStalk ? iParams.w : 0.0;
+  float flower = (isCenterStalk && dist < 72.0) ? iParams.w : 0.0;
   bool hasBloom = (flower > 0.01 && t > 0.62);
 
-  // Spread 3 blades organically within a 0.18m tuft footprint
-  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.08 * smoothstep(14.0, 46.0, dist));
+  // Spread 3 blades organically within a wider perspective-compensated clump footprint at distance
+  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.34 * smoothstep(18.0, 150.0, dist));
   vec3 bladeFwd = east * cos(rot) + north * sin(rot);
   vec3 bladeSide = cross(up, bladeFwd);
   vec3 basePos = iPosH.xyz + bladeFwd * tuftRad;
@@ -2364,7 +2366,7 @@ void main() {
   float taper = hasBloom
     ? (1.0 + 1.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
     : (1.0 - 0.80 * t * t);
-  float widthM = iParams.y * taper * (1.0 + 0.65 * smoothstep(14.0, 50.0, dist));
+  float widthM = iParams.y * taper * (1.0 + 0.55 * smoothstep(16.0, 130.0, dist));
   float heightM = iPosH.w * hMul * (hasBloom ? 1.04 : 1.0) * distFade;
 
   // Compute exact same flowing downwind gust wave as `earth_fs`!
@@ -2480,7 +2482,7 @@ void main() {
   float sunGap = mix(exp(-0.22 * above / max(sunH, 0.14) * hotspot), 1.0, flMask * 0.80);
   float skyGap = mix(exp(-0.58 * above), 1.0, flMask * 0.80);
 
-  float sunVis = (dist < 42.0) ? sampleSunShadow(vWorld, up, sunDir) : 1.0;
+  float sunVis = (dist < 115.0) ? sampleSunShadow(vWorld, up, sunDir) : 1.0;
   vec3 E0 = vSunLit * sunVis;
   vec3 E = E0 * sunGap;
 

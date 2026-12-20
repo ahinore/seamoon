@@ -195,6 +195,7 @@ pub struct WebGlRenderer {
     u_moon_morph: Option<WebGlUniformLocation>,
     u_tree_lod: Option<WebGlUniformLocation>,
     u_tree_impostor: Option<WebGlUniformLocation>,
+    u_grass_max_dist: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
     u_taa_delta_org: Option<WebGlUniformLocation>,
@@ -334,6 +335,7 @@ impl WebGlRenderer {
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
         let u_tree_lod = gl.get_uniform_location(&tree_prog, "uLodParams");
         let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
+        let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
         let u_taa_delta_org = gl.get_uniform_location(&taa_prog, "uDeltaOrigin");
@@ -461,6 +463,7 @@ impl WebGlRenderer {
             u_moon_morph,
             u_tree_lod,
             u_tree_impostor,
+            u_grass_max_dist,
             u_bloom_mode,
             u_taa_prev_vp,
             u_taa_delta_org,
@@ -894,6 +897,7 @@ impl WebGlRenderer {
         if self.grass.inst_count > 0 {
             gl.disable(GL::CULL_FACE);
             gl.use_program(Some(&self.grass_prog));
+            gl.uniform1f(self.u_grass_max_dist.as_ref(), self.grass.max_dist_m);
             gl.bind_vertex_array(Some(&self.grass.vao));
             gl.draw_elements_instanced_with_i32(
                 GL::TRIANGLES,

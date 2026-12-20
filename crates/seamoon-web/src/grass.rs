@@ -73,6 +73,7 @@ pub struct GpuGrassField {
     inst_vbo: WebGlBuffer,
     pub index_count: i32,
     pub inst_count: i32,
+    pub max_dist_m: f32,
     mobile: bool,
     anchor_dir: DVec3,
     anchor_east: DVec3,
@@ -120,6 +121,7 @@ impl GpuGrassField {
             inst_vbo,
             index_count: indices.len() as i32,
             inst_count: 0,
+            max_dist_m: 185.0,
             mobile,
             anchor_dir: DVec3::new(0.0, 1.0, 0.0),
             anchor_east: DVec3::new(1.0, 0.0, 0.0),
@@ -127,8 +129,8 @@ impl GpuGrassField {
             last_build_cam: DVec3::ZERO,
             last_origin: DVec3::ZERO,
             has_built: false,
-            eco_grid: Vec::with_capacity(41 * 41),
-            scratch: Vec::with_capacity(7500 * 8),
+            eco_grid: Vec::with_capacity(64 * 64),
+            scratch: Vec::with_capacity(14000 * 8),
         })
     }
 
@@ -141,7 +143,7 @@ impl GpuGrassField {
         on_moon: bool,
         quality: u8,
     ) {
-        if on_moon || agl_m > 84.0 || agl_m < -2.0 {
+        if on_moon || agl_m > 180.0 || agl_m < -2.0 {
             self.inst_count = 0;
             self.has_built = false;
             return;
@@ -149,7 +151,7 @@ impl GpuGrassField {
 
         let cam_dir = cam_abs.normalize();
         let anchor_dist = cam_dir.dist(self.anchor_dir) * R_EARTH;
-        if !self.has_built || anchor_dist > 180.0 {
+        if !self.has_built || anchor_dist > 260.0 {
             self.anchor_dir = cam_dir;
             let ref_a = if cam_dir.y.abs() < 0.92 {
                 DVec3::new(0.0, 1.0, 0.0)
@@ -163,7 +165,7 @@ impl GpuGrassField {
 
         let origin_changed = origin.dist(self.last_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_build_cam);
-        if self.has_built && !origin_changed && moved < 3.6 {
+        if self.has_built && !origin_changed && moved < 4.8 {
             return;
         }
 
@@ -172,44 +174,92 @@ impl GpuGrassField {
         self.has_built = true;
         self.scratch.clear();
 
-        // 3 seamless concentric rings whose total tuft count ALWAYS fits below capacity (ZERO dropped bands!)
+        // 4 seamless perspective-scaled concentric rings (~3x farther draw distance, single draw call!)
         // (r_min, r_max, step, width_mul, salt)
-        let (rings, max_r): ([(f64, f64, f64, f32, u32); 3], f64) = if self.mobile {
+        let (rings, max_r): ([(f64, f64, f64, f32, u32); 4], f64) = if self.mobile {
             if quality == 0 {
-                ([(0.0, 14.0, 0.88, 1.05, 101), (14.0, 30.0, 1.55, 1.45, 211), (30.0, 46.0, 2.25, 1.85, 307)], 46.0)
+                (
+                    [
+                        (0.0, 14.0, 0.90, 1.08, 101),
+                        (14.0, 36.0, 1.72, 1.62, 211),
+                        (36.0, 68.0, 2.80, 2.55, 307),
+                        (68.0, 105.0, 4.20, 3.65, 419),
+                    ],
+                    105.0,
+                )
             } else {
-                ([(0.0, 16.0, 0.72, 1.02, 101), (16.0, 34.0, 1.28, 1.42, 211), (34.0, 52.0, 1.90, 1.80, 307)], 52.0)
+                (
+                    [
+                        (0.0, 16.0, 0.74, 1.04, 101),
+                        (16.0, 42.0, 1.48, 1.58, 211),
+                        (42.0, 82.0, 2.55, 2.50, 307),
+                        (82.0, 130.0, 3.95, 3.65, 419),
+                    ],
+                    130.0,
+                )
             }
         } else if quality == 0 {
-            ([(0.0, 16.0, 0.68, 1.00, 101), (16.0, 36.0, 1.22, 1.40, 211), (36.0, 56.0, 1.85, 1.80, 307)], 56.0)
+            (
+                [
+                    (0.0, 18.0, 0.70, 1.02, 101),
+                    (18.0, 46.0, 1.42, 1.55, 211),
+                    (46.0, 90.0, 2.45, 2.45, 307),
+                    (90.0, 145.0, 3.85, 3.65, 419),
+                ],
+                145.0,
+            )
         } else if quality == 1 {
-            ([(0.0, 18.0, 0.56, 1.00, 101), (18.0, 40.0, 1.05, 1.42, 211), (40.0, 64.0, 1.68, 1.85, 307)], 64.0)
+            (
+                [
+                    (0.0, 20.0, 0.58, 1.00, 101),
+                    (20.0, 52.0, 1.24, 1.50, 211),
+                    (52.0, 108.0, 2.25, 2.35, 307),
+                    (108.0, 185.0, 3.65, 3.60, 419),
+                ],
+                185.0,
+            )
         } else {
-            ([(0.0, 20.0, 0.48, 0.98, 101), (20.0, 44.0, 0.92, 1.38, 211), (44.0, 70.0, 1.50, 1.80, 307)], 70.0)
+            (
+                [
+                    (0.0, 22.0, 0.52, 0.98, 101),
+                    (22.0, 58.0, 1.15, 1.48, 211),
+                    (58.0, 125.0, 2.20, 2.35, 307),
+                    (125.0, 220.0, 3.60, 3.55, 419),
+                ],
+                220.0,
+            )
         };
+        self.max_dist_m = max_r as f32;
 
         let anchor_pt = self.anchor_dir.scale(R_EARTH);
         let rel_cam = cam_abs.sub(anchor_pt);
         let cam_x = rel_cam.dot(self.anchor_east);
         let cam_z = rel_cam.dot(self.anchor_north);
 
-        // 1. Build a coarse 4.6m local terrain & ecology cache grid ONCE (~840 samples vs 60,000!).
-        // Sampling at `spacing = 5.45m` matches the rendered L16 Earth mesh EXACTLY so slopes NEVER bury grass!
-        const GRID_STEP: f64 = 4.6;
+        // 1. Build a coarse local terrain & ecology cache grid ONCE (skipping corners outside the circle!).
+        // Sampling at `spacing = 5.45m` matches the rendered L16 Earth mesh so slopes NEVER bury grass!
+        let grid_step: f64 = if self.mobile { 6.2 } else { 6.8 };
         const MESH_L16_SPACING: f64 = 5.45;
-        let pad = max_r + GRID_STEP * 2.0;
-        let gx0 = ((cam_x - pad) / GRID_STEP).floor() as i32;
-        let gz0 = ((cam_z - pad) / GRID_STEP).floor() as i32;
-        let g_dim = (((pad * 2.0) / GRID_STEP).ceil() as usize) + 2;
+        let pad = max_r + grid_step * 2.0;
+        let gx0 = ((cam_x - pad) / grid_step).floor() as i32;
+        let gz0 = ((cam_z - pad) / grid_step).floor() as i32;
+        let g_dim = (((pad * 2.0) / grid_step).ceil() as usize) + 2;
         self.eco_grid.clear();
         self.eco_grid.resize(g_dim * g_dim, EcoCell::default());
+        let circle_pad2 = (max_r + grid_step * 2.2) * (max_r + grid_step * 2.2);
 
-        // Pass 1a: Heights & moisture
+        // Pass 1a: Heights & moisture (only inside the circular footprint!)
         let mut dirs = Vec::with_capacity(g_dim * g_dim);
         for gz in 0..g_dim {
-            let wz = ((gz0 + gz as i32) as f64) * GRID_STEP;
+            let wz = ((gz0 + gz as i32) as f64) * grid_step;
+            let dz = wz - cam_z;
             for gx in 0..g_dim {
-                let wx = ((gx0 + gx as i32) as f64) * GRID_STEP;
+                let wx = ((gx0 + gx as i32) as f64) * grid_step;
+                let dx = wx - cam_x;
+                if dx * dx + dz * dz > circle_pad2 {
+                    dirs.push(self.anchor_dir);
+                    continue;
+                }
                 let p_surf = anchor_pt
                     .add(self.anchor_east.scale(wx))
                     .add(self.anchor_north.scale(wz));
@@ -223,8 +273,16 @@ impl GpuGrassField {
 
         // Pass 1b: Slope (free from neighbors!) + STRICT green-meadow biome parity with `earth_fs` & `terrain_color`!
         // Grass NEVER spawns on sandy beaches, deserts, snow/ice, rocky cliffs, rivers/mudbanks, or urban roads!
+        let inner_r2 = (max_r + grid_step * 1.2) * (max_r + grid_step * 1.2);
         for gz in 1..(g_dim - 1) {
+            let wz = ((gz0 + gz as i32) as f64) * grid_step;
+            let dz = wz - cam_z;
             for gx in 1..(g_dim - 1) {
+                let wx = ((gx0 + gx as i32) as f64) * grid_step;
+                let dx = wx - cam_x;
+                if dx * dx + dz * dz > inner_r2 {
+                    continue;
+                }
                 let idx = gz * g_dim + gx;
                 let h = self.eco_grid[idx].h;
                 let moist = self.eco_grid[idx].moist as f64;
@@ -245,8 +303,8 @@ impl GpuGrassField {
                     continue;
                 }
 
-                let dhx = (self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * GRID_STEP);
-                let dhz = (self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * GRID_STEP);
+                let dhx = (self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * grid_step);
+                let dhz = (self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * grid_step);
                 let slope = dhx.hypot(dhz).min(2.0);
                 if slope > 0.30 {
                     continue;
@@ -282,11 +340,11 @@ impl GpuGrassField {
             }
         }
 
-        let origin_x = (gx0 as f64) * GRID_STEP;
-        let origin_z = (gz0 as f64) * GRID_STEP;
+        let origin_x = (gx0 as f64) * grid_step;
+        let origin_z = (gz0 as f64) * grid_step;
         let max_g = (g_dim - 2) as f64;
 
-        // 2. Scatter world-locked tufts via O(1) bilinear lookup into the 3.8m cache grid (ZERO noise calls!)
+        // 2. Scatter world-locked tufts via O(1) bilinear lookup into the local eco cache grid (ZERO noise calls!)
         let mut count = 0usize;
         for &(r_min, r_max, step, w_mul, salt) in &rings {
             let r_min2 = r_min * r_min;
@@ -310,8 +368,8 @@ impl GpuGrassField {
                     }
 
                     // Fast bilinear interpolation of height, moisture & meadow lushness
-                    let fx = ((wx - origin_x) / GRID_STEP).clamp(1.0, max_g - 0.001);
-                    let fz = ((wz - origin_z) / GRID_STEP).clamp(1.0, max_g - 0.001);
+                    let fx = ((wx - origin_x) / grid_step).clamp(1.0, max_g - 0.001);
+                    let fz = ((wz - origin_z) / grid_step).clamp(1.0, max_g - 0.001);
                     let ux = fx.floor() as usize;
                     let uz = fz.floor() as usize;
                     let tx = fx - (ux as f64);
@@ -344,13 +402,17 @@ impl GpuGrassField {
                         .add(self.anchor_east.scale(wx))
                         .add(self.anchor_north.scale(wz));
                     let d = p_surf.normalize();
-                    // Tiny +0.02m lift keeps roots cleanly anchored right on L16 slope triangles (zero buried bands!)
-                    let pos_abs = d.scale(R_EARTH + h + 0.02);
+                    // Smooth slope-safe lift (+2cm near -> +10cm far) keeps distant blades cleanly above L15/L16 terrain triangles!
+                    let dist_m = d2.sqrt();
+                    let lift_m = 0.02 + 0.08 * smoothstep(42.0, 165.0, dist_m);
+                    let pos_abs = d.scale(R_EARTH + h + lift_m);
                     let rel = pos_abs.sub(origin);
 
                     let h_rnd = g_hash2(ix, iz, salt + 53);
                     let rot = (g_hash2(ix, iz, salt + 71) * std::f64::consts::TAU) as f32;
-                    let height_m = (0.38 + 0.52 * h_rnd * h_rnd) * (0.78 + 0.40 * lush) * (1.0 + 0.16 * (w_mul as f64 - 1.0));
+                    let height_m = (0.38 + 0.54 * h_rnd * h_rnd)
+                        * (0.78 + 0.40 * lush)
+                        * (1.0 + 0.22 * ((w_mul as f64) - 1.0).min(2.6));
                     let width_m = (0.068 + 0.030 * g_hash2(ix, iz, salt + 89)) as f32 * w_mul;
                     let dry_moist = ((moist + 0.35) / 0.85).clamp(0.0, 1.0) as f32;
 
