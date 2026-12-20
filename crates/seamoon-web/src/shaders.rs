@@ -633,11 +633,13 @@ void main() {
   float urbanW  = vFeature.z * featDistW;
   float forestW = vFeature.w * featDistW;
 
-  // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic screen footprint (zero shimmer!)
+  // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic max-axis grazing anti-aliasing!
   vec3 detailP = vWorld + uOriginModMobile.xyz;
+  float ndvEarth = max(dot(N0, V), 0.0);
   float pxMin = min(length(dFdx(detailP)), length(dFdy(detailP)));
-  float pxFw  = length(fwidth(detailP));
-  float pxM   = max(mix(pxMin * 1.25, pxFw * 0.42, 0.45), 1e-4);
+  float pxMax = max(length(dFdx(detailP)), length(dFdy(detailP)));
+  float grazeEarth = 1.0 - smoothstep(0.06, 0.36, ndvEarth);
+  float pxM   = max(mix(mix(pxMin * 1.30, pxMax * 0.68, 0.50), pxMax * 1.10, grazeEarth), 1e-4);
 
   // 6 exact-integer 4096m-periodic octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m -> 0.0625m (6.25 cm!)
   float w64  = (1.0 - smoothstep(14000.0, 95000.0, dist)) * smoothstep(42.0, 12.0, pxM);
@@ -1222,123 +1224,144 @@ void main() {
   vec3 moonDir = (length(vFeature.xyz) > 0.1) ? normalize(vFeature.xyz) : N0;
   vec3 albedo = vColor;
 
+  // Anisotropic grazing-angle screen footprint: prevents horizontal zebra jaggies when looking along the lunar horizon!
+  vec3 dp = vWorld + uOriginModMobile.xyz;
+  float ndv0 = max(dot(N0, V), 0.0);
+  float pxMin = min(length(dFdx(dp)), length(dFdy(dp)));
+  float pxMax = max(length(dFdx(dp)), length(dFdy(dp)));
+  float grazeT = 1.0 - smoothstep(0.06, 0.38, ndv0);
+  float pxM = max(mix(mix(pxMin * 1.35, pxMax * 0.72, 0.55), pxMax * 1.20, grazeT), 1e-4);
+  float pxOrb = max(vPxPerM, pxMax * 0.90);
+  float grazeNorm = 0.18 + 0.82 * smoothstep(0.02, 0.28, ndv0);
+  float grazeContrast = 0.38 + 0.62 * smoothstep(0.02, 0.24, ndv0);
+
   // 1. Orbital & long-range 3D spherical craters (visible from Earth & high orbit, seamless into surface!)
   float wOrb = smoothstep(8000.0, 48000.0, dist);
   vec3 cGrad = vec3(0.0);
   float cRim = 0.0;
   if (wOrb > 0.005) {
-    evalOrbitalCraterLayer(moonDir, 10.0,  0.44 * wOrb, vPxPerM, cGrad, cRim); // ~170 km basins
-    evalOrbitalCraterLayer(moonDir, 36.0,  0.36 * wOrb, vPxPerM, cGrad, cRim); // ~48 km craters
+    evalOrbitalCraterLayer(moonDir, 10.0,  0.44 * wOrb, pxOrb, cGrad, cRim); // ~170 km basins
+    evalOrbitalCraterLayer(moonDir, 36.0,  0.36 * wOrb, pxOrb, cGrad, cRim); // ~48 km craters
   }
-  if (dist > 1500.0 && (mobile < 0.5 || vPxPerM < 180.0)) {
+  if (dist > 1500.0 && (mobile < 0.5 || pxOrb < 180.0)) {
     float wMidOrb = smoothstep(1500.0, 14000.0, dist);
-    evalOrbitalCraterLayer(moonDir, 140.0, 0.30 * wMidOrb, vPxPerM, cGrad, cRim); // ~12 km craters
+    evalOrbitalCraterLayer(moonDir, 140.0, 0.30 * wMidOrb, pxOrb, cGrad, cRim); // ~12 km craters
   }
-  if (mobile < 0.5 && dist > 600.0 && vPxPerM < 45.0) {
+  if (mobile < 0.5 && dist > 600.0 && pxOrb < 45.0) {
     float wSubOrb = smoothstep(600.0, 5000.0, dist);
-    evalOrbitalCraterLayer(moonDir, 540.0, 0.24 * wSubOrb, vPxPerM, cGrad, cRim); // ~3.2 km craters
+    evalOrbitalCraterLayer(moonDir, 540.0, 0.24 * wSubOrb, pxOrb, cGrad, cRim); // ~3.2 km craters
   }
   if (abs(cGrad.x) + abs(cGrad.y) + abs(cGrad.z) > 1e-6) {
+    cGrad *= grazeNorm;
     cGrad -= N0 * dot(cGrad, N0);
     float cgLen = length(cGrad);
-    if (cgLen > 0.85) cGrad *= (0.85 / cgLen);
+    if (cgLen > 0.62) cGrad *= (0.62 / cgLen);
     N = normalize(N - cGrad);
-    albedo *= clamp(1.0 + cRim, 0.72, 1.32);
+    albedo *= clamp(1.0 + cRim * grazeContrast, 0.74, 1.28);
   }
 
   // 2. Precision-safe 4096m-periodic Moon-anchored micro-regolith grit (5 octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m)
-  // Blended anisotropic screen footprint preserves crisp foreground grit even at grazing horizon angles without shimmer!
-  vec3 dp = vWorld + uOriginModMobile.xyz;
-  float pxMin = min(length(dFdx(dp)), length(dFdy(dp)));
-  float pxFw  = length(fwidth(dp));
-  float pxM = max(mix(pxMin * 1.25, pxFw * 0.42, 0.45), 1e-4);
-
-  float wMacro = (1.0 - smoothstep(16000.0, 140000.0, dist)) * smoothstep(42.0, 12.0, pxM);
-  float wFine  = (1.0 - smoothstep(3200.0, 28000.0, dist))   * smoothstep(12.0,  3.0, pxM);
-  float wMic   = (1.0 - smoothstep(450.0, 4200.0, dist))     * smoothstep(3.2,   0.7, pxM);
-  float wPeb   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 520.0 : 1200.0, dist)) * smoothstep(1.0, 0.22, pxM);
-  float wUltra = (1.0 - smoothstep(18.0,  mobile > 0.5 ? 110.0 : 240.0, dist))  * smoothstep(0.32, 0.08, pxM);
+  float wMacro = (1.0 - smoothstep(16000.0, 140000.0, dist)) * smoothstep(32.0, 9.0, pxM);
+  float wFine  = (1.0 - smoothstep(3200.0, 28000.0, dist))   * smoothstep(9.0,  2.2, pxM);
+  float wMic   = (1.0 - smoothstep(450.0, 4200.0, dist))     * smoothstep(2.4,  0.55, pxM);
+  float wPeb   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 520.0 : 1200.0, dist)) * smoothstep(0.75, 0.18, pxM);
+  float wUltra = (1.0 - smoothstep(18.0,  mobile > 0.5 ? 110.0 : 240.0, dist))  * smoothstep(0.24, 0.06, pxM);
   float sparkle = 0.0;
   vec3 warpCrater = vec3(0.0);
   if (wMacro > 0.001) {
     vec4 n64 = pNoise3Grad(dp * (1.0 / 64.0), 64.0);
-    vec3 g = n64.yzw * (0.58 * wMacro);
-    float grit = (n64.x - 0.5) * 0.34 * wMacro;
+    vec3 g = n64.yzw * (0.42 * wMacro);
+    float grit = (n64.x - 0.5) * 0.28 * wMacro;
     if (wFine > 0.001) {
       vec4 n16 = pNoise3Grad(dp * (1.0 / 16.0), 256.0);
-      g += n16.yzw * (0.68 * wFine);
-      grit += (n16.x - 0.5) * 0.32 * wFine;
+      g += n16.yzw * (0.46 * wFine);
+      grit += (n16.x - 0.5) * 0.26 * wFine;
       warpCrater = n16.yzw * (0.10 * wFine);
     }
     if (wMic > 0.001) {
       vec4 n4 = pNoise3Grad(dp * (1.0 / 4.0), 1024.0);
-      g += n4.yzw * (0.64 * wMic);
-      grit += (n4.x - 0.5) * 0.28 * wMic;
+      g += n4.yzw * (0.44 * wMic);
+      grit += (n4.x - 0.5) * 0.24 * wMic;
     }
     if (wPeb > 0.001) {
       vec4 n1 = pNoise3Grad(dp * (1.0 / 1.0), 4096.0);
       // Sharp basaltic pebble & fractured rock flecks
-      float rockFleck = smoothstep(0.66, 0.86, n1.x) * 0.26 - smoothstep(0.34, 0.14, n1.x) * 0.28;
-      g += n1.yzw * (0.58 * wPeb);
-      grit += ((n1.x - 0.5) * 0.24 + rockFleck) * wPeb;
+      float rockFleck = smoothstep(0.66, 0.86, n1.x) * 0.22 - smoothstep(0.34, 0.14, n1.x) * 0.24;
+      g += n1.yzw * (0.40 * wPeb);
+      grit += ((n1.x - 0.5) * 0.20 + rockFleck) * wPeb;
     }
     if (wUltra > 0.001) {
       vec4 n025 = pNoise3Grad(dp * (1.0 / 0.25), 16384.0);
-      g += n025.yzw * (0.42 * wUltra);
-      grit += (n025.x - 0.5) * 0.18 * wUltra;
-      sparkle = pow(max(0.0, n025.x - 0.64) / 0.36, 5.5);
+      g += n025.yzw * (0.30 * wUltra);
+      grit += (n025.x - 0.5) * 0.16 * wUltra;
+      sparkle = pow(max(0.0, n025.x - 0.64) / 0.36, 5.5) * grazeNorm;
     }
+    g *= grazeNorm;
     g -= N0 * dot(g, N0);
+    // Clamp total micro-regolith slope so flat ground never flips 75 deg into harsh 1-bit black puddles!
+    float gLen = length(g);
+    float maxG = 0.58 * grazeNorm;
+    if (gLen > maxG) g *= (maxG / gLen);
     N = normalize(N - g);
-    albedo *= clamp(1.0 + grit, 0.48, 1.56);
+    albedo *= clamp(1.0 + grit * grazeContrast, 0.55, 1.48);
   }
 
   // 3. Multi-scale 4096m-periodic 3D Voronoi micro-craters (256m -> 32m -> 6.4m, organic warped rims!)
-  float wC256 = (1.0 - smoothstep(12000.0, 95000.0, dist)) * smoothstep(95.0, 24.0, pxM);
-  float wC32  = (1.0 - smoothstep(1800.0, 14000.0, dist))  * smoothstep(14.0,  3.2, pxM);
-  float wC6   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 480.0 : 1200.0, dist)) * smoothstep(2.6, 0.55, pxM);
+  float wC256 = (1.0 - smoothstep(12000.0, 95000.0, dist)) * smoothstep(72.0, 18.0, pxM);
+  float wC32  = (1.0 - smoothstep(1800.0, 14000.0, dist))  * smoothstep(11.0,  2.6, pxM);
+  float wC6   = (1.0 - smoothstep(120.0, mobile > 0.5 ? 480.0 : 1200.0, dist)) * smoothstep(2.0, 0.45, pxM);
   float aoSum = 0.0;
   float rimSum = 0.0;
   vec3 gCrater = vec3(0.0);
   if (wC256 > 0.002) {
     float ao, rim;
     vec3 gc = mCraterOctave(dp * (1.0 / 256.0) + warpCrater * 0.35, 16.0, 0.36, 0.34, 0.072, ao, rim);
-    gCrater += gc * (0.95 * wC256);
-    aoSum += ao * 0.92 * wC256;
-    rimSum += rim * 0.65 * wC256;
+    gCrater += gc * (0.78 * wC256);
+    aoSum += ao * 0.85 * wC256;
+    rimSum += rim * 0.58 * wC256;
   }
   if (wC32 > 0.002) {
     float ao, rim;
     vec3 gc = mCraterOctave(dp * (1.0 / 32.0) + warpCrater * 0.55, 128.0, 0.34, 0.32, 0.068, ao, rim);
-    gCrater += gc * (0.85 * wC32);
-    aoSum += ao * 0.95 * wC32;
-    rimSum += rim * 0.58 * wC32;
+    gCrater += gc * (0.72 * wC32);
+    aoSum += ao * 0.88 * wC32;
+    rimSum += rim * 0.52 * wC32;
   }
   if (wC6 > 0.002) {
     float ao, rim;
     vec3 gc = mCraterOctave(dp * (1.0 / 6.4) + warpCrater * 0.40, 640.0, 0.34, 0.34, 0.075, ao, rim);
-    gCrater += gc * (0.72 * wC6);
-    aoSum += ao * 0.88 * wC6;
-    rimSum += rim * 0.52 * wC6;
+    gCrater += gc * (0.62 * wC6);
+    aoSum += ao * 0.82 * wC6;
+    rimSum += rim * 0.46 * wC6;
   }
   if (abs(gCrater.x) + abs(gCrater.y) + abs(gCrater.z) > 1e-6) {
+    gCrater *= grazeNorm;
     gCrater -= N0 * dot(gCrater, N0);
+    float gcLen = length(gCrater);
+    float maxGc = 0.65 * grazeNorm;
+    if (gcLen > maxGc) gCrater *= (maxGc / gcLen);
     N = normalize(N - gCrater);
   }
-  albedo *= clamp(1.0 + aoSum * 0.46 + rimSum * 0.28, 0.42, 1.52);
+  albedo *= clamp(1.0 + (aoSum * 0.42 + rimSum * 0.24) * grazeContrast, 0.48, 1.46);
 
-  // 4. Hapke / Lommel-Seeliger dusty lunar reflectance + razor-sharp vacuum terminator & real crater shadows!
+  // 4. Hapke / Lommel-Seeliger dusty lunar reflectance + C-inf soft-knee micro-relief + crisp macro crater shadows!
+  float ndlMacro = dot(N0, L);
+  float macroLit = smoothstep(-0.02, 0.06, ndlMacro);
   float ndlS = dot(N, L);
+  // Soft-knee micro-terminator eliminates harsh 1-bit black/white aliasing on flat sunlit regolith
+  // while keeping macroscopic ridges, crater rims (sampleSunShadow) & night terminator crisp!
+  float ndlSoft = 0.5 * (ndlS + sqrt(ndlS * ndlS + 0.014)) * macroLit;
   float ndl = max(ndlS, 0.0);
-  float moonVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N0, L) : 0.0;
-  float ndv = max(dot(N, V), 0.05);
-  float ls = (ndl / max(ndl + ndv, 0.08)) * 1.45;
-  float diff = mix(ndl, ls, 0.34);
-  diff *= smoothstep(-0.005, 0.045, ndlS) * moonVis;
-  float opp = pow(max(dot(V, L), 0.0), 10.0) * 0.28 * ndl * moonVis;
+  float moonVis = (ndlMacro > -0.02) ? sampleSunShadow(vWorld, N0, L) : 0.0;
+  float ndv = max(dot(N, V), 0.08);
+  float ls = (ndlSoft / max(ndlSoft + ndv, 0.10)) * 1.42;
+  float diff = mix(ndlSoft, ls, 0.36) * moonVis;
+  // Subtle porous regolith multiple-scattering fill on sunlit terrain (Apollo-authentic velvety dust!)
+  float regolithBounce = max(ndlMacro, 0.0) * 0.075 * moonVis;
+  float opp = pow(max(dot(V, L), 0.0), 10.0) * 0.26 * ndlSoft * moonVis;
 
   // Balanced Linear HDR sunlit regolith (preserves full micro-contrast under AgX!) + subtle cool earthshine
-  vec3 col = albedo * (0.004 + (diff + opp) * 1.48) + vec3(0.002, 0.003, 0.006);
+  vec3 col = albedo * (0.004 + (diff + regolithBounce + opp) * 1.44) + vec3(0.002, 0.003, 0.006);
 
   // Sunlit mineral micro-glint right up close
   if (sparkle > 0.001) {
@@ -1936,15 +1959,19 @@ void main() {
   }
   m1 /= 9.0;
   vec3 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
-  vec3 boxMin = max(cMin, m1 - sigma * 1.15);
-  vec3 boxMax = min(cMax, m1 + sigma * 1.15);
+  float velPx = length((prevUv - vUv) / texel);
+  // At rest, widen YCoCg box slightly & blend all 8 Halton subpixel phases for razor-smooth lunar horizon silhouettes!
+  float motionT = smoothstep(0.15, 3.5, velPx);
+  float sigmaK = mix(1.48, 1.05, motionT);
+  vec3 boxMin = max(cMin, m1 - sigma * sigmaK);
+  vec3 boxMax = min(cMax, m1 + sigma * sigmaK);
 
   vec3 histY = rgbToYcocg(texture(uHistTex, prevUv).rgb);
   vec3 histClamped = ycocgToRgb(clamp(histY, boxMin, boxMax));
 
-  // Velocity-adaptive blend factor (smooth at rest, crisp & responsive during fast motion)
-  float velPx = length((prevUv - vUv) / texel);
-  float alpha = clamp(uTaaParams.y + smoothstep(0.5, 14.0, velPx) * 0.28 + (isSky ? 0.14 : 0.0), uTaaParams.y, 0.55);
+  // Velocity-adaptive blend factor (8-sample SSAA convergence at rest, crisp & responsive during fast motion)
+  float baseA = mix(min(uTaaParams.y, 0.085), uTaaParams.y, motionT);
+  float alpha = clamp(baseA + smoothstep(0.5, 14.0, velPx) * 0.28 + (isSky ? 0.10 * motionT : 0.0), 0.08, 0.55);
   vec3 resolved = mix(histClamped, curr, alpha);
   fragColor = vec4(resolved, 1.0);
 }
