@@ -64,8 +64,9 @@ pub fn sample_river_and_canyon(
 
     let lowland_t = 1.0 - smoothstep(8.0, 120.0, base_elev);
     let upland_t = 1.0 - smoothstep(100.0, 520.0, base_elev);
-    let main_water_w = 0.0014 + 0.0018 * upland_t + 0.0046 * lowland_t * lowland_t;
-    let main_water = (1.0 - smoothstep(main_water_w * 0.35, main_water_w, d_main)) * smoothstep(0.35, 0.72, land);
+    let estuary_t = (1.0 - smoothstep(2.0, 48.0, base_elev)) * smoothstep(0.16, 0.52, land);
+    let main_water_w = 0.0014 + 0.0018 * upland_t + 0.0046 * lowland_t * lowland_t + 0.0028 * estuary_t;
+    let main_water = (1.0 - smoothstep(main_water_w * 0.35, main_water_w, d_main)) * smoothstep(0.18, 0.58, land);
 
     let trib_gate = smoothstep(-0.08, 0.24, moisture) * (1.0 - smoothstep(420.0, 1100.0, base_elev));
     let trib_w = 0.0012 + 0.0022 * lowland_t;
@@ -92,7 +93,9 @@ pub fn sample_river_and_canyon(
     let trib_carve = (base_elev - 6.0).max(0.0).min(140.0) * trib_outer * trib_outer * (0.25 * trib_gate + 0.65 * canyon_mask);
 
     let bed_cut = (base_elev - 2.0).max(0.0).min(18.0) * river;
-    let carve_m = -normal_carve.max(gorge_carve).max(trib_carve) - bed_cut * 0.35;
+    // Excavate coastal river mouths smoothly below sea level so the real ocean flows seamlessly into the estuary!
+    let estuary_cut = (12.0 + 0.35 * base_elev.max(0.0)) * river * estuary_t;
+    let carve_m = -normal_carve.max(gorge_carve).max(trib_carve) - bed_cut * 0.35 - estuary_cut;
 
     let canyon_wall = clamp01(
         canyon_mask * smoothstep(0.004, 0.012, d_main) * (1.0 - smoothstep(0.030, 0.042, d_main)) * 1.40
@@ -197,10 +200,18 @@ pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     let micro = 6.0 * u * land * smoothstep(5.0, 60.0, raw_elev);
     let mut land_elev = raw_elev + micro;
 
-    if land > 0.25 && land_elev > 2.0 {
+    if land > 0.16 && land_elev > 0.5 {
         let moist = terrain_moisture(x, y, z);
         let rc = sample_river_and_canyon(x, y, z, land, land_elev, moist, spacing);
-        land_elev = (land_elev + rc.carve_m).max(1.5);
+        // Allow coastal river mouths to dip smoothly down to -10 m below sea level so there is ZERO
+        // cliff/sandbar wall where river meets ocean!
+        let min_bed = if rc.river > 0.08 && land_elev < 48.0 {
+            let et = (1.0 - smoothstep(2.0, 48.0, land_elev)) * smoothstep(0.08, 0.58, rc.river);
+            1.5 * (1.0 - et) - 10.0 * et
+        } else {
+            1.5
+        };
+        land_elev = (land_elev + rc.carve_m).max(min_bed);
     }
 
     land * land_elev + (1.0 - land) * ocean

@@ -793,24 +793,21 @@ void main() {
     // Global multi-scale albedo crispness for remaining blended terrain
     albedo *= clamp(1.0 + macroVar * 0.55 + microVar * 0.50, 0.62, 1.42);
 
-    // 10. Rivers & wet muddy/gravel riverbanks + animated river micro-ripples
-    if (riverW > 0.18) {
-      float bankW = smoothstep(0.18, 0.38, riverW) * (1.0 - smoothstep(0.38, 0.58, riverW));
-      albedo = mix(albedo, vec3(0.14, 0.12, 0.09) * (1.0 + (n1.x - 0.5) * 0.30 * w1), bankW * 0.72);
-      rough = mix(rough, 0.35, bankW);
-      if (riverW > 0.35) {
-        float rw = smoothstep(0.35, 0.65, riverW);
-        albedo = mix(albedo, vec3(0.025, 0.115, 0.175), rw);
-        rough = mix(rough, 0.09, rw);
-        vec4 wr = (w4 > 0.01) ? pNoise3Grad(detailP * (1.0 / 4.0) + east * (timeSec * 0.35), 1024.0) : vec4(0.5, 0.0, 0.0, 0.0);
-        vec3 rN = normalize(up - (wr.yzw - up * dot(wr.yzw, up)) * (0.14 * w4));
-        N = normalize(mix(N, rN, rw * 0.94));
-        normalGain *= (1.0 - rw);
-      }
+    // 10. Organic riverbanks (noise-perturbed shoreline!) + physical Fresnel/glitter water matching sea_fs!
+    float rEdge = riverW + (n16.x - 0.5) * 0.14 * w16 + (n4.x - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.08 * w1;
+    if (rEdge > 0.16) {
+      float bankW = smoothstep(0.16, 0.36, rEdge) * (1.0 - smoothstep(0.36, 0.58, rEdge));
+      vec3 wetBank = mix(vec3(0.24, 0.21, 0.15), vec3(0.12, 0.11, 0.08), smoothstep(2.0, 16.0, elev));
+      albedo = mix(albedo, wetBank * (1.0 + (n1.x - 0.5) * 0.28 * w1), bankW * 0.78);
+      rough = mix(rough, 0.34, bankW);
     }
   }
 
   // Apply 6-octave tangent-plane micro-normal relief (crisp rock crags, grass blades, sand & gravel!)
+  float riverMask = (elev > 0.0)
+    ? smoothstep(0.34, 0.56, riverW + (n16.x - 0.5) * 0.14 * w16 + (n4.x - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.08 * w1)
+    : 0.0;
+  normalGain *= (1.0 - riverMask);
   if (w64 > 0.002 && normalGain > 0.01) {
     vec3 g = n64.yzw  * (0.26 * w64)
            + n16.yzw  * (0.34 * w16)
@@ -843,6 +840,44 @@ void main() {
 
   vec3 col = albedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt))
            + sunIrrad * spec;
+
+  // Seamless physical river water optics matching `sea_fs` (Fresnel uSkyViewLut reflection + GGX glitter + estuary teal blend!)
+  if (riverMask > 0.005) {
+    vec3 wrG = vec3(0.0);
+    if (w16 > 0.005) {
+      vec4 wA = pNoise3Grad(detailP * (1.0 / 16.0) + east * (timeSec * 0.14), 256.0);
+      wrG += wA.yzw * (0.14 * w16);
+    }
+    if (w4 > 0.005) {
+      vec4 wB = pNoise3Grad(detailP * (1.0 / 4.0) - north * (timeSec * 0.24), 1024.0);
+      wrG += wB.yzw * (0.16 * w4);
+    }
+    wrG -= up * dot(wrG, up);
+    vec3 rN = normalize(up - wrG * 0.55);
+    float rNdl = max(dot(up, sunDir), 0.0);
+    float rVis = (rNdl > 0.001) ? sampleSunShadow(vWorld, up, sunDir) : 1.0;
+    // Match sea_fs shallow-estuary teal near sea level -> rich deep freshwater upstream
+    float estuaryBlend = 1.0 - smoothstep(0.0, 18.0, elev);
+    vec3 riverBody = mix(vec3(0.011, 0.072, 0.115), vec3(0.016, 0.118, 0.162), estuaryBlend);
+    vec3 rWater = riverBody * (sunIrrad * rNdl * rVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt));
+
+    float rNdv = max(dot(rN, V), 0.001);
+    float rFresnel = 0.02 + 0.98 * pow(1.0 - rNdv, 5.0);
+    vec3 rRefl = reflect(-V, rN);
+    if (dot(rRefl, up) < 0.02) rRefl = normalize(rRefl + up * (0.02 - dot(rRefl, up)));
+    vec3 rEnv = (camAltKm < 90.0) ? texture(uSkyViewLut, skyDirToUv(rRefl, camUp, sunDir)).rgb : skyMs * 0.42;
+
+    float rRough = 0.14;
+    vec3 rH = normalize(sunDir + V);
+    float rNdh = max(dot(rN, rH), 0.0);
+    float ra2 = rRough * rRough * rRough * rRough;
+    float rDen = rNdh * rNdh * (ra2 - 1.0) + 1.0;
+    float rD = ra2 / max(ATMO_PI * rDen * rDen, 1e-5);
+    vec3 rGlint = sunIrrad * rD * rFresnel * rNdl * rVis * 0.24;
+
+    vec3 riverCol = mix(rWater, rEnv, rFresnel * 0.86) + rGlint;
+    col = mix(col, riverCol, riverMask);
+  }
 
   if (elev < -0.5 && uFlags.z > 0.01 && camAltKm < 0.5) {
     float caust = pow(max(0.0, sin(detailP.x * 0.45 + timeSec * 1.9) * cos(detailP.z * 0.42 - timeSec * 1.5)), 2.0);
@@ -1025,9 +1060,13 @@ void main() {
   float D = a2 / max(ATMO_PI * denom * denom, 1e-5);
   vec3 sunGlitter = sunIrrad * D * fresnel * ndl * sunVis * 0.26;
 
-  float surfFoam = (1.0 - smoothstep(0.0, 4.5, vDepth)) * (0.55 + 0.45 * sin(vDepth * 2.4 - timeSec * 2.2));
+  // Delicate organic shoreline surf foam (soft lacy breakup, no thick chalky ring across bays/estuaries!)
+  float foamNoise = (wMid > 0.01) ? pNoise3Grad(detailP * (1.0 / 16.0) - vec3(timeSec * 0.08), 256.0).x : 0.5;
+  float surfFoam = (1.0 - smoothstep(0.0, 2.6, vDepth))
+                 * (0.45 + 0.55 * sin(vDepth * 3.1 - timeSec * 2.2 + foamNoise * 3.5))
+                 * smoothstep(0.28, 0.78, foamNoise);
   vec3 col = mix(waterCol, envRefl, fresnel * 0.88) + sunGlitter;
-  col = mix(col, vec3(0.88, 0.92, 0.95) * (sunIrrad * ndl * sunVis + skyMs * 0.45), clamp(surfFoam * 0.65, 0.0, 0.85));
+  col = mix(col, vec3(0.88, 0.92, 0.95) * (sunIrrad * ndl * sunVis + skyMs * 0.45), clamp(surfFoam * 0.52, 0.0, 0.62));
 
   float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
   if (spaceCloudW > 0.01) {
