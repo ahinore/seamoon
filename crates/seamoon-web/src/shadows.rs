@@ -1,0 +1,347 @@
+//! 3-Cascade World-Anchored Sun Shadow Maps (`TEXTURE_2D_ARRAY` + Hardware PCF)
+//! with rolling per-frame updates (inspired by `mote`'s `charts.ts` / `sun.wgsl`).
+//!
+//! - Cascade 0 (`±280 m`): crisp skyscraper, tree & close-up crater shadows (updated every frame)
+//! - Cascade 1 (`±1,600 m`): mid-range hills, downtown skyline & valleys (even frames)
+//! - Cascade 2 (`±10,000 m`): sweeping mountain ranges, canyons & large crater rims (odd frames)
+//! - World-anchored `f64` texel snapping eliminates shadow-edge crawling/swimming while moving!
+//! - Total VRAM: ~6 MB desktop (`1024² × 3` `DEPTH16`), ~1.5 MB mobile (`512² × 3` `DEPTH16`).
+
+use seamoon_core::flight::FlightSim;
+use seamoon_core::math::{DVec3, Mat4};
+use seamoon_core::tiles::TileKey;
+use web_sys::{
+    WebGl2RenderingContext as GL, WebGlBuffer, WebGlFramebuffer, WebGlProgram, WebGlTexture,
+    WebGlUniformLocation,
+};
+
+use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
+use crate::gpu_scatter::GpuScatterSystem;
+use crate::gpu_tiles::GpuTileLayer;
+use crate::shaders::{shadow_fs, shadow_inst_vs, shadow_terrain_vs};
+
+pub const CASCADE_COUNT: usize = 3;
+pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
+const CASCADE_Z_HALF: [f64; CASCADE_COUNT] = [1_500.0, 6_500.0, 24_000.0];
+
+pub struct ShadowCascades {
+    pub size: i32,
+    pub depth_tex: WebGlTexture,
+    fbos: [WebGlFramebuffer; CASCADE_COUNT],
+    pub shadow_ubo: WebGlBuffer,
+    ubo_data: [f32; 56], // 3*mat4 (48) + uShadowParams (4) + uShadowRadii (4)
+
+    terrain_prog: WebGlProgram,
+    u_terrain_vp: Option<WebGlUniformLocation>,
+    u_terrain_center: Option<WebGlUniformLocation>,
+    inst_prog: WebGlProgram,
+    u_inst_vp: Option<WebGlUniformLocation>,
+
+    saved_snap_abs: [DVec3; CASCADE_COUNT],
+    saved_sun: [DVec3; CASCADE_COUNT],
+    saved_l_right: [DVec3; CASCADE_COUNT],
+    saved_l_up: [DVec3; CASCADE_COUNT],
+    initialized: [bool; CASCADE_COUNT],
+    frame: u64,
+    pub enabled: bool,
+}
+
+impl ShadowCascades {
+    pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
+        let size: i32 = if mobile { 512 } else { 1024 };
+
+        let depth_tex = gl.create_texture().ok_or("create shadow array tex failed")?;
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&depth_tex));
+        gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_MIN_FILTER, GL::LINEAR as i32);
+        gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_MAG_FILTER, GL::LINEAR as i32);
+        gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE as i32);
+        gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
+        // Hardware PCF shadow comparison (`sampler2DArrayShadow`)
+        gl.tex_parameteri(
+            GL::TEXTURE_2D_ARRAY,
+            GL::TEXTURE_COMPARE_MODE,
+            GL::COMPARE_REF_TO_TEXTURE as i32,
+        );
+        gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, GL::TEXTURE_COMPARE_FUNC, GL::LEQUAL as i32);
+        gl.tex_storage_3d(
+            GL::TEXTURE_2D_ARRAY,
+            1,
+            GL::DEPTH_COMPONENT16,
+            size,
+            size,
+            CASCADE_COUNT as i32,
+        );
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, None);
+
+        let mut fbo_vec = Vec::with_capacity(CASCADE_COUNT);
+        let draw_none = js_sys::Array::of1(&wasm_bindgen::JsValue::from_f64(GL::NONE as f64));
+        for layer in 0..CASCADE_COUNT {
+            let fbo = gl.create_framebuffer().ok_or("create shadow fbo failed")?;
+            gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
+            gl.framebuffer_texture_layer(
+                GL::FRAMEBUFFER,
+                GL::DEPTH_ATTACHMENT,
+                Some(&depth_tex),
+                0,
+                layer as i32,
+            );
+            gl.draw_buffers(&draw_none);
+            gl.read_buffer(GL::NONE);
+            let status = gl.check_framebuffer_status(GL::FRAMEBUFFER);
+            if status != GL::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+                return Err(format!("Shadow FBO layer {layer} incomplete: 0x{status:x}"));
+            }
+            fbo_vec.push(fbo);
+        }
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        let fbos: [WebGlFramebuffer; CASCADE_COUNT] =
+            fbo_vec.try_into().map_err(|_| "shadow fbo array")?;
+
+        let shadow_ubo = gl.create_buffer().ok_or("create shadow UBO failed")?;
+        let ubo_data = [0.0f32; 56];
+        upload_f32_buffer(gl, GL::UNIFORM_BUFFER, &shadow_ubo, &ubo_data, GL::DYNAMIC_DRAW);
+        gl.bind_buffer_base(GL::UNIFORM_BUFFER, 1, Some(&shadow_ubo));
+
+        let fs = shadow_fs();
+        let terrain_prog = link_program(gl, &shadow_terrain_vs(), &fs, "shadow_terrain")?;
+        let inst_prog = link_program(gl, &shadow_inst_vs(), &fs, "shadow_inst")?;
+        bind_ubo_block(gl, &inst_prog, "FrameUBO", 0);
+
+        let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
+        let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
+        let u_inst_vp = gl.get_uniform_location(&inst_prog, "uLightVP");
+
+        Ok(Self {
+            size,
+            depth_tex,
+            fbos,
+            shadow_ubo,
+            ubo_data,
+            terrain_prog,
+            u_terrain_vp,
+            u_terrain_center,
+            inst_prog,
+            u_inst_vp,
+            saved_snap_abs: [DVec3::ZERO; CASCADE_COUNT],
+            saved_sun: [DVec3::Y; CASCADE_COUNT],
+            saved_l_right: [DVec3::X; CASCADE_COUNT],
+            saved_l_up: [DVec3::Z; CASCADE_COUNT],
+            initialized: [false; CASCADE_COUNT],
+            frame: 0,
+            enabled: true,
+        })
+    }
+
+    /// Build orthonormal light basis `(l_right, l_up, l_fwd = -sun)` stably from `sun_dir`.
+    fn light_basis(sun_dir: DVec3) -> (DVec3, DVec3, DVec3) {
+        let l_fwd = sun_dir.neg().normalize();
+        let ref_a = if l_fwd.y.abs() < 0.94 { DVec3::Y } else { DVec3::X };
+        let l_right = ref_a.cross(l_fwd).normalize();
+        let l_up = l_fwd.cross(l_right).normalize();
+        (l_right, l_up, l_fwd)
+    }
+
+    /// Render rolling cascades (`C0` every frame, `C1` even, `C2` odd) & upload `ShadowUBO` (slot 1).
+    /// Returns number of draw calls executed in the shadow pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_and_upload(
+        &mut self,
+        gl: &GL,
+        sim: &FlightSim,
+        earth_alt_km: f32,
+        moon_alt_km: f32,
+        reversed_z: bool,
+        earth_draw: &[(TileKey, f64)],
+        earth_gpu: &GpuTileLayer,
+        moon_draw: Option<&[(TileKey, f64)]>,
+        moon_gpu: &GpuTileLayer,
+        scatter: &GpuScatterSystem,
+        quality: u8,
+    ) -> usize {
+        self.frame += 1;
+
+        let active_alt_km = if sim.on_moon { moon_alt_km } else { earth_alt_km };
+        let sun_dir = sim.sun_dir();
+        let local_up = sim.local_up();
+        let sun_h = local_up.dot(sun_dir);
+        let active = self.enabled && active_alt_km < 32.0 && sun_h > -0.02;
+
+        if !active {
+            // Upload disabled flag cleanly so main shaders skip shadow lookups with zero cost!
+            self.ubo_data[48] = 0.0;
+            self.ubo_data[49] = 1.0 / (self.size as f32);
+            self.ubo_data[50] = CASCADE_RADII[0] as f32;
+            self.ubo_data[51] = CASCADE_RADII[2] as f32;
+            self.ubo_data[52] = CASCADE_RADII[0] as f32;
+            self.ubo_data[53] = CASCADE_RADII[1] as f32;
+            self.ubo_data[54] = CASCADE_RADII[2] as f32;
+            self.ubo_data[55] = 0.0;
+            update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.shadow_ubo, &self.ubo_data);
+            return 0;
+        }
+
+        // Unbind shadow array from TEXTURE6 BEFORE writing into its FBO layers (zero feedback loop!)
+        gl.active_texture(GL::TEXTURE6);
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, None);
+
+        let (l_right, l_up, l_fwd) = Self::light_basis(sun_dir);
+        let mut draw_calls = 0usize;
+
+        // Standard depth test (near=0 -> far=1) for shadow depth passes
+        gl.enable(GL::DEPTH_TEST);
+        gl.depth_mask(true);
+        gl.depth_func(GL::LESS);
+        gl.clear_depth(1.0);
+        gl.enable(GL::CULL_FACE);
+        gl.cull_face(GL::BACK);
+        gl.enable(GL::POLYGON_OFFSET_FILL);
+        gl.polygon_offset(1.6, 2.5);
+        gl.color_mask(false, false, false, false);
+        gl.viewport(0, 0, self.size, self.size);
+
+        let bias = Mat4::shadow_bias();
+        // Keep shadow strength smooth near horizon sunrise/sunset
+        let sun_fade = ((sun_h + 0.02) / 0.12).clamp(0.0, 1.0) as f32;
+        let alt_fade = (1.0 - ((active_alt_km - 18.0) / 14.0).clamp(0.0, 1.0)) as f32;
+
+        // Shift cascade center slightly forward along camera look so foreground gets maximum shadow range
+        let fwd_shift = sim.cam_fwd().sub(local_up.scale(sim.cam_fwd().dot(local_up)));
+        let fwd_h = if fwd_shift.len_sq() > 1e-6 { fwd_shift.normalize() } else { DVec3::ZERO };
+
+        for c in 0..CASCADE_COUNT {
+            let r = CASCADE_RADII[c];
+            let z_half = CASCADE_Z_HALF[c];
+
+            let sun_changed = !self.initialized[c] || self.saved_sun[c].dot(sun_dir) < 0.99992;
+            let focus_abs = sim.cam_abs.add(fwd_h.scale(r * 0.35));
+            let moved_far = !self.initialized[c]
+                || focus_abs.dist(self.saved_snap_abs[c]) > r * 0.25;
+            let rolling_turn = match c {
+                0 => true,
+                1 => (self.frame % 2) == 0,
+                _ => (self.frame % 2) == 1,
+            };
+            let should_update = sun_changed || moved_far || rolling_turn;
+
+            if should_update {
+                // World-anchored f64 texel quantization -> ZERO shadow edge crawling while flying!
+                let texel = (2.0 * r) / (self.size as f64);
+                let sx = (focus_abs.dot(l_right) / texel).floor() * texel;
+                let sy = (focus_abs.dot(l_up) / texel).floor() * texel;
+                let sz = focus_abs.dot(l_fwd);
+                let snap_abs = l_right.scale(sx).add(l_up.scale(sy)).add(l_fwd.scale(sz));
+
+                self.saved_snap_abs[c] = snap_abs;
+                self.saved_sun[c] = sun_dir;
+                self.saved_l_right[c] = l_right;
+                self.saved_l_up[c] = l_up;
+                self.initialized[c] = true;
+
+                let light_eye_rel = snap_abs.sub(sim.origin).add(sun_dir.scale(z_half));
+                let l_view = Mat4::view_from_basis(light_eye_rel, l_right, l_up, l_fwd);
+                let l_proj_draw = Mat4::ortho(r, r, 0.0, z_half * 2.0, reversed_z);
+                let l_vp_draw = l_proj_draw.mul(l_view);
+
+                gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.fbos[c]));
+                gl.clear(GL::DEPTH_BUFFER_BIT);
+
+                // 1. Draw Terrain Tiles (Earth or Moon) within cascade bounds
+                gl.use_program(Some(&self.terrain_prog));
+                gl.uniform_matrix4fv_with_f32_array(self.u_terrain_vp.as_ref(), false, &l_vp_draw.0);
+                let max_tile_dist = r * 2.6 + 600.0;
+
+                if sim.on_moon {
+                    if let Some(m_list) = moon_draw {
+                        for &(key, dist_surf) in m_list {
+                            if dist_surf > max_tile_dist {
+                                break; // draw_list is sorted front-to-back!
+                            }
+                            if let Some(tile) = moon_gpu.tiles.get(&key) {
+                                if !tile.drawable { continue; }
+                                let rel = sim.moon_center.add(tile.center).sub(sim.origin);
+                                gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                                gl.bind_vertex_array(Some(&tile.vao));
+                                gl.draw_elements_with_i32(GL::TRIANGLES, moon_gpu.index_count, GL::UNSIGNED_SHORT, 0);
+                                draw_calls += 1;
+                            }
+                        }
+                    }
+                } else {
+                    for &(key, dist_surf) in earth_draw {
+                        if dist_surf > max_tile_dist {
+                            break;
+                        }
+                        if let Some(tile) = earth_gpu.tiles.get(&key) {
+                            if !tile.drawable { continue; }
+                            let rel = tile.center.sub(sim.origin);
+                            gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                            gl.bind_vertex_array(Some(&tile.vao));
+                            gl.draw_elements_with_i32(GL::TRIANGLES, earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
+                            draw_calls += 1;
+                        }
+                    }
+
+                    // 2. Draw 3D City Buildings & Forest Trees into Cascades 0 & 1 (1 draw call each!)
+                    if c <= 1 && (scatter.buildings.inst_count > 0 || (scatter.trees.inst_count > 0 && (c == 0 || quality >= 1))) {
+                        gl.use_program(Some(&self.inst_prog));
+                        gl.uniform_matrix4fv_with_f32_array(self.u_inst_vp.as_ref(), false, &l_vp_draw.0);
+
+                        if scatter.buildings.inst_count > 0 {
+                            gl.bind_vertex_array(Some(&scatter.buildings.vao));
+                            gl.draw_elements_instanced_with_i32(
+                                GL::TRIANGLES,
+                                scatter.buildings.index_count,
+                                GL::UNSIGNED_SHORT,
+                                0,
+                                scatter.buildings.inst_count,
+                            );
+                            draw_calls += 1;
+                        }
+                        if scatter.trees.inst_count > 0 && (c == 0 || quality >= 1) {
+                            gl.disable(GL::CULL_FACE);
+                            gl.bind_vertex_array(Some(&scatter.trees.vao));
+                            gl.draw_elements_instanced_with_i32(
+                                GL::TRIANGLES,
+                                scatter.trees.index_count,
+                                GL::UNSIGNED_SHORT,
+                                0,
+                                scatter.trees.inst_count,
+                            );
+                            draw_calls += 1;
+                            gl.enable(GL::CULL_FACE);
+                        }
+                    }
+                }
+            }
+
+            // Always rebase saved cascade matrix relative to CURRENT `sim.origin` in f64
+            // -> even rolling-cached cascades stay 100% locked across floating-origin rebases!
+            let s_sun = self.saved_sun[c];
+            let s_fwd = s_sun.neg().normalize();
+            let light_eye_rel = self.saved_snap_abs[c].sub(sim.origin).add(s_sun.scale(z_half));
+            let l_view = Mat4::view_from_basis(light_eye_rel, self.saved_l_right[c], self.saved_l_up[c], s_fwd);
+            // Always use [-1, 1] ortho * shadow_bias -> exact [0, 1] UV & depth in BOTH Reversed-Z and Forward-Z!
+            let l_tex_vp = bias.mul(Mat4::ortho(r, r, 0.0, z_half * 2.0, false)).mul(l_view);
+            self.ubo_data[c * 16..(c + 1) * 16].copy_from_slice(&l_tex_vp.0);
+        }
+
+        // Restore GL state cleanly
+        gl.color_mask(true, true, true, true);
+        gl.disable(GL::POLYGON_OFFSET_FILL);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        gl.bind_vertex_array(None);
+
+        self.ubo_data[48] = 1.0;
+        self.ubo_data[49] = 1.0 / (self.size as f32);
+        self.ubo_data[50] = CASCADE_RADII[0] as f32;
+        self.ubo_data[51] = CASCADE_RADII[2] as f32;
+        self.ubo_data[52] = CASCADE_RADII[0] as f32;
+        self.ubo_data[53] = CASCADE_RADII[1] as f32;
+        self.ubo_data[54] = CASCADE_RADII[2] as f32;
+        self.ubo_data[55] = sun_fade * alt_fade;
+        update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.shadow_ubo, &self.ubo_data);
+
+        draw_calls
+    }
+}

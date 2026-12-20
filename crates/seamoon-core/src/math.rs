@@ -284,6 +284,62 @@ impl Mat4 {
             ])
         }
     }
+
+    /// Perspective projection matrix supporting BOTH Reversed-Z and Forward-Z, with optional
+    /// Halton sub-pixel NDC jitter (`jitter_ndc_x/y` in [-1/w, +1/w]) for Temporal Anti-Aliasing!
+    pub fn perspective_jittered(
+        fov_y_rad: f64,
+        aspect: f64,
+        near: f64,
+        far: f64,
+        reversed_z: bool,
+        jitter_ndc_x: f32,
+        jitter_ndc_y: f32,
+    ) -> Self {
+        let mut m = Self::perspective(fov_y_rad, aspect, near, far, reversed_z);
+        // Column 2 (indices 8, 9) adds (-jitter * z_eye) = (+jitter * w_clip) since w_clip = -z_eye!
+        m.0[8] += jitter_ndc_x;
+        m.0[9] += jitter_ndc_y;
+        m
+    }
+
+    /// Right-handed orthographic projection matrix for cascaded Sun Shadow Maps.
+    /// `zero_to_one = true` matches `EXT_clip_control(ZERO_TO_ONE)` (near -> 0.0, far -> 1.0);
+    /// `zero_to_one = false` matches standard OpenGL [-1, 1] clip depth (near -> -1.0, far -> +1.0).
+    pub fn ortho(half_w: f64, half_h: f64, near: f64, far: f64, zero_to_one: bool) -> Self {
+        let sx = (1.0 / half_w.max(1e-4)) as f32;
+        let sy = (1.0 / half_h.max(1e-4)) as f32;
+        let inv_fn = 1.0 / (far - near).max(1e-4);
+        if zero_to_one {
+            let sz = (-inv_fn) as f32;
+            let tz = (-near * inv_fn) as f32;
+            Self([
+                sx,  0.0, 0.0, 0.0,
+                0.0, sy,  0.0, 0.0,
+                0.0, 0.0, sz,  0.0,
+                0.0, 0.0, tz,  1.0,
+            ])
+        } else {
+            let sz = (-2.0 * inv_fn) as f32;
+            let tz = (-(far + near) * inv_fn) as f32;
+            Self([
+                sx,  0.0, 0.0, 0.0,
+                0.0, sy,  0.0, 0.0,
+                0.0, 0.0, sz,  0.0,
+                0.0, 0.0, tz,  1.0,
+            ])
+        }
+    }
+
+    /// Texture coordinate bias matrix mapping NDC [-1, 1]^3 -> UV/Depth [0, 1]^3.
+    pub fn shadow_bias() -> Self {
+        Self([
+            0.5, 0.0, 0.0, 0.0,
+            0.0, 0.5, 0.0, 0.0,
+            0.0, 0.0, 0.5, 0.0,
+            0.5, 0.5, 0.5, 1.0,
+        ])
+    }
 }
 
 #[inline(always)]

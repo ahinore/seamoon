@@ -26,6 +26,77 @@ layout(std140) uniform FrameUBO {
 };
 "#;
 
+/// 3-Cascade World-Anchored Sun Shadow Map Sampling (Hardware PCF + Grazing Lift + Smooth Cascade Fade).
+const SHADOW_COMMON_GLSL: &str = r#"
+layout(std140) uniform ShadowUBO {
+  mat4 uShadowVP[3];
+  vec4 uShadowParams; // x = enabled, y = invMapSize, z = r0, w = r2
+  vec4 uShadowRadii;  // x = r0, y = r1, z = r2, w = strength
+};
+uniform highp sampler2DArrayShadow uShadowMap;
+
+float sIgn(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float sampleCascadePcf(int layer, vec3 wPos, vec3 N, vec3 sunDir, float radius) {
+  float ndl = max(dot(N, sunDir), 0.0);
+  float graze = sqrt(max(0.0, 1.0 - ndl * ndl));
+  float texelM = (2.0 * radius) * uShadowParams.y;
+  // Normal + sun-direction lift (prevents self-shadowing acne on steep slopes & grazing sun)
+  vec3 lifted = wPos + N * (texelM * (1.25 + 1.85 * graze)) + sunDir * (texelM * 0.70);
+  vec3 sc = (uShadowVP[layer] * vec4(lifted, 1.0)).xyz;
+  if (sc.z <= 0.0 || sc.z >= 0.999) return 1.0;
+
+  float ang = sIgn(gl_FragCoord.xy) * 6.2831853;
+  float ca = cos(ang), sa = sin(ang);
+  mat2 rot = mat2(ca, -sa, sa, ca);
+  float spread = uShadowParams.y * 1.15;
+
+  float s = 0.0;
+  s += texture(uShadowMap, vec4(sc.xy + rot * vec2(-0.62, -0.35) * spread, float(layer), sc.z));
+  s += texture(uShadowMap, vec4(sc.xy + rot * vec2( 0.65, -0.28) * spread, float(layer), sc.z));
+  s += texture(uShadowMap, vec4(sc.xy + rot * vec2(-0.32,  0.64) * spread, float(layer), sc.z));
+  s += texture(uShadowMap, vec4(sc.xy + rot * vec2( 0.36,  0.61) * spread, float(layer), sc.z));
+  return s * 0.25;
+}
+
+float sampleSunShadow(vec3 wPos, vec3 N, vec3 sunDir) {
+  if (uShadowParams.x < 0.5 || uShadowRadii.w <= 0.001) return 1.0;
+  vec3 sc0 = (uShadowVP[0] * vec4(wPos, 1.0)).xyz;
+  vec2 e0 = abs(sc0.xy - 0.5) * 2.0;
+  float m0 = max(e0.x, e0.y);
+  if (m0 < 0.97 && sc0.z > 0.0 && sc0.z < 1.0) {
+    float s0 = sampleCascadePcf(0, wPos, N, sunDir, uShadowRadii.x);
+    if (m0 > 0.80) {
+      float s1 = sampleCascadePcf(1, wPos, N, sunDir, uShadowRadii.y);
+      s0 = mix(s0, s1, smoothstep(0.80, 0.97, m0));
+    }
+    return mix(1.0, s0, uShadowRadii.w);
+  }
+  vec3 sc1 = (uShadowVP[1] * vec4(wPos, 1.0)).xyz;
+  vec2 e1 = abs(sc1.xy - 0.5) * 2.0;
+  float m1 = max(e1.x, e1.y);
+  if (m1 < 0.97 && sc1.z > 0.0 && sc1.z < 1.0) {
+    float s1 = sampleCascadePcf(1, wPos, N, sunDir, uShadowRadii.y);
+    if (m1 > 0.80) {
+      float s2 = sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z);
+      s1 = mix(s1, s2, smoothstep(0.80, 0.97, m1));
+    }
+    return mix(1.0, s1, uShadowRadii.w);
+  }
+  vec3 sc2 = (uShadowVP[2] * vec4(wPos, 1.0)).xyz;
+  vec2 e2 = abs(sc2.xy - 0.5) * 2.0;
+  float m2 = max(e2.x, e2.y);
+  if (m2 < 0.98 && sc2.z > 0.0 && sc2.z < 1.0) {
+    float s2 = sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z);
+    float edgeFade = 1.0 - smoothstep(0.80, 0.98, m2);
+    return mix(1.0, s2, uShadowRadii.w * edgeFade);
+  }
+  return 1.0;
+}
+"#;
+
 const ATMO_COMMON_GLSL: &str = r#"
 const float ATMO_RE = 6371.0;
 const float ATMO_RA = 6471.0;
@@ -512,7 +583,7 @@ void main() {
 
 pub fn earth_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
@@ -755,14 +826,15 @@ void main() {
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
 
   float ndl = max(dot(N, sunDir), 0.0);
+  float sunVis = (ndl > 0.001 && !isOrbitalOcean) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
-  float spec = pow(max(dot(N, H), 0.0), mix(96.0, 14.0, rough)) * mix(0.48, 0.04, rough) * ndl;
+  float spec = pow(max(dot(N, H), 0.0), mix(96.0, 14.0, rough)) * mix(0.48, 0.04, rough) * ndl * sunVis;
   if (microSparkle > 0.001) {
     float spLobe = pow(max(dot(reflect(-sunDir, N), V), 0.0), 12.0);
-    spec += microSparkle * spLobe * ndl * 0.85;
+    spec += microSparkle * spLobe * ndl * sunVis * 0.85;
   }
 
-  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt))
+  vec3 col = albedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt))
            + sunIrrad * spec;
 
   if (elev < -0.5 && uFlags.z > 0.01 && camAltKm < 0.5) {
@@ -814,7 +886,7 @@ void main() {
 
 pub fn sea_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
@@ -926,10 +998,11 @@ void main() {
   vec3 bodyAlbedo = mix(mix(ultraShallow, midTeal, 1.0 - exp(-vDepth / 10.0)), deepSapphire, 1.0 - exp(-vDepth / 58.0));
 
   float ndl = max(dot(N0, sunDir), 0.0);
-  vec3 waterCol = bodyAlbedo * (sunIrrad * ndl + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt));
+  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0;
+  vec3 waterCol = bodyAlbedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt));
 
   float backScatter = pow(clamp(dot(V, -sunDir + N * 0.45), 0.0, 1.0), 3.0);
-  waterCol += vec3(0.02, 0.24, 0.22) * clamp(waveCrest * 1.4, 0.0, 1.0) * (0.35 + 0.65 * backScatter) * sunIrrad * 0.55;
+  waterCol += vec3(0.02, 0.24, 0.22) * clamp(waveCrest * 1.4, 0.0, 1.0) * (0.35 + 0.65 * backScatter) * sunIrrad * sunVis * 0.55;
 
   float ndv = max(dot(N, V), 0.001);
   float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
@@ -943,11 +1016,11 @@ void main() {
   float a2 = rough * rough * rough * rough;
   float denom = ndh * ndh * (a2 - 1.0) + 1.0;
   float D = a2 / max(ATMO_PI * denom * denom, 1e-5);
-  vec3 sunGlitter = sunIrrad * D * fresnel * ndl * 0.26;
+  vec3 sunGlitter = sunIrrad * D * fresnel * ndl * sunVis * 0.26;
 
   float surfFoam = (1.0 - smoothstep(0.0, 4.5, vDepth)) * (0.55 + 0.45 * sin(vDepth * 2.4 - timeSec * 2.2));
   vec3 col = mix(waterCol, envRefl, fresnel * 0.88) + sunGlitter;
-  col = mix(col, vec3(0.88, 0.92, 0.95) * (sunIrrad * ndl + skyMs * 0.45), clamp(surfFoam * 0.65, 0.0, 0.85));
+  col = mix(col, vec3(0.88, 0.92, 0.95) * (sunIrrad * ndl * sunVis + skyMs * 0.45), clamp(surfFoam * 0.65, 0.0, 0.85));
 
   float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
   if (spaceCloudW > 0.01) {
@@ -964,7 +1037,7 @@ void main() {
 
 pub fn moon_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin float vPxPerM;\n\
          out vec4 fragColor;\n\
          {PERIODIC_NOISE_GLSL}\n{}",
@@ -1199,14 +1272,15 @@ void main() {
   }
   albedo *= clamp(1.0 + aoSum * 0.46 + rimSum * 0.28, 0.42, 1.52);
 
-  // 4. Hapke / Lommel-Seeliger dusty lunar reflectance + razor-sharp vacuum terminator & opposition surge!
+  // 4. Hapke / Lommel-Seeliger dusty lunar reflectance + razor-sharp vacuum terminator & real crater shadows!
   float ndlS = dot(N, L);
   float ndl = max(ndlS, 0.0);
+  float moonVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N0, L) : 0.0;
   float ndv = max(dot(N, V), 0.05);
   float ls = (ndl / max(ndl + ndv, 0.08)) * 1.45;
   float diff = mix(ndl, ls, 0.34);
-  diff *= smoothstep(-0.005, 0.045, ndlS);
-  float opp = pow(max(dot(V, L), 0.0), 10.0) * 0.28 * ndl;
+  diff *= smoothstep(-0.005, 0.045, ndlS) * moonVis;
+  float opp = pow(max(dot(V, L), 0.0), 10.0) * 0.28 * ndl * moonVis;
 
   // Balanced Linear HDR sunlit regolith (preserves full micro-contrast under AgX!) + subtle cool earthshine
   vec3 col = albedo * (0.004 + (diff + opp) * 1.48) + vec3(0.002, 0.003, 0.006);
@@ -1214,7 +1288,7 @@ void main() {
   // Sunlit mineral micro-glint right up close
   if (sparkle > 0.001) {
     float lobe = pow(max(dot(reflect(-L, N), V), 0.0), 8.0);
-    col += vec3(1.0, 0.98, 0.94) * sparkle * lobe * wUltra * ndl * 0.55;
+    col += vec3(1.0, 0.98, 0.94) * sparkle * lobe * wUltra * ndl * moonVis * 0.55;
   }
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
@@ -1278,7 +1352,7 @@ void main() {
 
 pub fn tree_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vWallUv;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
@@ -1301,10 +1375,11 @@ void main() {
   vec3 leaf = mix(broadleaf, conifer, vKind);
   vec3 albedo = mix(bark, leaf, vPart);
 
-  // Soft canopy wrap lighting + ground-contact AO
+  // Soft canopy wrap lighting + cascaded shadow translucency + ground-contact AO
   float ndl = clamp((dot(N, sunDir) + 0.28) / 1.28, 0.0, 1.0);
+  float sunVis = mix(0.32, 1.0, sampleSunShadow(vWorld, up, sunDir));
   float ao = clamp(0.45 + 0.55 * clamp(vLocal.y / 14.0, 0.0, 1.0), 0.35, 1.0);
-  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.45, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt)) * ao;
+  vec3 col = albedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.45, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt)) * ao;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
@@ -1313,7 +1388,7 @@ void main() {
 
 pub fn building_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vWallUv;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
@@ -1371,12 +1446,13 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
+  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 0.0;
   vec3 H = normalize(sunDir + V);
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-  float spec = pow(max(dot(N, H), 0.0), mix(24.0, 84.0, glassMask)) * (0.08 + 0.55 * glassMask) * ndl;
+  float spec = pow(max(dot(N, H), 0.0), mix(24.0, 84.0, glassMask)) * (0.08 + 0.55 * glassMask) * ndl * sunVis;
   vec3 skyRefl = skyMs * (0.18 + 0.55 * fresnel) * glassMask * (0.25 + 0.75 * dayAmt);
   float ao = clamp(0.46 + 0.54 * clamp(vLocal.y / 16.0, 0.0, 1.0), 0.38, 1.0);
-  vec3 col = albedo * (sunIrrad * ndl + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt)) * ao
+  vec3 col = albedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt)) * ao
            + sunIrrad * spec + skyRefl + emissive;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
@@ -1654,7 +1730,7 @@ void main() {
     col = mix(col, col * waterTrans + fogCol * (1.0 - waterTrans) + godRays, smoothstep(0.0, 0.40, underwaterDepthM));
   }
 
-  // Single-Pass Direct-to-Screen Filmic AgX Punchy Tonemapping
+  // Single-Pass Filmic AgX Punchy Tonemapping (feeds TAA history & RCAS sharpen!)
   float spaceT = smoothstep(40.0, 600.0, camAltKm);
   col = agxPunchy(max(col, vec3(0.0)) * mix(1.18, 1.02, spaceT) * uFlags.w);
   vec2 centered = vUv * 2.0 - 1.0;
@@ -1663,4 +1739,190 @@ void main() {
 }
 "#
     )
+}
+
+/// Depth-only vertex shader for Earth & Moon terrain tiles in Cascaded Shadow Maps.
+pub fn shadow_terrain_vs() -> String {
+    r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uLightVP;
+uniform vec3 uTileRelCenter;
+void main() {
+  gl_Position = uLightVP * vec4(aPos + uTileRelCenter, 1.0);
+}
+"#
+    .to_string()
+}
+
+/// Depth-only vertex shader for Batched Instanced 3D City Buildings & Forest Trees in Shadow Maps.
+pub fn shadow_inst_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 3) in vec4 iPosScaleXZ;\n\
+         layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform mat4 uLightVP;\n{}",
+        r#"
+void main() {
+  float maxDist = max(uCamUpPad.w, 1000.0);
+  float instDist = distance(uCamPosAlt.xyz, iPosScaleXZ.xyz);
+  float distFade = 1.0 - smoothstep(maxDist * 0.68, maxDist, instDist);
+  if (distFade <= 0.02) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, up));
+  vec3 south = cross(east, up);
+  float rot = iScaleYRotSeedKind.y;
+  float cs = cos(rot), sn = sin(rot);
+  vec3 rx = east * cs + south * sn;
+  vec3 rz = -east * sn + south * cs;
+  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w) * distFade;
+  vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
+  gl_Position = uLightVP * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+pub fn shadow_fs() -> String {
+    "#version 300 es\nprecision highp float;\nvoid main() {}\n".to_string()
+}
+
+/// FSR2-Inspired Temporal Anti-Aliasing (TAA) Resolve Pass:
+/// - Exact floating-origin-safe depth reprojection (`uPrevViewProj * (wPos + uDeltaOrigin)`)
+/// - 3x3 YCoCg variance neighborhood clamping (eliminates ghosting on moving waves, clouds & turns!)
+pub fn taa_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uCurrTex;\n\
+         uniform sampler2D uHistTex;\n\
+         uniform sampler2D uDepthTex;\n\
+         uniform mat4 uPrevViewProj;\n\
+         uniform vec3 uDeltaOrigin;\n\
+         uniform vec2 uJitterUv;\n\
+         uniform vec4 uTaaParams; // x = reset(0/1), y = baseAlpha, z = mobile, w = unused\n\
+         in vec2 vUv;\nout vec4 fragColor;\n{}",
+        r#"
+vec3 rgbToYcocg(vec3 c) {
+  float y  =  0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
+  float co =  0.50 * c.r - 0.50 * c.b;
+  float cg = -0.25 * c.r + 0.50 * c.g - 0.25 * c.b;
+  return vec3(y, co, cg);
+}
+
+vec3 ycocgToRgb(vec3 c) {
+  float t = c.x - c.z;
+  return clamp(vec3(t + c.y, c.x + c.z, t - c.y), 0.0, 1.0);
+}
+
+float readSceneDistM(vec2 uv, vec3 rd, out bool isSky) {
+  float d = texture(uDepthTex, uv).r;
+  bool revZ = uProjParams.z > 0.5;
+  isSky = revZ ? (d <= 1e-12) : (d >= 1.0 - 1e-6);
+  if (isSky) return 1e9;
+  float n = uProjParams.x;
+  float f = uProjParams.y;
+  float vz = revZ ? (n * f) / max(n + d * (f - n), 1e-7) : (n * f) / max(f - d * (f - n), 1e-7);
+  return vz / max(dot(rd, uCamFwdFov.xyz), 1e-4);
+}
+
+void main() {
+  vec2 texel = 1.0 / max(vec2(textureSize(uCurrTex, 0)), vec2(1.0));
+  // Unjittered sample of current frame
+  vec2 currUv = clamp(vUv, vec2(0.0), vec2(1.0));
+  vec3 curr = texture(uCurrTex, currUv).rgb;
+  if (uTaaParams.x > 0.5) {
+    fragColor = vec4(curr, 1.0);
+    return;
+  }
+
+  // Reconstruct camera ray for unjittered pixel center
+  vec2 ndc = (vUv - uJitterUv) * 2.0 - 1.0;
+  vec3 rd = normalize(
+    uCamFwdFov.xyz
+    + uCamRightAspect.xyz * (ndc.x * uCamFwdFov.w * uCamRightAspect.w)
+    + uCamUpPad.xyz * (ndc.y * uCamFwdFov.w)
+  );
+
+  bool isSky;
+  float distM = readSceneDistM(vUv, rd, isSky);
+  vec3 prevPos = isSky
+    ? (uCamPosAlt.xyz + rd * 50000.0 + uDeltaOrigin)
+    : (uCamPosAlt.xyz + rd * distM + uDeltaOrigin);
+  vec4 prevClip = uPrevViewProj * vec4(prevPos, 1.0);
+  vec2 prevUv = (prevClip.xy / max(prevClip.w, 1e-5)) * 0.5 + 0.5;
+
+  if (prevClip.w <= 0.0 || any(lessThan(prevUv, vec2(0.001))) || any(greaterThan(prevUv, vec2(0.999)))) {
+    fragColor = vec4(curr, 1.0);
+    return;
+  }
+
+  // 3x3 YCoCg variance neighborhood clamping (kills ghosting on waves, clouds & fast camera turns!)
+  vec3 m1 = vec3(0.0);
+  vec3 m2 = vec3(0.0);
+  vec3 cMin = vec3(1e9);
+  vec3 cMax = vec3(-1e9);
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec3 s = rgbToYcocg(texture(uCurrTex, clamp(vUv + vec2(float(dx), float(dy)) * texel, vec2(0.0), vec2(1.0))).rgb);
+      m1 += s;
+      m2 += s * s;
+      cMin = min(cMin, s);
+      cMax = max(cMax, s);
+    }
+  }
+  m1 /= 9.0;
+  vec3 sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0)));
+  vec3 boxMin = max(cMin, m1 - sigma * 1.15);
+  vec3 boxMax = min(cMax, m1 + sigma * 1.15);
+
+  vec3 histY = rgbToYcocg(texture(uHistTex, prevUv).rgb);
+  vec3 histClamped = ycocgToRgb(clamp(histY, boxMin, boxMax));
+
+  // Velocity-adaptive blend factor (smooth at rest, crisp & responsive during fast motion)
+  float velPx = length((prevUv - vUv) / texel);
+  float alpha = clamp(uTaaParams.y + smoothstep(0.5, 14.0, velPx) * 0.28 + (isSky ? 0.14 : 0.0), uTaaParams.y, 0.55);
+  vec3 resolved = mix(histClamped, curr, alpha);
+  fragColor = vec4(resolved, 1.0);
+}
+"#
+    )
+}
+
+/// AMD FSR RCAS-Inspired Contrast-Adaptive Sharpening Present Pass (zero haloing!).
+pub fn present_sharpen_fs() -> String {
+    r#"#version 300 es
+precision highp float;
+uniform sampler2D uResolvedTex;
+uniform float uSharpness;
+in vec2 vUv;
+out vec4 fragColor;
+
+void main() {
+  vec2 texel = 1.0 / max(vec2(textureSize(uResolvedTex, 0)), vec2(1.0));
+  vec3 e = texture(uResolvedTex, vUv).rgb;
+  if (uSharpness <= 0.001) {
+    fragColor = vec4(e, 1.0);
+    return;
+  }
+  vec3 b = texture(uResolvedTex, vUv + vec2(0.0, -texel.y)).rgb;
+  vec3 d = texture(uResolvedTex, vUv + vec2(-texel.x, 0.0)).rgb;
+  vec3 f = texture(uResolvedTex, vUv + vec2( texel.x, 0.0)).rgb;
+  vec3 h = texture(uResolvedTex, vUv + vec2(0.0,  texel.y)).rgb;
+
+  vec3 mn = min(e, min(min(b, d), min(f, h)));
+  vec3 mx = max(e, max(max(b, d), max(f, h)));
+  // Compute contrast-adaptive negative lobe weight (prevents ringing/haloing on high-contrast silhouettes!)
+  vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+  float w = -dot(sqrt(amp), vec3(0.3333)) * (0.18 * uSharpness);
+  vec3 col = clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+  fragColor = vec4(col, 1.0);
+}
+"#
+    .to_string()
 }

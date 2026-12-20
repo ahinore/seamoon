@@ -23,15 +23,95 @@ use web_sys::{
 use crate::atmosphere::AtmosphereLuts;
 use crate::gl_utils::{
     bind_ubo_block, create_empty_vao, init_clip_control, link_program, probe_float_caps,
-    update_f32_buffer_sub, upload_f32_buffer, upload_u16_buffer, FloatCaps, RgbaRenderTarget,
-    SceneRenderTarget,
+    update_f32_buffer_sub, upload_f32_buffer, upload_u16_buffer, FloatCaps, LdrRenderTarget,
+    RgbaRenderTarget, SceneRenderTarget,
 };
 use crate::gpu_scatter::GpuScatterSystem;
 use crate::gpu_tiles::GpuTileLayer;
 use crate::shaders::{
-    building_fs, clouds_fs, composite_fs, earth_fs, earth_vs, moon_fs, scatter_vs, sea_fs, sea_vs,
-    sky_stars_fs, tree_fs, FULLSCREEN_TRI_VS,
+    building_fs, clouds_fs, composite_fs, earth_fs, earth_vs, moon_fs, present_sharpen_fs,
+    scatter_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs, tree_fs, FULLSCREEN_TRI_VS,
 };
+use crate::shadows::ShadowCascades;
+
+/// Adaptive Frame-Time Governor inspired by `mote`'s `governor.ts`:
+/// paces per-frame tile builds to fit remaining frame headroom without EVER blurring target LOD!
+struct FrameGovernor {
+    beat_ms: f64,
+    rest_ms_ema: f64,
+    ms_per_tile: f64,
+    last_frame_ts: f64,
+    settled_samples: u32,
+}
+
+impl FrameGovernor {
+    fn new(mobile: bool) -> Self {
+        Self {
+            beat_ms: 16.67,
+            rest_ms_ema: if mobile { 9.0 } else { 5.5 },
+            ms_per_tile: if mobile { 1.15 } else { 0.65 },
+            last_frame_ts: 0.0,
+            settled_samples: 0,
+        }
+    }
+
+    fn begin_frame(&mut self, now_ms: f64) {
+        if self.last_frame_ts > 0.0 {
+            let dt = now_ms - self.last_frame_ts;
+            if dt > 4.0 && dt < 90.0 {
+                // Smoothly track display beat (clamped to 60..120 Hz range for soft target)
+                let clamped = dt.clamp(8.3, 33.3);
+                self.beat_ms = self.beat_ms * 0.96 + clamped * 0.04;
+            }
+        }
+        self.last_frame_ts = now_ms;
+    }
+
+    fn budget(&self, mobile: bool, in_voyage: bool, late_visible: bool) -> (f64, usize, usize) {
+        let soft_target = (self.beat_ms * 0.85).clamp(11.0, 15.0);
+        let room = (soft_target - self.rest_ms_ema).max(0.0);
+        let min_seen = match (mobile, in_voyage) {
+            (true, true) => 2.2,
+            (true, false) => if late_visible { 3.2 } else { 1.8 },
+            (false, true) => 4.2,
+            (false, false) => if late_visible { 5.5 } else { 2.8 },
+        };
+        let cap_ms = match (mobile, in_voyage) {
+            (true, true) => 2.6,
+            (true, false) => 5.5,
+            (false, true) => 5.0,
+            (false, false) => 9.0,
+        };
+        let budget_ms = room.max(min_seen).min(cap_ms);
+        let est_tiles = ((budget_ms / self.ms_per_tile.max(0.15)).round() as usize).clamp(1, 14);
+        let max_earth = if in_voyage { est_tiles.min(if mobile { 2 } else { 4 }) } else { est_tiles.min(if mobile { 5 } else { 12 }) };
+        let max_sea = if in_voyage { if mobile { 1 } else { 2 } } else { (max_earth / 2).clamp(2, 6) };
+        (budget_ms, max_earth, max_sea)
+    }
+
+    fn end_frame(&mut self, total_cpu_ms: f64, build_ms: f64, tiles_built: usize) {
+        let rest = (total_cpu_ms - build_ms).max(0.5);
+        self.rest_ms_ema = self.rest_ms_ema * 0.90 + rest * 0.10;
+        if tiles_built > 0 && build_ms > 0.15 {
+            self.settled_samples = self.settled_samples.saturating_add(1);
+            if self.settled_samples > 12 {
+                let sample = (build_ms / (tiles_built as f64)).clamp(0.15, 3.5);
+                self.ms_per_tile = self.ms_per_tile * 0.92 + sample * 0.08;
+            }
+        }
+    }
+}
+
+fn halton(mut index: u32, base: u32) -> f32 {
+    let mut f = 1.0f32;
+    let mut r = 0.0f32;
+    while index > 0 {
+        f /= base as f32;
+        r += f * ((index % base) as f32);
+        index /= base;
+    }
+    r
+}
 
 pub struct RenderStats {
     pub earth_tiles: usize,
@@ -69,9 +149,21 @@ pub struct WebGlRenderer {
     pub quality: u8,
     pub clouds_enabled: bool,
     pub atmo_enabled: bool,
+    pub taa_enabled: bool,
 
     scene_rt: SceneRenderTarget,
     cloud_rt: RgbaRenderTarget,
+    post_rt: LdrRenderTarget,
+    taa_hist: [LdrRenderTarget; 2],
+    taa_flip: usize,
+    taa_frame: u32,
+    taa_reset: bool,
+    prev_vp: Mat4,
+    prev_origin: DVec3,
+    prev_cam_abs: DVec3,
+
+    shadows: ShadowCascades,
+    governor: FrameGovernor,
     atmo_luts: AtmosphereLuts,
     empty_vao: WebGlVertexArrayObject,
     frame_ubo: WebGlBuffer,
@@ -85,12 +177,19 @@ pub struct WebGlRenderer {
     bldg_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
     composite_prog: WebGlProgram,
+    taa_prog: WebGlProgram,
+    present_prog: WebGlProgram,
 
     u_earth_center: Option<WebGlUniformLocation>,
     u_earth_scale: Option<WebGlUniformLocation>,
     u_sea_center: Option<WebGlUniformLocation>,
     u_moon_center: Option<WebGlUniformLocation>,
     u_moon_scale: Option<WebGlUniformLocation>,
+    u_taa_prev_vp: Option<WebGlUniformLocation>,
+    u_taa_delta_org: Option<WebGlUniformLocation>,
+    u_taa_jitter_uv: Option<WebGlUniformLocation>,
+    u_taa_params: Option<WebGlUniformLocation>,
+    u_present_sharpness: Option<WebGlUniformLocation>,
 
     earth_lod: QuadTreeLod,
     sea_lod: QuadTreeLod,
@@ -134,6 +233,9 @@ impl WebGlRenderer {
             &caps,
         )?;
         let atmo_luts = AtmosphereLuts::new(&gl, &empty_vao, &caps, mobile)?;
+        let post_rt = LdrRenderTarget::new(&gl, width, height)?;
+        let taa_hist = [LdrRenderTarget::new(&gl, width, height)?, LdrRenderTarget::new(&gl, width, height)?];
+        let shadows = ShadowCascades::new(&gl, mobile)?;
 
         let e_vs = earth_vs();
         let sc_vs = scatter_vs();
@@ -145,12 +247,17 @@ impl WebGlRenderer {
         let bldg_prog = link_program(&gl, &sc_vs, &building_fs(), "buildings")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
         let composite_prog = link_program(&gl, FULLSCREEN_TRI_VS, &composite_fs(), "composite")?;
+        let taa_prog = link_program(&gl, FULLSCREEN_TRI_VS, &taa_fs(), "taa")?;
+        let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
             &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &cloud_prog,
-            &composite_prog,
+            &composite_prog, &taa_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
+        }
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog] {
+            bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
 
         let set_samplers = |p: &WebGlProgram, list: &[(&str, i32)]| {
@@ -161,10 +268,11 @@ impl WebGlRenderer {
                 }
             }
         };
-        set_samplers(&earth_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2)]);
-        set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2)]);
-        set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
-        set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
+        set_samplers(&earth_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
+        set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
+        set_samplers(&moon_prog, &[("uShadowMap", 6)]);
+        set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
         set_samplers(&composite_prog, &[
             ("uTransmittanceLut", 0),
@@ -174,12 +282,19 @@ impl WebGlRenderer {
             ("uDepthTex", 4),
             ("uCloudTex", 5),
         ]);
+        set_samplers(&taa_prog, &[("uCurrTex", 3), ("uDepthTex", 4), ("uHistTex", 7)]);
+        set_samplers(&present_prog, &[("uResolvedTex", 7)]);
 
         let u_earth_center = gl.get_uniform_location(&earth_prog, "uTileRelCenter");
         let u_earth_scale = gl.get_uniform_location(&earth_prog, "uTileScale");
         let u_sea_center = gl.get_uniform_location(&sea_prog, "uTileRelCenter");
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
         let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
+        let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
+        let u_taa_delta_org = gl.get_uniform_location(&taa_prog, "uDeltaOrigin");
+        let u_taa_jitter_uv = gl.get_uniform_location(&taa_prog, "uJitterUv");
+        let u_taa_params = gl.get_uniform_location(&taa_prog, "uTaaParams");
+        let u_present_sharpness = gl.get_uniform_location(&present_prog, "uSharpness");
 
         let frame_ubo = gl.create_buffer().ok_or("create_buffer FrameUBO failed")?;
         let ubo_data = [0.0f32; 52];
@@ -251,8 +366,19 @@ impl WebGlRenderer {
             quality,
             clouds_enabled: true,
             atmo_enabled: true,
+            taa_enabled: true,
             scene_rt,
             cloud_rt,
+            post_rt,
+            taa_hist,
+            taa_flip: 0,
+            taa_frame: 0,
+            taa_reset: true,
+            prev_vp: Mat4::identity(),
+            prev_origin: DVec3::ZERO,
+            prev_cam_abs: DVec3::ZERO,
+            shadows,
+            governor: FrameGovernor::new(mobile),
             atmo_luts,
             empty_vao,
             frame_ubo,
@@ -265,11 +391,18 @@ impl WebGlRenderer {
             bldg_prog,
             cloud_prog,
             composite_prog,
+            taa_prog,
+            present_prog,
             u_earth_center,
             u_earth_scale,
             u_sea_center,
             u_moon_center,
             u_moon_scale,
+            u_taa_prev_vp,
+            u_taa_delta_org,
+            u_taa_jitter_uv,
+            u_taa_params,
+            u_present_sharpness,
             earth_lod,
             sea_lod,
             moon_lod,
@@ -311,6 +444,12 @@ impl WebGlRenderer {
         }
         self.scene_rt.dispose(&self.gl);
         self.scene_rt = SceneRenderTarget::new(&self.gl, w, h, &self.caps)?;
+        self.post_rt.dispose(&self.gl);
+        self.post_rt = LdrRenderTarget::new(&self.gl, w, h)?;
+        self.taa_hist[0].dispose(&self.gl);
+        self.taa_hist[1].dispose(&self.gl);
+        self.taa_hist = [LdrRenderTarget::new(&self.gl, w, h)?, LdrRenderTarget::new(&self.gl, w, h)?];
+        self.taa_reset = true;
         self.rebuild_cloud_rt()?;
         Ok(())
     }
@@ -341,6 +480,9 @@ impl WebGlRenderer {
     }
 
     pub fn render(&mut self, sim: &FlightSim) -> Result<RenderStats, String> {
+        let t_frame_start = js_sys::Date::now();
+        self.governor.begin_frame(t_frame_start);
+
         let gl = &self.gl;
         let w = self.scene_rt.width;
         let h = self.scene_rt.height;
@@ -351,6 +493,7 @@ impl WebGlRenderer {
         let right = sim.cam_right();
         let cam_up = sim.cam_up();
         let fwd = sim.cam_fwd();
+        let look_soon = Some(sim.look_soon_basis());
         let earth_up = sim.cam_abs.normalize();
         let earth_alt_km = ((sim.cam_abs.len() - R_EARTH) * 0.001) as f32;
         let sun_dir = sim.sun_dir();
@@ -367,37 +510,36 @@ impl WebGlRenderer {
         );
         let atmo_ms = (js_sys::Date::now() - t_atmo0) as f32;
 
-        // 2. Update QuadTree LOD & build missing tiles within ONE unified frame-time budget!
-        // During high-speed Voyage takeoff, keep per-frame builds ultra-lean (no 16-tile stutter bursts on iPhone!).
+        // 2. Update QuadTree LOD with 0.25s Look-Ahead (`lookingSoon`) & Adaptive Frame Governor!
         let t0 = js_sys::Date::now();
         let in_voyage = sim.mode == seamoon_core::flight::FlightMode::Voyage;
-        let build_budget_ms = match (self.mobile, in_voyage) {
-            (true, true) => 2.2,
-            (true, false) => 3.5,
-            (false, true) => 4.5,
-            (false, false) => 7.5,
-        };
-        let max_earth_builds = match (self.mobile, in_voyage) {
-            (true, true) => 2,
-            (true, false) => 4,
-            (false, true) => 4,
-            (false, false) => 10,
-        };
-        let max_sea_builds = match (self.mobile, in_voyage) {
-            (true, true) => 1,
-            (true, false) => 3,
-            (false, true) => 2,
-            (false, false) => 6,
-        };
-
         let cam_moon = sim.cam_abs.sub(sim.moon_center);
         let moon_alt_km = ((cam_moon.len() - R_MOON) * 0.001) as f32;
         let near_moon = sim.on_moon || cam_moon.len() < 18.0e6;
 
-        let mut moon_built = 0usize;
         let t_m0 = js_sys::Date::now();
         let moon_plan = if cam_moon.len() < 80.0e6 {
-            let mp = self.moon_lod.update(cam_moon, right, cam_up, fwd, fov_y, aspect, h as f64);
+            Some(self.moon_lod.update_with_lookahead(
+                cam_moon, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
+            ))
+        } else {
+            None
+        };
+        let t_e0 = js_sys::Date::now();
+        let earth_plan = self.earth_lod.update_with_lookahead(
+            sim.cam_abs, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
+        );
+        let t_s0 = js_sys::Date::now();
+        let sea_plan = self.sea_lod.update_with_lookahead(
+            sim.cam_abs, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
+        );
+
+        let late_visible = earth_plan.late_count > 0 || moon_plan.as_ref().map_or(false, |m| m.late_count > 0);
+        let (build_budget_ms, max_earth_builds, max_sea_builds) =
+            self.governor.budget(self.mobile, in_voyage, late_visible);
+
+        let mut moon_built = 0usize;
+        if let Some(mp) = &moon_plan {
             self.moon_gpu.evict(gl, &mp.evicted);
             for (idx, &(k, _)) in mp.build_queue.iter().enumerate() {
                 if idx >= max_earth_builds || (idx > 0 && (js_sys::Date::now() - t0) >= build_budget_ms) {
@@ -407,15 +549,10 @@ impl WebGlRenderer {
                 self.moon_lod.mark_resident(k);
                 moon_built += 1;
             }
-            Some(mp)
-        } else {
-            None
-        };
+        }
         let moon_lod_ms = (js_sys::Date::now() - t_m0) as f32;
 
         let mut earth_built = 0usize;
-        let t_e0 = js_sys::Date::now();
-        let earth_plan = self.earth_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
         self.earth_gpu.evict(gl, &earth_plan.evicted);
         for k in &earth_plan.evicted {
             self.earth_centers.remove(k);
@@ -436,8 +573,6 @@ impl WebGlRenderer {
         let earth_lod_ms = (js_sys::Date::now() - t_e0) as f32;
 
         let mut sea_built = 0usize;
-        let t_s0 = js_sys::Date::now();
-        let sea_plan = self.sea_lod.update(sim.cam_abs, right, cam_up, fwd, fov_y, aspect, h as f64);
         self.sea_gpu.evict(gl, &sea_plan.evicted);
         if !near_moon && earth_alt_km < 140.0 {
             let min_sea_guaranteed = if in_voyage { 1 } else { 2 };
@@ -493,7 +628,20 @@ impl WebGlRenderer {
             (n, f)
         };
         let view = Mat4::view_from_basis(cam_rel, right, cam_up, fwd);
-        let proj = Mat4::perspective(fov_y, aspect, eff_near, eff_far, self.reversed_z);
+        let proj_unjittered = Mat4::perspective(fov_y, aspect, eff_near, eff_far, self.reversed_z);
+        let vp_unjittered = proj_unjittered.mul(view);
+
+        // 8-phase Halton (2, 3) sub-pixel projection jitter for FSR2-style Temporal Anti-Aliasing!
+        self.taa_frame = self.taa_frame.wrapping_add(1);
+        let (jx_px, jy_px) = if self.taa_enabled {
+            let phase = (self.taa_frame % 8) + 1;
+            (halton(phase, 2) - 0.5, halton(phase, 3) - 0.5)
+        } else {
+            (0.0, 0.0)
+        };
+        let jitter_ndc_x = (2.0 * jx_px) / (w as f32);
+        let jitter_ndc_y = (2.0 * jy_px) / (h as f32);
+        let proj = Mat4::perspective_jittered(fov_y, aspect, eff_near, eff_far, self.reversed_z, jitter_ndc_x, jitter_ndc_y);
         let vp = proj.mul(view);
 
         // CRITICAL: Use Moon-centered origin_mod when on/near the Moon so lunar surface micro-textures
@@ -533,13 +681,30 @@ impl WebGlRenderer {
         ]);
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.frame_ubo, &self.ubo_data);
 
-        // CRITICAL: Unbind scene_rt & cloud_rt textures from units 3, 4, 5 BEFORE binding scene_rt.fbo!
+        // 3b. Render 3-Cascade World-Anchored Sun Shadow Maps (rolling C0 every frame, C1/C2 alternate!)
+        let mut draw_calls = self.shadows.render_and_upload(
+            gl,
+            sim,
+            earth_alt_km,
+            moon_alt_km,
+            self.reversed_z,
+            &earth_plan.draw_list,
+            &self.earth_gpu,
+            moon_plan.as_ref().map(|m| m.draw_list.as_slice()),
+            &self.moon_gpu,
+            &self.scatter,
+            self.quality,
+        );
+
+        // CRITICAL: Unbind scene_rt, cloud_rt & TAA textures from units 3, 4, 5, 7 BEFORE binding scene_rt.fbo!
         // Prevents WebGL2 / Metal ANGLE texture-FBO feedback loops that cause flickering/missing ground on iOS!
         gl.active_texture(GL::TEXTURE3);
         gl.bind_texture(GL::TEXTURE_2D, None);
         gl.active_texture(GL::TEXTURE4);
         gl.bind_texture(GL::TEXTURE_2D, None);
         gl.active_texture(GL::TEXTURE5);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE7);
         gl.bind_texture(GL::TEXTURE_2D, None);
 
         gl.active_texture(GL::TEXTURE0);
@@ -548,6 +713,8 @@ impl WebGlRenderer {
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.atmo_luts.multiscatter.color_tex));
         gl.active_texture(GL::TEXTURE2);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.atmo_luts.skyview.color_tex));
+        gl.active_texture(GL::TEXTURE6);
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.shadows.depth_tex));
 
         // 4. Scene Pass -> R11F_G11F_B10F HDR + Depth32F FBO
         gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.scene_rt.fbo));
@@ -556,8 +723,6 @@ impl WebGlRenderer {
         gl.clear_depth(if self.reversed_z { 0.0 } else { 1.0 });
         gl.depth_mask(true);
         gl.clear(GL::COLOR_BUFFER_BIT | GL::DEPTH_BUFFER_BIT);
-
-        let mut draw_calls = 0usize;
 
         // 4a. Starfield + Sun Disc background
         gl.disable(GL::DEPTH_TEST);
@@ -699,8 +864,7 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 6. Single-Pass Direct-to-Screen Composite + Atmosphere + Clouds + Underwater + Filmic AgX!
-        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        // 6. Composite + Atmosphere + Clouds + Underwater + Filmic AgX -> post_rt (or direct if TAA off)
         gl.viewport(0, 0, w, h);
         gl.use_program(Some(&self.composite_prog));
         gl.active_texture(GL::TEXTURE3);
@@ -708,18 +872,79 @@ impl WebGlRenderer {
         gl.active_texture(GL::TEXTURE5);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.cloud_rt.color_tex));
         gl.bind_vertex_array(Some(&self.empty_vao));
-        gl.draw_arrays(GL::TRIANGLES, 0, 3);
-        draw_calls += 1;
 
-        // Explicitly unbind FBO textures at frame end so next frame NEVER sees a feedback loop!
+        if self.taa_enabled {
+            gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.post_rt.fbo));
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+
+            // 7. FSR2-Inspired TAA Resolve (Depth Reprojection + 3x3 YCoCg Variance Clamp) -> taa_hist[write]
+            let read_idx = self.taa_flip;
+            let write_idx = 1 - self.taa_flip;
+            let jumped = !in_voyage && sim.cam_abs.dist(self.prev_cam_abs) > 2500.0;
+            let do_reset = self.taa_reset || jumped;
+            let delta_org = sim.origin.sub(self.prev_origin);
+
+            gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.taa_hist[write_idx].fbo));
+            gl.use_program(Some(&self.taa_prog));
+            gl.active_texture(GL::TEXTURE3);
+            gl.bind_texture(GL::TEXTURE_2D, Some(&self.post_rt.color_tex));
+            gl.active_texture(GL::TEXTURE7);
+            gl.bind_texture(GL::TEXTURE_2D, Some(&self.taa_hist[read_idx].color_tex));
+            gl.uniform_matrix4fv_with_f32_array(self.u_taa_prev_vp.as_ref(), false, &self.prev_vp.0);
+            gl.uniform3f(
+                self.u_taa_delta_org.as_ref(),
+                delta_org.x as f32,
+                delta_org.y as f32,
+                delta_org.z as f32,
+            );
+            gl.uniform2f(self.u_taa_jitter_uv.as_ref(), jx_px / (w as f32), jy_px / (h as f32));
+            gl.uniform4f(
+                self.u_taa_params.as_ref(),
+                if do_reset { 1.0 } else { 0.0 },
+                if in_voyage { 0.34 } else { 0.14 },
+                if self.mobile { 1.0 } else { 0.0 },
+                0.0,
+            );
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+
+            // 8. AMD FSR RCAS Contrast-Adaptive Sharpening -> Screen!
+            gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+            gl.use_program(Some(&self.present_prog));
+            gl.active_texture(GL::TEXTURE7);
+            gl.bind_texture(GL::TEXTURE_2D, Some(&self.taa_hist[write_idx].color_tex));
+            gl.uniform1f(self.u_present_sharpness.as_ref(), if self.mobile { 0.28 } else { 0.36 });
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+
+            self.taa_flip = write_idx;
+            self.taa_reset = false;
+        } else {
+            gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+        }
+
+        self.prev_vp = vp_unjittered;
+        self.prev_origin = sim.origin;
+        self.prev_cam_abs = sim.cam_abs;
+
+        // Explicitly unbind ALL FBO textures at frame end so next frame NEVER sees a feedback loop!
         gl.active_texture(GL::TEXTURE3);
         gl.bind_texture(GL::TEXTURE_2D, None);
         gl.active_texture(GL::TEXTURE4);
         gl.bind_texture(GL::TEXTURE_2D, None);
         gl.active_texture(GL::TEXTURE5);
         gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE6);
+        gl.bind_texture(GL::TEXTURE_2D_ARRAY, None);
+        gl.active_texture(GL::TEXTURE7);
+        gl.bind_texture(GL::TEXTURE_2D, None);
 
-        let draw_ms = (js_sys::Date::now() - t_draw0) as f32;
+        let now_end = js_sys::Date::now();
+        let draw_ms = (now_end - t_draw0) as f32;
+        self.governor.end_frame(now_end - t_frame_start, build_ms as f64, earth_built + sea_built + moon_built);
 
         Ok(RenderStats {
             earth_tiles: earth_drawn,

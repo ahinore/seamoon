@@ -146,6 +146,43 @@ impl RgbaRenderTarget {
     }
 }
 
+/// Guaranteed-renderable RGBA8 offscreen target (100% WebGL2 & iOS Safari safe) for TAA post & ping-pong history.
+pub struct LdrRenderTarget {
+    pub fbo: WebGlFramebuffer,
+    pub color_tex: WebGlTexture,
+}
+
+impl LdrRenderTarget {
+    pub fn new(gl: &GL, width: i32, height: i32) -> Result<Self, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let fbo = gl.create_framebuffer().ok_or("create_framebuffer ldr failed")?;
+        let tex = gl.create_texture().ok_or("create_texture ldr failed")?;
+        gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, GL::LINEAR as i32);
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, GL::LINEAR as i32);
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE as i32);
+        gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
+        gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_array_buffer_view(
+            GL::TEXTURE_2D, 0, GL::RGBA8 as i32, w, h, 0, GL::RGBA, GL::UNSIGNED_BYTE, None,
+        ).map_err(|e| format!("tex_image_2d ldr failed: {e:?}"))?;
+
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
+        gl.framebuffer_texture_2d(GL::FRAMEBUFFER, GL::COLOR_ATTACHMENT0, GL::TEXTURE_2D, Some(&tex), 0);
+        let status = gl.check_framebuffer_status(GL::FRAMEBUFFER);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        if status != GL::FRAMEBUFFER_COMPLETE {
+            return Err(format!("LdrRenderTarget incomplete: 0x{status:x}"));
+        }
+        Ok(Self { fbo, color_tex: tex })
+    }
+
+    pub fn dispose(&self, gl: &GL) {
+        gl.delete_texture(Some(&self.color_tex));
+        gl.delete_framebuffer(Some(&self.fbo));
+    }
+}
+
 pub struct ColorRenderTarget {
     pub fbo: WebGlFramebuffer,
     pub color_tex: WebGlTexture,

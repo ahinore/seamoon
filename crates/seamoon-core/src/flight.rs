@@ -70,6 +70,10 @@ pub struct FlightSim {
     pub near_plane: f64,
     pub far_plane: f64,
 
+    /// Previous forward direction & EMA angular velocity (rad/s) for `mote`-style 0.25s look-ahead LOD!
+    prev_fwd: DVec3,
+    turn_axis_vel: DVec3,
+
     voyage: Option<VoyageState>,
 }
 
@@ -101,11 +105,29 @@ impl FlightSim {
             on_moon: false,
             near_plane: 1.0,
             far_plane: 6.0e8,
+            prev_fwd: DVec3::new(0.0, 0.0, -1.0),
+            turn_axis_vel: DVec3::ZERO,
             voyage: None,
         };
         // Default spawn: Earth forested coastal ridge (lat 61.70, lon 190.65) looking up at the Moon!
         s.spawn_earth_looking_at_moon(61.70, 190.65, 360.0);
+        s.prev_fwd = s.cam_fwd();
         s
+    }
+
+    /// Predict camera `(right, up, fwd)` ~0.25s ahead along current turning angular velocity (`mote`'s `lookingSoon`).
+    pub fn look_soon_basis(&self) -> (DVec3, DVec3, DVec3) {
+        let rate = self.turn_axis_vel.len();
+        if rate < 0.04 {
+            return (self.cam_right(), self.cam_up(), self.cam_fwd());
+        }
+        let ang = (rate * 0.25).min(0.60); // cap look-ahead at ~34 deg
+        let q_ahead = DQuat::from_axis_angle(self.turn_axis_vel.scale(1.0 / rate), ang).mul(self.quat).normalize();
+        (
+            q_ahead.rotate_vec(DVec3::X),
+            q_ahead.rotate_vec(DVec3::Y),
+            q_ahead.rotate_vec(DVec3::new(0.0, 0.0, -1.0)),
+        )
     }
 
     #[inline]
@@ -465,6 +487,20 @@ impl FlightSim {
         }
 
         self.cur_speed_mps = self.cam_abs.dist(prev_pos) / dt;
+
+        // Track smooth angular turn rate for 0.25s look-ahead LOD (`lookingSoon`)
+        let cur_fwd = self.cam_fwd();
+        let turn_cross = self.prev_fwd.cross(cur_fwd);
+        let sin_a = turn_cross.len();
+        let inst_vel = if sin_a > 1e-6 && sin_a < 0.7 {
+            let ang = sin_a.min(1.0).asin();
+            turn_cross.scale(ang / (sin_a * dt))
+        } else {
+            DVec3::ZERO
+        };
+        let ema = (dt * 10.0).min(1.0);
+        self.turn_axis_vel = self.turn_axis_vel.scale(1.0 - ema).add(inst_vel.scale(ema));
+        self.prev_fwd = cur_fwd;
 
         // Floating-origin rebase (keeps GPU float32 coords within ±5 km -> zero vertex jitter!)
         if self.cam_abs.dist(self.origin) > 5_000.0 {

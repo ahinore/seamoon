@@ -6,6 +6,7 @@ mod gpu_scatter;
 mod gpu_tiles;
 mod renderer;
 mod shaders;
+mod shadows;
 
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
