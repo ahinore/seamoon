@@ -4,6 +4,7 @@ mod atmosphere;
 mod gl_utils;
 mod gpu_scatter;
 mod gpu_tiles;
+mod grass;
 mod renderer;
 mod shaders;
 mod shadows;

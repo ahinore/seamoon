@@ -153,8 +153,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     (cell_center, out)
 }
 
-/// Build procedural low-poly realistic conifer/broadleaf tree mesh (interleaved pos3 + norm3 + colorPart1).
-/// `colorPart`: 0.0 = bark trunk, 1.0 = sunlit canopy foliage.
+/// Build organic multi-tiered procedural woodland tree mesh (interleaved pos3 + norm3 + colorPart1).
+/// `colorPart`: 0.0 = furrowed bark trunk, 0.55..1.0 = inner shaded boughs -> outer sunlit foliage tips!
 pub fn build_tree_unit_mesh() -> (Vec<f32>, Vec<u16>) {
     let mut v: Vec<f32> = Vec::new();
     let mut idx: Vec<u16> = Vec::new();
@@ -165,40 +165,63 @@ pub fn build_tree_unit_mesh() -> (Vec<f32>, Vec<u16>) {
         id
     };
 
-    // Trunk (5-sided tapered cylinder from y=0..0.38)
-    let segs = 5;
-    let r0 = 0.14f32;
-    let r1 = 0.07f32;
-    let base = (v.len() / 7) as u16;
-    for i in 0..segs {
-        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
-        let (sa, ca) = a.sin_cos();
-        push_v(&mut v, ca * r0, -0.05, sa * r0, ca, 0.1, sa, 0.0);
-        push_v(&mut v, ca * r1, 0.38, sa * r1, ca, 0.1, sa, 0.0);
-    }
-    for i in 0..segs {
-        let n = (i + 1) % segs;
-        let a = base + (i * 2) as u16;
-        let b = base + (i * 2 + 1) as u16;
-        let c = base + (n * 2) as u16;
-        let d = base + (n * 2 + 1) as u16;
-        idx.extend_from_slice(&[a, c, b, b, c, d]);
+    // Tapered organic trunk with root flare (6-sided, 2 segments, y=-0.10..0.68)
+    let t_segs = 6usize;
+    let trunk_rings = [(-0.10f32, 0.135f32), (0.24, 0.082), (0.68, 0.032)];
+    for r_idx in 0..(trunk_rings.len() - 1) {
+        let (y0, r0) = trunk_rings[r_idx];
+        let (y1, r1) = trunk_rings[r_idx + 1];
+        let base = (v.len() / 7) as u16;
+        for i in 0..t_segs {
+            let a = (i as f32) * std::f32::consts::TAU / (t_segs as f32);
+            let (sa, ca) = a.sin_cos();
+            push_v(&mut v, ca * r0, y0, sa * r0, ca, 0.08, sa, 0.0);
+            push_v(&mut v, ca * r1, y1, sa * r1, ca, 0.08, sa, 0.0);
+        }
+        for i in 0..t_segs {
+            let n = (i + 1) % t_segs;
+            let a = base + (i * 2) as u16;
+            let b = base + (i * 2 + 1) as u16;
+            let c = base + (n * 2) as u16;
+            let d = base + (n * 2 + 1) as u16;
+            idx.extend_from_slice(&[a, c, b, b, c, d]);
+        }
     }
 
-    // 3 stacked organic foliage tiers (y=0.28..1.05)
-    let tiers = [(0.26f32, 0.62f32, 0.54f32), (0.48, 0.84, 0.42), (0.68, 1.05, 0.28)];
-    for (yb, yt, rad) in tiers {
-        let tip = push_v(&mut v, 0.0, yt, 0.0, 0.0, 1.0, 0.0, 1.0);
+    // 5 staggered, organically jagged drooping bough whorls (breaks up geometric cone silhouette!)
+    // (y_outer_droop, y_top_apex, outer_rad, twist_rad, droop_amount)
+    let tiers = [
+        (0.21f32, 0.46f32, 0.56f32, 0.15f32, 0.055f32),
+        (0.35,    0.61,    0.50,    0.82,    0.048),
+        (0.50,    0.75,    0.42,    1.54,    0.040),
+        (0.65,    0.89,    0.32,    2.21,    0.032),
+        (0.80,    1.05,    0.20,    2.95,    0.022),
+    ];
+    let n_ring = 12usize; // alternating outer bough tips & tucked inner notches -> rich jagged silhouette!
+    for (ti, &(yb, yt, rad, twist, droop)) in tiers.iter().enumerate() {
+        let apex = push_v(&mut v, 0.0, yt, 0.0, 0.0, 1.0, 0.0, 1.0);
+        let under = push_v(&mut v, 0.0, yb + 0.06, 0.0, 0.0, -0.85, 0.0, 0.58);
         let ring = (v.len() / 7) as u16;
-        let n_seg = 6;
-        for i in 0..n_seg {
-            let a = (i as f32) * std::f32::consts::TAU / (n_seg as f32) + yb * 2.1;
+        for i in 0..n_ring {
+            let a = (i as f32) * std::f32::consts::TAU / (n_ring as f32) + twist;
             let (sa, ca) = a.sin_cos();
-            push_v(&mut v, ca * rad, yb, sa * rad, ca * 0.85, 0.52, sa * 0.85, 1.0);
+            let is_tip = (i & 1) == 0;
+            // Deterministic per-branch organic asymmetry
+            let asym = 0.88 + 0.24 * (((i * 7 + ti * 13) as f32) * 1.37).sin().abs();
+            let r = if is_tip { rad * asym } else { rad * 0.62 * asym };
+            let y = if is_tip { yb - droop * asym } else { yb + 0.045 };
+            let part = if is_tip { 1.0 } else { 0.72 };
+            let ny = if is_tip { 0.42 } else { 0.62 };
+            let nx = ca * 0.88;
+            let nz = sa * 0.88;
+            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+            push_v(&mut v, ca * r, y, sa * r, nx / nlen, ny / nlen, nz / nlen, part);
         }
-        for i in 0..n_seg {
-            let n = (i + 1) % n_seg;
-            idx.extend_from_slice(&[ring + i as u16, ring + n as u16, tip]);
+        for i in 0..n_ring {
+            let n = (i + 1) % n_ring;
+            // Upper sunlit bough canopy + shaded underside canopy
+            idx.extend_from_slice(&[ring + i as u16, ring + n as u16, apex]);
+            idx.extend_from_slice(&[ring + n as u16, ring + i as u16, under]);
         }
     }
     (v, idx)

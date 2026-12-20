@@ -23,14 +23,16 @@ use web_sys::{
 use crate::atmosphere::AtmosphereLuts;
 use crate::gl_utils::{
     bind_ubo_block, create_empty_vao, init_clip_control, link_program, probe_float_caps,
-    update_f32_buffer_sub, upload_f32_buffer, upload_u16_buffer, FloatCaps, LdrRenderTarget,
-    RgbaRenderTarget, SceneRenderTarget,
+    update_f32_buffer_sub, upload_f32_buffer, upload_u16_buffer, ColorRenderTarget, FloatCaps,
+    LdrRenderTarget, RgbaRenderTarget, SceneRenderTarget,
 };
 use crate::gpu_scatter::GpuScatterSystem;
 use crate::gpu_tiles::GpuTileLayer;
+use crate::grass::GpuGrassField;
 use crate::shaders::{
-    building_fs, clouds_fs, composite_fs, earth_fs, earth_vs, moon_fs, present_sharpen_fs,
-    scatter_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs, tree_fs, FULLSCREEN_TRI_VS,
+    bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs, earth_vs,
+    grass_fs, grass_vs, moon_fs, present_sharpen_fs, scatter_vs, sea_fs, sea_vs, sky_stars_fs,
+    taa_fs, tree_fs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -153,6 +155,7 @@ pub struct WebGlRenderer {
 
     scene_rt: SceneRenderTarget,
     cloud_rt: RgbaRenderTarget,
+    bloom_rt: [ColorRenderTarget; 4],
     post_rt: LdrRenderTarget,
     taa_hist: [LdrRenderTarget; 2],
     taa_flip: usize,
@@ -175,7 +178,10 @@ pub struct WebGlRenderer {
     moon_prog: WebGlProgram,
     tree_prog: WebGlProgram,
     bldg_prog: WebGlProgram,
+    grass_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
+    bloom_down_prog: WebGlProgram,
+    bloom_up_prog: WebGlProgram,
     composite_prog: WebGlProgram,
     taa_prog: WebGlProgram,
     present_prog: WebGlProgram,
@@ -187,6 +193,7 @@ pub struct WebGlRenderer {
     u_moon_center: Option<WebGlUniformLocation>,
     u_moon_scale: Option<WebGlUniformLocation>,
     u_moon_morph: Option<WebGlUniformLocation>,
+    u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
     u_taa_delta_org: Option<WebGlUniformLocation>,
     u_taa_jitter_uv: Option<WebGlUniformLocation>,
@@ -202,6 +209,7 @@ pub struct WebGlRenderer {
     moon_gpu: GpuTileLayer,
     earth_centers: HashMap<TileKey, DVec3>,
     scatter: GpuScatterSystem,
+    grass: GpuGrassField,
 
     moon_fb_vao: WebGlVertexArrayObject,
     _moon_fb_vbo: WebGlBuffer,
@@ -221,6 +229,23 @@ impl WebGlRenderer {
         }
     }
 
+    fn build_bloom_rts(gl: &GL, width: i32, height: i32, caps: &FloatCaps) -> Result<[ColorRenderTarget; 4], String> {
+        let w0 = (width / 2).max(16);
+        let h0 = (height / 2).max(16);
+        let w1 = (w0 / 2).max(8);
+        let h1 = (h0 / 2).max(8);
+        let w2 = (w1 / 2).max(4);
+        let h2 = (h1 / 2).max(4);
+        let w3 = (w2 / 2).max(2);
+        let h3 = (h2 / 2).max(2);
+        Ok([
+            ColorRenderTarget::new(gl, w0, h0, caps)?,
+            ColorRenderTarget::new(gl, w1, h1, caps)?,
+            ColorRenderTarget::new(gl, w2, h2, caps)?,
+            ColorRenderTarget::new(gl, w3, h3, caps)?,
+        ])
+    }
+
     pub fn new(gl: GL, width: i32, height: i32, mobile: bool, force_forward_z: bool) -> Result<Self, String> {
         let reversed_z = init_clip_control(&gl, force_forward_z);
         let caps = probe_float_caps(&gl);
@@ -234,6 +259,7 @@ impl WebGlRenderer {
             ((height as f32) * cs).max(36.0) as i32,
             &caps,
         )?;
+        let bloom_rt = Self::build_bloom_rts(&gl, width, height, &caps)?;
         let atmo_luts = AtmosphereLuts::new(&gl, &empty_vao, &caps, mobile)?;
         let post_rt = LdrRenderTarget::new(&gl, width, height)?;
         let taa_hist = [LdrRenderTarget::new(&gl, width, height)?, LdrRenderTarget::new(&gl, width, height)?];
@@ -247,18 +273,21 @@ impl WebGlRenderer {
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
         let tree_prog = link_program(&gl, &sc_vs, &tree_fs(), "trees")?;
         let bldg_prog = link_program(&gl, &sc_vs, &building_fs(), "buildings")?;
+        let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
+        let bloom_down_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_down_fs(), "bloom_down")?;
+        let bloom_up_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_up_fs(), "bloom_up")?;
         let composite_prog = link_program(&gl, FULLSCREEN_TRI_VS, &composite_fs(), "composite")?;
         let taa_prog = link_program(&gl, FULLSCREEN_TRI_VS, &taa_fs(), "taa")?;
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
-            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &cloud_prog,
-            &composite_prog, &taa_prog,
+            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &grass_prog,
+            &cloud_prog, &composite_prog, &taa_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
 
@@ -274,8 +303,17 @@ impl WebGlRenderer {
         set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        if let Some(loc) = gl.get_uniform_location(&tree_prog, "uWindEnable") {
+            gl.uniform1f(Some(&loc), 1.0);
+        }
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        if let Some(loc) = gl.get_uniform_location(&bldg_prog, "uWindEnable") {
+            gl.uniform1f(Some(&loc), 0.0);
+        }
+        set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
+        set_samplers(&bloom_down_prog, &[("uSrcTex", 8)]);
+        set_samplers(&bloom_up_prog, &[("uSrcTex", 8)]);
         set_samplers(&composite_prog, &[
             ("uTransmittanceLut", 0),
             ("uMultiScatterLut", 1),
@@ -283,6 +321,7 @@ impl WebGlRenderer {
             ("uSceneColor", 3),
             ("uDepthTex", 4),
             ("uCloudTex", 5),
+            ("uBloomTex", 8),
         ]);
         set_samplers(&taa_prog, &[("uCurrTex", 3), ("uDepthTex", 4), ("uHistTex", 7)]);
         set_samplers(&present_prog, &[("uResolvedTex", 7)]);
@@ -294,6 +333,7 @@ impl WebGlRenderer {
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
         let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
+        let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
         let u_taa_delta_org = gl.get_uniform_location(&taa_prog, "uDeltaOrigin");
         let u_taa_jitter_uv = gl.get_uniform_location(&taa_prog, "uJitterUv");
@@ -344,6 +384,7 @@ impl WebGlRenderer {
         let sea_gpu = GpuTileLayer::new(&gl, BodyKind::Sea, s_res)?;
         let moon_gpu = GpuTileLayer::new(&gl, BodyKind::Moon, m_res)?;
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
+        let grass = GpuGrassField::new(&gl, mobile)?;
 
         let (fb_verts, fb_idx) = build_moon_fallback_mesh(20, 2600.0);
         let moon_fb_vao = gl.create_vertex_array().ok_or("moon_fb vao failed")?;
@@ -382,6 +423,7 @@ impl WebGlRenderer {
             taa_enabled: true,
             scene_rt,
             cloud_rt,
+            bloom_rt,
             post_rt,
             taa_hist,
             taa_flip: 0,
@@ -402,7 +444,10 @@ impl WebGlRenderer {
             moon_prog,
             tree_prog,
             bldg_prog,
+            grass_prog,
             cloud_prog,
+            bloom_down_prog,
+            bloom_up_prog,
             composite_prog,
             taa_prog,
             present_prog,
@@ -413,6 +458,7 @@ impl WebGlRenderer {
             u_moon_center,
             u_moon_scale,
             u_moon_morph,
+            u_bloom_mode,
             u_taa_prev_vp,
             u_taa_delta_org,
             u_taa_jitter_uv,
@@ -426,6 +472,7 @@ impl WebGlRenderer {
             moon_gpu,
             earth_centers: HashMap::with_capacity(256),
             scatter,
+            grass,
             moon_fb_vao,
             _moon_fb_vbo: moon_fb_vbo,
             _moon_fb_ibo: moon_fb_ibo,
@@ -464,6 +511,10 @@ impl WebGlRenderer {
         self.taa_hist[0].dispose(&self.gl);
         self.taa_hist[1].dispose(&self.gl);
         self.taa_hist = [LdrRenderTarget::new(&self.gl, w, h)?, LdrRenderTarget::new(&self.gl, w, h)?];
+        for b in &self.bloom_rt {
+            b.dispose(&self.gl);
+        }
+        self.bloom_rt = Self::build_bloom_rts(&self.gl, w, h, &self.caps)?;
         self.taa_reset = true;
         self.rebuild_cloud_rt()?;
         Ok(())
@@ -622,6 +673,8 @@ impl WebGlRenderer {
             self.scatter.buildings.begin_frame();
             0
         };
+        // Update 1-draw-call 3D wind-animated grass ring around the camera near Earth's surface!
+        self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality);
         let scatter_ms = (js_sys::Date::now() - t_sc0) as f32;
         let build_ms = (js_sys::Date::now() - t0) as f32;
         let t_draw0 = js_sys::Date::now();
@@ -723,6 +776,8 @@ impl WebGlRenderer {
         gl.bind_texture(GL::TEXTURE_2D, None);
         gl.active_texture(GL::TEXTURE7);
         gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE8);
+        gl.bind_texture(GL::TEXTURE_2D, None);
 
         gl.active_texture(GL::TEXTURE0);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.atmo_luts.transmittance.color_tex));
@@ -793,6 +848,22 @@ impl WebGlRenderer {
                 GL::UNSIGNED_SHORT,
                 0,
                 self.scatter.trees.inst_count,
+            );
+            draw_calls += 1;
+            gl.enable(GL::CULL_FACE);
+        }
+
+        // 4c2. Single-Draw-Call 3D Wind-Animated Instanced Grass Field (buggy & low-flight meadows!)
+        if self.grass.inst_count > 0 {
+            gl.disable(GL::CULL_FACE);
+            gl.use_program(Some(&self.grass_prog));
+            gl.bind_vertex_array(Some(&self.grass.vao));
+            gl.draw_elements_instanced_with_i32(
+                GL::TRIANGLES,
+                self.grass.index_count,
+                GL::UNSIGNED_SHORT,
+                0,
+                self.grass.inst_count,
             );
             draw_calls += 1;
             gl.enable(GL::CULL_FACE);
@@ -889,13 +960,43 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 6. Composite + Atmosphere + Clouds + Underwater + Filmic AgX -> post_rt (or direct if TAA off)
+        // 5b. Karis-Weighted 4-Level HDR Bloom Pyramid (Jimenez downsample + additive 3x3 tent upsample!)
+        gl.bind_vertex_array(Some(&self.empty_vao));
+        gl.use_program(Some(&self.bloom_down_prog));
+        gl.active_texture(GL::TEXTURE8);
+        for level in 0..4usize {
+            let dst = &self.bloom_rt[level];
+            let src_tex = if level == 0 { &self.scene_rt.color_tex } else { &self.bloom_rt[level - 1].color_tex };
+            gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&dst.fbo));
+            gl.viewport(0, 0, dst.width, dst.height);
+            gl.bind_texture(GL::TEXTURE_2D, Some(src_tex));
+            gl.uniform1i(self.u_bloom_mode.as_ref(), if level == 0 { 0 } else { 1 });
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+        }
+        gl.use_program(Some(&self.bloom_up_prog));
+        gl.enable(GL::BLEND);
+        gl.blend_func(GL::ONE, GL::ONE);
+        for level in (0..3usize).rev() {
+            let dst = &self.bloom_rt[level];
+            let src_tex = &self.bloom_rt[level + 1].color_tex;
+            gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&dst.fbo));
+            gl.viewport(0, 0, dst.width, dst.height);
+            gl.bind_texture(GL::TEXTURE_2D, Some(src_tex));
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+        }
+        gl.disable(GL::BLEND);
+
+        // 6. Composite + Atmosphere + Clouds + Bloom + Underwater + Filmic AgX -> post_rt (or direct if TAA off)
         gl.viewport(0, 0, w, h);
         gl.use_program(Some(&self.composite_prog));
         gl.active_texture(GL::TEXTURE3);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.scene_rt.color_tex));
         gl.active_texture(GL::TEXTURE5);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.cloud_rt.color_tex));
+        gl.active_texture(GL::TEXTURE8);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.bloom_rt[0].color_tex));
         gl.bind_vertex_array(Some(&self.empty_vao));
 
         if self.taa_enabled {
@@ -965,6 +1066,8 @@ impl WebGlRenderer {
         gl.active_texture(GL::TEXTURE6);
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, None);
         gl.active_texture(GL::TEXTURE7);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE8);
         gl.bind_texture(GL::TEXTURE_2D, None);
 
         let now_end = js_sys::Date::now();

@@ -220,6 +220,11 @@ impl ColorRenderTarget {
         }
         Ok(Self { fbo, color_tex: tex, width, height })
     }
+
+    pub fn dispose(&self, gl: &GL) {
+        gl.delete_texture(Some(&self.color_tex));
+        gl.delete_framebuffer(Some(&self.fbo));
+    }
 }
 
 pub struct SceneRenderTarget {

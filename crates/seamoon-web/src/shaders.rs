@@ -292,6 +292,66 @@ float evalOrbitalCloudCover(vec3 up, float timeSec) {
 }
 "#;
 
+/// Shared physically-based nature helpers inspired by `lightweightvk_ai`:
+/// - PROSPECT/LOPEX leaf transmission spectrum & multi-bounce colored AO (Jimenez 2016)
+/// - Ghost-of-Tsushima flowing downwind meadow gust fronts (`evalWindGust`)
+/// - Real-time drifting cumulus cloud shadow projection (`evalCloudShadow`) synced 1:1 with `clouds_fs`!
+const NATURE_COMMON_GLSL: &str = r#"
+const vec3 kLeafTransmission = vec3(1.30, 1.20, 0.05);
+const vec3 kFoliageAlbedo = vec3(0.16, 0.235, 0.04);
+
+vec3 multiBounceAO(float ao, vec3 albedo) {
+  vec3 a =  2.0404 * albedo - 0.3324;
+  vec3 b = -4.7951 * albedo + 0.6417;
+  vec3 c =  2.7552 * albedo + 0.6903;
+  return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+float nHash2(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float nVal2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(nHash2(i), nHash2(i + vec2(1.0, 0.0)), u.x),
+    mix(nHash2(i + vec2(0.0, 1.0)), nHash2(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+
+// Flowing downwind gust fronts across meadows, forests & 3D grass (0 = calm, 1 = sunlit gust wave)
+float evalWindGust(vec2 surfXY, float timeSec) {
+  vec2 dir = vec2(0.84, 0.54);
+  float f1 = nVal2((surfXY - dir * (7.2 * timeSec)) * 0.0085 + vec2(3.1, 1.4));
+  float f2 = nVal2((surfXY - dir * (10.5 * timeSec)) * 0.022  + vec2(1.7, 8.3));
+  float swell = 0.5 + 0.5 * sin(dot(surfXY, dir) * 0.055 - timeSec * 1.65 + f1 * 3.8);
+  return clamp(smoothstep(0.24, 0.86, f1 * 0.50 + f2 * 0.28 + swell * 0.22), 0.0, 1.0);
+}
+
+// Analytical real-time cumulus cloud shadow matching `clouds_fs` coordinates & wind drift!
+float evalCloudShadow(vec3 roKm, vec3 up, vec3 sunDir, float timeSec, float cloudsOn, float camAltKm) {
+  if (cloudsOn < 0.5 || camAltKm > 48.0) return 1.0;
+  float mu = dot(up, sunDir);
+  if (mu <= 0.02) return 1.0;
+  float hKm = max(length(roKm) - ATMO_RE, 0.0);
+  if (hKm > 2.8) return 1.0;
+  float tCloud = clamp((2.5 - hKm) / max(mu, 0.14), 0.0, 26.0);
+  vec3 pKm = roKm + sunDir * tCloud;
+  vec3 wind = vec3(timeSec * 0.012, 0.0, timeSec * 0.007);
+  vec3 q = pKm * 0.24 + wind;
+  float c0 = pNoise3Grad(q, 128.0).x;
+  float c1 = pNoise3Grad(q * 2.4 + vec3(3.1, 7.2, 1.9), 256.0).x;
+  float cov = smoothstep(0.51, 0.76, c0 * 0.68 + c1 * 0.32);
+  float altFade = (1.0 - smoothstep(26.0, 46.0, camAltKm)) * smoothstep(0.02, 0.14, mu);
+  return 1.0 - cov * 0.68 * altFade;
+}
+"#;
+
 pub const TRANSMITTANCE_FS: &str = concat!(
     "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\n",
     r#"
@@ -601,7 +661,7 @@ pub fn earth_fs() -> String {
          uniform sampler2D uSkyViewLut;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin float vPxPerM;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
   vec3 N0 = normalize(vNormal);
@@ -667,6 +727,10 @@ void main() {
   float rough = 0.86;
   float microSparkle = 0.0;
   float normalGain = 1.0;
+  float vegW = 0.0;
+  float meadowW = 0.0;
+  float meadowGust = 0.0;
+  float surfAo = 1.0;
 
   bool isOrbitalOcean = (elev <= 0.0) && (camAltKm > 80.0);
   if (isOrbitalOcean) {
@@ -700,20 +764,49 @@ void main() {
     float microVar = (n4.x - 0.5) * 0.18 * w4 + (n1.x - 0.5) * 0.20 * w1
                    + (n025.x - 0.5) * 0.24 * w025 + (n006.x - 0.5) * 0.34 * w006 + g002 * 0.42;
 
-    // 2. Grasslands / Meadows: organic clumps, crisp grass blades & fine soil texture
+    // 2. Grasslands / Meadows: multi-scale vegetation patches, wildflowers, shrubs & Ghost-of-Tsushima wind waves!
     float grassMask = (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
+    vegW = grassMask * detailBiomeW;
+    meadowW = grassMask * (1.0 - forestW) * detailBiomeW;
+    surfAo = mix(1.0, 0.56, forestW) * mix(1.0, 0.78, smoothstep(0.24, 0.65, slope));
     if (grassMask > 0.02 && w64 > 0.005) {
       vec3 lushGrass  = vec3(0.145, 0.275, 0.078);
       vec3 dryGrass   = vec3(0.295, 0.315, 0.130);
-      vec3 bladeTip   = vec3(0.240, 0.355, 0.115);
+      vec3 bladeTip   = vec3(0.255, 0.365, 0.115);
       vec3 soilSpeck  = vec3(0.185, 0.155, 0.105);
       float tuft = smoothstep(0.24, 0.76, n4.x * 0.50 + n1.x * 0.32 + n025.x * 0.18);
       float blade = smoothstep(0.42, 0.78, n006.x + g002 * 0.55);
-      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.9 + (n16.x - 0.5) * 0.40, 0.0, 1.0));
+      // Multi-scale ecological patches (species density, wet hollows & dry ridges)
+      float pLarge = (n64.x - 0.5) * 2.0 * w64;
+      float pSmall = (n16.x - 0.5) * 2.0 * w16;
+      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.9 + pSmall * 0.25 + pLarge * 0.22, 0.0, 1.0));
+      grassTex *= clamp(1.0 + 0.18 * pLarge + 0.14 * pSmall, 0.72, 1.32);
+      // Subtle wildflower meadow clusters (buttercups, daisies & clover in moist open meadows)
+      if (meadowW > 0.05 && elev < 900.0 && w16 > 0.02) {
+        float flPatch = smoothstep(0.62, 0.86, n16.x * 0.65 + n4.x * 0.35) * smoothstep(0.05, 0.38, moist);
+        float flHue = nVal2(surfXY * 0.015 + vec2(17.3, 4.9));
+        vec3 flCol = mix(vec3(0.68, 0.58, 0.14), vec3(0.76, 0.75, 0.70), smoothstep(0.25, 0.70, flHue));
+        flCol = mix(flCol, vec3(0.56, 0.38, 0.58), 0.45 * smoothstep(0.72, 0.95, flHue));
+        float flSpark = smoothstep(0.52, 0.85, n1.x) * (0.45 + 0.55 * w1);
+        grassTex = mix(grassTex, flCol, 0.24 * flPatch * (0.45 + 0.55 * flSpark) * meadowW * w16);
+      }
+      // Forest-edge shrubs & alpine dwarf brush
+      float shrubEdge = smoothstep(0.02, 0.16, forestW) * (1.0 - smoothstep(0.42, 0.82, forestW))
+                      + 0.28 * smoothstep(260.0, 850.0, elev) * (1.0 - forestW);
+      float shrubs = shrubEdge * smoothstep(0.52, 0.78, n4.x * 0.6 + n16.x * 0.4) * w16;
+      grassTex = mix(grassTex, vec3(0.095, 0.145, 0.045), 0.68 * shrubs);
+
       grassTex = mix(soilSpeck, grassTex, 0.62 + 0.38 * tuft);
       grassTex = mix(grassTex, bladeTip, blade * 0.36 * w006);
       grassTex *= clamp(1.0 + (n025.x - 0.5) * 0.26 * w025 + (n006.x - 0.5) * 0.36 * w006 + g002 * 0.46, 0.58, 1.48);
-      albedo = mix(albedo, grassTex, grassMask * (0.42 * w16 + 0.32 * w4));
+      albedo = mix(albedo, grassTex, grassMask * (0.46 * w16 + 0.34 * w4));
+
+      // Distant grass canopy optics: darker bases from above, yellower sunlit tips at grazing angles + flowing wind waves!
+      float grazing = 1.0 - clamp(dot(N0, V), 0.0, 1.0);
+      meadowGust = (meadowW > 0.02 && w64 > 0.01) ? evalWindGust(surfXY, timeSec) * meadowW * w64 : 0.0;
+      float canopyBright = mix(0.84, 1.13, smoothstep(0.28, 0.94, grazing)) * (1.0 + 0.24 * meadowGust);
+      albedo *= mix(1.0, canopyBright, meadowW * w64);
+      albedo = mix(albedo, albedo * vec3(1.06, 1.04, 0.84) + vec3(0.004, 0.004, 0.0), meadowW * smoothstep(0.48, 0.95, grazing) * w64);
     }
 
     // 3. Farmland patches with fine plowed crop furrows
@@ -841,16 +934,26 @@ void main() {
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
 
   float ndl = max(dot(N, sunDir), 0.0);
-  float sunVis = (ndl > 0.001 && !isOrbitalOcean) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0;
+  float cloudVis = isOrbitalOcean ? 1.0 : evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+  float sunVis = ((ndl > 0.001 && !isOrbitalOcean) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0) * cloudVis;
+  // Softened upright-blade diffuse wrap & backlit PROSPECT leaf transmission on meadows & forest canopy!
+  float effVeg = vegW * (1.0 - riverMask);
+  float diffLit = mix(ndl, clamp((dot(N, sunDir) + 0.14) / 1.14, 0.0, 1.0), effVeg);
+  float vegTrans = effVeg * (0.24 - 0.24 * dot(sunDir, V)) * (0.45 + 0.35 * pow(max(dot(-sunDir, V), 0.0), 4.0))
+                 * smoothstep(-0.06, 0.18, sunH);
+
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(96.0, 14.0, rough)) * mix(0.48, 0.04, rough) * ndl * sunVis;
+  // Wind-gust glossy sheen rolling across sun-kissed meadows
+  spec += meadowGust * pow(max(dot(N, H), 0.0), 18.0) * 0.13 * ndl * sunVis;
   if (microSparkle > 0.001) {
     float spLobe = pow(max(dot(reflect(-sunDir, N), V), 0.0), 12.0);
     spec += microSparkle * spLobe * ndl * sunVis * 0.85;
   }
 
-  vec3 col = albedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt))
-           + sunIrrad * spec;
+  vec3 ambSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) * multiBounceAO(surfAo, albedo);
+  vec3 directLit = sunIrrad * sunVis * (albedo * diffLit + albedo * kLeafTransmission * (vegTrans * 0.55));
+  vec3 col = directLit + albedo * ambSky + sunIrrad * spec;
 
   // Seamless physical river water optics matching `sea_fs` (Fresnel uSkyViewLut reflection + GGX glitter + estuary teal blend!)
   if (riverMask > 0.005) {
@@ -945,7 +1048,7 @@ pub fn sea_fs() -> String {
          uniform sampler2D uSkyViewLut;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin float vDepth;\nin float vPxPerM;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
@@ -1051,7 +1154,8 @@ void main() {
   vec3 bodyAlbedo = mix(mix(ultraShallow, midTeal, 1.0 - exp(-vDepth / 10.0)), deepSapphire, 1.0 - exp(-vDepth / 58.0));
 
   float ndl = max(dot(N0, sunDir), 0.0);
-  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0;
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+  float sunVis = ((ndl > 0.001) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0) * cloudVis;
   vec3 waterCol = bodyAlbedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt));
 
   float backScatter = pow(clamp(dot(V, -sunDir + N * 0.45), 0.0, 1.0), 3.0);
@@ -1386,6 +1490,7 @@ pub fn scatter_vs() -> String {
          layout(location = 3) in vec4 iPosScaleXZ;\n\
          layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
          {FRAME_UBO_GLSL}\n\
+         uniform float uWindEnable;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec2 vWallUv;\nout float vPart;\nout float vSeed;\nout float vKind;\n{}",
         r#"
 void main() {
@@ -1411,6 +1516,20 @@ void main() {
   vec3 localScaled = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
   vec3 sp = localScaled * distFade;
   vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
+
+  // Living tree crown wind sway synced with meadow wind direction (buildings keep uWindEnable = 0!)
+  if (uWindEnable > 0.5 && aPart > 0.15) {
+    float tSec = uPlanetUpTime.w;
+    float hNorm = clamp(localScaled.y / max(iScaleYRotSeedKind.x, 4.0), 0.0, 1.0);
+    float flex = hNorm * hNorm;
+    vec3 worldAnchor = iPosScaleXZ.xyz + uOriginModMobile.xyz;
+    float gustPhase = dot(worldAnchor, east * 0.042 - south * 0.028) - tSec * 1.45;
+    float gust = 0.55 + 0.45 * sin(gustPhase) * cos(gustPhase * 0.43 + iScaleYRotSeedKind.z * 6.283);
+    float flutter = sin(tSec * 2.6 + iScaleYRotSeedKind.z * 19.7 + localScaled.x * 0.7) * 0.14;
+    vec3 windDir = normalize(east * 0.84 - south * 0.54);
+    vec3 windSide = cross(up, windDir);
+    wPos += (windDir * (0.34 * gust) + windSide * flutter) * flex * distFade;
+  }
   vec3 wNorm = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
 
   vWorld = wPos;
@@ -1435,29 +1554,68 @@ pub fn tree_fs() -> String {
          uniform sampler2D uMultiScatterLut;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vWallUv;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
   vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
   vec3 sunDir = uSunDirInt.xyz;
   vec3 up = uPlanetUpTime.xyz;
-  float rKm = ATMO_RE + max(uCamPosAlt.w, 0.01);
+  float camAltKm = uCamPosAlt.w;
+  float timeSec = uPlanetUpTime.w;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
   float sunH = dot(up, sunDir);
   vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
 
-  vec3 bark = vec3(0.20, 0.14, 0.09);
-  vec3 conifer = mix(vec3(0.055, 0.145, 0.055), vec3(0.095, 0.215, 0.075), vSeed);
-  vec3 broadleaf = mix(vec3(0.09, 0.22, 0.06), vec3(0.16, 0.28, 0.08), vSeed);
-  vec3 leaf = mix(broadleaf, conifer, vKind);
-  vec3 albedo = mix(bark, leaf, vPart);
+  // Textured bark & multi-species foliage (spruce, pine, lush oak, sunlit birch & warm canopy tips!)
+  float isLeaf = smoothstep(0.10, 0.45, vPart);
+  float boughAo = mix(1.0, clamp(vPart, 0.52, 1.0), isLeaf);
+  vec3 dp = vWorld + uOriginModMobile.xyz;
+  float barkGrain = 0.82 + 0.36 * pNoise3Grad(dp * 1.4, 256.0).x;
+  vec3 bark = mix(vec3(0.18, 0.125, 0.085), vec3(0.26, 0.19, 0.13), vSeed) * barkGrain;
 
-  // Soft canopy wrap lighting + cascaded shadow translucency + ground-contact AO
-  float ndl = clamp((dot(N, sunDir) + 0.28) / 1.28, 0.0, 1.0);
-  float sunVis = mix(0.32, 1.0, sampleSunShadow(vWorld, up, sunDir));
-  float ao = clamp(0.45 + 0.55 * clamp(vLocal.y / 14.0, 0.0, 1.0), 0.35, 1.0);
-  vec3 col = albedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.45, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt)) * ao;
+  float hCrown = clamp((vLocal.y - 1.5) / 13.0, 0.0, 1.0);
+  vec4 leafN = pNoise3Grad(dp * 1.65, 256.0);
+  float leafVar = leafN.x * 0.65 + pNoise3Grad(dp * 0.55, 256.0).x * 0.35;
+  // Break up smooth canopy facets with organic procedural foliage-tuft normal relief!
+  if (isLeaf > 0.1) {
+    vec3 fg = leafN.yzw * (0.48 * isLeaf);
+    fg -= N * dot(fg, N);
+    N = normalize(N - fg);
+  }
+  vec3 conifer = mix(vec3(0.052, 0.148, 0.052), vec3(0.105, 0.230, 0.072), vSeed);
+  vec3 broadleaf = mix(vec3(0.095, 0.235, 0.058), vec3(0.195, 0.315, 0.082), vSeed);
+  vec3 goldenTint = vec3(0.30, 0.26, 0.068);
+  broadleaf = mix(broadleaf, goldenTint, smoothstep(0.84, 0.99, vSeed) * 0.65);
+  vec3 leaf = mix(broadleaf, conifer, vKind);
+  leaf *= (0.76 + 0.46 * leafVar) * mix(0.84, 1.18, hCrown);
+  vec3 albedo = mix(bark, leaf, isLeaf);
+
+  // Living foliage lighting (lightweightvk_ai `codeLeafFS`):
+  float ndlRaw = dot(N, sunDir);
+  float ndl = clamp((ndlRaw + 0.26) / 1.26, 0.0, 1.0);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+  float sunVis = mix(0.30, 1.0, sampleSunShadow(vWorld, up, sunDir)) * cloudVis;
+  float crownAO = clamp((0.36 + 0.64 * hCrown) * boughAo, 0.26, 1.0);
+
+  // Backlit transmission shines warmly through outer foliage when looking toward or across the Sun!
+  float backScatter = pow(max(dot(-sunDir, V), 0.0), 3.5);
+  float leafTrans = isLeaf * (0.30 * max(-ndlRaw, 0.0) + 0.52 * backScatter * (0.45 + 0.55 * hCrown))
+                  * smoothstep(-0.04, 0.16, sunH);
+  vec3 crownBounceCol = sunIrrad * cloudVis * (0.45 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo * isLeaf;
+
+  vec3 H = normalize(sunDir + V);
+  float rough = mix(0.88, mix(0.52, 0.76, vKind), isLeaf);
+  float spec = pow(max(dot(N, H), 0.0), mix(36.0, 10.0, rough)) * mix(0.03, 0.20, isLeaf) * max(ndlRaw, 0.0) * sunVis;
+
+  vec3 ambSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt) * multiBounceAO(crownAO, albedo);
+  vec3 col = albedo * (sunIrrad * ndl * sunVis + ambSky)
+           + albedo * kLeafTransmission * (sunIrrad * leafTrans * sunVis * 0.68)
+           + albedo * crownBounceCol
+           + sunIrrad * spec;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
@@ -1538,7 +1696,8 @@ void main() {
     )
 }
 
-/// Fast Low-Res Volumetric Cumulus Cloud Pass (14 steps mobile / 24 steps desktop, zero 3D texture memory!).
+/// Physical Low-Res Volumetric Cumulus + High-Altitude Wind-Streaked Cirrus Pass
+/// (3-lobe Henyey-Greenstein silver linings + Monte-Carlo multi-scattering from `lightweightvk_ai`).
 pub fn clouds_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
@@ -1559,6 +1718,31 @@ float readDistKm(vec2 uv, vec3 rd, out bool isSky) {
   return (vz / max(dot(rd, uCamFwdFov.xyz), 1e-4)) * 0.001;
 }
 
+float hgLobe(float mu, float g) {
+  float d = 1.0 + g * g - 2.0 * g * mu;
+  return (1.0 - g * g) / (4.0 * ATMO_PI * d * sqrt(max(d, 1e-5)));
+}
+
+// 3-lobe Henyey-Greenstein phase function (silver lining forward spike + broad forward + soft back lobe)
+float cloudPhase3(float mu) {
+  return 0.50 * hgLobe(mu, 0.80) + 0.40 * hgLobe(mu, -0.25) + 0.10 * hgLobe(mu, 0.97);
+}
+
+// Monte-Carlo-fitted cloud multiple scattering (lightweightvk_ai `codeCloudCompute`):
+// lateral diffusion inside thick cumulus + warm/cool hemisphere sky diffusion!
+float sunMultipleScat(float tauSun, float tauUp, float tauDown, float mu0) {
+  float lowOrders = 0.96 * exp(-0.39 * tauSun) * (1.0 - exp(-0.72 * (tauUp + tauDown)));
+  float diffusion = 4.6 * pow(max(mu0, 0.05), 1.32) * (tauDown + 0.5) / (tauUp + tauDown + 1.0)
+                  * (1.0 - exp(-0.56 * tauUp));
+  float lateral = max(tauSun * max(mu0, 0.05) - tauUp, 0.0);
+  return (lowOrders + diffusion / (1.0 + lateral / 7.0)) / (4.0 * ATMO_PI);
+}
+
+float skyShareScat(float a, float b) {
+  return 0.52 * exp(-0.43 * a)
+       + 1.15 * (b + 1.0) / (a + b + 2.0) * (1.0 - exp(-1.49 * a)) * (1.0 - exp(-0.28 * (a + b)));
+}
+
 float sampleCloudDensity(vec3 pKm, float timeSec, float mobile) {
   float h = length(pKm) - ATMO_RE;
   float hNorm = clamp((h - 1.6) / 2.6, 0.0, 1.0);
@@ -1571,12 +1755,53 @@ float sampleCloudDensity(vec3 pKm, float timeSec, float mobile) {
   float c0 = pNoise3Grad(q, 128.0).x;
   float c1 = pNoise3Grad(q * 2.4 + vec3(3.1, 7.2, 1.9), 256.0).x;
   float base = c0 * 0.68 + c1 * 0.32;
+  float detailErode = 0.0;
   if (mobile < 0.5) {
     float c2 = pNoise3Grad(q * 5.4 + vec3(8.4, 2.1, 5.7), 512.0).x;
-    base = base * 0.80 + c2 * 0.20;
+    float c3 = pNoise3Grad(q * 11.2 + vec3(2.3, 6.7, 9.1), 512.0).x;
+    // Sculpt crisp cauliflower billow edges without eroding solid cloud cores
+    detailErode = (1.0 - (c2 * 0.65 + c3 * 0.35)) * 0.16 * (1.0 - smoothstep(0.62, 0.85, base));
   }
-  float d = smoothstep(0.51, 0.78, base) * hGrad;
-  return d * 0.95;
+  float d = smoothstep(0.49, 0.72, base - detailErode) * hGrad;
+  return d * 1.05;
+}
+
+// High-altitude domain-warped sweeping cirrus plumes at 10.5 km (organic jetstream mares'-tails, zero ruler stripes!)
+vec4 evalCirrusLayer(
+  vec3 roKm, vec3 rd, float tSceneKm, vec3 sunDir, vec3 camUp,
+  float timeSec, vec3 sunCol, vec3 ambCol, float phase3
+) {
+  const float R_CIRRUS = ATMO_RE + 10.5;
+  vec2 hit = atmoRaySphere(roKm, rd, R_CIRRUS);
+  float t = (hit.x > 0.0) ? hit.x : hit.y;
+  if (t <= 0.0 || t >= tSceneKm || t > 165.0) return vec4(0.0);
+  if (length(roKm) < R_CIRRUS && atmoRaySphere(roKm, rd, ATMO_RE).x > 0.0) return vec4(0.0);
+
+  vec3 pKm = roKm + rd * t;
+  vec3 upP = normalize(pKm);
+  vec3 refA = (abs(upP.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, upP));
+  vec3 north = cross(upP, east);
+  vec3 relKm = pKm - camUp * R_CIRRUS;
+  vec2 uv = vec2(dot(relKm, east), dot(relKm, north)) + vec2(timeSec * 0.045, timeSec * 0.022);
+  vec2 q = mat2(0.84, -0.54, 0.54, 0.84) * uv;
+  // Broad organic domain warp + patch mask creates scattered feathery cirrus wisps (zero parallel contrail stripes!)
+  float w1 = pNoise3Grad(vec3(q.x * 0.016, 0.31, q.y * 0.016), 128.0).x;
+  float w2 = pNoise3Grad(vec3(q.x * 0.024 + 4.7, 0.67, q.y * 0.024), 128.0).x;
+  vec2 qw = q + vec2((w2 - 0.5) * 24.0, (w1 - 0.5) * 26.0);
+  float patchMask = smoothstep(0.46, 0.74, pNoise3Grad(vec3(qw.x * 0.014, 0.19, qw.y * 0.014), 128.0).x);
+  float n1 = pNoise3Grad(vec3(qw.x * 0.034, 0.53, qw.y * 0.052), 128.0).x;
+  float n2 = pNoise3Grad(vec3(qw.x * 0.088 + n1 * 2.2, 0.81, qw.y * 0.135), 256.0).x;
+  float wisps = patchMask * smoothstep(0.50, 0.84, n1 * 0.58 + n2 * 0.42) * smoothstep(0.28, 0.72, n2);
+  if (wisps <= 0.002) return vec4(0.0);
+
+  float fade = (1.0 - smoothstep(55.0, 145.0, t)) * smoothstep(0.04, 0.18, abs(dot(rd, upP)));
+  float cosZ = abs(dot(rd, upP));
+  float tau = wisps * 0.24 * fade / max(cosZ, 0.10);
+  float T = exp(-tau);
+  float alpha = clamp(1.0 - T, 0.0, 0.52);
+  vec3 S = sunCol * (phase3 * 5.2 + 0.55) + ambCol * 0.85;
+  return vec4(S * alpha, alpha);
 }
 
 // Static Interleaved Gradient Noise (Jimenez) — zero grid periodicity, zero temporal flicker!
@@ -1603,74 +1828,95 @@ void main() {
   vec3 camUp = uPlanetUpTime.xyz;
   vec3 roKm = camUp * (ATMO_RE + max(camAltKm, 0.005));
 
-  const float R_BOT = ATMO_RE + 1.6;
-  const float R_TOP = ATMO_RE + 4.2;
-  vec2 hitTop = atmoRaySphere(roKm, rd, R_TOP);
-  if (hitTop.y <= 0.0) { fragColor = vec4(0.0); return; }
-  vec2 hitBot = atmoRaySphere(roKm, rd, R_BOT);
-
-  float t0, t1;
-  if (camAltKm < 1.6) {
-    if (hitBot.y <= 0.0) { fragColor = vec4(0.0); return; }
-    t0 = max(hitBot.y, 0.0);
-    t1 = hitTop.y;
-  } else if (camAltKm <= 4.2) {
-    t0 = 0.0;
-    t1 = (hitBot.x > 0.0) ? min(hitBot.x, hitTop.y) : hitTop.y;
-  } else {
-    t0 = max(hitTop.x, 0.0);
-    t1 = (hitBot.x > 0.0) ? hitBot.x : hitTop.y;
-  }
-
-  t1 = min(t1, min(tSceneKm, t0 + 42.0));
-  if (t1 <= t0 + 0.05) { fragColor = vec4(0.0); return; }
-
   float mobile = uOriginModMobile.w;
   float timeSec = uPlanetUpTime.w;
   vec3 sunDir = uSunDirInt.xyz;
   float sunInt = uSunDirInt.w;
-  int steps = (mobile > 0.5) ? 18 : 28;
-  float span = t1 - t0;
-  float jitter = ign(gl_FragCoord.xy);
 
   float cosT = dot(rd, sunDir);
-  float hg = mix(atmoPhaseM(cosT, 0.72), atmoPhaseM(cosT, -0.25), 0.25) * 4.5 + 0.35;
+  float phase3 = cloudPhase3(cosT);
   float sunH = dot(camUp, sunDir);
+  float mu0 = max(sunH, 0.04);
   vec3 sunCol = sampleTransmittance(uTransmittanceLut, ATMO_RE + 2.8, sunH) * sunInt * 0.14;
-  vec3 ambCol = sampleMultiScatter(uMultiScatterLut, ATMO_RE + 2.8, sunH) * sunInt * 0.42;
+  vec3 ambCol = sampleMultiScatter(uMultiScatterLut, ATMO_RE + 2.8, sunH) * sunInt * 0.44;
+  vec3 groundBounce = ambCol * vec3(0.42, 0.46, 0.36) * smoothstep(-0.08, 0.25, sunH);
+
+  // High-altitude icy cirrus streaks (10.5 km) behind cumulus deck
+  float altFadeAll = 1.0 - smoothstep(42.0, 64.0, camAltKm);
+  vec4 cirrus = evalCirrusLayer(roKm, rd, tSceneKm, sunDir, camUp, timeSec, sunCol, ambCol, phase3);
+
+  const float R_BOT = ATMO_RE + 1.6;
+  const float R_TOP = ATMO_RE + 4.2;
+  vec2 hitTop = atmoRaySphere(roKm, rd, R_TOP);
+  vec2 hitBot = atmoRaySphere(roKm, rd, R_BOT);
+
+  float t0 = -1.0;
+  float t1 = -1.0;
+  if (hitTop.y > 0.0) {
+    if (camAltKm < 1.6) {
+      if (hitBot.y > 0.0) { t0 = max(hitBot.y, 0.0); t1 = hitTop.y; }
+    } else if (camAltKm <= 4.2) {
+      t0 = 0.0;
+      t1 = (hitBot.x > 0.0) ? min(hitBot.x, hitTop.y) : hitTop.y;
+    } else {
+      t0 = max(hitTop.x, 0.0);
+      t1 = (hitBot.x > 0.0) ? hitBot.x : hitTop.y;
+    }
+    t1 = min(t1, min(tSceneKm, t0 + 44.0));
+  }
 
   vec3 lightSum = vec3(0.0);
   float trans = 1.0;
-  float tPrev = t0;
 
-  for (int i = 0; i < 28; i++) {
-    if (i >= steps || trans < 0.02) break;
-    float sNext = float(i + 1) / float(steps);
-    float tNext = t0 + span * (0.48 * sNext + 0.52 * sNext * sNext);
-    float dt = tNext - tPrev;
-    float t = tPrev + dt * jitter;
-    tPrev = tNext;
-    vec3 p = roKm + rd * t;
-    float dens = sampleCloudDensity(p, timeSec, mobile);
-    if (dens > 0.002) {
-      float odSun = sampleCloudDensity(p + sunDir * 0.45, timeSec, mobile) * 0.55
-                  + sampleCloudDensity(p + sunDir * 1.15, timeSec, mobile) * 0.85;
-      float beer = exp(-odSun * 1.45);
-      float powder = 1.0 - 0.55 * exp(-dens * 3.0);
-      float hFrac = clamp((length(p) - R_BOT) / 2.6, 0.0, 1.0);
-      vec3 scat = sunCol * (beer * powder * hg) + ambCol * mix(0.45, 1.15, hFrac);
+  if (t1 > t0 + 0.05) {
+    int steps = (mobile > 0.5) ? 18 : 28;
+    float span = t1 - t0;
+    float jitter = ign(gl_FragCoord.xy);
+    float tPrev = t0;
 
-      float stepExt = dens * dt * 0.90;
-      float stepTrans = exp(-stepExt);
-      lightSum += trans * scat * (1.0 - stepTrans);
-      trans *= stepTrans;
+    for (int i = 0; i < 28; i++) {
+      if (i >= steps || trans < 0.02) break;
+      float sNext = float(i + 1) / float(steps);
+      float tNext = t0 + span * (0.48 * sNext + 0.52 * sNext * sNext);
+      float dt = tNext - tPrev;
+      float t = tPrev + dt * jitter;
+      tPrev = tNext;
+      vec3 p = roKm + rd * t;
+      float dens = sampleCloudDensity(p, timeSec, mobile);
+      if (dens > 0.002) {
+        // Widening cone optical depth toward sun (sharp local silver linings + bulk self-shadow!)
+        float odSun = sampleCloudDensity(p + sunDir * 0.32, timeSec, mobile) * 0.42
+                    + sampleCloudDensity(p + sunDir * 0.95, timeSec, mobile) * 0.78
+                    + sampleCloudDensity(p + sunDir * 2.10, timeSec, mobile) * 0.95;
+        float tauSun = odSun * 1.55;
+        float hFrac = clamp((length(p) - R_BOT) / 2.6, 0.0, 1.0);
+        float tauUp = (1.0 - hFrac) * dens * 3.8;
+        float tauDown = hFrac * dens * 3.8;
+
+        // Single scattering (3-lobe HG silver lining) + Monte-Carlo multiple scattering + sky/ground diffusion!
+        float single = exp(-tauSun) * phase3 * 9.5;
+        float multi  = sunMultipleScat(tauSun, tauUp, tauDown, mu0) * 11.0;
+        vec3 skyDiff = ambCol * skyShareScat(tauUp, tauDown)
+                     + groundBounce * skyShareScat(tauDown, tauUp);
+        vec3 scat = sunCol * (single + multi) + skyDiff;
+
+        float stepExt = dens * dt * 0.92;
+        float stepTrans = exp(-stepExt);
+        lightSum += trans * scat * (1.0 - stepTrans);
+        trans *= stepTrans;
+      }
     }
   }
 
-  // Distance horizon fade + altitude transition fade into orbital shell
-  float distFade = exp(-t0 * 0.018) * (1.0 - smoothstep(38.0, 62.0, camAltKm));
-  float alpha = clamp((1.0 - trans) * distFade, 0.0, 1.0);
-  fragColor = vec4(lightSum * distFade, alpha);
+  // Distance horizon fade for cumulus + composite delicate high-altitude cirrus behind cumulus!
+  float distFade = (t0 >= 0.0) ? exp(-t0 * 0.017) * altFadeAll : 0.0;
+  vec3 cumLight = lightSum * distFade;
+  float cumAlpha = clamp((1.0 - trans) * distFade, 0.0, 1.0);
+  float cumTrans = 1.0 - cumAlpha;
+
+  vec3 outLight = cumLight + cumTrans * cirrus.rgb * altFadeAll;
+  float outAlpha = clamp(cumAlpha + cumTrans * cirrus.a * altFadeAll, 0.0, 1.0);
+  fragColor = vec4(outLight, outAlpha);
 }
 "#
     )
@@ -1685,6 +1931,7 @@ pub fn composite_fs() -> String {
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
          uniform sampler2D uCloudTex;\n\
+         uniform sampler2D uBloomTex;\n\
          in vec2 vUv;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{}",
@@ -1808,12 +2055,293 @@ void main() {
     col = mix(col, col * waterTrans + fogCol * (1.0 - waterTrans) + godRays, smoothstep(0.0, 0.40, underwaterDepthM));
   }
 
-  // Single-Pass Filmic AgX Punchy Tonemapping (feeds TAA history & RCAS sharpen!)
+  // Single-Pass Filmic AgX Punchy Tonemapping + Karis HDR Bloom + 1/255 IGN Sky Anti-Banding Dither!
   float spaceT = smoothstep(40.0, 600.0, camAltKm);
+  vec3 bloom = texture(uBloomTex, vUv).rgb;
+  col += bloom * mix(0.055, 0.085, spaceT);
   col = agxPunchy(max(col, vec3(0.0)) * mix(1.18, 1.02, spaceT) * uFlags.w);
   vec2 centered = vUv * 2.0 - 1.0;
   col *= clamp(1.0 - dot(centered, centered) * 0.055, 0.86, 1.0);
-  fragColor = vec4(col, 1.0);
+  float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+  fragColor = vec4(clamp(col + dither / 255.0, 0.0, 1.0), 1.0);
+}
+"#
+    )
+}
+
+/// Karis-Weighted 13-Tap Jimenez HDR Bloom Downsample (lightweightvk_ai `codeBloomCompute`):
+/// mode 0 = bright-pass + Karis luminance weighting (zero single-pixel specular fireflies!)
+/// mode 1 = standard 13-tap filter down the pyramid.
+pub fn bloom_down_fs() -> String {
+    r#"#version 300 es
+precision highp float;
+uniform sampler2D uSrcTex;
+uniform int uMode;
+in vec2 vUv;
+out vec4 fragColor;
+
+float karisW(vec3 a, vec3 b, vec3 c, vec3 d) {
+  float l = dot(a + b + c + d, vec3(0.25 * 0.2126, 0.25 * 0.7152, 0.25 * 0.0722));
+  return 1.0 / (1.0 + l);
+}
+
+vec3 tapPrefilter(vec2 uv) {
+  vec3 c = max(texture(uSrcTex, clamp(uv, vec2(0.0), vec2(1.0))).rgb, vec3(0.0));
+  if (uMode == 0) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    // Soft knee above 0.85 linear HDR so sun, ocean glitter, snow & bright clouds bloom softly
+    float soft = smoothstep(0.85, 2.25, l);
+    c = min(c * soft, vec3(18.0));
+  }
+  return c;
+}
+
+void main() {
+  vec2 d = 1.0 / max(vec2(textureSize(uSrcTex, 0)), vec2(1.0));
+  vec3 a = tapPrefilter(vUv + d * vec2(-2.0, -2.0));
+  vec3 b = tapPrefilter(vUv + d * vec2( 0.0, -2.0));
+  vec3 e = tapPrefilter(vUv + d * vec2( 2.0, -2.0));
+  vec3 f = tapPrefilter(vUv + d * vec2(-2.0,  0.0));
+  vec3 g = tapPrefilter(vUv);
+  vec3 h = tapPrefilter(vUv + d * vec2( 2.0,  0.0));
+  vec3 i = tapPrefilter(vUv + d * vec2(-2.0,  2.0));
+  vec3 j = tapPrefilter(vUv + d * vec2( 0.0,  2.0));
+  vec3 k = tapPrefilter(vUv + d * vec2( 2.0,  2.0));
+  vec3 l = tapPrefilter(vUv + d * vec2(-1.0, -1.0));
+  vec3 m = tapPrefilter(vUv + d * vec2( 1.0, -1.0));
+  vec3 n = tapPrefilter(vUv + d * vec2(-1.0,  1.0));
+  vec3 o = tapPrefilter(vUv + d * vec2( 1.0,  1.0));
+
+  vec3 col;
+  if (uMode == 0) {
+    float wc = karisW(l, m, n, o);
+    float w0 = karisW(a, b, f, g);
+    float w1 = karisW(b, e, g, h);
+    float w2 = karisW(f, g, i, j);
+    float w3 = karisW(g, h, j, k);
+    col = (wc * 0.5 * (l + m + n + o)
+         + 0.125 * (w0 * (a + b + f + g) + w1 * (b + e + g + h) + w2 * (f + g + i + j) + w3 * (g + h + j + k)))
+        / max(4.0 * (wc * 0.5 + 0.125 * (w0 + w1 + w2 + w3)), 1e-4);
+  } else {
+    col = (l + m + n + o) * 0.125 + (a + e + i + k) * 0.03125 + (b + f + h + j) * 0.0625 + g * 0.125;
+  }
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    .to_string()
+}
+
+/// 9-Tap 3x3 Tent Filter HDR Bloom Upsample (rendered with additive blending GL_ONE, GL_ONE!).
+pub fn bloom_up_fs() -> String {
+    r#"#version 300 es
+precision highp float;
+uniform sampler2D uSrcTex;
+in vec2 vUv;
+out vec4 fragColor;
+
+void main() {
+  vec2 d = 1.0 / max(vec2(textureSize(uSrcTex, 0)), vec2(1.0));
+  vec3 c = (
+    texture(uSrcTex, vUv + vec2(-d.x, -d.y)).rgb +
+    2.0 * texture(uSrcTex, vUv + vec2(0.0, -d.y)).rgb +
+    texture(uSrcTex, vUv + vec2( d.x, -d.y)).rgb +
+    2.0 * texture(uSrcTex, vUv + vec2(-d.x, 0.0)).rgb +
+    4.0 * texture(uSrcTex, vUv).rgb +
+    2.0 * texture(uSrcTex, vUv + vec2( d.x, 0.0)).rgb +
+    texture(uSrcTex, vUv + vec2(-d.x,  d.y)).rgb +
+    2.0 * texture(uSrcTex, vUv + vec2(0.0,  d.y)).rgb +
+    texture(uSrcTex, vUv + vec2( d.x,  d.y)).rgb
+  ) * (1.0 / 16.0);
+  fragColor = vec4(max(c, vec3(0.0)), 1.0);
+}
+"#
+    .to_string()
+}
+
+/// 3D Wind-Animated Instanced 5-Blade Grass Tuft Vertex Shader (adapted from `lightweightvk_ai` `codeGrassMesh`):
+/// Fanned multi-blade tufts + curved arc wind bend + wildflower bloom heads + seamless 36..56m canopy dissolve!
+pub fn grass_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec4 aBlade;\n\
+         layout(location = 1) in vec4 iPosH;\n\
+         layout(location = 2) in vec4 iParams;\n\
+         {FRAME_UBO_GLSL}\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, up));
+  vec3 north = cross(up, east);
+
+  float dist = distance(uCamPosAlt.xyz, iPosH.xyz);
+  // Stochastic per-tuft fade range (40..72m) breaks up any hard mid-slope grass boundary!
+  float tuftJitter = fract(sin(iParams.x * 31.7 + iPosH.w * 19.3) * 43758.5453);
+  float maxFadeD = 42.0 + 30.0 * tuftJitter;
+  float distFade = 1.0 - smoothstep(maxFadeD * 0.56, maxFadeD, dist);
+  if (distFade <= 0.01) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float xSide = aBlade.x;
+  float t = aBlade.y;
+  float subAng = aBlade.z;
+  bool isCenterStalk = (aBlade.w < 0.0);
+  float hMul = abs(aBlade.w);
+  float rot = iParams.x + subAng;
+  float moist = iParams.z;
+  float flower = isCenterStalk ? iParams.w : 0.0;
+  bool hasBloom = (flower > 0.01 && t > 0.62);
+
+  // Spread blades organically within a 0.16m tuft footprint (center stalk at 0, outer 4 fanned around!)
+  float tuftRad = isCenterStalk ? 0.0 : (0.14 + 0.07 * smoothstep(14.0, 44.0, dist));
+  vec3 bladeFwd = east * cos(rot) + north * sin(rot);
+  vec3 bladeSide = cross(up, bladeFwd);
+  vec3 basePos = iPosH.xyz + bladeFwd * tuftRad;
+
+  float taper = hasBloom
+    ? (1.0 + 1.10 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
+    : (1.0 - 0.80 * t * t);
+  float widthM = iParams.y * taper * (1.0 + 0.65 * smoothstep(14.0, 48.0, dist));
+  float heightM = iPosH.w * hMul * (hasBloom ? 1.04 : 1.0) * distFade;
+
+  // Compute exact same flowing downwind gust wave as `earth_fs`!
+  vec3 dp = basePos + uOriginModMobile.xyz;
+  vec2 surfXY = vec2(dot(dp, east), dot(dp, north));
+  float timeSec = uPlanetUpTime.w;
+  float gust = evalWindGust(surfXY, timeSec);
+  float flutter = 0.09 * sin(timeSec * 3.2 + rot * 4.3 + surfXY.x * 0.8);
+  vec3 windDir = normalize(east * 0.84 + north * 0.54);
+
+  vec3 toCam = normalize(uCamPosAlt.xyz - basePos);
+  vec3 camSide = normalize(cross(up, toCam));
+  vec3 spanDir = normalize(mix(bladeSide, camSide, hasBloom ? 0.78 : 0.45));
+
+  // Graceful curved wind sweep (stronger organic lean so blades bow like a real meadow, not stiff needles!)
+  float bendAmt = clamp(0.32 + 0.82 * gust + flutter + (isCenterStalk ? 0.0 : 0.16), 0.12, 1.25);
+  vec3 bendDir = normalize(bladeFwd * 0.36 + windDir * (0.64 + 0.65 * gust));
+  float arcAngle = bendAmt * t;
+  float arcH = (arcAngle > 1e-3) ? (sin(arcAngle) / arcAngle) * t * heightM : t * heightM;
+  float arcY = cos(arcAngle * 0.82) * t * heightM;
+  float bendHoriz = (1.0 - cos(arcAngle)) * heightM * 0.82;
+
+  vec3 wPos = basePos
+            + spanDir * (xSide * widthM * 0.5)
+            + up * arcY
+            + bendDir * (bendHoriz + 0.14 * arcH * t);
+
+  vec3 tangent = normalize(bendDir * sin(arcAngle) + up * cos(arcAngle));
+  vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (xSide * 0.45));
+  if (dot(bladeN, up) < 0.0) bladeN = -bladeN;
+  vec3 N = normalize(mix(bladeN, up, smoothstep(10.0, 44.0, dist)));
+
+  // Harmonized fresh meadow palette matching `earth_fs` closely -> ZERO mid-slope color band!
+  vec3 baseLush = vec3(0.115, 0.225, 0.056);
+  vec3 tipLush  = vec3(0.285, 0.415, 0.105);
+  vec3 baseDry  = vec3(0.195, 0.220, 0.078);
+  vec3 tipDry   = vec3(0.385, 0.395, 0.142);
+  vec3 baseCol = mix(baseDry, baseLush, moist);
+  vec3 tipCol  = mix(tipDry, tipLush, moist);
+  float varTint = 0.88 + 0.24 * fract(sin(rot * 17.3) * 43758.5453);
+  vec3 col = mix(baseCol, tipCol, smoothstep(0.0, 0.90, t)) * varTint;
+  if (hasBloom) {
+    vec3 flCol = (flower < 0.42) ? vec3(0.98, 0.80, 0.08)
+               : ((flower < 0.78) ? vec3(0.98, 0.97, 0.93) : vec3(0.80, 0.46, 0.90));
+    col = mix(col, flCol, smoothstep(0.64, 0.74, t));
+  }
+
+  vWorld = wPos;
+  vNormal = N;
+  vColor = col;
+  vHeight = t;
+  vBend = bendAmt;
+  vFlower = (flower > 0.01) ? flower : 0.0;
+  vBladeUv = vec2(xSide, t);
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// 3D Grass Fragment Shader (ported from `lightweightvk_ai` `codeGrassFS`):
+/// Beer-Lambert canopy self-shading + Kuusk 1985 hotspot + PROSPECT backlit SSS + waxy sheen!
+pub fn grass_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin float vHeight;\nin float vBend;\nin float vFlower;\nin vec2 vBladeUv;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  float dist = distance(uCamPosAlt.xyz, vWorld);
+
+  // Delicate 5-petal wildflower blossom silhouette + golden pollen stamen center (zero diamond quads!)
+  float flMask = 0.0;
+  vec3 a = vColor;
+  if (vFlower > 0.01 && vBladeUv.y > 0.64) {
+    vec2 fp = vec2(vBladeUv.x * 1.12, (vBladeUv.y - 0.81) / 0.19);
+    float r = length(fp);
+    float ang = atan(fp.y, fp.x) + vFlower * 6.2831;
+    float petalR = 0.62 + 0.34 * cos(ang * 5.0);
+    // Keep thin green stem below blossom; carve crisp 5-petal rosette at top!
+    bool isStem = (vBladeUv.y < 0.75) && (abs(vBladeUv.x) < 0.24);
+    if (!isStem && r > petalR) discard;
+    if (!isStem) {
+      flMask = 1.0;
+      vec3 pollen = (vFlower < 0.42) ? vec3(0.86, 0.48, 0.04) : vec3(0.95, 0.76, 0.12);
+      a = mix(a, pollen, 1.0 - smoothstep(0.18, 0.34, r));
+    } else {
+      a = vec3(0.16, 0.28, 0.065);
+    }
+  }
+
+  vec3 N = normalize(vNormal);
+  if (dot(N, V) < 0.0 && dist < 38.0) N = -N;
+
+  float camAltKm = uCamPosAlt.w;
+  float timeSec = uPlanetUpTime.w;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.005)) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+
+  // Beer-Lambert canopy self-shading + Kuusk 1985 opposition hotspot (lightweightvk_ai `codeGrassFS`)
+  float above = 1.25 * (1.0 - clamp(vHeight, 0.0, 1.0)) * (1.0 + clamp(vBend * 0.40, 0.0, 0.35));
+  float hotspot = 1.0 - exp(-acos(clamp(dot(sunDir, V), -1.0, 1.0)) / 0.12);
+  float sunGap = mix(exp(-0.22 * above / max(sunH, 0.14) * hotspot), 1.0, flMask * 0.80);
+  float skyGap = mix(exp(-0.58 * above), 1.0, flMask * 0.80);
+
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+  float sunVis = sampleSunShadow(vWorld, up, sunDir) * cloudVis;
+  vec3 E0 = sunIrrad * sunVis;
+  vec3 E = E0 * sunGap;
+
+  float ndl = dot(N, sunDir);
+  vec3 aT = a * mix(kLeafTransmission, vec3(0.70), flMask);
+  float backGlow = pow(max(dot(-sunDir, V), 0.0), 4.0);
+  vec3 trans = aT * (max(-ndl, 0.0) * 0.55 + (0.28 + 0.52 * backGlow) * smoothstep(-0.04, 0.16, sunH)) * 0.62;
+
+  // Single-bounce canopy green scattered sunlight + multi-bounce sky AO
+  vec3 bounce = E0 * max(sunH, 0.0) * (1.0 - sunGap) * 0.45 * (a + aT);
+  vec3 amb = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) * multiBounceAO(skyGap, a);
+
+  // Waxy blade cuticle sun highlight (fades cleanly before blades become subpixel)
+  vec3 H = normalize(sunDir + V);
+  float sheen = (1.0 - smoothstep(10.0, 32.0, dist)) * (1.0 - flMask);
+  float spec = pow(max(dot(N, H), 0.0), 26.0) * 0.24 * max(ndl, 0.0) * sheen;
+
+  vec3 col = E * (a * max(ndl, 0.0) + trans) + a * (amb + bounce) + E * spec;
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
     )
