@@ -315,6 +315,7 @@ impl WebGlRenderer {
             max_level: 16,
             cache_limit: if mobile { 380 } else { 720 },
             build_budget_per_frame: if mobile { 8 } else { 14 },
+            min_split_k: if mobile { 2.85 } else { 3.2 },
         });
         let sea_lod = QuadTreeLod::new(LodConfig {
             radius: R_EARTH,
@@ -325,6 +326,7 @@ impl WebGlRenderer {
             max_level: 13,
             cache_limit: if mobile { 200 } else { 340 },
             build_budget_per_frame: if mobile { 6 } else { 10 },
+            min_split_k: 0.0,
         });
         let moon_lod = QuadTreeLod::new(LodConfig {
             radius: R_MOON,
@@ -335,6 +337,7 @@ impl WebGlRenderer {
             max_level: 15,
             cache_limit: if mobile { 360 } else { 580 },
             build_budget_per_frame: if mobile { 10 } else { 14 },
+            min_split_k: if mobile { 2.85 } else { 3.2 },
         });
 
         let earth_gpu = GpuTileLayer::new(&gl, BodyKind::Earth, e_res)?;
@@ -768,7 +771,10 @@ impl WebGlRenderer {
                 if !tile.drawable { continue; }
                 let rel = tile.center.sub(sim.origin).scale(earth_scale);
                 gl.uniform3f(self.u_earth_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
-                gl.uniform1f(self.u_earth_morph.as_ref(), earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0));
+                let tm = earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0);
+                let mr = earth_plan.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
+                let es = earth_scale as f32;
+                gl.uniform3f(self.u_earth_morph.as_ref(), tm, mr[0] * es, mr[1] * es);
                 gl.bind_vertex_array(Some(&tile.vao));
                 gl.draw_elements_with_i32(GL::TRIANGLES, self.earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                 earth_drawn += 1;
@@ -837,7 +843,9 @@ impl WebGlRenderer {
                     if !tile.drawable { continue; }
                     let rel = sim.moon_center.add(tile.center).sub(sim.origin);
                     gl.uniform3f(self.u_moon_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
-                    gl.uniform1f(self.u_moon_morph.as_ref(), mp.draw_morph.get(idx).copied().unwrap_or(1.0));
+                    let tm = mp.draw_morph.get(idx).copied().unwrap_or(1.0);
+                    let mr = mp.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
+                    gl.uniform3f(self.u_moon_morph.as_ref(), tm, mr[0], mr[1]);
                     gl.bind_vertex_array(Some(&tile.vao));
                     gl.draw_elements_with_i32(GL::TRIANGLES, self.moon_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                     moon_drawn += 1;
@@ -847,7 +855,7 @@ impl WebGlRenderer {
         }
         // Draw coarse fallback Moon sphere ONLY from space/Earth (>50 km alt) so it never z-fights near surface!
         if moon_alt_km > 50.0 || moon_drawn == 0 {
-            gl.uniform1f(self.u_moon_morph.as_ref(), 1.0);
+            gl.uniform3f(self.u_moon_morph.as_ref(), 1.0, 1e18, 2e18);
             let moon_rel = sim.moon_center.sub(sim.origin);
             let moon_rel_dist = moon_rel.len();
             if !self.reversed_z && moon_rel_dist > eff_far * 0.45 {

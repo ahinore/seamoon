@@ -90,6 +90,16 @@ pub fn build_shared_indices(res: usize) -> Vec<u16> {
     idx
 }
 
+#[inline]
+fn orbital_seabed_sink(kind: BodyKind, h: f64, spacing: f64, radius: f64) -> f64 {
+    if kind == BodyKind::Earth && h < 0.0 && spacing > 8000.0 {
+        let w = crate::math::smoothstep(8000.0, 28000.0, spacing);
+        ((spacing * spacing / (2.5 * radius)).max(2200.0)) * w
+    } else {
+        0.0
+    }
+}
+
 /// Build an Earth or Moon tile into a single interleaved vertex buffer.
 pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileData {
     let radius = match kind {
@@ -176,11 +186,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 let pk = lj * p_lat + li;
                 let d = pd_lat[pk];
                 let h = ph_lat[pk];
-                let r = if kind == BodyKind::Earth && h < 0.0 && p_spacing > 4000.0 {
-                    radius + h - (p_spacing * p_spacing / (2.5 * radius)).max(3500.0)
-                } else {
-                    radius + h
-                };
+                let r = radius + h - orbital_seabed_sink(kind, h, p_spacing, radius);
                 let p0 = d.scale(r);
                 par_pos.push(p0.sub(center));
 
@@ -241,11 +247,8 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
 
             let r = if skirt {
                 radius + h - skirt_depth
-            } else if kind == BodyKind::Earth && h < 0.0 && spacing > 4000.0 {
-                // Sink coarse orbital seabed well below sea-mesh chord sagitta so seabed NEVER pokes through ocean!
-                radius + h - (spacing * spacing / (2.5 * radius)).max(3500.0)
             } else {
-                radius + h
+                radius + h - orbital_seabed_sink(kind, h, spacing, radius)
             };
             let px = s_dir.x * r - center.x;
             let py = s_dir.y * r - center.y;
@@ -292,10 +295,16 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 _ => {
                     let m = terrain_moisture(d.x, d.y, d.z);
                     let c = terrain_color(d.x, d.y, d.z, h, slope, m);
-                    // Coarse orbital tiles (spacing > 4 km) skip fine river/forest feature noise -> 4x faster builds!
-                    let f = if !skirt && h > 0.5 && spacing < 4500.0 {
+                    // Smoothly fade fine terrain features over spacing (ZERO hard binary block jump at L6->L7!)
+                    let feat_w = (1.0 - crate::math::smoothstep(1400.0, 4200.0, spacing)) as f32;
+                    let f = if !skirt && h > 0.5 && feat_w > 0.005 {
                         let tf = terrain_features(d.x, d.y, d.z, h, slope, m);
-                        [tf.river as f32, tf.canyon as f32, tf.urban as f32, tf.forest as f32]
+                        [
+                            tf.river as f32 * feat_w,
+                            tf.canyon as f32 * feat_w,
+                            tf.urban as f32 * feat_w,
+                            tf.forest as f32 * feat_w,
+                        ]
                     } else {
                         [0.0f32; 4]
                     };
@@ -357,11 +366,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 };
                 // Keep skirts glued to the morphing rim position (zero cracks along tile edges!)
                 let rim_pos = if skirt {
-                    let rim_r = if kind == BodyKind::Earth && h < 0.0 && spacing > 4000.0 {
-                        radius + h - (spacing * spacing / (2.5 * radius)).max(3500.0)
-                    } else {
-                        radius + h
-                    };
+                    let rim_r = radius + h - orbital_seabed_sink(kind, h, spacing, radius);
                     d.scale(rim_r).sub(center)
                 } else {
                     DVec3::new(px, py, pz)

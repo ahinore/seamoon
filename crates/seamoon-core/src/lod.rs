@@ -15,6 +15,8 @@ pub struct LodConfig {
     pub max_level: u8,
     pub cache_limit: usize,
     pub build_budget_per_frame: usize,
+    /// Minimum split-distance / chord-edge ratio (`>= 2.85`) guaranteeing strictly disjoint CDLOD morph rings.
+    pub min_split_k: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,8 +62,10 @@ fn sphere_in_frustum(planes: &[FrustumPlane; 5], center: DVec3, radius: f64) -> 
 
 pub struct LodFramePlan {
     pub draw_list: Vec<(TileKey, f64)>,
-    /// Per-drawn-tile continuous LOD morph factor in [0.0 (exact parent) .. 1.0 (full child)], parallel to `draw_list`.
+    /// Per-drawn-tile temporal LOD morph factor in [0.0 (exact parent) .. 1.0 (full child)], parallel to `draw_list`.
     pub draw_morph: Vec<f32>,
+    /// Per-drawn-tile CDLOD per-vertex radial morph distance range `[morph_start, morph_end]` (meters), parallel to `draw_list`.
+    pub draw_morph_range: Vec<[f32; 2]>,
     pub build_queue: Vec<(TileKey, f64)>,
     pub evicted: Vec<TileKey>,
     pub max_drawn_level: u8,
@@ -139,7 +143,7 @@ impl QuadTreeLod {
 
         let proj_scale = viewport_h / (2.0 * (fov_y * 0.5).tan());
 
-        let mut draw_items: Vec<(TileKey, f64, f32)> = Vec::with_capacity(256);
+        let mut draw_items: Vec<(TileKey, f64, f32, [f32; 2])> = Vec::with_capacity(256);
         let mut morph_updates: Vec<(TileKey, f32)> = Vec::with_capacity(256);
         let mut protected: Vec<TileKey> = Vec::with_capacity(512);
         let mut build_candidates: Vec<(TileKey, f64)> = Vec::with_capacity(64);
@@ -156,7 +160,8 @@ impl QuadTreeLod {
                 &planes,
                 planes_soon.as_ref(),
                 proj_scale,
-                2.5,
+                1e18,
+                0.0,
                 &mut draw_items,
                 &mut morph_updates,
                 &mut protected,
@@ -171,13 +176,15 @@ impl QuadTreeLod {
             self.morph_t.insert(k, next_t);
         }
 
-        // Sort draw items front-to-back for Early-Z rejection (keeping morph paired with each tile!)
+        // Sort draw items front-to-back for Early-Z rejection (keeping morph & range paired with each tile!)
         draw_items.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
         let mut draw_list: Vec<(TileKey, f64)> = Vec::with_capacity(draw_items.len());
         let mut draw_morph: Vec<f32> = Vec::with_capacity(draw_items.len());
-        for (k, d, m) in draw_items {
+        let mut draw_morph_range: Vec<[f32; 2]> = Vec::with_capacity(draw_items.len());
+        for (k, d, m, mr) in draw_items {
             draw_list.push((k, d));
             draw_morph.push(m);
+            draw_morph_range.push(mr);
         }
 
         // Sort build candidates by screen-space priority (largest on screen first)
@@ -223,6 +230,7 @@ impl QuadTreeLod {
         LodFramePlan {
             draw_list,
             draw_morph,
+            draw_morph_range,
             build_queue: build_candidates,
             evicted,
             max_drawn_level,
@@ -241,8 +249,9 @@ impl QuadTreeLod {
         planes: &[FrustumPlane; 5],
         planes_soon: Option<&[FrustumPlane; 5]>,
         proj_scale: f64,
-        parent_ratio: f64,
-        draw_items: &mut Vec<(TileKey, f64, f32)>,
+        parent_split_dist: f64,
+        parent_chord_edge: f64,
+        draw_items: &mut Vec<(TileKey, f64, f32, [f32; 2])>,
         morph_updates: &mut Vec<(TileKey, f32)>,
         protected: &mut Vec<TileKey>,
         build_candidates: &mut Vec<(TileKey, f64)>,
@@ -277,8 +286,13 @@ impl QuadTreeLod {
         let tile_px = (chord_edge / dist_surf) * proj_scale;
         let spacing = chord_edge / ((self.cfg.res.saturating_sub(1)).max(1) as f64);
         let geom_err = (spacing * spacing) / (8.0 * self.cfg.radius) + spacing * 0.025;
-        let err_px = (geom_err / dist_surf) * proj_scale;
-        let ratio = (tile_px / self.cfg.cap_px.max(1.0)).max(err_px / self.cfg.tau_px.max(0.1));
+        let split_dist_base = (chord_edge * proj_scale / self.cfg.cap_px.max(1.0))
+            .max(geom_err * proj_scale / self.cfg.tau_px.max(0.1));
+        // Enforce strict CDLOD non-overlapping morph ring invariant:
+        // S_L >= min_split_k * E_L ensures EVERY tile finishes morphing to 100% BEFORE splitting into children,
+        // while EVERY outer boundary touching an unsplit neighbor has already morphed 100% to parent!
+        let split_dist = (split_dist_base + chord_edge * 0.72).max(chord_edge * self.cfg.min_split_k);
+        let ratio = split_dist / dist_center.max(1.0);
 
         let c0 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2, iy: key.iy * 2 };
         let c1 = TileKey { face: key.face, level: key.level + 1, ix: key.ix * 2 + 1, iy: key.iy * 2 };
@@ -298,7 +312,7 @@ impl QuadTreeLod {
             && self.resident.contains_key(&c2)
             && self.resident.contains_key(&c3);
 
-        let hyst = if all_children_ready { 0.75 } else { 1.0 };
+        let hyst = if all_children_ready { 0.94 } else { 1.0 };
         let want_split = key.level < self.cfg.max_level && ratio > hyst;
         let prio_scale = if in_now { 1.0 } else { 0.55 };
 
@@ -311,7 +325,7 @@ impl QuadTreeLod {
                 protected.push(c3);
                 for c in [c0, c1, c2, c3] {
                     self.visit(
-                        c, cam_body, cam_dir, horizon_cos, planes, planes_soon, proj_scale, ratio,
+                        c, cam_body, cam_dir, horizon_cos, planes, planes_soon, proj_scale, split_dist, chord_edge,
                         draw_items, morph_updates, protected, build_candidates, max_drawn_level, late_count,
                     );
                 }
@@ -345,14 +359,17 @@ impl QuadTreeLod {
                 let next_t = if key.level == 0 { 1.0 } else { (cur_t + step_t).min(1.0) };
                 morph_updates.push((key, next_t));
                 let s_time = next_t * next_t * (3.0 - 2.0 * next_t);
-                // Smooth spatial zoom-out morph: glides 1.0 -> 0.0 right before parent merges at ratio=0.75!
-                let s_dist = if key.level == 0 {
-                    1.0
+                // Mathematically disjoint per-vertex CDLOD radial morph ring:
+                // - Outer boundary touching any unsplit parent neighbor has vDist >= S_p - 0.707*E_p > morph_end -> 100% parent!
+                // - Inner splitting child has max vDist <= (0.5*S_p)/0.94 + 0.354*E_p < morph_start -> 100% child BEFORE splitting!
+                let morph_range = if key.level == 0 || self.cfg.min_split_k <= 0.0 {
+                    [1e18f32, 2e18f32]
                 } else {
-                    crate::math::smoothstep(0.75, 0.98, parent_ratio) as f32
+                    let m_end = (parent_split_dist - parent_chord_edge * 0.74).max(1.0);
+                    let m_start = (parent_split_dist * 0.535 + parent_chord_edge * 0.38).min(m_end * 0.92);
+                    [m_start as f32, m_end as f32]
                 };
-                let eff_morph = s_time.min(s_dist);
-                draw_items.push((key, dist_surf, eff_morph));
+                draw_items.push((key, dist_surf, s_time, morph_range));
                 if key.level > *max_drawn_level {
                     *max_drawn_level = key.level;
                 }

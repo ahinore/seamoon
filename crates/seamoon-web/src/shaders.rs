@@ -567,12 +567,17 @@ pub fn earth_vs() -> String {
          {FRAME_UBO_GLSL}\n\
          uniform vec3 uTileRelCenter;\n\
          uniform float uTileScale;\n\
-         uniform float uTileMorph;\n\
+         uniform vec3 uTileMorph;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout float vPxPerM;\n{}",
         r#"
 void main() {
-  // Continuous parent-to-child morph: m=1 -> exact parent triangle/normal/color, m=0 -> full child!
-  float m = clamp(1.0 - uTileMorph, 0.0, 1.0);
+  // Per-vertex CDLOD radial morph + temporal birth slide:
+  // m=1 -> exact parent triangle/normal/color/elev at outer tile edge, m=0 -> full child inside radial ring!
+  vec3 childWorld = aPos * uTileScale + uTileRelCenter;
+  float vDist = distance(uCamPosAlt.xyz, childWorld);
+  float radialMorph = 1.0 - smoothstep(uTileMorph.y, uTileMorph.z, vDist);
+  float effMorph = min(uTileMorph.x, radialMorph);
+  float m = clamp(1.0 - effMorph, 0.0, 1.0);
   vec3 pos = aPos + aMorphPos * m;
   vec3 wPos = pos * uTileScale + uTileRelCenter;
   vWorld = wPos;
@@ -620,10 +625,13 @@ void main() {
   float slope = vBiome.y;
   float moist = vBiome.z;
   float absLat = clamp(abs(vBiome.w) / 1.5707963, 0.0, 1.0);
-  float riverW = vFeature.x;
-  float canyonW = vFeature.y;
-  float urbanW = vFeature.z;
-  float forestW = vFeature.w;
+  // Per-pixel smooth distance fade for tile-level feature & close-up biome overlays so adjacent
+  // orbital LOD levels (e.g. L6 next to L7 at 500 km alt) NEVER show a rectangular block boundary!
+  float featDistW = 1.0 - smoothstep(55000.0, 135000.0, dist);
+  float riverW  = vFeature.x * featDistW;
+  float canyonW = vFeature.y * featDistW;
+  float urbanW  = vFeature.z * featDistW;
+  float forestW = vFeature.w * featDistW;
 
   // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic screen footprint (zero shimmer!)
   vec3 detailP = vWorld + uOriginModMobile.xyz;
@@ -674,15 +682,16 @@ void main() {
     albedo *= clamp(1.0 + grit, 0.58, 1.42);
     normalGain = 0.95;
   } else {
-    // ---- Biome-specific procedural surface textures ----
+    // ---- Biome-specific procedural surface textures (faded cleanly into morphed vColor at orbital distances!) ----
+    float detailBiomeW = 1.0 - smoothstep(70000.0, 175000.0, dist);
     float snowLine = mix(2750.0, 320.0, smoothstep(0.55, 0.92, absLat));
     float snowW = smoothstep(snowLine - 220.0, snowLine + 260.0, elev + (n64.x - 0.5) * 280.0)
-                * (1.0 - smoothstep(0.40, 0.68, slope));
+                * (1.0 - smoothstep(0.40, 0.68, slope)) * detailBiomeW;
     float beachW = (1.0 - smoothstep(4.0, 18.0, elev + (n16.x - 0.5) * 5.0))
-                 * (1.0 - smoothstep(0.14, 0.30, slope)) * (1.0 - urbanW);
+                 * (1.0 - smoothstep(0.14, 0.30, slope)) * (1.0 - urbanW) * detailBiomeW;
     float desertW = (1.0 - smoothstep(0.24, 0.44, moist)) * (1.0 - snowW) * (1.0 - beachW)
-                  * (1.0 - forestW) * (1.0 - urbanW);
-    float cliffW = max(canyonW, smoothstep(0.32, 0.66, slope)) * (1.0 - urbanW * 0.6);
+                  * (1.0 - forestW) * (1.0 - urbanW) * detailBiomeW;
+    float cliffW = max(canyonW, smoothstep(0.32, 0.66, slope) * detailBiomeW) * (1.0 - urbanW * 0.6);
 
     // 1. Broad natural land mottling + crisp multi-scale micro-grain
     float macroVar = (n64.x - 0.5) * 0.22 * w64 + (n16.x - 0.5) * 0.18 * w16;

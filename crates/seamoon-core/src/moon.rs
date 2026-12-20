@@ -13,7 +13,7 @@ fn moon_octave_fade(freq: f64, spacing: f64) -> f64 {
         return 1.0;
     }
     let wl = R_MOON / freq;
-    smoothstep(2.5 * spacing, 10.0 * spacing, wl)
+    smoothstep(2.0 * spacing, 4.5 * spacing, wl)
 }
 
 #[inline(always)]
