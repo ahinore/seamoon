@@ -7,7 +7,7 @@
 //!   with guaranteed non-truncating capacity so ZERO bands or directions ever drop out!
 
 use seamoon_core::math::{smoothstep, DVec3};
-use seamoon_core::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
+use seamoon_core::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, R_EARTH};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
 
@@ -221,39 +221,64 @@ impl GpuGrassField {
             }
         }
 
-        // Pass 1b: Slope (free from neighbors!) + biome ecology gate
+        // Pass 1b: Slope (free from neighbors!) + STRICT green-meadow biome parity with `earth_fs` & `terrain_color`!
+        // Grass NEVER spawns on sandy beaches, deserts, snow/ice, rocky cliffs, rivers/mudbanks, or urban roads!
         for gz in 1..(g_dim - 1) {
             for gx in 1..(g_dim - 1) {
                 let idx = gz * g_dim + gx;
                 let h = self.eco_grid[idx].h;
                 let moist = self.eco_grid[idx].moist as f64;
-                if h < 3.4 || moist < -0.26 {
+                // Exclude ocean & sandy beach band (matches `earth_fs` beachW up to 18m + 2.5m noise margin!)
+                if h < 17.5 || moist < -0.04 {
                     continue;
                 }
                 let d = dirs[idx];
                 let lat_rad = d.y.clamp(-1.0, 1.0).asin();
-                let lat_norm = lat_rad.abs() / (std::f64::consts::PI * 0.5);
-                let temp = lat_norm.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moist * 0.06;
+                let abs_lat = lat_rad.abs() / (std::f64::consts::PI * 0.5);
+
+                // Match BOTH `terrain_color` snow_h AND `earth_fs` snowLine (with 240m safety margin!)
+                let temp = abs_lat.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moist * 0.06;
                 let snow_h = 3400.0 - temp * 3000.0;
-                if h > snow_h * 0.64 {
+                let lat_t = smoothstep(0.55, 0.92, abs_lat);
+                let shader_snow_line = 2750.0 * (1.0 - lat_t) + 320.0 * lat_t;
+                if h > (snow_h - 240.0).min(shader_snow_line - 240.0) {
                     continue;
                 }
+
                 let dhx = (self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * GRID_STEP);
                 let dhz = (self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * GRID_STEP);
                 let slope = dhx.hypot(dhz).min(2.0);
-                if slope > 0.38 {
+                if slope > 0.30 {
                     continue;
                 }
+
                 let tf = terrain_features(d.x, d.y, d.z, h, slope, moist);
-                if tf.river > 0.22 || tf.urban > 0.16 || tf.canyon > 0.35 {
+                if tf.river > 0.14 || tf.urban > 0.10 || tf.canyon > 0.18 {
                     continue;
                 }
-                let lush = (0.38 + 0.62 * smoothstep(-0.26, 0.22, moist))
-                    * (1.0 - smoothstep(0.24, 0.38, slope))
-                    * (1.0 - 0.42 * tf.forest)
-                    * smoothstep(3.4, 7.0, h);
+
+                // Exact `earth_fs` biome masks: beach, desert, cliff, snow, urban
+                let beach_w = (1.0 - smoothstep(4.0, 21.5, h)) * (1.0 - smoothstep(0.14, 0.30, slope));
+                let desert_w = 1.0 - smoothstep(-0.22, 0.02, moist);
+                let cliff_w = smoothstep(0.24, 0.34, slope).max(tf.canyon);
+                let green_biome = (1.0 - beach_w) * (1.0 - desert_w) * (1.0 - cliff_w) * (1.0 - tf.urban);
+                if green_biome < 0.35 {
+                    continue;
+                }
+
+                // Verify the underlying `terrain_color` is genuinely green turf (G clearly > R, not sand/rock/snow!)
+                let col = terrain_color(d.x, d.y, d.z, h, slope, moist);
+                let green_chroma = smoothstep(0.005, 0.065, (col[1] - col[0]) as f64);
+                if green_chroma < 0.15 {
+                    continue;
+                }
+
+                let lush = green_biome
+                    * green_chroma
+                    * (0.45 + 0.55 * smoothstep(0.0, 0.28, moist))
+                    * (1.0 - 0.38 * tf.forest);
                 self.eco_grid[idx].lush = lush as f32;
-                self.eco_grid[idx].flower_ok = if tf.forest < 0.60 && moist > -0.20 { 1.0 } else { 0.0 };
+                self.eco_grid[idx].flower_ok = if tf.forest < 0.55 && lush > 0.45 { 1.0 } else { 0.0 };
             }
         }
 
@@ -301,7 +326,9 @@ impl GpuGrassField {
                     let w11 = tx * tz;
 
                     let lush = c00.lush as f64 * w00 + c10.lush as f64 * w10 + c01.lush as f64 * w01 + c11.lush as f64 * w11;
-                    if lush < 0.08 {
+                    // Strict green-boundary gate: prevents tufts from bleeding across the 4.6m cell edge onto sand/beach!
+                    let min_corner = c00.lush.min(c10.lush).min(c01.lush).min(c11.lush);
+                    if lush < 0.28 || (min_corner <= 0.0 && lush < 0.62) {
                         continue;
                     }
                     let keep_rnd = g_hash2(ix, iz, salt + 37);

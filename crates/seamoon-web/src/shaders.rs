@@ -755,7 +755,7 @@ void main() {
                 * (1.0 - smoothstep(0.40, 0.68, slope)) * detailBiomeW;
     float beachW = (1.0 - smoothstep(4.0, 18.0, elev + (n16.x - 0.5) * 5.0))
                  * (1.0 - smoothstep(0.14, 0.30, slope)) * (1.0 - urbanW) * detailBiomeW;
-    float desertW = (1.0 - smoothstep(0.24, 0.44, moist)) * (1.0 - snowW) * (1.0 - beachW)
+    float desertW = (1.0 - smoothstep(-0.22, 0.02, moist)) * (1.0 - snowW) * (1.0 - beachW)
                   * (1.0 - forestW) * (1.0 - urbanW) * detailBiomeW;
     float cliffW = max(canyonW, smoothstep(0.32, 0.66, slope) * detailBiomeW) * (1.0 - urbanW * 0.6);
 
