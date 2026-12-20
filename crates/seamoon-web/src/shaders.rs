@@ -1563,7 +1563,7 @@ pub fn tree_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform vec4 uLodParams; // x = fadeIn0, y = fadeIn1, z = fadeOut0, w = fadeOut1 (m)\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout vec2 vUv;\nout float vPart;\nout float vHeightFrac;\nout float vSeed;\nout float vKind;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout vec2 vUv;\nout float vPart;\nout float vHeightFrac;\nout float vSeed;\nout float vKind;\nout vec2 vLodFar;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -1578,9 +1578,9 @@ void main() {
   float maxDist = max(uCamUpPad.w, 1200.0);
   float lodIn  = (uLodParams.y > uLodParams.x) ? smoothstep(uLodParams.x, uLodParams.y, instDist) : 1.0;
   float lodOut = (uLodParams.w > uLodParams.z) ? (1.0 - smoothstep(uLodParams.z, uLodParams.w, instDist)) : 1.0;
-  float farFade = 1.0 - smoothstep(maxDist * 0.72, maxDist, instDist);
-  float distFade = lodIn * lodOut * farFade;
-  if (distFade <= 0.015) {
+  float lodAlpha = lodIn * lodOut;
+  float farAlpha = 1.0 - smoothstep(maxDist * 0.72, maxDist, instDist);
+  if (lodAlpha <= 0.004 || farAlpha <= 0.004) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -1595,9 +1595,9 @@ void main() {
   vec3 rx = east * cs + south * sn;
   vec3 rz = -east * sn + south * cs;
 
+  // Keep tree height 100% constant across ALL LOD transitions (ZERO shrinking/sprouting!)
   vec3 localScaled = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
-  vec3 sp = localScaled * distFade;
-  vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
+  vec3 wPos = iPosScaleXZ.xyz + rx * localScaled.x + up * localScaled.y + rz * localScaled.z;
 
   float hNorm = clamp(aPos.y, 0.0, 1.0);
   float timeSec = uPlanetUpTime.w;
@@ -1609,7 +1609,8 @@ void main() {
     float flutter = sin(timeSec * 2.5 + iScaleYRotSeedKind.z * 19.7 + localScaled.x * 0.65) * 0.14;
     vec3 windDir = normalize(east * 0.84 - south * 0.54);
     vec3 windSide = cross(up, windDir);
-    wPos += (windDir * (0.34 * gust) + windSide * flutter) * flex * distFade;
+    float windFade = 1.0 - smoothstep(1000.0, 1600.0, instDist);
+    wPos += (windDir * (0.34 * gust) + windSide * flutter) * flex * windFade;
   }
 
   // Hoist atmosphere LUTs + drifting cloud shadows to vertex stage!
@@ -1632,6 +1633,7 @@ void main() {
   vHeightFrac = hNorm;
   vSeed = iScaleYRotSeedKind.z;
   vKind = iScaleYRotSeedKind.w;
+  vLodFar = vec2(lodAlpha, farAlpha);
   gl_Position = uViewProj * vec4(wPos, 1.0);
 }
 "#
@@ -1647,11 +1649,24 @@ pub fn tree_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform float uImpostor;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin vec2 vUv;\nin float vPart;\nin float vHeightFrac;\nin float vSeed;\nin float vKind;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin vec2 vUv;\nin float vPart;\nin float vHeightFrac;\nin float vSeed;\nin float vKind;\nin vec2 vLodFar;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
+  // Complementary screen-space IGN dithered LOD crossfade (ZERO tree height shrinking or sprouting!)
+  float lodAlpha = vLodFar.x;
+  float farAlpha = vLodFar.y;
+  if (lodAlpha < 0.995 || farAlpha < 0.995) {
+    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (uImpostor < 0.5) {
+      if (lodAlpha < 0.995 && dither >= lodAlpha) discard;
+    } else {
+      if (lodAlpha < 0.995 && dither < (1.0 - lodAlpha)) discard;
+      if (farAlpha < 0.995 && dither >= farAlpha) discard;
+    }
+  }
+
   vec3 sunDir = uSunDirInt.xyz;
   vec3 up = uPlanetUpTime.xyz;
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);

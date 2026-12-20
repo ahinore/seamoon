@@ -195,11 +195,13 @@ impl GpuScatterSystem {
         self.frame += 1;
         let max_dist = Self::max_scatter_dist(self.mobile, quality);
         let (fade_in, fade_out) = Self::near_lod_dist(self.mobile, quality);
-        let near_max2 = ((fade_out as f64) + 30.0).powi(2);
-        let far_min2 = ((fade_in as f64) - 30.0).max(0.0).powi(2);
+        // Generous 85m overlap margin (> 32m repack stride) ensures EVERY tree in [fade_in, fade_out]
+        // is already packed in BOTH near 3D & far impostor buffers before entering the crossfade band!
+        let near_max2 = ((fade_out as f64) + 85.0).powi(2);
+        let far_min2 = ((fade_in as f64) - 85.0).max(0.0).powi(2);
         let far_max2 = (max_dist + 400.0).powi(2);
 
-        let max_near_each = if self.mobile { 1200 } else if quality == 0 { 1600 } else { 2600 };
+        let max_near_each = if self.mobile { 1400 } else if quality == 0 { 2000 } else { 3400 };
         let max_impostors = if self.mobile { 6500 } else if quality == 0 { 9000 } else { 14500 };
         let max_bldgs = if self.mobile { 2400 } else { 5200 };
 
