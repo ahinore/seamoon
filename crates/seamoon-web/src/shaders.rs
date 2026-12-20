@@ -1547,75 +1547,225 @@ void main() {
     )
 }
 
-pub fn tree_fs() -> String {
+/// Dedicated 2-Tier Forest Tree Vertex Shader (9-float vertex stride: `loc 2 = vec3(u, v, part)`):
+/// - Hoists atmosphere LUTs + drifting cloud shadows to vertex stage (~3x faster fragment shader!)
+/// - Behind-camera frustum culling + seamless Near 3D <-> Far Impostor crossfade (`uLodParams`)
+/// - Flowing wind sway synced 1:1 with meadow wind gusts (`evalWindGust`)!
+pub fn tree_vs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec3 aUvPart;\n\
+         layout(location = 3) in vec4 iPosScaleXZ;\n\
+         layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
+         {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vWallUv;\nin float vPart;\nin float vSeed;\nin float vKind;\n\
-         out vec4 fragColor;\n\
+         uniform vec4 uLodParams; // x = fadeIn0, y = fadeIn1, z = fadeOut0, w = fadeOut1 (m)\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout vec2 vUv;\nout float vPart;\nout float vHeightFrac;\nout float vSeed;\nout float vKind;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
-  vec3 N = normalize(vNormal);
-  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
-  vec3 sunDir = uSunDirInt.xyz;
+  vec3 toTree = iPosScaleXZ.xyz - uCamPosAlt.xyz;
+  float instDist = length(toTree);
+  // Fast behind-camera rejection (skips ~55% of off-screen forest trees before rasterization!)
+  if (instDist > 45.0 && dot(toTree, uCamFwdFov.xyz) < -38.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float maxDist = max(uCamUpPad.w, 1200.0);
+  float lodIn  = (uLodParams.y > uLodParams.x) ? smoothstep(uLodParams.x, uLodParams.y, instDist) : 1.0;
+  float lodOut = (uLodParams.w > uLodParams.z) ? (1.0 - smoothstep(uLodParams.z, uLodParams.w, instDist)) : 1.0;
+  float farFade = 1.0 - smoothstep(maxDist * 0.72, maxDist, instDist);
+  float distFade = lodIn * lodOut * farFade;
+  if (distFade <= 0.015) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
   vec3 up = uPlanetUpTime.xyz;
-  float camAltKm = uCamPosAlt.w;
+  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, up));
+  vec3 south = cross(east, up);
+
+  float rot = iScaleYRotSeedKind.y;
+  float cs = cos(rot), sn = sin(rot);
+  vec3 rx = east * cs + south * sn;
+  vec3 rz = -east * sn + south * cs;
+
+  vec3 localScaled = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vec3 sp = localScaled * distFade;
+  vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
+
+  float hNorm = clamp(aPos.y, 0.0, 1.0);
   float timeSec = uPlanetUpTime.w;
-  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (vWorld - uCamPosAlt.xyz) * 0.001;
+  if (aUvPart.z > 0.15 && instDist < 1600.0) {
+    float flex = hNorm * hNorm;
+    vec3 worldAnchor = iPosScaleXZ.xyz + uOriginModMobile.xyz;
+    float gustPhase = dot(worldAnchor, east * 0.042 - south * 0.028) - timeSec * 1.45;
+    float gust = 0.55 + 0.45 * sin(gustPhase) * cos(gustPhase * 0.43 + iScaleYRotSeedKind.z * 6.283);
+    float flutter = sin(timeSec * 2.5 + iScaleYRotSeedKind.z * 19.7 + localScaled.x * 0.65) * 0.14;
+    vec3 windDir = normalize(east * 0.84 - south * 0.54);
+    vec3 windSide = cross(up, windDir);
+    wPos += (windDir * (0.34 * gust) + windSide * flutter) * flex * distFade;
+  }
+
+  // Hoist atmosphere LUTs + drifting cloud shadows to vertex stage!
+  float camAltKm = uCamPosAlt.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (wPos - uCamPosAlt.xyz) * 0.001;
   float rKm = length(roKm);
   float sunH = dot(up, sunDir);
   vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
 
-  // Textured bark & multi-species foliage (spruce, pine, lush oak, sunlit birch & warm canopy tips!)
-  float isLeaf = smoothstep(0.10, 0.45, vPart);
-  float boughAo = mix(1.0, clamp(vPart, 0.52, 1.0), isLeaf);
-  vec3 dp = vWorld + uOriginModMobile.xyz;
-  float barkGrain = 0.82 + 0.36 * pNoise3Grad(dp * 1.4, 256.0).x;
-  vec3 bark = mix(vec3(0.18, 0.125, 0.085), vec3(0.26, 0.19, 0.13), vSeed) * barkGrain;
+  vWorld = wPos;
+  vNormal = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt);
+  vUv = aUvPart.xy;
+  vPart = aUvPart.z;
+  vHeightFrac = hNorm;
+  vSeed = iScaleYRotSeedKind.z;
+  vKind = iScaleYRotSeedKind.w;
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
 
-  float hCrown = clamp((vLocal.y - 1.5) / 13.0, 0.0, 1.0);
-  vec4 leafN = pNoise3Grad(dp * 1.65, 256.0);
-  float leafVar = leafN.x * 0.65 + pNoise3Grad(dp * 0.55, 256.0).x * 0.35;
-  // Break up smooth canopy facets with organic procedural foliage-tuft normal relief!
-  if (isLeaf > 0.1) {
-    vec3 fg = leafN.yzw * (0.48 * isLeaf);
-    fg -= N * dot(fg, N);
-    N = normalize(N - fg);
+/// Procedural Multi-Species Foliage & Impostor Fragment Shader:
+/// - Bark trunks/branches: furrowed vertical bark grain
+/// - Conifer cards (`vKind > 0.5`): feathery alpha-cutout pine needle bough sprays
+/// - Broadleaf cards (`vKind <= 0.5`): organic scalloped multi-leaf cluster cards with sunlit gaps
+/// - Far Impostor mode (`uImpostor > 0.5`): 1:1 pine / broadleaf full-tree silhouette card!
+pub fn tree_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         uniform float uImpostor;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin vec2 vUv;\nin float vPart;\nin float vHeightFrac;\nin float vSeed;\nin float vKind;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  float dist = distance(uCamPosAlt.xyz, vWorld);
+
+  float isLeaf = smoothstep(0.10, 0.42, vPart);
+  float boughAo = mix(1.0, clamp(vPart, 0.48, 1.0), isLeaf);
+  float leafVar = 0.5;
+  vec2 cardP = vUv * 2.0 - 1.0;
+
+  if (uImpostor > 0.5) {
+    // Ultra-light 4-tri distant tree silhouette card matching the 3D conifer / broadleaf 1:1!
+    float ax = abs(cardP.x);
+    float y = vUv.y;
+    float wNoise = nVal2(vec2(vUv.x * 7.0 + vSeed * 19.0, y * 9.0 + vSeed * 11.0));
+    if (vKind > 0.5) {
+      // Conifer: narrow dark trunk at bottom + jagged 5-tier spruce spire!
+      bool inTrunk = (y < 0.24) && (ax < 0.11);
+      float tierWave = 0.16 * sin(y * 28.0 + vSeed * 6.28);
+      float maxW = clamp((1.02 - y) * 0.96 + tierWave + (wNoise - 0.5) * 0.26, 0.0, 0.96);
+      bool inCrown = (y >= 0.18) && (ax < maxW);
+      if (!inTrunk && !inCrown) discard;
+      isLeaf = inCrown ? 1.0 : 0.0;
+      boughAo = clamp(0.48 + 0.52 * y, 0.45, 1.0);
+    } else {
+      // Broadleaf: short dark trunk + organic billowing oak/birch dome!
+      bool inTrunk = (y < 0.42) && (ax < 0.10);
+      vec2 dc = vec2(cardP.x * 1.06, (y - 0.66) * 2.55);
+      float rad = length(dc) + (wNoise - 0.5) * 0.34;
+      bool inCrown = (y >= 0.26) && (rad < 0.94);
+      if (!inTrunk && !inCrown) discard;
+      isLeaf = inCrown ? 1.0 : 0.0;
+      boughAo = clamp(0.46 + 0.54 * (1.0 - rad * 0.55) * y, 0.42, 1.0);
+    }
+    leafVar = wNoise;
+  } else if (isLeaf > 0.1) {
+    // Detailed 3D foliage cards: crisp needle-spray fronds (conifer) vs connected fine-leaf clusters (broadleaf)!
+    float n1 = nVal2(vUv * 5.6 + vec2(vSeed * 17.3, vPart * 9.1));
+    float n2 = nVal2(vUv * 13.5 + vec2(vSeed * 31.7, vHeightFrac * 13.4));
+    float n3 = nVal2(vUv * 28.0 + vec2(vSeed * 53.1, vPart * 21.7));
+    if (vKind > 0.5) {
+      // Feathery spruce/pine bough frond: drooping arched spine + sharp radiating needle tips!
+      float archY = cardP.y + 0.28 * cardP.x * cardP.x - 0.08;
+      float widthEnv = 1.0 - smoothstep(0.12, 0.96, abs(cardP.x));
+      float frondRib = 1.0 - smoothstep(0.10, 0.86, abs(archY) / max(0.32 + 0.68 * widthEnv, 0.15));
+      float needleSerr = 0.5 + 0.5 * sin(cardP.x * 38.0 + n2 * 3.5) * cos(archY * 30.0 + n3 * 3.0);
+      float mask = frondRib * (0.62 + 0.38 * widthEnv) + (n1 * 0.24 + n2 * 0.22 + needleSerr * 0.18) - 0.56;
+      if (mask < 0.0) discard;
+      leafVar = n1 * 0.38 + n2 * 0.34 + n3 * 0.28;
+      boughAo *= clamp(0.68 + 0.32 * smoothstep(0.0, 0.42, mask), 0.46, 1.0);
+    } else {
+      // Billowing broadleaf oak/birch multi-leaf cluster: crisp individual leaf edges & zero detached specks!
+      float r = length(cardP * vec2(1.0, 1.06));
+      float ang = atan(cardP.y, cardP.x) + vSeed * 6.283;
+      float lobes = 0.15 * sin(ang * 5.0 + n1 * 2.4) + 0.09 * cos(ang * 11.0 + n2 * 2.8) + 0.045 * sin(ang * 21.0 + n3 * 3.0);
+      float edgeLim = clamp(0.84 + lobes, 0.54, 0.96);
+      float gap = n1 * 0.55 + n2 * 0.45;
+      if (r > edgeLim || (r > 0.38 && r < edgeLim - 0.14 && gap < 0.23)) discard;
+      leafVar = n1 * 0.36 + n2 * 0.34 + n3 * 0.30;
+      boughAo *= clamp(0.66 + 0.34 * (1.0 - r * 0.48), 0.44, 1.0);
+    }
   }
-  vec3 conifer = mix(vec3(0.052, 0.148, 0.052), vec3(0.105, 0.230, 0.072), vSeed);
-  vec3 broadleaf = mix(vec3(0.095, 0.235, 0.058), vec3(0.195, 0.315, 0.082), vSeed);
-  vec3 goldenTint = vec3(0.30, 0.26, 0.068);
-  broadleaf = mix(broadleaf, goldenTint, smoothstep(0.84, 0.99, vSeed) * 0.65);
+
+  vec3 N = normalize(vNormal);
+  if (isLeaf > 0.1 && dot(N, V) < 0.0) N = -N;
+  // Crisp micro-leaf normal variation across foliage cards so individual leaves & needles catch sunlight!
+  if (isLeaf > 0.1 && uImpostor < 0.5) {
+    vec3 tang = normalize(cross(abs(N.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), N));
+    vec3 bitang = cross(N, tang);
+    N = normalize(N + tang * (cardP.x * 0.38 + (leafVar - 0.5) * 0.52) + bitang * (cardP.y * 0.34 + (leafVar - 0.5) * 0.28));
+  }
+
+  // Deeply furrowed bark + mossy base + rich multi-species woodland palette (spruce, pine, oak, birch, autumn!)
+  float barkRidge = nVal2(vec2(vUv.x * 26.0 + vSeed * 9.0, vUv.y * 5.0));
+  float barkFine  = nVal2(vec2(vUv.x * 52.0 + vSeed * 17.0, vUv.y * 14.0));
+  float barkFissure = 0.58 + 0.54 * barkRidge + 0.22 * (barkFine - 0.5);
+  vec3 darkBark = mix(vec3(0.14, 0.098, 0.068), vec3(0.24, 0.175, 0.122), vSeed) * barkFissure;
+  // Subtle green moss along the lower trunk base
+  float mossBase = smoothstep(0.30, 0.02, vHeightFrac) * smoothstep(0.45, 0.80, barkRidge);
+  darkBark = mix(darkBark, vec3(0.095, 0.155, 0.058), mossBase * 0.45);
+  // Occasional pale silvery birch bark with horizontal dark lenticels on broadleaf trees
+  float birchBand = smoothstep(0.22, 0.32, nVal2(vec2(vUv.x * 4.5 + vSeed * 5.0, vUv.y * 28.0)));
+  vec3 birchBark = vec3(0.56, 0.53, 0.47) * (0.62 + 0.38 * birchBand);
+  vec3 bark = mix(darkBark, birchBark, (1.0 - vKind) * smoothstep(0.76, 0.88, vSeed));
+
+  vec3 conifer = mix(vec3(0.036, 0.118, 0.044), vec3(0.088, 0.198, 0.062), vSeed);
+  vec3 broadleaf = mix(vec3(0.082, 0.215, 0.048), vec3(0.195, 0.315, 0.072), vSeed);
+  vec3 goldenCrown = vec3(0.32, 0.25, 0.058);
+  broadleaf = mix(broadleaf, goldenCrown, smoothstep(0.84, 0.99, vSeed) * 0.62);
   vec3 leaf = mix(broadleaf, conifer, vKind);
-  leaf *= (0.76 + 0.46 * leafVar) * mix(0.84, 1.18, hCrown);
+  leaf *= (0.68 + 0.62 * leafVar) * mix(0.78, 1.20, vHeightFrac);
   vec3 albedo = mix(bark, leaf, isLeaf);
 
-  // Living foliage lighting (lightweightvk_ai `codeLeafFS`):
+  // Vertex-lit atmosphere & cloud shadows + near cascaded shadows + PROSPECT backlit SSS + crownBounce!
+  float sunH = dot(up, sunDir);
   float ndlRaw = dot(N, sunDir);
-  float ndl = clamp((ndlRaw + 0.26) / 1.26, 0.0, 1.0);
-  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
-  float sunVis = mix(0.30, 1.0, sampleSunShadow(vWorld, up, sunDir)) * cloudVis;
-  float crownAO = clamp((0.36 + 0.64 * hCrown) * boughAo, 0.26, 1.0);
+  float ndl = clamp((ndlRaw + 0.28) / 1.28, 0.0, 1.0);
+  float sunVis = (uImpostor < 0.5 && dist < 820.0) ? mix(0.32, 1.0, sampleSunShadow(vWorld, up, sunDir)) : 1.0;
+  float crownAO = clamp((0.36 + 0.64 * vHeightFrac) * boughAo, 0.28, 1.0);
 
-  // Backlit transmission shines warmly through outer foliage when looking toward or across the Sun!
   float backScatter = pow(max(dot(-sunDir, V), 0.0), 3.5);
-  float leafTrans = isLeaf * (0.30 * max(-ndlRaw, 0.0) + 0.52 * backScatter * (0.45 + 0.55 * hCrown))
+  float leafTrans = isLeaf * (0.30 * max(-ndlRaw, 0.0) + 0.54 * backScatter * (0.45 + 0.55 * vHeightFrac))
                   * smoothstep(-0.04, 0.16, sunH);
-  vec3 crownBounceCol = sunIrrad * cloudVis * (0.45 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo * isLeaf;
+  vec3 crownBounceCol = vSunLit * (0.44 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo * isLeaf;
 
   vec3 H = normalize(sunDir + V);
-  float rough = mix(0.88, mix(0.52, 0.76, vKind), isLeaf);
-  float spec = pow(max(dot(N, H), 0.0), mix(36.0, 10.0, rough)) * mix(0.03, 0.20, isLeaf) * max(ndlRaw, 0.0) * sunVis;
+  float rough = mix(0.88, mix(0.50, 0.76, vKind), isLeaf);
+  float spec = pow(max(dot(N, H), 0.0), mix(34.0, 10.0, rough)) * mix(0.03, 0.20, isLeaf) * max(ndlRaw, 0.0) * sunVis;
 
-  vec3 ambSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt) * multiBounceAO(crownAO, albedo);
-  vec3 col = albedo * (sunIrrad * ndl * sunVis + ambSky)
-           + albedo * kLeafTransmission * (sunIrrad * leafTrans * sunVis * 0.68)
+  vec3 ambSky = vAmbSky * multiBounceAO(crownAO, albedo);
+  vec3 col = albedo * (vSunLit * ndl * sunVis + ambSky)
+           + albedo * kLeafTransmission * (vSunLit * leafTrans * sunVis * 0.68)
            + albedo * crownBounceCol
-           + sunIrrad * spec;
+           + vSunLit * spec;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#

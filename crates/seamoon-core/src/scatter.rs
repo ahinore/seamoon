@@ -71,11 +71,6 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let feat = terrain_features(d.x, d.y, d.z, h, slope, m);
 
             let h_pick = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 37);
-            let h_sz = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 53);
-            let rot = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 71) * std::f64::consts::TAU;
-
-            let world_p = d.scale(R_EARTH + h);
-            let rel = world_p.sub(cell_center);
 
             // 1. Procedural 3D City Buildings (street-grid blocks with open avenues + dramatic skyline!)
             if feat.urban > 0.14 && slope < 0.24 {
@@ -134,18 +129,74 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 continue;
             }
 
-            // 2. Strict Forest-Only 3D Trees (NEVER in open meadows, deserts, or cities!)
-            if feat.forest > 0.22 && feat.urban < 0.14 && h_pick < feat.forest * 0.95 {
+            // 2. Dense Multi-Age Forest Groves (3-6 clustered trees per forest grove -> real woodland canopy!)
+            if feat.forest > 0.16 && feat.urban < 0.14 && h_pick < (0.32 + feat.forest * 0.68) {
                 let lat = d.y.abs();
-                let is_conifer = lat > 0.48 || h > 680.0;
-                let trunk_h = 11.0 + 18.0 * h_sz;
-                let crown_w = if is_conifer { trunk_h * 0.46 } else { trunk_h * 0.68 };
-                out.trees.extend_from_slice(&[
-                    rel.x as f32, rel.y as f32, rel.z as f32,
-                    crown_w as f32, trunk_h as f32, rot as f32,
-                    h_sz as f32, if is_conifer { 1.0 } else { 0.0 },
-                ]);
-                out.tree_count += 1;
+                let grove_n: usize = if mobile {
+                    if feat.forest > 0.52 { 4 } else { 2 }
+                } else if feat.forest > 0.56 {
+                    6
+                } else if feat.forest > 0.34 {
+                    4
+                } else {
+                    3
+                };
+                for ti in 0..grove_n {
+                    let t_seed = seed_base.wrapping_add((ti as i32) * 3571 + 19);
+                    let ang = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 7) * std::f64::consts::TAU;
+                    let rad_m = if ti == 0 {
+                        0.0
+                    } else {
+                        8.5 + 19.5 * hash3a(gx as i32, gy as i32, ti as i32, t_seed + 13).sqrt()
+                    };
+                    let td = if ti == 0 {
+                        d
+                    } else {
+                        let off = t1.scale(ang.cos() * rad_m / R_EARTH).add(t2.scale(ang.sin() * rad_m / R_EARTH));
+                        d.add(off).normalize()
+                    };
+                    // Sample at L16 terrain spacing (5.45m) so trees sit flush on slopes with ZERO floating!
+                    let th = terrain_height(td.x, td.y, td.z, 5.45);
+                    if th < 18.0 || th > 2800.0 {
+                        continue;
+                    }
+                    let sz_rnd = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 53);
+                    let sp_rnd = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 79);
+                    let t_rot = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 97) * std::f64::consts::TAU;
+
+                    // Natural species distribution by latitude & elevation (mixed conifer + broadleaf woodland!)
+                    let conifer_prob = if lat > 0.56 || th > 720.0 {
+                        0.76
+                    } else if lat > 0.40 || th > 420.0 {
+                        0.50
+                    } else {
+                        0.26
+                    };
+                    let is_conifer = sp_rnd < conifer_prob;
+
+                    // Multi-age canopy stratification: tall dominant giants + medium trees + understory saplings
+                    let age_scale = if ti == 0 {
+                        0.84 + 0.42 * sz_rnd
+                    } else if ti < 3 {
+                        0.62 + 0.44 * sz_rnd
+                    } else {
+                        0.42 + 0.36 * sz_rnd
+                    };
+                    let trunk_h = (12.0 + 16.5 * age_scale) * if is_conifer { 1.12 } else { 0.90 };
+                    let crown_w = if is_conifer {
+                        trunk_h * (0.50 + 0.16 * sz_rnd)
+                    } else {
+                        trunk_h * (0.78 + 0.24 * sz_rnd)
+                    };
+                    let twp = td.scale(R_EARTH + th - 0.35);
+                    let trel = twp.sub(cell_center);
+                    out.trees.extend_from_slice(&[
+                        trel.x as f32, trel.y as f32, trel.z as f32,
+                        crown_w as f32, trunk_h as f32, t_rot as f32,
+                        sz_rnd as f32, if is_conifer { 1.0 } else { 0.0 },
+                    ]);
+                    out.tree_count += 1;
+                }
             }
         }
     }
@@ -153,75 +204,210 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     (cell_center, out)
 }
 
-/// Build organic multi-tiered procedural woodland tree mesh (interleaved pos3 + norm3 + colorPart1).
-/// `colorPart`: 0.0 = furrowed bark trunk, 0.55..1.0 = inner shaded boughs -> outer sunlit foliage tips!
-pub fn build_tree_unit_mesh() -> (Vec<f32>, Vec<u16>) {
-    let mut v: Vec<f32> = Vec::new();
-    let mut idx: Vec<u16> = Vec::new();
+/// Tree interleaved vertex stride: pos3 + norm3 + uv2 + part1 = 9 floats (36 bytes).
+/// `part`: 0.0 = furrowed bark trunk/branches, 0.50..1.0 = alpha-cutout foliage card with crown AO!
+pub const TREE_VERTEX_STRIDE: usize = 9;
 
-    let push_v = |v: &mut Vec<f32>, x: f32, y: f32, z: f32, nx: f32, ny: f32, nz: f32, part: f32| -> u16 {
-        let id = (v.len() / 7) as u16;
-        v.extend_from_slice(&[x, y, z, nx, ny, nz, part]);
-        id
-    };
-
-    // Tapered organic trunk with root flare (6-sided, 2 segments, y=-0.10..0.68)
-    let t_segs = 6usize;
-    let trunk_rings = [(-0.10f32, 0.135f32), (0.24, 0.082), (0.68, 0.032)];
-    for r_idx in 0..(trunk_rings.len() - 1) {
-        let (y0, r0) = trunk_rings[r_idx];
-        let (y1, r1) = trunk_rings[r_idx + 1];
-        let base = (v.len() / 7) as u16;
-        for i in 0..t_segs {
-            let a = (i as f32) * std::f32::consts::TAU / (t_segs as f32);
-            let (sa, ca) = a.sin_cos();
-            push_v(&mut v, ca * r0, y0, sa * r0, ca, 0.08, sa, 0.0);
-            push_v(&mut v, ca * r1, y1, sa * r1, ca, 0.08, sa, 0.0);
-        }
-        for i in 0..t_segs {
-            let n = (i + 1) % t_segs;
-            let a = base + (i * 2) as u16;
-            let b = base + (i * 2 + 1) as u16;
-            let c = base + (n * 2) as u16;
-            let d = base + (n * 2 + 1) as u16;
-            idx.extend_from_slice(&[a, c, b, b, c, d]);
-        }
-    }
-
-    // 4 staggered, organically jagged drooping bough whorls (~2x fewer tris than 5x12 while keeping crisp pine silhouette!)
-    let tiers = [
-        (0.22f32, 0.50f32, 0.56f32, 0.15f32, 0.055f32),
-        (0.40,    0.68,    0.47,    0.94,    0.046),
-        (0.58,    0.86,    0.36,    1.78,    0.036),
-        (0.76,    1.05,    0.22,    2.62,    0.024),
+/// Helper to emit a double-sided foliage card quad into a 9-float tree vertex buffer.
+#[allow(clippy::too_many_arguments)]
+fn push_foliage_card(
+    v: &mut Vec<f32>,
+    idx: &mut Vec<u16>,
+    center: [f32; 3],
+    right: [f32; 3],
+    up_v: [f32; 3],
+    normal: [f32; 3],
+    hw: f32,
+    hh: f32,
+    ao_bot: f32,
+    ao_top: f32,
+) {
+    let base = (v.len() / TREE_VERTEX_STRIDE) as u16;
+    let corners = [
+        (-1.0f32, -1.0f32, 0.0f32, 0.0f32, ao_bot),
+        ( 1.0,    -1.0,    1.0,    0.0,    ao_bot),
+        ( 1.0,     1.0,    1.0,    1.0,    ao_top),
+        (-1.0,     1.0,    0.0,    1.0,    ao_top),
     ];
-    let n_ring = 8usize; // alternating outer bough tips & tucked inner notches -> rich jagged silhouette!
-    for (ti, &(yb, yt, rad, twist, droop)) in tiers.iter().enumerate() {
-        let apex = push_v(&mut v, 0.0, yt, 0.0, 0.0, 1.0, 0.0, 1.0);
-        let under = push_v(&mut v, 0.0, yb + 0.06, 0.0, 0.0, -0.85, 0.0, 0.58);
-        let ring = (v.len() / 7) as u16;
-        for i in 0..n_ring {
-            let a = (i as f32) * std::f32::consts::TAU / (n_ring as f32) + twist;
+    for (sx, sy, u, vv, part) in corners {
+        let px = center[0] + right[0] * (sx * hw) + up_v[0] * (sy * hh);
+        let py = center[1] + right[1] * (sx * hw) + up_v[1] * (sy * hh);
+        let pz = center[2] + right[2] * (sx * hw) + up_v[2] * (sy * hh);
+        v.extend_from_slice(&[px, py, pz, normal[0], normal[1], normal[2], u, vv, part]);
+    }
+    idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Helper to emit a tapered wooden trunk or limb segment between `p0` and `p1`.
+#[allow(clippy::too_many_arguments)]
+fn push_branch_seg(
+    v: &mut Vec<f32>,
+    idx: &mut Vec<u16>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    r0: f32,
+    r1: f32,
+    segs: usize,
+) {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dz = p1[2] - p0[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-5);
+    let ax = dx / len;
+    let ay = dy / len;
+    let az = dz / len;
+    // Build orthonormal basis perpendicular to branch axis
+    let (rx, ry, rz) = if ay.abs() < 0.92 {
+        let cx = az;
+        let cz = -ax;
+        let cl = (cx * cx + cz * cz).sqrt().max(1e-5);
+        (cx / cl, 0.0, cz / cl)
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+    let ux = ay * rz - az * ry;
+    let uy = az * rx - ax * rz;
+    let uz = ax * ry - ay * rx;
+
+    let base = (v.len() / TREE_VERTEX_STRIDE) as u16;
+    for i in 0..segs {
+        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
+        let (sa, ca) = a.sin_cos();
+        let nx = rx * ca + ux * sa;
+        let ny = ry * ca + uy * sa;
+        let nz = rz * ca + uz * sa;
+        let u = (i as f32) / (segs as f32);
+        v.extend_from_slice(&[p0[0] + nx * r0, p0[1] + ny * r0, p0[2] + nz * r0, nx, ny, nz, u, 0.0, 0.0]);
+        v.extend_from_slice(&[p1[0] + nx * r1, p1[1] + ny * r1, p1[2] + nz * r1, nx, ny, nz, u, 1.0, 0.0]);
+    }
+    for i in 0..segs {
+        let n = (i + 1) % segs;
+        let a = base + (i * 2) as u16;
+        let b = base + (i * 2 + 1) as u16;
+        let c = base + (n * 2) as u16;
+        let d = base + (n * 2 + 1) as u16;
+        idx.extend_from_slice(&[a, c, b, b, c, d]);
+    }
+}
+
+/// Species A: Procedural Multi-Bough Pine / Spruce Conifer (`9`-float vertex stride, ~84 tris!).
+/// Tapered root-flared trunk + 5 tiers of drooping, crossed feathery pine-needle bough spray cards!
+pub fn build_conifer_unit_mesh() -> (Vec<f32>, Vec<u16>) {
+    let mut v: Vec<f32> = Vec::with_capacity(140 * TREE_VERTEX_STRIDE);
+    let mut idx: Vec<u16> = Vec::with_capacity(280);
+
+    // Tapered root-flared wooden trunk (5-sided, 2 segments -> 20 tris, slender natural conifer bole)
+    push_branch_seg(&mut v, &mut idx, [0.0, -0.08, 0.0], [0.008, 0.34, -0.008], 0.078, 0.044, 5);
+    push_branch_seg(&mut v, &mut idx, [0.008, 0.34, -0.008], [0.0, 0.90, 0.0], 0.044, 0.011, 5);
+
+    // 5 organically staggered whorls of sweeping, horizontally-shingled drooping spruce/pine boughs!
+    // (y_attach, bough_len, card_hw, card_hh, count, twist, ao)
+    let whorls: [(f32, f32, f32, f32, usize, f32, f32); 5] = [
+        (0.24, 0.40, 0.35, 0.145, 6, 0.12, 0.56),
+        (0.41, 0.33, 0.30, 0.135, 6, 0.65, 0.66),
+        (0.57, 0.25, 0.24, 0.125, 5, 1.24, 0.78),
+        (0.72, 0.17, 0.18, 0.115, 5, 1.92, 0.88),
+        (0.86, 0.09, 0.13, 0.110, 4, 2.55, 0.96),
+    ];
+    for (wi, &(y_att, blen, hw, hh, cnt, twist, ao)) in whorls.iter().enumerate() {
+        for i in 0..cnt {
+            let a = (i as f32) * std::f32::consts::TAU / (cnt as f32) + twist;
+            let asym = 0.84 + 0.30 * (((i * 11 + wi * 7) as f32) * 1.43).sin().abs();
             let (sa, ca) = a.sin_cos();
-            let is_tip = (i & 1) == 0;
-            // Deterministic per-branch organic asymmetry
-            let asym = 0.88 + 0.24 * (((i * 7 + ti * 13) as f32) * 1.37).sin().abs();
-            let r = if is_tip { rad * asym } else { rad * 0.62 * asym };
-            let y = if is_tip { yb - droop * asym } else { yb + 0.045 };
-            let part = if is_tip { 1.0 } else { 0.72 };
-            let ny = if is_tip { 0.42 } else { 0.62 };
-            let nx = ca * 0.88;
-            let nz = sa * 0.88;
-            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
-            push_v(&mut v, ca * r, y, sa * r, nx / nlen, ny / nlen, nz / nlen, part);
-        }
-        for i in 0..n_ring {
-            let n = (i + 1) % n_ring;
-            // Upper sunlit bough canopy + shaded underside canopy
-            idx.extend_from_slice(&[ring + i as u16, ring + n as u16, apex]);
-            idx.extend_from_slice(&[ring + n as u16, ring + i as u16, under]);
+            let dist = blen * asym;
+            let droop = 0.085 * (1.0 - y_att * 0.65);
+            let cx = ca * dist;
+            let cy = y_att - droop * asym;
+            let cz = sa * dist;
+
+            // Shingled ~42-deg outward-sweeping bough plane so distinct layered pine tiers & air gaps read crisply!
+            let rx = -sa;
+            let rz = ca;
+            let ux = ca * 0.68;
+            let uy = 0.73;
+            let uz = sa * 0.68;
+            let nlen = (ca * ca * 0.62 + 0.56 + sa * sa * 0.62).sqrt();
+            let nrm = [ca * 0.79 / nlen, 0.75 / nlen, sa * 0.79 / nlen];
+            push_foliage_card(
+                &mut v, &mut idx,
+                [cx, cy, cz],
+                [rx, 0.0, rz],
+                [ux, uy, uz],
+                nrm,
+                hw * asym,
+                hh * asym,
+                (ao - 0.10).max(0.46),
+                (ao + 0.08).min(1.0),
+            );
         }
     }
+    // Crossed leader spire cards at top (y=0.92..1.08)
+    push_foliage_card(&mut v, &mut idx, [0.0, 0.97, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.85, 0.52], 0.09, 0.13, 0.88, 1.0);
+    push_foliage_card(&mut v, &mut idx, [0.0, 0.97, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.52, 0.85, 0.0], 0.09, 0.13, 0.88, 1.0);
+
+    (v, idx)
+}
+
+/// Species B: Procedural Branching Broadleaf Oak / Birch (`9`-float vertex stride, ~88 tris!).
+/// Real slender root-flared wooden trunk + 4 Y-forked limbs + 22 billowing crossed leaf-cluster cards!
+pub fn build_broadleaf_unit_mesh() -> (Vec<f32>, Vec<u16>) {
+    let mut v: Vec<f32> = Vec::with_capacity(140 * TREE_VERTEX_STRIDE);
+    let mut idx: Vec<u16> = Vec::with_capacity(290);
+
+    // Slender root-flared main trunk -> fork at y=0.39 (5-sided -> 10 tris)
+    push_branch_seg(&mut v, &mut idx, [0.0, -0.08, 0.0], [0.012, 0.39, -0.008], 0.068, 0.042, 5);
+    // 4 primary Y-forked wooden limbs reaching gracefully into the crown (4-sided -> 32 tris)
+    let limbs: [([f32; 3], f32, f32); 4] = [
+        ([ 0.27, 0.72,  0.17], 0.033, 0.011),
+        ([-0.26, 0.69,  0.19], 0.032, 0.011),
+        ([-0.15, 0.75, -0.25], 0.030, 0.011),
+        ([ 0.22, 0.66, -0.23], 0.029, 0.011),
+    ];
+    for &(tip, r0, r1) in &limbs {
+        push_branch_seg(&mut v, &mut idx, [0.015, 0.36, -0.01], tip, r0, r1, 4);
+    }
+
+    // Billowing crossed leaf-cluster cards anchored around the 4 limb tips + central sunlit crown (22 cards = 44 tris!)
+    // (cx, cy, cz, hw, hh, ao)
+    let clusters: [([f32; 3], f32, f32, f32); 11] = [
+        ([ 0.00, 0.86,  0.00], 0.32, 0.24, 0.96), // crown apex
+        ([ 0.28, 0.74,  0.18], 0.30, 0.22, 0.84),
+        ([-0.27, 0.71,  0.20], 0.30, 0.22, 0.82),
+        ([-0.16, 0.76, -0.26], 0.29, 0.22, 0.86),
+        ([ 0.23, 0.68, -0.24], 0.28, 0.21, 0.78),
+        ([ 0.34, 0.56, -0.04], 0.26, 0.19, 0.68),
+        ([-0.33, 0.54, -0.06], 0.26, 0.19, 0.66),
+        ([ 0.04, 0.58,  0.34], 0.27, 0.20, 0.70),
+        ([-0.04, 0.55, -0.33], 0.26, 0.19, 0.65),
+        ([ 0.14, 0.83, -0.10], 0.25, 0.20, 0.92),
+        ([-0.15, 0.82,  0.09], 0.25, 0.20, 0.90),
+    ];
+    for (ci, &(c, hw, hh, ao)) in clusters.iter().enumerate() {
+        let len = (c[0] * c[0] + (c[1] - 0.52) * (c[1] - 0.52) + c[2] * c[2]).sqrt().max(1e-4);
+        let nrm = [c[0] / len, ((c[1] - 0.52) / len + 0.38).min(1.0), c[2] / len];
+        let nl = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt().max(1e-4);
+        let n = [nrm[0] / nl, nrm[1] / nl, nrm[2] / nl];
+
+        // Pair of crossed organic leaf-cluster cards at ~75 deg so foliage looks full from EVERY view angle!
+        let a0 = (ci as f32) * 0.91;
+        let a1 = a0 + 1.32;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        push_foliage_card(&mut v, &mut idx, c, [c0, 0.12, s0], [-s0 * 0.18, 0.98, c0 * 0.18], n, hw, hh, (ao - 0.14).max(0.45), ao);
+        push_foliage_card(&mut v, &mut idx, c, [c1, -0.10, s1], [s1 * 0.16, 0.98, -c1 * 0.16], n, hw * 0.92, hh * 0.95, (ao - 0.14).max(0.45), ao);
+    }
+
+    (v, idx)
+}
+
+/// Ultra-Lightweight Distant Forest Canopy Impostor Mesh (2 crossed vertical quads = ONLY 4 TRIS!).
+/// Drawn for thousands of distant forest trees (760m .. 10 km) with 1:1 pine/broadleaf silhouette in `tree_fs`!
+pub fn build_tree_impostor_mesh() -> (Vec<f32>, Vec<u16>) {
+    let mut v: Vec<f32> = Vec::with_capacity(8 * TREE_VERTEX_STRIDE);
+    let mut idx: Vec<u16> = Vec::with_capacity(12);
+    // Card A (X-aligned) + Card B (Z-aligned), spanning y = -0.06..1.06, xz = -0.58..0.58
+    push_foliage_card(&mut v, &mut idx, [0.0, 0.50, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.45, 0.89], 0.58, 0.56, 0.52, 1.0);
+    push_foliage_card(&mut v, &mut idx, [0.0, 0.50, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.89, 0.45, 0.0], 0.58, 0.56, 0.52, 1.0);
     (v, idx)
 }
 

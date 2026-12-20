@@ -32,7 +32,7 @@ use crate::grass::GpuGrassField;
 use crate::shaders::{
     bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs, earth_vs,
     grass_fs, grass_vs, moon_fs, present_sharpen_fs, scatter_vs, sea_fs, sea_vs, sky_stars_fs,
-    taa_fs, tree_fs, FULLSCREEN_TRI_VS,
+    taa_fs, tree_fs, tree_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -193,6 +193,8 @@ pub struct WebGlRenderer {
     u_moon_center: Option<WebGlUniformLocation>,
     u_moon_scale: Option<WebGlUniformLocation>,
     u_moon_morph: Option<WebGlUniformLocation>,
+    u_tree_lod: Option<WebGlUniformLocation>,
+    u_tree_impostor: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
     u_taa_delta_org: Option<WebGlUniformLocation>,
@@ -271,7 +273,7 @@ impl WebGlRenderer {
         let earth_prog = link_program(&gl, &e_vs, &earth_fs(), "earth")?;
         let sea_prog = link_program(&gl, &sea_vs(), &sea_fs(), "sea")?;
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
-        let tree_prog = link_program(&gl, &sc_vs, &tree_fs(), "trees")?;
+        let tree_prog = link_program(&gl, &tree_vs(), &tree_fs(), "trees")?;
         let bldg_prog = link_program(&gl, &sc_vs, &building_fs(), "buildings")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
@@ -303,9 +305,6 @@ impl WebGlRenderer {
         set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        if let Some(loc) = gl.get_uniform_location(&tree_prog, "uWindEnable") {
-            gl.uniform1f(Some(&loc), 1.0);
-        }
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         if let Some(loc) = gl.get_uniform_location(&bldg_prog, "uWindEnable") {
             gl.uniform1f(Some(&loc), 0.0);
@@ -333,6 +332,8 @@ impl WebGlRenderer {
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
         let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
+        let u_tree_lod = gl.get_uniform_location(&tree_prog, "uLodParams");
+        let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
         let u_taa_delta_org = gl.get_uniform_location(&taa_prog, "uDeltaOrigin");
@@ -458,6 +459,8 @@ impl WebGlRenderer {
             u_moon_center,
             u_moon_scale,
             u_moon_morph,
+            u_tree_lod,
+            u_tree_impostor,
             u_bloom_mode,
             u_taa_prev_vp,
             u_taa_delta_org,
@@ -669,8 +672,7 @@ impl WebGlRenderer {
                 allow_new_scatter,
             )
         } else {
-            self.scatter.trees.begin_frame();
-            self.scatter.buildings.begin_frame();
+            self.scatter.clear_frame();
             0
         };
         // Update 1-draw-call 3D wind-animated grass ring around the camera near Earth's surface!
@@ -837,19 +839,54 @@ impl WebGlRenderer {
             }
         }
 
-        // 4c. Batched GPU Instanced Forest Trees (1 single draw call for ALL trees!)
-        if self.scatter.trees.inst_count > 0 {
+        // 4c. 2-Tier Multi-Species Instanced Forest (Near Branching Conifers + Broadleafs + Far 4-Tri Impostors!)
+        if self.scatter.total_tree_count() > 0 {
+            let (fade_in, fade_out) = GpuScatterSystem::near_lod_dist(self.mobile, self.quality);
             gl.disable(GL::CULL_FACE);
             gl.use_program(Some(&self.tree_prog));
-            gl.bind_vertex_array(Some(&self.scatter.trees.vao));
-            gl.draw_elements_instanced_with_i32(
-                GL::TRIANGLES,
-                self.scatter.trees.index_count,
-                GL::UNSIGNED_SHORT,
-                0,
-                self.scatter.trees.inst_count,
-            );
-            draw_calls += 1;
+
+            // Near/Mid Tier: Detailed 3D branching trees (crossfading smoothly out across fade_in..fade_out!)
+            if self.scatter.conifers.inst_count > 0 || self.scatter.broadleafs.inst_count > 0 {
+                gl.uniform4f(self.u_tree_lod.as_ref(), 0.0, 0.0, fade_in, fade_out);
+                gl.uniform1f(self.u_tree_impostor.as_ref(), 0.0);
+                if self.scatter.conifers.inst_count > 0 {
+                    gl.bind_vertex_array(Some(&self.scatter.conifers.vao));
+                    gl.draw_elements_instanced_with_i32(
+                        GL::TRIANGLES,
+                        self.scatter.conifers.index_count,
+                        GL::UNSIGNED_SHORT,
+                        0,
+                        self.scatter.conifers.inst_count,
+                    );
+                    draw_calls += 1;
+                }
+                if self.scatter.broadleafs.inst_count > 0 {
+                    gl.bind_vertex_array(Some(&self.scatter.broadleafs.vao));
+                    gl.draw_elements_instanced_with_i32(
+                        GL::TRIANGLES,
+                        self.scatter.broadleafs.index_count,
+                        GL::UNSIGNED_SHORT,
+                        0,
+                        self.scatter.broadleafs.inst_count,
+                    );
+                    draw_calls += 1;
+                }
+            }
+
+            // Far Forest Canopy Tier: Ultra-light 4-tri crossed impostors blanketing distant mountainsides!
+            if self.scatter.impostors.inst_count > 0 {
+                gl.uniform4f(self.u_tree_lod.as_ref(), fade_in, fade_out, 0.0, 0.0);
+                gl.uniform1f(self.u_tree_impostor.as_ref(), 1.0);
+                gl.bind_vertex_array(Some(&self.scatter.impostors.vao));
+                gl.draw_elements_instanced_with_i32(
+                    GL::TRIANGLES,
+                    self.scatter.impostors.index_count,
+                    GL::UNSIGNED_SHORT,
+                    0,
+                    self.scatter.impostors.inst_count,
+                );
+                draw_calls += 1;
+            }
             gl.enable(GL::CULL_FACE);
         }
 
@@ -1083,7 +1120,7 @@ impl WebGlRenderer {
             sea_tiles: sea_drawn,
             sea_tris: sea_drawn * ((self.sea_gpu.index_count as usize) / 3),
             moon_tiles: moon_drawn,
-            tree_inst: self.scatter.trees.inst_count,
+            tree_inst: self.scatter.total_tree_count(),
             bldg_inst: self.scatter.buildings.inst_count,
             draw_calls,
             reversed_z: self.reversed_z,
