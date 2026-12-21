@@ -12,19 +12,27 @@ export class NavMapOverlay {
   private visible = true;
   private lastSampleLat = 999;
   private lastSampleLon = 999;
+  private lastSampleRadiusM = 12000;
+  private curRadiusM = 12000;
   private lastSampleMs = 0;
   private readonly grid: number;
-  private readonly radiusM = 16000;
 
   constructor(canvas: HTMLCanvasElement, isMobile = false) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
-    this.grid = isMobile ? 30 : 38;
+    this.grid = isMobile ? 32 : 44;
     this.offscreen = document.createElement('canvas');
     this.offscreen.width = this.grid;
     this.offscreen.height = this.grid;
     this.offCtx = this.offscreen.getContext('2d')!;
     this.imgData = this.offCtx.createImageData(this.grid, this.grid);
+  }
+
+  /** Compute altitude-adaptive surface map radius: ~10 km near ground -> ~180 km at 10 km alt -> ~1,800 km at 150+ km alt! */
+  private computeTargetRadiusM(altM: number): number {
+    const a = Math.max(0, altM);
+    const r = 10_000 + Math.pow(a, 0.88) * 52;
+    return Math.max(10_000, Math.min(1_800_000, r));
   }
 
   setVisible(v: boolean) {
@@ -45,7 +53,6 @@ export class NavMapOverlay {
     if (!this.visible) return;
     const st = engine.nav_state();
     const lat = st[0], lon = st[1], hdg = st[2], altM = st[3], onMoon = st[4] > 0.5;
-    const cityDx = st[5], cityDz = st[6], cityDist = st[7];
     const moonX = st[8], moonZ = st[9], camX = st[10], camZ = st[11];
 
     const w = this.canvas.width;
@@ -67,50 +74,87 @@ export class NavMapOverlay {
     const r = Math.min(w, h) * 0.38;
 
     const inVoyage = engine.mode_id() === 3;
-    const isSpace = altM > 35_000 || inVoyage;
+    const isSpace = altM > 200_000 || inVoyage;
     if (!isSpace && !onMoon) {
-      // Only re-sample Rust WASM topographic bitmap on initial frame or after moving > ~450m!
-      // Eliminates 20-40ms idle stutter spikes completely!
-      const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > 0.004;
+      const targetRadiusM = this.computeTargetRadiusM(altM);
+      if (this.lastSampleMs === 0) {
+        this.curRadiusM = targetRadiusM;
+      } else {
+        this.curRadiusM += (targetRadiusM - this.curRadiusM) * 0.22;
+      }
+
+      // Re-sample when moving >= ~5% of current map radius OR when altitude zoom shifts radius >= 14%!
+      const moveDegThresh = Math.max(0.0025, (this.curRadiusM / 6_371_000) * (180 / Math.PI) * 0.055);
+      const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > moveDegThresh;
+      const zoomed = Math.abs(this.curRadiusM - this.lastSampleRadiusM) / Math.max(1, this.lastSampleRadiusM) > 0.14;
       const elapsed = nowMs - this.lastSampleMs;
-      if (this.lastSampleMs === 0 || (moved && elapsed > 900)) {
-        const bytes = engine.sample_surface_map(this.radiusM, this.grid);
+      let resampled = false;
+      if (this.lastSampleMs === 0 || (zoomed && elapsed > 180) || (moved && elapsed > 550)) {
+        const bytes = engine.sample_surface_map(this.curRadiusM, this.grid);
         this.imgData.data.set(bytes);
         this.offCtx.putImageData(this.imgData, 0, 0);
         this.lastSampleLat = lat;
         this.lastSampleLon = lon;
+        this.lastSampleRadiusM = this.curRadiusM;
         this.lastSampleMs = nowMs;
+        resampled = true;
       }
 
-      // Draw circular topographic radar rotated by player heading (heading-up!)
+      // Refresh city coordinates from latest sample if we just re-sampled this frame
+      const st2 = resampled ? engine.nav_state() : st;
+      const cDx = st2[5], cDz = st2[6], cDist = st2[7];
+      const zoomScale = Math.max(0.65, Math.min(1.55, this.lastSampleRadiusM / Math.max(1, this.curRadiusM)));
+      const radiusKm = this.curRadiusM * 0.001;
+
+      // Draw circular topographic radar rotated by player heading (heading-up!) with smooth live zoom scaling
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.clip();
+      ctx.fillStyle = '#071428';
+      ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
       ctx.translate(cx, cy);
       ctx.rotate((-hdg * Math.PI) / 180);
-      ctx.drawImage(this.offscreen, -r, -r, r * 2, r * 2);
+      const drawR = r * zoomScale;
+      ctx.drawImage(this.offscreen, -drawR, -drawR, drawR * 2, drawR * 2);
 
-      // Nearest city diamond marker
-      if (cityDist >= 0) {
-        const mx = (cityDx / (this.radiusM * 0.001)) * r;
-        const my = -(cityDz / (this.radiusM * 0.001)) * r;
+      // Nearest city glowing diamond marker (clamped inside radar ring with directional beacon if near edge!)
+      if (cDist >= 0) {
+        const rawX = (cDx / radiusKm) * r;
+        const rawY = -(cDz / radiusKm) * r;
+        const dPix = Math.hypot(rawX, rawY);
+        const clamped = dPix > r - 7;
+        const mx = clamped ? (rawX / dPix) * (r - 7) : rawX;
+        const my = clamped ? (rawY / dPix) * (r - 7) : rawY;
+
+        ctx.strokeStyle = 'rgba(255, 224, 102, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(mx, my, 7.5, 0, Math.PI * 2);
+        ctx.stroke();
+
         ctx.fillStyle = '#ffd54f';
         ctx.strokeStyle = '#1b1400';
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.moveTo(mx, my - 5);
-        ctx.lineTo(mx + 5, my);
-        ctx.lineTo(mx, my + 5);
-        ctx.lineTo(mx - 5, my);
+        ctx.moveTo(mx, my - 5.2);
+        ctx.lineTo(mx + 5.2, my);
+        ctx.lineTo(mx, my + 5.2);
+        ctx.lineTo(mx - 5.2, my);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
       }
       ctx.restore();
 
-      // Radar ring + player chevron
-      ctx.strokeStyle = 'rgba(155, 225, 255, 0.5)';
+      // Subtle concentric range ring (50% radius) + outer radar border
+      ctx.strokeStyle = 'rgba(155, 225, 255, 0.22)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(155, 225, 255, 0.55)';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -125,17 +169,25 @@ export class NavMapOverlay {
       ctx.closePath();
       ctx.fill();
 
-      // Labels
+      // Labels: title, current altitude-driven map radius, heading, lat/lon & nearest city distance
+      const rangeStr = radiusKm >= 100 ? `R:${Math.round(radiusKm)}km` : `R:${radiusKm.toFixed(0)}km`;
       ctx.fillStyle = '#dceaff';
       ctx.font = 'bold 10px system-ui, sans-serif';
-      ctx.fillText('地表マップ', 8, 14);
+      ctx.fillText(`地表マップ ${rangeStr}`, 8, 14);
       ctx.fillStyle = '#9ec2f0';
       ctx.font = '10px ui-monospace, monospace';
-      ctx.fillText(`${Math.round(hdg)}°`, w - 32, 14);
-      ctx.fillText(`${lat.toFixed(1)}°, ${lon.toFixed(1)}°`, 8, h - 7);
-      const cityTxt = cityDist >= 0 ? `都市 ${cityDist.toFixed(1)}km` : '都市 圏外';
-      ctx.fillStyle = cityDist >= 0 ? '#ffd54f' : '#8aa2c2';
-      ctx.fillText(cityTxt, w - 68, h - 7);
+      ctx.fillText(`${Math.round(hdg)}°`, w - 30, 14);
+      ctx.fillText(`${lat.toFixed(1)}°,${lon.toFixed(1)}°`, 8, h - 7);
+      const cityTxt =
+        cDist >= 0
+          ? cDist >= 100
+            ? `都市 ${Math.round(cDist)}km`
+            : `都市 ${cDist.toFixed(1)}km`
+          : '上昇で広域探索';
+      ctx.fillStyle = cDist >= 0 ? '#ffd54f' : '#8aa2c2';
+      ctx.textAlign = 'right';
+      ctx.fillText(cityTxt, w - 7, h - 7);
+      ctx.textAlign = 'left';
     } else {
       // 2D Earth-Moon Orbital Space Map
       ctx.fillStyle = '#dceaff';
