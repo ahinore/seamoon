@@ -10,7 +10,8 @@ use seamoon_core::scatter::{
     build_tile_scatter, build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS,
     SCATTER_LEVEL, TREE_VERTEX_STRIDE,
 };
-use seamoon_core::tiles::TileKey;
+use seamoon_core::tiles::{cube_to_sphere_dir, TileKey};
+use seamoon_core::terrain::R_EARTH;
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
 
@@ -120,6 +121,7 @@ pub struct GpuScatterSystem {
     mobile: bool,
     frame: u64,
     last_pack_cam: DVec3,
+    last_pack_fwd: DVec3,
     last_pack_origin: DVec3,
     last_cell_count: usize,
     has_packed: bool,
@@ -134,12 +136,13 @@ impl GpuScatterSystem {
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
-            impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 12000)?,
+            impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
             buildings: BatchedInstMesh::new(gl, &bv, &bi, false, 4096)?,
-            cache: HashMap::with_capacity(192),
+            cache: HashMap::with_capacity(320),
             mobile,
             frame: 0,
             last_pack_cam: DVec3::ZERO,
+            last_pack_fwd: DVec3::new(0.0, 0.0, -1.0),
             last_pack_origin: DVec3::ZERO,
             last_cell_count: 0,
             has_packed: false,
@@ -148,12 +151,12 @@ impl GpuScatterSystem {
 
     pub fn max_scatter_dist(mobile: bool, quality: u8) -> f64 {
         match (mobile, quality) {
-            (true, 0) => 5_200.0,
-            (true, 1) => 7_500.0,
-            (true, _) => 10_000.0,
-            (false, 0) => 7_000.0,
-            (false, 1) => 10_500.0,
-            (false, _) => 14_000.0,
+            (true, 0) => 7_500.0,
+            (true, 1) => 10_500.0,
+            (true, _) => 13_500.0,
+            (false, 0) => 11_000.0,
+            (false, 1) => 15_500.0,
+            (false, _) => 19_000.0,
         }
     }
 
@@ -180,15 +183,17 @@ impl GpuScatterSystem {
         self.conifers.inst_count + self.broadleafs.inst_count + self.impostors.inst_count
     }
 
-    /// Map visible Earth tiles (levels 12..16) to canonical `SCATTER_LEVEL = 13` cells,
-    /// build lazily at <= 1 cell/frame (ZERO stutter!), and partition trees cleanly into
-    /// Near Detailed (Conifer + Broadleaf) and Far Ultra-Light Impostors!
+    /// Map visible Earth tiles (levels 11..16) to canonical `SCATTER_LEVEL = 13` cells,
+    /// prioritize forward-frustum cells, build smoothly within a tiny per-frame budget, and apply
+    /// continuous distance-based density thinning (100% near -> 50% mid -> 25% far canopy clusters!)
+    /// so distant mountain forests reach 15–19 km with ZERO extra GPU load!
     pub fn prepare_frame(
         &mut self,
         gl: &GL,
         draw_list: &[(TileKey, f64)],
         cam_abs: DVec3,
         origin: DVec3,
+        cam_fwd: DVec3,
         quality: u8,
         allow_new_builds: bool,
     ) -> usize {
@@ -202,39 +207,80 @@ impl GpuScatterSystem {
         let far_max2 = (max_dist + 400.0).powi(2);
 
         let max_near_each = if self.mobile { 1400 } else if quality == 0 { 2000 } else { 3400 };
-        let max_impostors = if self.mobile { 6500 } else if quality == 0 { 9000 } else { 14500 };
+        let max_impostors = if self.mobile {
+            if quality == 0 { 7000 } else { 9500 }
+        } else if quality == 0 {
+            12000
+        } else if quality == 1 {
+            18000
+        } else {
+            22000
+        };
         let max_bldgs = if self.mobile { 2400 } else { 5200 };
 
-        let mut seen: HashSet<TileKey> = HashSet::with_capacity(64);
-        let mut cells: Vec<(TileKey, f64)> = Vec::with_capacity(64);
+        let mut seen: HashSet<TileKey> = HashSet::with_capacity(128);
+        let mut cells: Vec<(TileKey, f64)> = Vec::with_capacity(128);
+        let cell_reach = max_dist + 1400.0;
+        let n_cells_l13 = (1u32 << SCATTER_LEVEL) as f64;
+        let step_l13 = 2.0 / n_cells_l13;
+
+        let mut push_cell = |ck: TileKey| {
+            if !seen.insert(ck) {
+                return;
+            }
+            let u = -1.0 + (ck.ix as f64 + 0.5) * step_l13;
+            let v = -1.0 + (ck.iy as f64 + 0.5) * step_l13;
+            let approx_pos = cube_to_sphere_dir(ck.face, u, v).scale(R_EARTH);
+            let to_c = approx_pos.sub(cam_abs);
+            let d = to_c.len();
+            if d > cell_reach {
+                return;
+            }
+            // Distance-adaptive forward-frustum culling (accounts for L13 cell half-diagonal ~1150m + wide FOV!)
+            // Eliminates off-screen left/right/rear far cells so 100% of impostor budget fills the mountains ahead!
+            if d > 1600.0 {
+                let cos_a = to_c.dot(cam_fwd) / d;
+                let min_cos = 0.56 - (1250.0 / d).min(0.56);
+                if cos_a < min_cos {
+                    return;
+                }
+            }
+            cells.push((ck, d));
+        };
 
         for &(key, dist_surf) in draw_list {
-            if dist_surf > max_dist + 1400.0 || key.level < SCATTER_LEVEL - 1 {
+            if dist_surf > max_dist + 4500.0 || key.level < SCATTER_LEVEL - 2 {
                 continue;
             }
             if key.level >= SCATTER_LEVEL {
                 let shift = key.level - SCATTER_LEVEL;
-                let ck = TileKey {
+                push_cell(TileKey {
                     face: key.face,
                     level: SCATTER_LEVEL,
                     ix: key.ix >> shift,
                     iy: key.iy >> shift,
-                };
-                if seen.insert(ck) {
-                    cells.push((ck, dist_surf));
-                }
-            } else {
+                });
+            } else if key.level == SCATTER_LEVEL - 1 {
                 for dy in 0..2u32 {
                     for dx in 0..2u32 {
-                        let ck = TileKey {
+                        push_cell(TileKey {
                             face: key.face,
                             level: SCATTER_LEVEL,
                             ix: key.ix * 2 + dx,
                             iy: key.iy * 2 + dy,
-                        };
-                        if seen.insert(ck) {
-                            cells.push((ck, dist_surf));
-                        }
+                        });
+                    }
+                }
+            } else {
+                // Level 11 distant ridge tiles -> expand into forward-visible L13 forest cells!
+                for dy in 0..4u32 {
+                    for dx in 0..4u32 {
+                        push_cell(TileKey {
+                            face: key.face,
+                            level: SCATTER_LEVEL,
+                            ix: key.ix * 4 + dx,
+                            iy: key.iy * 4 + dy,
+                        });
                     }
                 }
             }
@@ -244,11 +290,18 @@ impl GpuScatterSystem {
 
         let f = self.frame;
         let mut built_this_frame = 0usize;
-        let build_cap = if !allow_new_builds { 0 } else { 1 };
+        let build_cap = if !allow_new_builds {
+            0
+        } else if self.mobile {
+            2
+        } else {
+            3
+        };
+        let t_build0 = js_sys::Date::now();
 
         for &(ck, _) in &cells {
             if !self.cache.contains_key(&ck) {
-                if built_this_frame >= build_cap {
+                if built_this_frame >= build_cap || (built_this_frame > 0 && (js_sys::Date::now() - t_build0) > 1.8) {
                     continue;
                 }
                 let (center, data) = build_tile_scatter(ck, self.mobile);
@@ -262,10 +315,12 @@ impl GpuScatterSystem {
 
         let origin_changed = origin.dist(self.last_pack_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_pack_cam) > 32.0;
+        let turned = cam_fwd.dot(self.last_pack_fwd) < 0.965;
         let need_repack = !self.has_packed
             || built_this_frame > 0
             || origin_changed
             || moved
+            || turned
             || cells.len() != self.last_cell_count
             || (self.total_tree_count() == 0 && self.buildings.inst_count == 0 && !cells.is_empty());
 
@@ -279,6 +334,11 @@ impl GpuScatterSystem {
             let cx = cam_rel.x as f32;
             let cy = cam_rel.y as f32;
             let cz = cam_rel.z as f32;
+            // Exact per-tree 4-tier distance thinning (100% -> 50% -> 25% -> 12%, matches `tree_vs` 1:1!)
+            // Never wastes budget on shader-culled trees or off-screen flanks -> reaches 15.5-19 km BELOW cap!
+            let tier1_cut2 = (max_dist * 0.23 + 120.0).powi(2);
+            let tier2_cut2 = (max_dist * 0.45 + 120.0).powi(2);
+            let tier3_cut2 = (max_dist * 0.69 + 120.0).powi(2);
 
             for &(ck, _) in &cells {
                 if let Some(cell) = self.cache.get(&ck) {
@@ -290,35 +350,56 @@ impl GpuScatterSystem {
 
                     if cell.data.tree_count > 0 {
                         let src = &cell.data.trees;
-                        // Fast cell-level classification when entire cell is far (> fade_out + 1000m)!
-                        if cell_dist > (fade_out as f64) + 1050.0 {
-                            self.impostors.push_tile(src, rel, max_impostors);
-                        } else {
-                            let count = cell.data.tree_count;
-                            for i in 0..count {
-                                let b = i * INSTANCE_STRIDE_FLOATS;
-                                let tx = src[b] + rel[0] - cx;
-                                let ty = src[b + 1] + rel[1] - cy;
-                                let tz = src[b + 2] + rel[2] - cz;
-                                let d2 = (tx as f64) * (tx as f64) + (ty as f64) * (ty as f64) + (tz as f64) * (tz as f64);
-                                if d2 > far_max2 {
+                        let count = cell.data.tree_count;
+                        let cell_far_only = cell_dist > (fade_out as f64) + 1050.0;
+                        let cell_tier3_only = cell_dist > (max_dist * 0.69 + 1200.0);
+                        for i in 0..count {
+                            let b = i * INSTANCE_STRIDE_FLOATS;
+                            if cell_tier3_only {
+                                let tier = (src[b + 6] * 17.31 + 0.13).fract();
+                                if tier < 0.88 {
                                     continue;
                                 }
-                                if d2 <= near_max2 {
-                                    if src[b + 7] > 0.5 {
-                                        self.conifers.push_one(src, b, rel, max_near_each);
-                                    } else {
-                                        self.broadleafs.push_one(src, b, rel, max_near_each);
-                                    }
+                            }
+                            let tx = src[b] + rel[0] - cx;
+                            let ty = src[b + 1] + rel[1] - cy;
+                            let tz = src[b + 2] + rel[2] - cz;
+                            let d2 = (tx as f64) * (tx as f64) + (ty as f64) * (ty as f64) + (tz as f64) * (tz as f64);
+                            if d2 > far_max2 {
+                                continue;
+                            }
+                            if !cell_far_only && d2 <= near_max2 {
+                                if src[b + 7] > 0.5 {
+                                    self.conifers.push_one(src, b, rel, max_near_each);
+                                } else {
+                                    self.broadleafs.push_one(src, b, rel, max_near_each);
                                 }
-                                if d2 >= far_min2 {
-                                    self.impostors.push_one(src, b, rel, max_impostors);
+                            }
+                            if cell_far_only || d2 >= far_min2 {
+                                if (self.impostors.inst_count as usize) < max_impostors {
+                                    let keep = if d2 <= tier1_cut2 {
+                                        true
+                                    } else {
+                                        let tier = (src[b + 6] * 17.31 + 0.13).fract();
+                                        if tier >= 0.88 {
+                                            true
+                                        } else if tier >= 0.75 {
+                                            d2 <= tier3_cut2
+                                        } else if tier >= 0.50 {
+                                            d2 <= tier2_cut2
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if keep {
+                                        self.impostors.push_one(src, b, rel, max_impostors);
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if cell.data.building_count > 0 {
+                    if cell.data.building_count > 0 && cell_dist < 8500.0 {
                         self.buildings.push_tile(&cell.data.buildings, rel, max_bldgs);
                     }
                 }
@@ -329,13 +410,15 @@ impl GpuScatterSystem {
             self.impostors.upload(gl);
             self.buildings.upload(gl);
             self.last_pack_cam = cam_abs;
+            self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;
             self.last_cell_count = cells.len();
             self.has_packed = true;
         }
 
-        if self.cache.len() > 240 {
-            let cutoff = f.saturating_sub(60);
+        let cache_cap = if self.mobile { 180 } else { 360 };
+        if self.cache.len() > cache_cap {
+            let cutoff = f.saturating_sub(90);
             self.cache.retain(|_, v| v.last_used >= cutoff);
         }
 

@@ -665,12 +665,13 @@ impl WebGlRenderer {
         // when cruising/hovering near Earth so cities & forests appear immediately!
         let t_sc0 = js_sys::Date::now();
         let allow_new_scatter = !in_voyage && (js_sys::Date::now() - t0) < build_budget_ms + 3.0;
-        let scatter_built = if !sim.on_moon && earth_alt_km < 16.0 {
+        let scatter_built = if !sim.on_moon && earth_alt_km < 24.0 {
             self.scatter.prepare_frame(
                 gl,
                 &earth_plan.draw_list,
                 sim.cam_abs,
                 sim.origin,
+                fwd,
                 self.quality,
                 allow_new_scatter,
             )

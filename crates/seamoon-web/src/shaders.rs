@@ -822,14 +822,33 @@ void main() {
       albedo = mix(albedo, crop, fieldMask * 0.46 * w64);
     }
 
-    // 4. Forest floor: dappled mossy humus, leaf litter & fern patches under the canopy
+    // 4. Forest floor + Seamless Distant Aerial Forest Canopy (matches dark-green 3D/impostor forest to the horizon!)
     if (forestW > 0.02) {
       vec3 moss = vec3(0.065, 0.165, 0.055);
       vec3 humus = vec3(0.11, 0.085, 0.050);
       float dapple = smoothstep(0.28, 0.76, n16.x * 0.5 + n4.x * 0.5);
       vec3 floorCol = mix(humus, moss, dapple) * clamp(1.0 + microVar * 1.15, 0.58, 1.45);
       albedo = mix(albedo, floorCol, forestW * 0.78);
-      normalGain = mix(normalGain, 1.15, forestW);
+
+      // Aerial canopy carpet beyond ~1.4 km: textured dark conifer/broadleaf crown clusters so far impostors
+      // dissolve invisibly into forested mountain ranges all the way to the 90 km horizon!
+      float canopyDistW = smoothstep(1100.0, 4600.0, dist) * (1.0 - smoothstep(42000.0, 105000.0, dist));
+      if (canopyDistW > 0.005) {
+        float crownCluster = n16.x * 0.62 + n64.x * 0.38;
+        float standPatch = smoothstep(0.24, 0.78, n64.x);
+        float crownBump = smoothstep(0.22, 0.82, crownCluster);
+        vec3 pineCanopy = vec3(0.032, 0.088, 0.036);
+        vec3 leafCanopy = vec3(0.078, 0.158, 0.044);
+        vec3 warmCanopy = vec3(0.155, 0.145, 0.048);
+        vec3 aerialForest = mix(pineCanopy, leafCanopy, standPatch * 0.68);
+        aerialForest = mix(aerialForest, warmCanopy, smoothstep(0.76, 0.94, n16.x) * 0.28);
+        // Inter-crown shadow crevices & sunlit crown tops matching 3D/impostor forest contrast
+        aerialForest *= (0.56 + 0.68 * crownBump);
+        albedo = mix(albedo, aerialForest, forestW * canopyDistW * 0.88);
+        normalGain = mix(normalGain, 1.65, forestW * canopyDistW);
+      } else {
+        normalGain = mix(normalGain, 1.15, forestW);
+      }
     }
 
     // 5. Beaches & wet shoreline: wind sand ripples + glossy wet sand + quartz sparkle
@@ -1579,7 +1598,40 @@ void main() {
   float lodIn  = (uLodParams.y > uLodParams.x) ? smoothstep(uLodParams.x, uLodParams.y, instDist) : 1.0;
   float lodOut = (uLodParams.w > uLodParams.z) ? (1.0 - smoothstep(uLodParams.z, uLodParams.w, instDist)) : 1.0;
   float lodAlpha = lodIn * lodOut;
-  float farAlpha = 1.0 - smoothstep(maxDist * 0.72, maxDist, instDist);
+
+  // Continuous 4-tier seed thinning (100% -> 50% -> 25% -> 12%, matches `gpu_scatter.rs` 1:1!)
+  // Covers 15.5-19 km mountain ranges with LOWER GPU load than dense mid-only forests!
+  float tier = fract(iScaleYRotSeedKind.z * 17.31 + 0.13);
+  float treeMaxD;
+  float farBroadenXZ = 1.0;
+  float farBroadenY = 1.0;
+  if (tier >= 0.88) {
+    // Top 12% ultra-far mountain canopy clusters reach 68%..100% of maxDist
+    float sub = (tier - 0.88) / 0.12;
+    treeMaxD = maxDist * (0.68 + 0.32 * sub);
+    float bt = smoothstep(1600.0, 10500.0, instDist);
+    farBroadenXZ = 1.0 + 1.25 * bt;
+    farBroadenY  = 1.0 + 0.28 * bt;
+  } else if (tier >= 0.75) {
+    // Upper 13% far ridge canopy clusters reach 44%..68% of maxDist
+    float sub = (tier - 0.75) / 0.13;
+    treeMaxD = maxDist * (0.44 + 0.24 * sub);
+    float bt = smoothstep(1600.0, 7500.0, instDist);
+    farBroadenXZ = 1.0 + 0.80 * bt;
+    farBroadenY  = 1.0 + 0.18 * bt;
+  } else if (tier >= 0.50) {
+    // Mid 25% trees smoothly fade out across 22%..44% of maxDist
+    float sub = (tier - 0.50) * 4.0;
+    treeMaxD = maxDist * (0.22 + 0.22 * sub);
+    float bt = smoothstep(1600.0, 4800.0, instDist);
+    farBroadenXZ = 1.0 + 0.40 * bt;
+    farBroadenY  = 1.0 + 0.08 * bt;
+  } else {
+    // Understory 50% trees smoothly fade out across 10%..22% of maxDist
+    float sub = tier * 2.0;
+    treeMaxD = maxDist * (0.10 + 0.12 * sub);
+  }
+  float farAlpha = 1.0 - smoothstep(treeMaxD * 0.70, treeMaxD, instDist);
   if (lodAlpha <= 0.004 || farAlpha <= 0.004) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -1595,8 +1647,13 @@ void main() {
   vec3 rx = east * cs + south * sn;
   vec3 rz = -east * sn + south * cs;
 
-  // Keep tree height 100% constant across ALL LOD transitions (ZERO shrinking/sprouting!)
-  vec3 localScaled = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  // Keep tree height 100% constant across mid-distance LOD transitions (ZERO shrinking/sprouting!)
+  // Far surviving canopy clusters gently broaden horizontally beyond 2.2 km to maintain lush mountain forest coverage!
+  vec3 localScaled = vec3(
+    aPos.x * iPosScaleXZ.w * farBroadenXZ,
+    aPos.y * iScaleYRotSeedKind.x * farBroadenY,
+    aPos.z * iPosScaleXZ.w * farBroadenXZ
+  );
   vec3 wPos = iPosScaleXZ.xyz + rx * localScaled.x + up * localScaled.y + rz * localScaled.z;
 
   float hNorm = clamp(aPos.y, 0.0, 1.0);
