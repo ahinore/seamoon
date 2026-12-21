@@ -201,7 +201,10 @@ pub struct WebGlRenderer {
     u_tree_impostor: Option<WebGlUniformLocation>,
     u_bldg_lod: Option<WebGlUniformLocation>,
     u_bldg_far: Option<WebGlUniformLocation>,
+    u_bldg_hero_fade: Option<WebGlUniformLocation>,
     u_hero_bldg_far: Option<WebGlUniformLocation>,
+    u_hero_bldg_fade: Option<WebGlUniformLocation>,
+    u_hero_glass_fade: Option<WebGlUniformLocation>,
     u_grass_max_dist: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
@@ -349,7 +352,10 @@ impl WebGlRenderer {
         let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
         let u_bldg_lod = gl.get_uniform_location(&bldg_prog, "uBldgLod");
         let u_bldg_far = gl.get_uniform_location(&bldg_prog, "uFarMode");
+        let u_bldg_hero_fade = gl.get_uniform_location(&bldg_prog, "uHeroFade");
         let u_hero_bldg_far = gl.get_uniform_location(&hero_bldg_prog, "uFarMode");
+        let u_hero_bldg_fade = gl.get_uniform_location(&hero_bldg_prog, "uHeroFade");
+        let u_hero_glass_fade = gl.get_uniform_location(&hero_glass_prog, "uHeroFade");
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
@@ -483,7 +489,10 @@ impl WebGlRenderer {
             u_tree_impostor,
             u_bldg_lod,
             u_bldg_far,
+            u_bldg_hero_fade,
             u_hero_bldg_far,
+            u_hero_bldg_fade,
+            u_hero_glass_fade,
             u_grass_max_dist,
             u_bloom_mode,
             u_taa_prev_vp,
@@ -945,13 +954,15 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 4d. 3-Tier Procedural Cities:
-        // Tier-0 (< 148m): High-detail Enterable Hero Buildings (1 opaque + 1 translucent glass draw call!)
+        // 4d. 3-Tier Procedural Cities with Silky Complementary IGN Dithered Crossfades:
+        // Tier-0 (< 190m): High-detail Enterable Hero Buildings (crossfades seamlessly across 135..190m!)
         // Tier-1 (< 1.8km): 12 greedy-meshed voxel archetypes | Tier-2 (1.5..9.5km): 1-draw-call skyline!
         if self.scatter.total_building_count() > 0 {
+            let (h_in, h_out) = GpuScatterSystem::hero_lod_dist(self.mobile, self.quality);
             if self.scatter.hero_buildings.opaque_index_count > 0 {
                 gl.use_program(Some(&self.hero_bldg_prog));
-                gl.uniform1f(self.u_hero_bldg_far.as_ref(), 0.0);
+                gl.uniform1f(self.u_hero_bldg_far.as_ref(), -1.0); // complementary IGN mask `[1 - heroAlpha, 1)`!
+                gl.uniform2f(self.u_hero_bldg_fade.as_ref(), h_in, h_out);
                 gl.bind_vertex_array(Some(&self.scatter.hero_buildings.opaque_vao));
                 gl.draw_elements_with_i32(
                     GL::TRIANGLES,
@@ -966,6 +977,7 @@ impl WebGlRenderer {
             if self.scatter.near_building_count() > 0 {
                 gl.uniform4f(self.u_bldg_lod.as_ref(), 0.0, 0.0, b_in, b_out);
                 gl.uniform1f(self.u_bldg_far.as_ref(), 0.0);
+                gl.uniform2f(self.u_bldg_hero_fade.as_ref(), h_in, h_out);
                 for bldg in &self.scatter.buildings {
                     if bldg.inst_count > 0 {
                         gl.bind_vertex_array(Some(&bldg.vao));
@@ -983,6 +995,7 @@ impl WebGlRenderer {
             if self.scatter.far_buildings.inst_count > 0 {
                 gl.uniform4f(self.u_bldg_lod.as_ref(), b_in, b_out, 0.0, 0.0);
                 gl.uniform1f(self.u_bldg_far.as_ref(), 1.0);
+                gl.uniform2f(self.u_bldg_hero_fade.as_ref(), 0.0, 0.0);
                 gl.bind_vertex_array(Some(&self.scatter.far_buildings.vao));
                 gl.draw_elements_instanced_with_i32(
                     GL::TRIANGLES,
@@ -1000,6 +1013,7 @@ impl WebGlRenderer {
                 gl.depth_mask(false);
                 gl.disable(GL::CULL_FACE);
                 gl.use_program(Some(&self.hero_glass_prog));
+                gl.uniform2f(self.u_hero_glass_fade.as_ref(), h_in, h_out);
                 gl.bind_vertex_array(Some(&self.scatter.hero_buildings.glass_vao));
                 gl.draw_elements_with_i32(
                     GL::TRIANGLES,

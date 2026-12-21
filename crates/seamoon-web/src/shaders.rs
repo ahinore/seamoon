@@ -1511,6 +1511,7 @@ pub fn voxel_bldg_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform vec4 uBldgLod;\n\
+         uniform vec2 uHeroFade;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
@@ -1525,7 +1526,12 @@ void main() {
   float maxDist = min(max(uCamUpPad.w, 4000.0), 9500.0);
   float lodIn  = (uBldgLod.y > uBldgLod.x) ? smoothstep(uBldgLod.x, uBldgLod.y, instDist) : 1.0;
   float lodOut = (uBldgLod.w > uBldgLod.z) ? (1.0 - smoothstep(uBldgLod.z, uBldgLod.w, instDist)) : 1.0;
-  float lodAlpha = lodIn * lodOut;
+  // Negative `iPosScaleXZ.w` marks a Tier-1 Voxel instance promoted to Tier-0 Hero -> smooth IGN crossfade out!
+  float isHeroFading = (iPosScaleXZ.w < 0.0) ? 1.0 : 0.0;
+  float scaleXZ = abs(iPosScaleXZ.w);
+  float heroFadeOut = (isHeroFading > 0.5 && uHeroFade.y > uHeroFade.x)
+    ? smoothstep(uHeroFade.x, uHeroFade.y, instDist) : 1.0;
+  float lodAlpha = lodIn * lodOut * heroFadeOut;
   float farAlpha = 1.0 - smoothstep(maxDist * 0.72, maxDist, instDist);
   if (lodAlpha <= 0.005 || farAlpha <= 0.005) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -1542,7 +1548,7 @@ void main() {
   vec3 rx = east * cs + south * sn;
   vec3 rz = -east * sn + south * cs;
 
-  vec3 localScaled = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
+  vec3 localScaled = vec3(aPos.x * scaleXZ, aPos.y * iScaleYRotSeedKind.x, aPos.z * scaleXZ);
   vec3 wPos = iPosScaleXZ.xyz + rx * localScaled.x + up * localScaled.y + rz * localScaled.z;
   vec3 wNorm = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
 
@@ -1573,8 +1579,8 @@ void main() {
     )
 }
 
-/// World-Space Batched Vertex Shader for Tier-0 High-Detail Enterable Hero Buildings (16-float stride):
-/// Shares the exact same PBR `building_fs` fragment shader as instanced buildings!
+/// World-Space Batched Vertex Shader for Tier-0 High-Detail Enterable Hero Buildings (17-float stride):
+/// Computes bit-for-bit identical `instDist = length(aBldgCenter - uCamPosAlt.xyz)` for complementary IGN crossfade!
 pub fn hero_bldg_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n\
@@ -1582,15 +1588,24 @@ pub fn hero_bldg_vs() -> String {
          layout(location = 1) in vec3 aNormal;\n\
          layout(location = 2) in vec2 aMatAo;\n\
          layout(location = 3) in vec3 aLocalPos;\n\
-         layout(location = 4) in vec3 aLocalNorm;\n\
-         layout(location = 5) in vec2 aSeedStyleZone;\n\
+         layout(location = 4) in vec3 aBldgCenter;\n\
+         layout(location = 5) in vec3 aMeta;\n\
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
+         uniform vec2 uHeroFade;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
+  float instDist = length(aBldgCenter - uCamPosAlt.xyz);
+  float heroAlpha = (uHeroFade.y > uHeroFade.x)
+    ? (1.0 - smoothstep(uHeroFade.x, uHeroFade.y, instDist)) : 1.0;
+  if (heroAlpha <= 0.005) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
   vec3 wPos = aPos;
   vec3 up = uPlanetUpTime.xyz;
   float camAltKm = uCamPosAlt.w;
@@ -1603,16 +1618,23 @@ void main() {
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
   float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
 
+  int ax = int(floor(aMeta.z + 0.5));
+  vec3 lNorm = (ax == 0) ? vec3(1.0, 0.0, 0.0)
+             : ((ax == 1) ? vec3(-1.0, 0.0, 0.0)
+             : ((ax == 2) ? vec3(0.0, 1.0, 0.0)
+             : ((ax == 3) ? vec3(0.0, -1.0, 0.0)
+             : ((ax == 4) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0)))));
+
   vWorld = wPos;
   vNormal = normalize(aNormal);
   vLocal = aLocalPos;
-  vLocalNorm = aLocalNorm;
+  vLocalNorm = lNorm;
   vMatAo = aMatAo;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt);
-  vSeed = aSeedStyleZone.x;
-  vStyleZone = aSeedStyleZone.y;
-  vLodFar = vec2(1.0, 1.0);
+  vSeed = aMeta.x;
+  vStyleZone = aMeta.y;
+  vLodFar = vec2(heroAlpha, 1.0);
   gl_Position = uViewProj * vec4(wPos, 1.0);
 }
 "#
@@ -1647,7 +1669,7 @@ void main() {
   vec3 glassTint = vec3(0.28, 0.44, 0.56) * vAmbSky * 0.85;
   vec3 skyRefl = vAmbSky * (0.45 + 1.35 * fresnel);
   vec3 col = glassTint + skyRefl + vSunLit * spec;
-  float alpha = clamp(0.14 + 0.34 * fresnel + min(spec * 0.25, 0.25), 0.14, 0.52);
+  float alpha = clamp(0.14 + 0.34 * fresnel + min(spec * 0.25, 0.25), 0.14, 0.52) * vLodFar.x;
   fragColor = vec4(max(col, vec3(0.0)), alpha);
 }
 "#
@@ -1961,12 +1983,14 @@ float bVal2(vec2 p) {
 }
 
 void main() {
-  // Complementary screen-space IGN dithered 2-tier Building LOD (Near Voxel <-> Far 10-tri Skyline!)
+  // Complementary screen-space IGN dithered 3-tier Building LOD:
+  // uFarMode == 0.0 (Tier-1 Voxel): keeps [0, lodAlpha) -> complements BOTH Tier-0 Hero & Tier-2 Far Skyline!
+  // uFarMode < -0.5 (Tier-0 Hero) OR uFarMode > 0.5 (Tier-2 Far): keeps [1.0 - lodAlpha, 1.0) -> ZERO overlap/holes!
   float lodAlpha = vLodFar.x;
   float farAlpha = vLodFar.y;
   if (lodAlpha < 0.995 || farAlpha < 0.995) {
     float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    if (uFarMode < 0.5) {
+    if (abs(uFarMode) < 0.5) {
       if (lodAlpha < 0.995 && dither >= lodAlpha) discard;
     } else {
       if (lodAlpha < 0.995 && dither < (1.0 - lodAlpha)) discard;
@@ -3096,7 +3120,8 @@ void main() {
   float cs = cos(rot), sn = sin(rot);
   vec3 rx = east * cs + south * sn;
   vec3 rz = -east * sn + south * cs;
-  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w) * distFade;
+  float sxz = abs(iPosScaleXZ.w);
+  vec3 sp = vec3(aPos.x * sxz, aPos.y * iScaleYRotSeedKind.x, aPos.z * sxz) * distFade;
   vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
   gl_Position = uLightVP * vec4(wPos, 1.0);
 }

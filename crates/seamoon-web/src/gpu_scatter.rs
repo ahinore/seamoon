@@ -95,6 +95,24 @@ impl BatchedInstMesh {
         self.inst_count += 1;
     }
 
+    /// Push a Tier-1 Voxel building flagged with `-scale_xz` so `voxel_bldg_vs` smoothly crossfades it
+    /// out into its promoted Tier-0 Enterable Hero Building across `[hero_in, hero_out]`!
+    #[inline]
+    pub fn push_one_hero_fading(&mut self, src: &[f32], b: usize, tile_rel: [f32; 3], max_instances: usize) {
+        if (self.inst_count as usize) >= max_instances {
+            return;
+        }
+        self.scratch.push(src[b] + tile_rel[0]);
+        self.scratch.push(src[b + 1] + tile_rel[1]);
+        self.scratch.push(src[b + 2] + tile_rel[2]);
+        self.scratch.push(-src[b + 3].abs());
+        self.scratch.push(src[b + 4]);
+        self.scratch.push(src[b + 5]);
+        self.scratch.push(src[b + 6]);
+        self.scratch.push(src[b + 7]);
+        self.inst_count += 1;
+    }
+
     pub fn push_tile(&mut self, src: &[f32], tile_rel: [f32; 3], max_instances: usize) {
         let count = src.len() / INSTANCE_STRIDE_FLOATS;
         for i in 0..count {
@@ -223,7 +241,7 @@ impl BatchedHeroMesh {
         gl.enable_vertex_attrib_array(4);
         gl.vertex_attrib_pointer_with_i32(4, 3, GL::FLOAT, false, stride, 44);
         gl.enable_vertex_attrib_array(5);
-        gl.vertex_attrib_pointer_with_i32(5, 2, GL::FLOAT, false, stride, 56);
+        gl.vertex_attrib_pointer_with_i32(5, 3, GL::FLOAT, false, stride, 56);
         gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
         gl.bind_vertex_array(None);
         Ok(vao)
@@ -241,14 +259,14 @@ impl BatchedHeroMesh {
             opaque_vbo,
             opaque_ibo,
             opaque_index_count: 0,
-            opaque_verts: Vec::with_capacity(28_000 * HERO_VERTEX_STRIDE),
-            opaque_indices: Vec::with_capacity(42_000),
+            opaque_verts: Vec::with_capacity(48_000 * HERO_VERTEX_STRIDE),
+            opaque_indices: Vec::with_capacity(72_000),
             glass_vao,
             glass_vbo,
             glass_ibo,
             glass_index_count: 0,
-            glass_verts: Vec::with_capacity(2_400 * HERO_VERTEX_STRIDE),
-            glass_indices: Vec::with_capacity(3_600),
+            glass_verts: Vec::with_capacity(4_800 * HERO_VERTEX_STRIDE),
+            glass_indices: Vec::with_capacity(7_200),
             hero_count: 0,
         })
     }
@@ -273,7 +291,12 @@ impl BatchedHeroMesh {
                 self.opaque_verts.push(mesh.opaque_verts[b] + rel[0]);
                 self.opaque_verts.push(mesh.opaque_verts[b + 1] + rel[1]);
                 self.opaque_verts.push(mesh.opaque_verts[b + 2] + rel[2]);
-                self.opaque_verts.extend_from_slice(&mesh.opaque_verts[b + 3..b + HERO_VERTEX_STRIDE]);
+                self.opaque_verts.extend_from_slice(&mesh.opaque_verts[b + 3..b + 11]);
+                // Exact building-base center (`loc 4`) matching Tier-1 `iPosScaleXZ.xyz` bit-for-bit!
+                self.opaque_verts.push(rel[0]);
+                self.opaque_verts.push(rel[1]);
+                self.opaque_verts.push(rel[2]);
+                self.opaque_verts.extend_from_slice(&mesh.opaque_verts[b + 14..b + HERO_VERTEX_STRIDE]);
             }
             self.opaque_indices.reserve(mesh.opaque_indices.len());
             for &ix in &mesh.opaque_indices {
@@ -290,7 +313,11 @@ impl BatchedHeroMesh {
                 self.glass_verts.push(mesh.glass_verts[b] + rel[0]);
                 self.glass_verts.push(mesh.glass_verts[b + 1] + rel[1]);
                 self.glass_verts.push(mesh.glass_verts[b + 2] + rel[2]);
-                self.glass_verts.extend_from_slice(&mesh.glass_verts[b + 3..b + HERO_VERTEX_STRIDE]);
+                self.glass_verts.extend_from_slice(&mesh.glass_verts[b + 3..b + 11]);
+                self.glass_verts.push(rel[0]);
+                self.glass_verts.push(rel[1]);
+                self.glass_verts.push(rel[2]);
+                self.glass_verts.extend_from_slice(&mesh.glass_verts[b + 14..b + HERO_VERTEX_STRIDE]);
             }
             self.glass_indices.reserve(mesh.glass_indices.len());
             for &ix in &mesh.glass_indices {
@@ -345,6 +372,7 @@ pub struct GpuScatterSystem {
     last_pack_origin: DVec3,
     last_cell_count: usize,
     has_packed: bool,
+    hero_pending: bool,
 }
 
 impl GpuScatterSystem {
@@ -378,7 +406,20 @@ impl GpuScatterSystem {
             last_pack_origin: DVec3::ZERO,
             last_cell_count: 0,
             has_packed: false,
+            hero_pending: false,
         })
+    }
+
+    /// Distance band `(fade_full_hero_m, fade_start_hero_m)` for silky complementary IGN crossfade
+    /// between Tier-1 Voxel Buildings and Tier-0 Enterable Hero Buildings!
+    pub fn hero_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
+        match (mobile, quality) {
+            (true, 0) => (72.0, 108.0),
+            (true, _) => (85.0, 128.0),
+            (false, 0) => (115.0, 165.0),
+            (false, 1) => (135.0, 190.0),
+            (false, _) => (150.0, 210.0),
+        }
     }
 
     pub fn max_scatter_dist(mobile: bool, quality: u8) -> f64 {
@@ -705,10 +746,11 @@ impl GpuScatterSystem {
         }
 
         let origin_changed = origin.dist(self.last_pack_origin) > 1e-3;
-        let moved = cam_abs.dist(self.last_pack_cam) > 26.0;
+        let moved = cam_abs.dist(self.last_pack_cam) > 22.0;
         let turned = cam_fwd.dot(self.last_pack_fwd) < 0.945;
         let need_repack = !self.has_packed
             || built_this_frame > 0
+            || self.hero_pending
             || origin_changed
             || moved
             || turned
@@ -716,6 +758,7 @@ impl GpuScatterSystem {
             || (self.total_tree_count() == 0 && self.total_building_count() == 0 && !cells.is_empty());
 
         if need_repack {
+            self.hero_pending = false;
             self.conifers.begin_frame();
             self.broadleafs.begin_frame();
             self.impostors.begin_frame();
@@ -733,12 +776,16 @@ impl GpuScatterSystem {
             let cy = cam_rel.y as f32;
             let cz = cam_rel.z as f32;
 
-            // Pre-select closest buildings within `hero_dist` for Tier-0 High-Detail Enterable Hero promotion!
-            let hero_dist = if self.mobile { 95.0f64 } else { 148.0f64 };
-            let hero_dist2 = hero_dist * hero_dist;
-            let max_heroes = if self.mobile { 6usize } else if quality == 0 { 8usize } else { 14usize };
-            // `(d2, ck, arch, inst_idx, rel_pos3, bldg_abs, width, height, rot_y, seed, style_zone)`
-            let mut hero_cands: Vec<(f64, TileKey, u8, u32, [f32; 3], DVec3, f64, f64, f64, f32, f32)> = Vec::new();
+            // Pre-select buildings within `(h_out + 38m)` for progressive, silky IGN-crossfaded Hero promotion!
+            // Extra 38m margin (> 22m repack stride) ensures EVERY approaching building is already cached
+            // BEFORE entering `[h_in, h_out]`, eliminating ALL sudden pops while driving fast!
+            let (h_in, h_out) = Self::hero_lod_dist(self.mobile, quality);
+            let hero_capture_d = (h_out as f64) + 38.0;
+            let hero_capture_d2 = hero_capture_d * hero_capture_d;
+            let hero_skip_voxel_d2 = ((h_in as f64) - 32.0).max(0.0).powi(2);
+            let max_heroes = if self.mobile { 12usize } else if quality == 0 { 18usize } else { 28usize };
+            // `(priority_score, d2, ck, arch, inst_idx, rel_pos3, bldg_abs, width, height, rot_y, seed, style_zone)`
+            let mut hero_cands: Vec<(f64, f64, TileKey, u8, u32, [f32; 3], DVec3, f64, f64, f64, f32, f32)> = Vec::new();
             for &(ck, _) in &cells {
                 if let Some(cell) = self.cache.get(&ck) {
                     if cell.data.building_count == 0 || cell.center.dist(cam_abs) > 1350.0 {
@@ -757,10 +804,14 @@ impl GpuScatterSystem {
                             let dy = (ry - cy) as f64;
                             let dz = (rz - cz) as f64;
                             let d2 = dx * dx + dy * dy + dz * dz;
-                            if d2 <= hero_dist2 {
+                            if d2 <= hero_capture_d2 {
+                                let d = d2.sqrt().max(1.0);
+                                let fwd_cos = (dx * cam_fwd.x + dy * cam_fwd.y + dz * cam_fwd.z) / d;
+                                // Prioritize buildings ahead of the camera so buildings we drive toward ALWAYS crossfade!
+                                let prio = if d < 65.0 || fwd_cos > 0.1 { d } else { d * 1.45 };
                                 let bldg_abs = cell.center.add(DVec3::new(src[b] as f64, src[b + 1] as f64, src[b + 2] as f64));
                                 hero_cands.push((
-                                    d2, ck, a as u8, i as u32, [rx, ry, rz], bldg_abs,
+                                    prio, d2, ck, a as u8, i as u32, [rx, ry, rz], bldg_abs,
                                     src[b + 3] as f64, src[b + 4] as f64, src[b + 5] as f64,
                                     src[b + 6], src[b + 7],
                                 ));
@@ -772,18 +823,28 @@ impl GpuScatterSystem {
             hero_cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             hero_cands.truncate(max_heroes);
             let mut promoted_heroes: HashSet<(TileKey, u8, u32)> = HashSet::with_capacity(hero_cands.len());
-            for &(_, ck, a, i, rpos, bldg_abs, bw, bh, rot_y, seed, sz) in &hero_cands {
+            // Progressive build budget (max 2 new hero meshes/frame -> 0 stutter even at 100 km/h in Buggy mode!)
+            let mut new_heroes_built = 0usize;
+            let max_new_heroes_per_frame = if !self.has_packed { 10 } else { 2 };
+            for &(_, _, ck, a, i, rpos, bldg_abs, bw, bh, rot_y, seed, sz) in &hero_cands {
                 let hkey = (ck, a, i);
-                promoted_heroes.insert(hkey);
-                let entry = self.hero_cache.entry(hkey).or_insert_with(|| CachedHero {
-                    mesh: build_hero_building_mesh(bldg_abs.normalize(), bw, bh, rot_y, seed, sz),
-                    last_used: f,
-                });
-                entry.last_used = f;
-                self.hero_buildings.push_hero(&entry.mesh, rpos);
+                if !self.hero_cache.contains_key(&hkey) {
+                    if new_heroes_built >= max_new_heroes_per_frame {
+                        self.hero_pending = true;
+                        continue; // Keep solid Tier-1 Voxel until next frame builds it!
+                    }
+                    let mesh = build_hero_building_mesh(bldg_abs.normalize(), bw, bh, rot_y, seed, sz, a);
+                    self.hero_cache.insert(hkey, CachedHero { mesh, last_used: f });
+                    new_heroes_built += 1;
+                }
+                if let Some(entry) = self.hero_cache.get_mut(&hkey) {
+                    entry.last_used = f;
+                    promoted_heroes.insert(hkey);
+                    self.hero_buildings.push_hero(&entry.mesh, rpos);
+                }
             }
-            if self.hero_cache.len() > 64 {
-                let cutoff = f.saturating_sub(45);
+            if self.hero_cache.len() > 128 {
+                let cutoff = f.saturating_sub(65);
                 self.hero_cache.retain(|_, v| v.last_used >= cutoff);
             }
 
@@ -865,14 +926,20 @@ impl GpuScatterSystem {
                                 let src = &cell.data.voxel_buildings[a];
                                 let cnt = src.len() / INSTANCE_STRIDE_FLOATS;
                                 for i in 0..cnt {
-                                    if !promoted_heroes.is_empty() && promoted_heroes.contains(&(ck, a as u8, i as u32)) {
-                                        continue; // Promoted to Tier-0 Enterable Hero Building -> ZERO overlap!
-                                    }
                                     let b = i * INSTANCE_STRIDE_FLOATS;
                                     let bx = src[b] + rel[0] - cx;
                                     let by = src[b + 1] + rel[1] - cy;
                                     let bz = src[b + 2] + rel[2] - cz;
                                     let d2 = (bx as f64) * (bx as f64) + (by as f64) * (by as f64) + (bz as f64) * (bz as f64);
+                                    let is_promoted = !promoted_heroes.is_empty() && promoted_heroes.contains(&(ck, a as u8, i as u32));
+                                    if is_promoted {
+                                        // Below `h_in - 32m` it's 100% Hero -> skip Tier-1 completely; inside overlap band, crossfade!
+                                        if d2 >= hero_skip_voxel_d2 && near_bldg_total < max_near_bldgs {
+                                            self.buildings[a].push_one_hero_fading(src, b, rel, max_near_bldgs);
+                                            near_bldg_total += 1;
+                                        }
+                                        continue;
+                                    }
                                     if d2 <= b_near_max2 && near_bldg_total < max_near_bldgs {
                                         self.buildings[a].push_one(src, b, rel, max_near_bldgs);
                                         near_bldg_total += 1;

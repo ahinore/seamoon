@@ -7,9 +7,9 @@
 
 use crate::math::DVec3;
 
-/// World-space Hero Building vertex stride (16 floats = 64 bytes):
-/// `pos3 (world rel to bldg_base) + norm3 + matAo2 + localPos3 + localNorm3 + seedStyleZone2`
-pub const HERO_VERTEX_STRIDE: usize = 16;
+/// World-space Hero Building vertex stride (17 floats = 68 bytes):
+/// `pos3 + norm3 + matAo2 + localPos3 + bldgCenter3 + meta3(seed, styleZone, axisId)`
+pub const HERO_VERTEX_STRIDE: usize = 17;
 
 /// Shared enterable doorway & interior layout metrics so visual geometry & physics collision
 /// (`BuildingCollider`) agree to `0.000 mm`!
@@ -145,7 +145,19 @@ impl MeshBuilder {
         aos: [f32; 4],
     ) {
         let wn = self.norm_to_world(ln[0], ln[1], ln[2]);
-        let lnf = [ln[0] as f32, ln[1] as f32, ln[2] as f32];
+        let axis_id: f32 = if ln[0] > 0.5 {
+            0.0
+        } else if ln[0] < -0.5 {
+            1.0
+        } else if ln[1] > 0.5 {
+            2.0
+        } else if ln[1] < -0.5 {
+            3.0
+        } else if ln[2] > 0.5 {
+            4.0
+        } else {
+            5.0
+        };
         let seed = self.seed;
         let sz = self.style_zone;
         let wp = [
@@ -166,8 +178,8 @@ impl MeshBuilder {
                 wn[0], wn[1], wn[2],
                 mat_id, aos[i],
                 pts[i][0] as f32, pts[i][1] as f32, pts[i][2] as f32,
-                lnf[0], lnf[1], lnf[2],
-                seed, sz,
+                0.0, 0.0, 0.0, // bldgCenter placeholder (filled with exact `rel` in BatchedHeroMesh::push_hero!)
+                seed, sz, axis_id,
             ]);
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -423,7 +435,8 @@ impl MeshBuilder {
     }
 }
 
-/// Build a complete Tier-0 High-Detail Enterable Hero Building mesh (exterior + multi-floor interior + glass!).
+/// Build a complete Tier-0 High-Detail Enterable Hero Building mesh (exterior + multi-floor interior + glass!)
+/// matching its Tier-1 Voxel `arch` silhouette, roof profile & exact total `height` (`0..height`)!
 #[allow(clippy::too_many_arguments)]
 pub fn build_hero_building_mesh(
     up: DVec3,
@@ -432,8 +445,9 @@ pub fn build_hero_building_mesh(
     rot_y: f64,
     seed: f32,
     packed_style_zone: f32,
+    arch: u8,
 ) -> HeroBuildingMesh {
-    let style = ((packed_style_zone + 0.5) as i32).rem_euclid(8) as u8;
+    let _style = ((packed_style_zone + 0.5) as i32).rem_euclid(8) as u8;
     let zone = (((packed_style_zone + 0.5) as i32) / 8).clamp(0, 3) as u8;
     let spec = EnterableSpec::from_dims(width, height, zone);
     let mut b = MeshBuilder::new(up, rot_y, seed, packed_style_zone);
@@ -660,61 +674,76 @@ pub fn build_hero_building_mesh(
     }
 
     // =========================================================================
-    // 5. HIGH-DETAIL UPPER STORIES (3D RECESSED WINDOWS, CORNICES & REGIONAL ROOF!)
+    // 5. HIGH-DETAIL UPPER STORIES & ARCHETYPE-MATCHED ROOF (EXACT `0..height` SILHOUETTE!)
     // =========================================================================
     let upper_start = spec.interior_top + 0.25;
     let mut roof_hw = hw;
     let mut roof_hd = hd;
+    let pitched_roof = (arch == 5 || arch == 8 || (zone == 2 && arch != 6 && arch != 7)) && height < 24.0;
+    let has_spire = arch == 0 && height > 44.0;
+    let crown_reserve = if pitched_roof {
+        (hw * 0.30).clamp(1.6, 3.2).min((height - upper_start).max(0.0) * 0.65)
+    } else if has_spire {
+        (height * 0.14).clamp(4.5, 9.5)
+    } else {
+        (1.8f64).min((height - upper_start).max(0.0) * 0.35)
+    };
+    let body_top = (height - crown_reserve).max(upper_start);
     let mut roof_y = upper_start;
 
-    if height > upper_start + 1.4 {
-        if zone == 0 && height > 34.0 {
-            // Stepped setback high-rise skyscraper!
-            let mid_y = upper_start + (height - upper_start) * 0.62;
+    // Commercial storefront awning trim (`arch 2, 3, 4`) matching Tier-1 voxel silhouette!
+    if matches!(arch, 2 | 3 | 4) && zone != 0 {
+        b.add_box(-hw - 0.35, fy + dh - 0.08, hd, hw + 0.35, fy + dh + 0.28, hd + 0.95, 5.0, 0.86, 0.98);
+    }
+
+    if body_top > upper_start + 1.2 {
+        if (arch == 0 || arch == 1) && height > 30.0 {
+            // Stepped setback / podium high-rise skyscraper matching `arch 0/1`!
+            let mid_frac = if arch == 1 { 0.24 } else { 0.52 };
+            let mid_y = upper_start + (body_top - upper_start) * mid_frac;
             b.add_upper_facade_block(hw, hd, upper_start, mid_y, 3.6, 1.0, 2.0, 2.0);
-            let s_hw = hw * 0.78;
-            let s_hd = hd * 0.78;
-            // Setback terrace roof cap
-            b.add_box(-hw - 0.15, mid_y, -hd - 0.15, hw + 0.15, mid_y + 0.35, hd + 0.15, 4.0, 0.86, 0.98);
-            b.add_upper_facade_block(s_hw, s_hd, mid_y + 0.35, height, 3.6, 1.0, 2.0, 5.0);
+            let s_scale = if arch == 1 { 0.72 } else { 0.68 };
+            let s_hw = hw * s_scale;
+            let s_hd = hd * s_scale;
+            b.add_box(-hw - 0.15, mid_y, -hd - 0.15, hw + 0.15, mid_y + 0.32, hd + 0.15, 4.0, 0.86, 0.98);
+            b.add_upper_facade_block(s_hw, s_hd, mid_y + 0.32, body_top, 3.6, 1.0, 2.0, 5.0);
             roof_hw = s_hw;
             roof_hd = s_hd;
-            roof_y = height;
+            roof_y = body_top;
         } else {
-            b.add_upper_facade_block(hw, hd, upper_start, height, 3.5, 1.0, 2.0, 2.0);
-            roof_y = height;
+            b.add_upper_facade_block(hw, hd, upper_start, body_top, 3.5, 1.0, 2.0, 2.0);
+            roof_y = body_top;
         }
     }
 
-    // Regional Rooftop Crown / Pitched Eaves / Mechanical Penthouse!
-    let pitched_roof = zone == 2 || style == 0 || style == 3 || style == 4;
-    if pitched_roof && height < 24.0 {
-        // Stepped overhanging regional gable/hipped roof (kawara eaves / chalet / terracotta!)
+    // Archetype-matched Rooftop Crown strictly bounded to `<= height` (ZERO vertical height jump during crossfade!)
+    if pitched_roof {
         let tiers = 4usize;
-        let roof_h = (roof_hw * 0.34).clamp(1.8, 3.8);
+        let roof_h = (height - roof_y).clamp(1.4, 3.4);
         let th = roof_h / (tiers as f64);
         for ti in 0..tiers {
             let f0 = (ti as f64) / (tiers as f64);
-            let inset = f0 * roof_hw * 0.68;
-            let over = if ti == 0 { 0.75 } else { 0.0 };
+            let inset = f0 * roof_hw * 0.66;
+            let over = if ti == 0 { 0.65 } else { 0.0 };
             let rw = (roof_hw - inset + over).max(1.2);
             let rd = (roof_hd - inset * 0.75 + over).max(1.2);
             let ry0 = roof_y + (ti as f64) * th;
             b.add_box(-rw, ry0, -rd, rw, ry0 + th + 0.04, rd, 4.0, 0.84, 0.98);
         }
     } else {
-        // Architectural Parapet Roof + Mechanical Penthouse + Slim Spire on tall CBD towers!
         let pw = 0.55;
-        let ph = 1.05;
-        b.add_box(-roof_hw - 0.12, roof_y, roof_hd - pw, roof_hw + 0.12, roof_y + ph, roof_hd + 0.12, 2.0, 0.86, 0.98);
-        b.add_box(-roof_hw - 0.12, roof_y, -roof_hd - 0.12, roof_hw + 0.12, roof_y + ph, -roof_hd + pw, 2.0, 0.86, 0.98);
-        b.add_box(roof_hw - pw, roof_y, -roof_hd, roof_hw + 0.12, roof_y + ph, roof_hd, 2.0, 0.86, 0.98);
-        b.add_box(-roof_hw - 0.12, roof_y, -roof_hd, -roof_hw + pw, roof_y + ph, roof_hd, 2.0, 0.86, 0.98);
+        let ph = (height - roof_y).clamp(0.45, 0.95);
+        b.add_box(-roof_hw - 0.10, roof_y, roof_hd - pw, roof_hw + 0.10, roof_y + ph, roof_hd + 0.10, 2.0, 0.86, 0.98);
+        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd - 0.10, roof_hw + 0.10, roof_y + ph, -roof_hd + pw, 2.0, 0.86, 0.98);
+        b.add_box(roof_hw - pw, roof_y, -roof_hd, roof_hw + 0.10, roof_y + ph, roof_hd, 2.0, 0.86, 0.98);
+        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd, -roof_hw + pw, roof_y + ph, roof_hd, 2.0, 0.86, 0.98);
         let ph_w = roof_hw * 0.42;
-        let ph_h = if zone == 0 { 3.2 } else { 2.0 };
+        let rem_h = (height - roof_y).max(0.6);
+        let ph_h = if has_spire { rem_h * 0.36 } else { rem_h.min(1.8) };
         b.add_box(-ph_w, roof_y, -ph_w, ph_w, roof_y + ph_h, ph_w, 6.0, 0.84, 0.98);
-        if zone == 0 && height > 45.0 {
-            b.add_box(-0.28, roof_y + ph_h, -0.28, 0.28, roof_y + ph_h + 7.5, 0.28, 6.0, 0.92, 1.0);
+        if has_spire {
+            let sp_h = (height - (roof_y + ph_h)).max(1.5);
+            b.add_box(-0.28, roof_y + ph_h, -0.28, 0.28, roof_y + ph_h + sp_h, 0.28, 6.0, 0.92, 1.0);
         }
     }
 
@@ -741,7 +770,8 @@ mod tests {
                 let spec = EnterableSpec::from_dims(w, h, zone);
                 assert!(spec.door_half_w >= 1.5, "doorway too narrow for zone {zone}");
                 assert!(spec.door_h >= 2.8, "doorway too short for zone {zone}");
-                let mesh = build_hero_building_mesh(up, w, h, 0.42, 0.37, packed);
+                let arch = match zone { 0 => 0, 1 => 3, 2 => 5, _ => 9 };
+                let mesh = build_hero_building_mesh(up, w, h, 0.42, 0.37, packed, arch);
                 assert!(mesh.opaque_indices.len() > 300, "too few opaque tris for zone {zone}");
                 assert!(!mesh.glass_indices.is_empty(), "missing see-through glass panes for zone {zone}");
                 let v_cnt = (mesh.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
