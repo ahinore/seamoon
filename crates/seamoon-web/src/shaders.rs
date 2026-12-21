@@ -2114,8 +2114,8 @@ void main() {
   float rough = 0.58;
 
   if (kind == 4) {
-    // Flush Asphalt Intersection Junction Pad: clean unbroken asphalt unifying all incoming streets!
-    albedo = asphalt * 0.96;
+    // Slope-conforming Asphalt Intersection Plaza: 100% seamless albedo & roughness match with arterial asphalt!
+    albedo = asphalt;
     rough = 0.54;
   } else if (kind == 3) {
     // Concrete bridge piers, box girders, parapets & curb skirts with subtle formwork joint seams

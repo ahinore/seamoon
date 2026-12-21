@@ -489,11 +489,58 @@ pub fn tangent_to_dir(cell_dir: DVec3, east: DVec3, north: DVec3, x: f64, z: f64
         .normalize()
 }
 
-/// Direction-independent isotropic road deck elevation at `(x, z)` (1 terrain call -> 3x faster & ZERO intersection steps!).
+/// Canonical world-space deterministic road deck elevation & slope normal at sphere direction `d`.
+/// 100% independent of `cell_dir` or `CellTerrainCache` -> neighboring L13 cells agree to 0.000m at shared borders!
 #[inline]
-fn iso_road_base_h(d: DVec3, gs: GroundSample) -> f64 {
+fn iso_road_base_h_world(d: DVec3) -> (f64, f64, DVec3) {
     let gh = terrain_height(d.x, d.y, d.z, 5.45);
-    gh + (gs.slope * 8.5).min(1.6) + 0.50
+    let ref_a = if d.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+    let e = ref_a.cross(d).normalize();
+    let n = d.cross(e).normalize();
+    let eps = 10.0 / R_EARTH;
+    let de = d.add(e.scale(eps)).normalize();
+    let dn = d.add(n.scale(eps)).normalize();
+    let h_e = terrain_height(de.x, de.y, de.z, 5.45);
+    let h_n = terrain_height(dn.x, dn.y, dn.z, 5.45);
+    let sx = (h_e - gh) / 10.0;
+    let sz = (h_n - gh) / 10.0;
+    let slope = sx.abs().max(sz.abs());
+    let base_h = gh + (slope * 8.5).min(1.6) + 0.50;
+    let nrm = d.sub(e.scale(sx.clamp(-0.5, 0.5))).sub(n.scale(sz.clamp(-0.5, 0.5))).normalize();
+    (gh, base_h, nrm)
+}
+
+/// Endpoint-preserving Chaikin corner-cutting smoothing (2 passes -> silky-smooth curved roads,
+/// stays strictly inside the convex hull of input control points!).
+fn smooth_polyline_chaikin(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut cur = pts.to_vec();
+    for _ in 0..2 {
+        let mut next = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for i in 0..(cur.len() - 1) {
+            let (ax, az) = cur[i];
+            let (bx, bz) = cur[i + 1];
+            let len = (bx - ax).hypot(bz - az);
+            if len < 6.0 {
+                if i > 0 {
+                    next.push((ax, az));
+                }
+                continue;
+            }
+            if i > 0 {
+                next.push((ax * 0.75 + bx * 0.25, az * 0.75 + bz * 0.25));
+            }
+            if i + 1 < cur.len() - 1 {
+                next.push((ax * 0.25 + bx * 0.75, az * 0.25 + bz * 0.75));
+            }
+        }
+        next.push(*cur.last().unwrap());
+        cur = next;
+    }
+    cur
 }
 
 #[inline]
@@ -578,8 +625,9 @@ fn find_l11_city_hub(face: u8, ix: i32, iy: i32) -> Option<(DVec3, f64)> {
     best
 }
 
-/// Emit a clean 10-sided flush Asphalt Intersection Junction Pad at `(jx, jz)` (`kind = 4.0`)!
-/// Unifies all incoming street arms cleanly so sidewalks & yellow centerlines NEVER slice across the intersection!
+/// Emit a smooth 24-sided, 2-ring SLOPE-CONFORMING Asphalt Intersection Plaza at `(jx, jz)` (`kind = 4.0`)!
+/// Every single vertex samples exact world-space road elevation & slope normal -> ZERO floating steps on hills,
+/// ZERO octagonal ears sticking past sidewalks, and 100% seamless asphalt match with incoming roads!
 fn emit_intersection_pad(
     net: &mut CellRoadNetwork,
     cache: &CellTerrainCache,
@@ -593,37 +641,65 @@ fn emit_intersection_pad(
     if gs.river > 0.07 || gs.h < 18.0 {
         return;
     }
-    let d = tangent_to_dir(cell_dir, net.east, net.north, jx, jz);
-    // Raised +0.055m above arterial/local decks -> ZERO Z-fighting and cleanly caps sidewalk/line overlaps!
-    let pad_h = iso_road_base_h(d, gs) + 0.055;
+    let dc = tangent_to_dir(cell_dir, net.east, net.north, jx, jz);
+    let (_, base_c, nrm_c) = iso_road_base_h_world(dc);
+    // Subtle +0.022m center lift (beats Arterial +0.03? Wait: arterial deck is base_h + 0.03,
+    // so pad center at base_h + 0.048 sits just 1.8 cm above arterial asphalt -> zero Z-fight, imperceptible step!)
+    let pad_lift_center = 0.048;
+    let pad_lift_mid = 0.044;
+    let pad_lift_outer = 0.034; // tapers down flush into road deck at outer perimeter -> ZERO floating rim!
+    let pad_h = base_c + pad_lift_center;
     net.junction_pads.push([jx, jz, radius, pad_h]);
-    let center = d.scale(R_EARTH + pad_h).sub(cell_center);
-    let up = net.up;
-    let nf = [up.x as f32, up.y as f32, up.z as f32];
-    const SIDES: usize = 10;
+
+    let center = dc.scale(R_EARTH + pad_h).sub(cell_center);
+    const SIDES: usize = 24;
     let base = (net.verts.len() / ROAD_VERTEX_STRIDE) as u32;
-    // Center vertex (`u = 0.0`)
+
+    // Vertex 0: center (`u = 0.0`)
     net.verts.extend_from_slice(&[
         center.x as f32, center.y as f32, center.z as f32,
-        nf[0], nf[1], nf[2],
+        nrm_c.x as f32, nrm_c.y as f32, nrm_c.z as f32,
         0.0, 0.0, 4.0,
     ]);
-    // Outer ring vertices (`u = 1.0`) — CCW around +up!
-    // Since east x north = +up, going angle 0 -> +TAU in (east*cos + north*sin) is CCW around +up!
+
+    // Ring 1: mid-ring (`r * 0.55`, vertices `1..=SIDES`)
     for i in 0..SIDES {
         let a = (i as f64) * std::f64::consts::TAU / (SIDES as f64);
-        let p = center
-            .add(net.east.scale(a.cos() * radius))
-            .add(net.north.scale(a.sin() * radius));
+        let vx = jx + a.cos() * radius * 0.55;
+        let vz = jz + a.sin() * radius * 0.55;
+        let dv = tangent_to_dir(cell_dir, net.east, net.north, vx, vz);
+        let (_, bv, nv) = iso_road_base_h_world(dv);
+        let p = dv.scale(R_EARTH + bv + pad_lift_mid).sub(cell_center);
         net.verts.extend_from_slice(&[
             p.x as f32, p.y as f32, p.z as f32,
-            nf[0], nf[1], nf[2],
+            nv.x as f32, nv.y as f32, nv.z as f32,
+            0.55, a as f32, 4.0,
+        ]);
+    }
+
+    // Ring 2: outer ring (`r * 1.00`, vertices `SIDES+1..=2*SIDES`)
+    for i in 0..SIDES {
+        let a = (i as f64) * std::f64::consts::TAU / (SIDES as f64);
+        let vx = jx + a.cos() * radius;
+        let vz = jz + a.sin() * radius;
+        let dv = tangent_to_dir(cell_dir, net.east, net.north, vx, vz);
+        let (_, bv, nv) = iso_road_base_h_world(dv);
+        let p = dv.scale(R_EARTH + bv + pad_lift_outer).sub(cell_center);
+        net.verts.extend_from_slice(&[
+            p.x as f32, p.y as f32, p.z as f32,
+            nv.x as f32, nv.y as f32, nv.z as f32,
             1.0, a as f32, 4.0,
         ]);
     }
+
+    // Inner fan + outer quad ring (CCW around +up)
+    let r1 = base + 1;
+    let r2 = base + 1 + (SIDES as u32);
     for i in 0..SIDES {
-        let n = (i + 1) % SIDES;
-        net.indices.extend_from_slice(&[base, base + 1 + (i as u32), base + 1 + (n as u32)]);
+        let iu = i as u32;
+        let nu = ((i + 1) % SIDES) as u32;
+        net.indices.extend_from_slice(&[base, r1 + iu, r1 + nu]);
+        net.indices.extend_from_slice(&[r1 + iu, r2 + iu, r2 + nu, r1 + iu, r2 + nu, r1 + nu]);
     }
 }
 
@@ -657,15 +733,21 @@ fn emit_road_polyline(
         is_bridge: bool,
         s_along: f64,
     }
-    let mut samples: Vec<Sample> = Vec::with_capacity(pts.len() * 3);
+    // Smooth multi-segment curves with endpoint-preserving Chaikin subdivision -> silky arcs with ZERO sharp bends!
+    let smooth_pts = if kind == RoadKind::Highway {
+        pts.to_vec()
+    } else {
+        smooth_polyline_chaikin(pts)
+    };
+    let mut samples: Vec<Sample> = Vec::with_capacity(smooth_pts.len() * 3);
     let mut s_acc = 0.0f64;
-    let sub_len = if kind == RoadKind::Highway { 22.0 } else { 26.0 };
+    let sub_len = if kind == RoadKind::Highway { 16.0 } else { 14.0 };
 
-    for i in 0..(pts.len() - 1) {
-        let (x0, z0) = pts[i];
-        let (x1, z1) = pts[i + 1];
+    for i in 0..(smooth_pts.len() - 1) {
+        let (x0, z0) = smooth_pts[i];
+        let (x1, z1) = smooth_pts[i + 1];
         let seg_l = (x1 - x0).hypot(z1 - z0);
-        if seg_l < 1.0 {
+        if seg_l < 0.8 {
             continue;
         }
         let steps = ((seg_l / sub_len).ceil() as usize).max(1);
@@ -679,13 +761,13 @@ fn emit_road_polyline(
             }
             let d = tangent_to_dir(cell_dir, east, north, x, z);
             let gs = cache.sample(x, z);
-            let base_h = iso_road_base_h(d, gs);
+            let (gh, base_h, _) = iso_road_base_h_world(d);
             let wet = gs.river > 0.07 || base_h < 5.0;
             samples.push(Sample {
                 x,
                 z,
                 d,
-                ground_h: base_h - 0.50,
+                ground_h: gh,
                 deck_h: base_h + layer_bias,
                 river: gs.river,
                 is_bridge: wet,
@@ -820,7 +902,8 @@ fn emit_road_polyline(
             tz /= tl;
         }
         let dir = east.scale(tx).add(north.scale(tz)).normalize();
-        let right = dir.cross(up).normalize();
+        // Use exact local sphere normal `s.d` so neighboring L13 cells match to 0.000mm at shared borders!
+        let right = dir.cross(s.d).normalize();
         // Clamp miter factor cleanly so sharp bends never spike outward
         let r0_x = dz0;
         let r0_z = -dx0;
@@ -873,11 +956,20 @@ fn emit_road_polyline(
         let v0 = s0.s_along as f32;
         let v1 = s1.s_along as f32;
 
+        // True sloped deck normal so lighting & reflections flow seamlessly across hills & junctions!
+        let mut deck_nrm = (r0.sub(l0)).cross(l1.sub(l0));
+        let dnl = deck_nrm.len();
+        deck_nrm = if dnl > 1e-6 {
+            let n_tmp = deck_nrm.scale(1.0 / dnl);
+            if n_tmp.dot(up) >= 0.0 { n_tmp } else { n_tmp.neg() }
+        } else {
+            up
+        };
         // Watertight shared-vertex continuous road deck!
         push_quad(
             &mut net.verts, &mut net.indices,
             l0, r0, r1, l1,
-            up,
+            deck_nrm,
             [-1.0, v0], [1.0, v0], [1.0, v1], [-1.0, v1],
             k_road,
         );
@@ -1095,15 +1187,16 @@ pub fn build_cell_road_network(
         junctions.push((jx, jz, r));
     };
 
-    // 2a. Shared L13 cell-border portals (1 per edge -> clean ~90 deg 4-way hub, ZERO 8-spoke starburst!)
-    let mut portals: Vec<(f64, f64)> = Vec::with_capacity(4);
+    // 2a. Shared L13 cell-border portals (1 per edge) with exact inward perpendicular normal!
+    // Stores `(px, pz, in_x, in_z)` so BOTH neighboring cells meet at `(px, pz)` with exact C1 tangent continuity!
+    let mut portals: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(4);
     let border_specs: [(bool, u32, u32, f64, f64); 4] = [
         (true,  key.ix,     key.iy,     u0_cell,                v0_cell),
         (true,  key.ix + 1, key.iy,     u0_cell + cell_u_scale, v0_cell),
         (false, key.ix,     key.iy,     u0_cell,                v0_cell),
         (false, key.ix,     key.iy + 1, u0_cell,                v0_cell + cell_u_scale),
     ];
-    for &(is_vert, eix, eiy, eu, ev) in &border_specs {
+    for (edge_idx, &(is_vert, eix, eiy, eu, ev)) in border_specs.iter().enumerate() {
         let edge_seed = ((key.face as i32) * 374761393)
             ^ (if is_vert { 1234567 } else { 7654321 })
             ^ ((eix as i32).wrapping_mul(668265263))
@@ -1120,39 +1213,59 @@ pub fn build_cell_road_network(
         let pz = prel.dot(north);
         let gs = cache.sample(px, pz);
         if gs.urban > 0.14 && gs.h >= 24.0 && gs.h < 900.0 && gs.slope < 0.13 && gs.river < 0.08 {
-            portals.push((px, pz));
+            // Exact inward normal perpendicular to this CubeSphere border edge!
+            let step_in = cell_u_scale * 0.04;
+            let (iu, iv) = match edge_idx {
+                0 => (pu + step_in, pv),
+                1 => (pu - step_in, pv),
+                2 => (pu, pv + step_in),
+                _ => (pu, pv - step_in),
+            };
+            let p_in = cube_to_sphere_dir(key.face, iu, iv).scale(R_EARTH).sub(cell_center);
+            let ix_d = p_in.dot(east) - px;
+            let iz_d = p_in.dot(north) - pz;
+            let il = ix_d.hypot(iz_d).max(1e-4);
+            portals.push((px, pz, ix_d / il, iz_d / il));
             net.border_portals.push((px, pz));
         }
     }
 
-    // 2b. Connect central hub cleanly to every shared border portal via gently curving arterials!
-    // At most 4 cardinal-ish spokes leave the hub (~75-105 deg spacing) meeting at a clean civic square pad.
-    add_junction(hub_x, hub_z, RoadKind::Arterial.half_width() * 1.38);
-    for (pi, &(px, pz)) in portals.iter().enumerate() {
+    // 2b. Connect central hub cleanly to every shared border portal via C1-continuous Cubic Bezier arterials!
+    // Every arterial arrives STRICTLY PERPENDICULAR to its shared border edge -> ZERO kink, ZERO gray blob at cell borders!
+    add_junction(hub_x, hub_z, RoadKind::Arterial.half_width() * 1.04);
+    for (pi, &(px, pz, in_x, in_z)) in portals.iter().enumerate() {
         let dx = px - hub_x;
         let dz = pz - hub_z;
         let dist = dx.hypot(dz);
         if dist < 60.0 {
             continue;
         }
-        let raw_bend = (hash3a(pi as i32, 7, 13, cell_seed) - 0.5) * 0.20 * dist;
+        let raw_bend = (hash3a(pi as i32, 7, 13, cell_seed) - 0.5) * 0.16 * dist;
         let perp_x = -dz / dist;
         let perp_z = dx / dist;
-        let segs = ((dist / 85.0).ceil() as usize).clamp(3, 9);
-        // Ensure hub-to-portal arterial NEVER bows outside THIS L13 cell's true CubeSphere boundary!
-        // Try curved `raw_bend`, then flipped `-raw_bend`, else straight convex chord `0.0` (100% strictly inside cell!).
-        let mut poly: Vec<(f64, f64)> = Vec::with_capacity(segs + 1);
-        for &try_bend in &[raw_bend, -raw_bend, 0.0] {
-            let ctrl_x = 0.5 * (hub_x + px) + perp_x * try_bend;
-            let ctrl_z = 0.5 * (hub_z + pz) + perp_z * try_bend;
+        let segs = ((dist / 65.0).ceil() as usize).clamp(5, 12);
+        // Cubic Bezier to a 10m straight lead-in point `P_pre = portal + in * 10m`, then straight to `portal`:
+        // guarantees EXACT 0.000° perpendicularity at the shared border even after Chaikin smoothing!
+        let lead_m = 10.0f64.min(dist * 0.15);
+        let pre_x = px + in_x * lead_m;
+        let pre_z = pz + in_z * lead_m;
+        let mut poly: Vec<(f64, f64)> = Vec::with_capacity(segs + 2);
+        for &(h2_frac, try_bend) in &[(0.32, raw_bend), (0.32, -raw_bend), (0.28, 0.0), (0.16, 0.0), (0.0, 0.0)] {
+            let h2 = (dist * h2_frac).clamp(0.0, 140.0);
+            let c2x = pre_x + in_x * h2;
+            let c2z = pre_z + in_z * h2;
+            let c1x = hub_x + dx * 0.34 + perp_x * try_bend;
+            let c1z = hub_z + dz * 0.34 + perp_z * try_bend;
             poly.clear();
             let mut all_inside = true;
             for s in 0..=segs {
                 let t = (s as f64) / (segs as f64);
                 let omt = 1.0 - t;
-                let x = omt * omt * hub_x + 2.0 * omt * t * ctrl_x + t * t * px;
-                let z = omt * omt * hub_z + 2.0 * omt * t * ctrl_z + t * t * pz;
-                if s > 0 && s < segs {
+                let omt2 = omt * omt;
+                let t2 = t * t;
+                let x = omt2 * omt * hub_x + 3.0 * omt2 * t * c1x + 3.0 * omt * t2 * c2x + t2 * t * pre_x;
+                let z = omt2 * omt * hub_z + 3.0 * omt2 * t * c1z + 3.0 * omt * t2 * c2z + t2 * t * pre_z;
+                if s > 0 {
                     let dp = tangent_to_dir(cell_dir, east, north, x, z);
                     if sphere_dir_to_tile_key(dp, key.level) != key {
                         all_inside = false;
@@ -1162,19 +1275,23 @@ pub fn build_cell_road_network(
                 poly.push((x, z));
             }
             if all_inside {
+                poly.push((px, pz));
                 break;
             }
+        }
+        if poly.last().map_or(true, |&(lx, lz)| (lx - px).hypot(lz - pz) > 0.5) {
+            poly.push((px, pz));
         }
         for k in 0..(poly.len() - 1) {
             let (ax, az) = poly[k];
             let (bx, bz) = poly[k + 1];
             graph_edges.push(GraphEdge { x0: ax, z0: az, x1: bx, z1: bz, kind: RoadKind::Arterial });
-            if k > 0 {
+            if k > 0 && k < poly.len() - 2 {
                 let ang = (bz - az).atan2(bx - ax);
                 branch_pts.push((ax, az, ang));
             }
         }
-        add_junction(px, pz, RoadKind::Arterial.half_width() * 1.15);
+        // NO junction pad at cell-border portals! Both cells meet C1-seamlessly with matching curbs & lanes!
         emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &poly, RoadKind::Arterial);
     }
 
@@ -1423,9 +1540,9 @@ pub fn build_cell_road_network(
                     kind: ray.kind,
                 });
             }
-            add_junction(start_x, start_z, RoadKind::Arterial.half_width().max(ray.kind.half_width()) * 1.18);
+            add_junction(start_x, start_z, RoadKind::Arterial.half_width().max(ray.kind.half_width()) * 0.94);
             let &(ex, ez) = poly.last().unwrap();
-            add_junction(ex, ez, hit_radius * 1.18);
+            add_junction(ex, ez, hit_radius * 0.94);
             emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &poly, ray.kind);
             emitted += 1;
         }
