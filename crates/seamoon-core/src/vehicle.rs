@@ -286,18 +286,20 @@ impl VehicleState {
                     self.susp_vel += (-self.vel_up * 0.42).min(4.0);
                 }
                 self.grounded = true;
-                // Smoothly follow road/bridge deck height (compresses suspension gently over curbs instead of hopping!)
-                let follow = 1.0 - (-hdt * 26.0).exp();
+                // Smooth suspension-filtered road tracking (ZERO abrupt upward snap teleports over minor joints!)
+                let follow = 1.0 - (-hdt * if self.on_road { 16.0 } else { 22.0 }).exp();
                 let step_delta = surf_h - self.chassis_alt;
-                if step_delta > 0.12 {
-                    // Curb or ramp step-up compresses the suspension slightly instead of launching upward
-                    self.susp_vel += (step_delta * 2.2).min(1.8);
+                if step_delta > 0.16 {
+                    // Noticeable curb or bump compresses the shock absorber softly
+                    self.susp_vel += ((step_delta - 0.16) * 2.0).min(1.5);
                 }
                 self.chassis_alt += step_delta * follow;
-                if self.chassis_alt < surf_h {
-                    self.chassis_alt = surf_h;
+                // Allow up to 0.18m of tire/shock compression below nominal surf_h (prevents sudden vertical pops!)
+                let min_alt = surf_h - 0.18;
+                if self.chassis_alt < min_alt {
+                    self.chassis_alt = min_alt;
                 }
-                // Only carry smooth geometric slope velocity -> real hill crest jumps at high speed, ZERO curb hops!
+                // Carry smooth geometric slope velocity -> natural hill crest jumps, ZERO curb/segment hops!
                 self.vel_up = slope_v_up;
             } else {
                 // Airborne ballistic arc under planet gravity!
@@ -325,8 +327,8 @@ impl VehicleState {
             self.susp_vel += susp_acc * hdt;
             self.susp_comp = (self.susp_comp + self.susp_vel * hdt).clamp(-0.24, 0.32);
 
-            // Smooth ground pitch/roll tracking
-            let g_lerp = 1.0 - (-hdt * if self.grounded { 14.0 } else { 2.0 }).exp();
+            // Smooth ground pitch/roll tracking (eliminates high-frequency pitch chatter over 25m road joints!)
+            let g_lerp = 1.0 - (-hdt * if self.grounded { if self.on_road { 8.5 } else { 11.5 } } else { 2.0 }).exp();
             let target_gp = if self.grounded { g_pitch } else { (self.vel_up / speed.max(8.0)).atan().clamp(-0.4, 0.4) };
             let target_gr = if self.grounded { g_roll } else { 0.0 };
             self.ground_pitch += (target_gp - self.ground_pitch) * g_lerp;
@@ -697,7 +699,7 @@ mod tests {
 
         let surf = |pos_abs: DVec3, ref_alt: f64| -> SurfaceHit {
             let (deck, ceil) = collider.query_road_deck(pos_abs, ref_alt);
-            if let Some((dh, is_br)) = deck {
+            if let Some((dh, is_br, _)) = deck {
                 SurfaceHit { height_m: dh, is_road: true, is_bridge: is_br, ceiling_m: ceil, grip_mu: 1.18 }
             } else {
                 SurfaceHit { height_m: 30.0, is_road: false, is_bridge: false, ceiling_m: ceil, grip_mu: 0.88 }
@@ -806,7 +808,100 @@ mod tests {
             }
         }
         let ((deck_opt, _), mh, gh) = found.expect("expected a real highway viaduct near city");
-        let (dh, is_br) = deck_opt.expect("query_road_deck must hit real viaduct deck");
+        let (dh, is_br, _) = deck_opt.expect("query_road_deck must hit real viaduct deck");
         assert!(is_br && (dh - mh).abs() < 0.5 && dh > gh + 3.5);
+    }
+
+    #[test]
+    fn test_zero_staircase_bumps_on_sloped_road_and_zero_cross_cell_building_road_overlap() {
+        use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
+        use crate::tiles::sphere_dir_to_tile_key;
+
+        // 1. Verify ZERO staircase bumps on a 5% sloped multi-segment highway (10 segments x 22m = 220m)!
+        let up = DVec3::new(0.0, 1.0, 0.0);
+        let east = DVec3::new(1.0, 0.0, 0.0);
+        let north = DVec3::new(0.0, 0.0, -1.0);
+        let center = up.scale(R_EARTH);
+        let mut segs = Vec::new();
+        for i in 0..10 {
+            let z0 = (i as f64) * 22.0;
+            let z1 = ((i + 1) as f64) * 22.0;
+            let h0 = 100.0 + z0 * 0.05;
+            let h1 = 100.0 + z1 * 0.05;
+            segs.push(RoadSegment {
+                x0: 0.0, z0, x1: 0.0, z1, h0, h1,
+                half_w: 9.5, kind: RoadKind::Highway, is_bridge: false,
+            });
+        }
+        let col = CellRoadCollider {
+            center, east, north, up, segments: segs,
+            junction_pads: Vec::new(), buildings: Vec::new(),
+        };
+        let mut prev_h = 100.0f64;
+        let mut max_step_err = 0.0f64;
+        for step in 1..200 {
+            let z = (step as f64) * 1.0;
+            let p = center.add(north.scale(z));
+            let (deck, _) = col.query_road_deck(p, prev_h + 0.2);
+            let (dh, _, _) = deck.expect("must hit sloped road");
+            let expected = 100.0 + z * 0.05;
+            max_step_err = max_step_err.max((dh - expected).abs());
+            prev_h = dh;
+        }
+        assert!(max_step_err < 0.005, "sloped multi-segment road had staircase jump error {:.4}m!", max_step_err);
+
+        // 2. Verify ZERO buildings overlap ANY road across ALL 5x5 = 25 L13 cells around (44.365, -120.595)
+        //    (including cross-cell neighbors!)
+        let lat0 = 44.365f64.to_radians();
+        let lon0 = (-120.595f64).to_radians();
+        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
+        let ck0 = sphere_dir_to_tile_key(d0, SCATTER_LEVEL);
+
+        let mut built_cells = Vec::new();
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let ck = crate::tiles::TileKey {
+                    face: ck0.face,
+                    level: SCATTER_LEVEL,
+                    ix: (ck0.ix as i32 + dx) as u32,
+                    iy: (ck0.iy as i32 + dy) as u32,
+                };
+                built_cells.push(build_tile_scatter(ck, false));
+            }
+        }
+        let mut total_bldgs = 0usize;
+        let mut overlaps = 0usize;
+        for (bi, (c_b, sc_b)) in built_cells.iter().enumerate() {
+            let col_b = &sc_b.collider;
+            for b in &col_b.buildings {
+                total_bldgs += 1;
+                let b_abs = c_b.add(col_b.east.scale(b.x as f64)).add(col_b.north.scale(b.z as f64));
+                for (ri, (c_r, sc_r)) in built_cells.iter().enumerate() {
+                    if c_r.dist(b_abs) > 1500.0 {
+                        continue;
+                    }
+                    let col_r = &sc_r.collider;
+                    let rel = b_abs.sub(*c_r);
+                    let px = rel.dot(col_r.east);
+                    let pz = rel.dot(col_r.north);
+                    for seg in &col_r.segments {
+                        let d = seg.dist_to_point(px, pz);
+                        if d < seg.half_w + (b.radius as f64) * 0.85 {
+                            if overlaps < 10 {
+                                println!(
+                                    "OVERLAP same_cell={} kind={} d={:.1} hw={:.1} brad={:.1} bx={:.0} bz={:.0} rx={:.0} rz={:.0}",
+                                    bi == ri, seg.kind as u8, d, seg.half_w, b.radius, b.x, b.z, px, pz
+                                );
+                            }
+                            overlaps += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        println!("CROSS_CELL_CHECK total_bldgs={} overlaps={}", total_bldgs, overlaps);
+        assert!(total_bldgs > 200, "expected city buildings in 5x5 patch");
+        assert_eq!(overlaps, 0, "found {} building-on-road overlaps across 25 L13 cells!", overlaps);
     }
 }

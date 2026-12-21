@@ -5,7 +5,7 @@ use crate::math::DVec3;
 use crate::noise::{grad_fbm3, hash3a};
 use crate::road_net::{build_cell_road_network, BuildingCollider, CellRoadCollider, RoadKind};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
-use crate::tiles::{cube_to_sphere_dir, TileKey};
+use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use crate::voxel_city::{
     classify_region_style, pick_voxel_building, UrbanZone, NUM_VOXEL_ARCHETYPES,
 };
@@ -162,6 +162,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                         continue;
                                     }
                                     let td = cd.scale(R_EARTH).add(r_east.scale(t_ox)).add(r_north.scale(t_oz)).normalize();
+                                    if sphere_dir_to_tile_key(td, SCATTER_LEVEL) != key {
+                                        continue;
+                                    }
                                     let th = terrain_height(td.x, td.y, td.z, 5.45);
                                     if th < 22.0 || th > 900.0 {
                                         continue;
@@ -188,15 +191,35 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let style = classify_region_style(lat_deg, lon_deg, gs.h, gs.moist);
                         let (arch, width, height) = pick_voxel_building(zone, style, gs.urban, r_type, r_size);
 
-                        let bldg_rad = width * 0.60;
-                        let setback = seg.half_w + width * 0.52 + 3.4 + row_depth;
+                        // True circumscribed radius for square footprint (`0.707 * width` + small margin -> 0.74 * width)
+                        let bldg_rad = width * 0.74;
+                        let setback = seg.half_w + bldg_rad + 3.2 + row_depth;
                         let bx = seg.x0 + dx * dist_along + nx * side * setback;
                         let bz = seg.z0 + dz * dist_along + nz * side * setback;
 
-                        dist_along += width + 4.0 + 4.5 * r_park;
+                        dist_along += width + 4.5 + 4.5 * r_park;
 
-                        // 1. STRICT ZERO-ROAD-OVERLAP TEST against EVERY road, arterial, highway & bridge!
-                        if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 2.4) {
+                        // 0. STRICT CELL-BORDER OWNERSHIP & INSET CHECK:
+                        // Guarantee NO building footprint (plus 16m cross-cell road buffer) EVER crosses into
+                        // an adjacent L13 cell! Eliminates ALL cross-cell buildings blocking neighbor streets!
+                        let border_pad = bldg_rad + 16.0;
+                        let inside_cell = [
+                            (bx - border_pad, bz - border_pad),
+                            (bx + border_pad, bz - border_pad),
+                            (bx - border_pad, bz + border_pad),
+                            (bx + border_pad, bz + border_pad),
+                        ]
+                        .iter()
+                        .all(|&(cx, cz)| {
+                            let cd_c = cd.scale(R_EARTH).add(r_east.scale(cx)).add(r_north.scale(cz)).normalize();
+                            sphere_dir_to_tile_key(cd_c, SCATTER_LEVEL) == key
+                        });
+                        if !inside_cell {
+                            continue;
+                        }
+
+                        // 1. STRICT ZERO-ROAD-OVERLAP TEST against EVERY road, arterial, highway, bridge, junction & portal!
+                        if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 3.2) {
                             continue;
                         }
                         // 2. STRICT ZERO-BUILDING-OVERLAP TEST against previously placed buildings!

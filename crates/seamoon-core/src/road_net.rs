@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use crate::math::DVec3;
 use crate::noise::{grad_fbm3, hash3a};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
-use crate::tiles::{cube_to_sphere_dir, TileKey};
+use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 
 /// Road vertex stride: `pos3 + norm3 + u_across1 + v_along1 + kind1 = 9` floats (36 bytes).
 /// `kind`:
@@ -151,8 +151,10 @@ impl CellRoadCollider {
     }
 
     /// Query road/viaduct deck elevation at `pos_abs` given vehicle's current altitude `ref_alt_m` (meters above `R_EARTH`).
-    /// Returns `(best_deck_h, is_bridge, ceiling_under_bridge)`.
-    pub fn query_road_deck(&self, pos_abs: DVec3, ref_alt_m: f64) -> (Option<(f64, bool)>, Option<f64>) {
+    /// Uses true along-segment projection (NOT circular end-cap reach!) and picks the CLOSEST centerline
+    /// at the same vertical layer -> ZERO 25-40cm staircase steps when driving up/down sloped roads!
+    /// Returns `(best_deck_h, is_bridge, centerline_dist, ceiling_under_bridge)`.
+    pub fn query_road_deck(&self, pos_abs: DVec3, ref_alt_m: f64) -> (Option<(f64, bool, f64)>, Option<f64>) {
         if self.segments.is_empty() && self.junction_pads.is_empty() {
             return (None, None);
         }
@@ -160,7 +162,8 @@ impl CellRoadCollider {
         let px = rel.dot(self.east);
         let pz = rel.dot(self.north);
 
-        let mut best: Option<(f64, bool)> = None;
+        // `(deck_h, is_bridge, score_dist)`
+        let mut best: Option<(f64, bool, f64)> = None;
         let mut ceiling: Option<f64> = None;
 
         for seg in &self.segments {
@@ -170,8 +173,24 @@ impl CellRoadCollider {
             {
                 continue;
             }
-            let (_, _, dist, t) = seg.closest_point_t(px, pz);
-            if dist <= seg.half_w + 0.45 {
+            let vx = seg.x1 - seg.x0;
+            let vz = seg.z1 - seg.z0;
+            let l2 = vx * vx + vz * vz;
+            if l2 < 1e-6 {
+                continue;
+            }
+            let len = l2.sqrt();
+            let t_raw = ((px - seg.x0) * vx + (pz - seg.z0) * vz) / l2;
+            // Tight 0.85m miter-corner end margin ONLY -> eliminates early snapping to uphill next segments!
+            let end_margin = 0.85 / len;
+            if t_raw < -end_margin || t_raw > 1.0 + end_margin {
+                continue;
+            }
+            let t = t_raw.clamp(0.0, 1.0);
+            let cx = seg.x0 + vx * t;
+            let cz = seg.z0 + vz * t;
+            let dist = (px - cx).hypot(pz - cz);
+            if dist <= seg.half_w + 0.35 {
                 let deck_h = seg.h0 + (seg.h1 - seg.h0) * t;
                 let reachable = if seg.is_bridge {
                     ref_alt_m >= deck_h - 3.8
@@ -179,11 +198,25 @@ impl CellRoadCollider {
                     ref_alt_m >= deck_h - 5.5
                 };
                 if reachable {
-                    if best.map_or(true, |b| deck_h > b.0) {
-                        best = Some((deck_h, seg.is_bridge));
+                    // Slight penalty for points only inside the tiny miter end-margin so true interior segments win!
+                    let end_pen = if t_raw < 0.0 || t_raw > 1.0 { 1.5 } else { 0.0 };
+                    let score_d = dist + end_pen;
+                    let replace = match best {
+                        None => true,
+                        Some((bh, _, bd)) => {
+                            if deck_h > bh + 2.2 {
+                                true // genuinely higher overpass layer
+                            } else if bh > deck_h + 2.2 {
+                                false
+                            } else {
+                                score_d < bd // same road level -> closest centerline wins smoothly!
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some((deck_h, seg.is_bridge, score_d));
                     }
                 } else if seg.is_bridge {
-                    // Driving underneath an elevated viaduct: record deck underside as ceiling!
                     let under = deck_h - 1.55;
                     if under > ref_alt_m {
                         ceiling = Some(ceiling.map_or(under, |c| c.min(under)));
@@ -192,11 +225,15 @@ impl CellRoadCollider {
             }
         }
 
-        for jp in &self.junction_pads {
-            let d = (px - jp[0]).hypot(pz - jp[1]);
-            if d <= jp[2] + 0.35 && ref_alt_m >= jp[3] - 4.5 {
-                if best.map_or(true, |b| jp[3] > b.0) {
-                    best = Some((jp[3], false));
+        // Only fall back to junction pad height if no road segment directly covered `(px, pz)`
+        // (avoids unnecessary +5.5cm vertical step bumps when rolling cleanly across intersections!).
+        if best.is_none() {
+            for jp in &self.junction_pads {
+                let d = (px - jp[0]).hypot(pz - jp[1]);
+                if d <= jp[2] + 0.35 && ref_alt_m >= jp[3] - 4.5 {
+                    if best.map_or(true, |b| d < b.2) {
+                        best = Some((jp[3], false, d));
+                    }
                 }
             }
         }
@@ -395,6 +432,7 @@ pub struct CellRoadNetwork {
     pub segments: Vec<RoadSegment>,
     pub lot_edges: Vec<RoadSegment>,
     pub junction_pads: Vec<[f64; 4]>,
+    pub border_portals: Vec<(f64, f64)>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub east: DVec3,
@@ -411,6 +449,7 @@ impl CellRoadNetwork {
             segments: Vec::new(),
             lot_edges: Vec::new(),
             junction_pads: Vec::new(),
+            border_portals: Vec::new(),
             verts: Vec::new(),
             indices: Vec::new(),
             east,
@@ -421,8 +460,19 @@ impl CellRoadNetwork {
 
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
         for seg in &self.segments {
-            let min_clear = seg.half_w + radius + margin + if seg.is_bridge { 4.0 } else { 0.0 };
+            let min_clear = seg.half_w + radius + margin + if seg.is_bridge { 4.5 } else { 0.0 };
             if seg.dist_to_point(px, pz) < min_clear {
+                return false;
+            }
+        }
+        for jp in &self.junction_pads {
+            let min_clear = jp[2] + radius + margin;
+            if (px - jp[0]).hypot(pz - jp[1]) < min_clear {
+                return false;
+            }
+        }
+        for &(bx, bz) in &self.border_portals {
+            if (px - bx).hypot(pz - bz) < radius + margin + 16.0 {
                 return false;
             }
         }
@@ -1000,10 +1050,14 @@ pub fn build_cell_road_network(
     let cell_seed = ((key.face as i32) * 73856093) ^ ((key.ix as i32).wrapping_mul(83492791)) ^ ((key.iy as i32).wrapping_mul(297121507));
 
     let mut best_hub: Option<(f64, f64, f64)> = None;
-    for py in -2..=2 {
-        for px in -2..=2 {
+    for py in -1..=1 {
+        for px in -1..=1 {
             let x = (px as f64) * (half_cell_m * 0.34);
             let z = (py as f64) * (half_cell_m * 0.34);
+            let d_h = tangent_to_dir(cell_dir, east, north, x, z);
+            if sphere_dir_to_tile_key(d_h, key.level) != key {
+                continue;
+            }
             let gs = cache.sample(x, z);
             if gs.urban > 0.14 && gs.h >= 24.0 && gs.h < 900.0 && gs.slope < 0.13 && gs.river < 0.08 {
                 if best_hub.map_or(true, |b| gs.urban > b.2) {
@@ -1067,6 +1121,7 @@ pub fn build_cell_road_network(
         let gs = cache.sample(px, pz);
         if gs.urban > 0.14 && gs.h >= 24.0 && gs.h < 900.0 && gs.slope < 0.13 && gs.river < 0.08 {
             portals.push((px, pz));
+            net.border_portals.push((px, pz));
         }
     }
 
@@ -1080,19 +1135,35 @@ pub fn build_cell_road_network(
         if dist < 60.0 {
             continue;
         }
-        let bend = (hash3a(pi as i32, 7, 13, cell_seed) - 0.5) * 0.20 * dist;
+        let raw_bend = (hash3a(pi as i32, 7, 13, cell_seed) - 0.5) * 0.20 * dist;
         let perp_x = -dz / dist;
         let perp_z = dx / dist;
-        let ctrl_x = 0.5 * (hub_x + px) + perp_x * bend;
-        let ctrl_z = 0.5 * (hub_z + pz) + perp_z * bend;
         let segs = ((dist / 85.0).ceil() as usize).clamp(3, 9);
+        // Ensure hub-to-portal arterial NEVER bows outside THIS L13 cell's true CubeSphere boundary!
+        // Try curved `raw_bend`, then flipped `-raw_bend`, else straight convex chord `0.0` (100% strictly inside cell!).
         let mut poly: Vec<(f64, f64)> = Vec::with_capacity(segs + 1);
-        for s in 0..=segs {
-            let t = (s as f64) / (segs as f64);
-            let omt = 1.0 - t;
-            let x = omt * omt * hub_x + 2.0 * omt * t * ctrl_x + t * t * px;
-            let z = omt * omt * hub_z + 2.0 * omt * t * ctrl_z + t * t * pz;
-            poly.push((x, z));
+        for &try_bend in &[raw_bend, -raw_bend, 0.0] {
+            let ctrl_x = 0.5 * (hub_x + px) + perp_x * try_bend;
+            let ctrl_z = 0.5 * (hub_z + pz) + perp_z * try_bend;
+            poly.clear();
+            let mut all_inside = true;
+            for s in 0..=segs {
+                let t = (s as f64) / (segs as f64);
+                let omt = 1.0 - t;
+                let x = omt * omt * hub_x + 2.0 * omt * t * ctrl_x + t * t * px;
+                let z = omt * omt * hub_z + 2.0 * omt * t * ctrl_z + t * t * pz;
+                if s > 0 && s < segs {
+                    let dp = tangent_to_dir(cell_dir, east, north, x, z);
+                    if sphere_dir_to_tile_key(dp, key.level) != key {
+                        all_inside = false;
+                        break;
+                    }
+                }
+                poly.push((x, z));
+            }
+            if all_inside {
+                break;
+            }
         }
         for k in 0..(poly.len() - 1) {
             let (ax, az) = poly[k];
@@ -1178,6 +1249,12 @@ pub fn build_cell_road_network(
             let mut nz = ray.z + dir_z * step_len;
 
             if nx.abs() > bound || nz.abs() > bound {
+                break;
+            }
+            // Keep ALL local/arterial growth rays strictly inside THIS L13 cell's true CubeSphere boundary!
+            // Prevents any street from spilling into an adjacent cell where that cell's buildings sit!
+            let d_next = tangent_to_dir(cell_dir, east, north, nx, nz);
+            if sphere_dir_to_tile_key(d_next, key.level) != key {
                 break;
             }
 

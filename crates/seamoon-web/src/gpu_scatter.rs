@@ -339,7 +339,7 @@ impl GpuScatterSystem {
         let ground_raw = terrain_height(dir.x, dir.y, dir.z, 5.45);
         let ground_h = ground_raw.max(0.0);
 
-        let mut best_deck: Option<(f64, bool)> = None;
+        let mut best_deck: Option<(f64, bool, f64)> = None;
         let mut best_ceil: Option<f64> = None;
 
         // Check nearby cached L13 road/viaduct colliders (typically 1-4 cells within 1450m -> <2 us!)
@@ -351,9 +351,21 @@ impl GpuScatterSystem {
                 continue;
             }
             let (deck_opt, ceil_opt) = cell.data.collider.query_road_deck(pos_abs, ref_alt_m);
-            if let Some((dh, is_br)) = deck_opt {
-                if best_deck.map_or(true, |b| dh > b.0) {
-                    best_deck = Some((dh, is_br));
+            if let Some((dh, is_br, dist_c)) = deck_opt {
+                let replace = match best_deck {
+                    None => true,
+                    Some((bh, _, bd)) => {
+                        if dh > bh + 2.2 {
+                            true
+                        } else if bh > dh + 2.2 {
+                            false
+                        } else {
+                            dist_c < bd
+                        }
+                    }
+                };
+                if replace {
+                    best_deck = Some((dh, is_br, dist_c));
                 }
             }
             if let Some(ch) = ceil_opt {
@@ -361,7 +373,7 @@ impl GpuScatterSystem {
             }
         }
 
-        if let Some((deck_h, is_br)) = best_deck {
+        if let Some((deck_h, is_br, _)) = best_deck {
             if deck_h >= ground_h - 0.25 {
                 return SurfaceHit {
                     height_m: deck_h,
@@ -559,8 +571,8 @@ impl GpuScatterSystem {
         }
 
         let origin_changed = origin.dist(self.last_pack_origin) > 1e-3;
-        let moved = cam_abs.dist(self.last_pack_cam) > 32.0;
-        let turned = cam_fwd.dot(self.last_pack_fwd) < 0.965;
+        let moved = cam_abs.dist(self.last_pack_cam) > 52.0;
+        let turned = cam_fwd.dot(self.last_pack_fwd) < 0.945;
         let need_repack = !self.has_packed
             || built_this_frame > 0
             || origin_changed
