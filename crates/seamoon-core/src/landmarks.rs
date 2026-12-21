@@ -38,6 +38,8 @@ pub struct CellLandmarks {
     pub lights: Vec<[f32; 4]>,
     /// Reserved `(x, z, radius)` tangent footprints so Phase-2 city buildings never overlap landmarks!
     pub footprints: Vec<(f64, f64, f64)>,
+    /// Access road & freight rail connection anchor points `(x, z, is_port_or_industrial)`!
+    pub access_points: Vec<(f64, f64, bool)>,
 }
 
 struct LmBuilder<'a> {
@@ -1091,19 +1093,24 @@ pub fn build_cell_landmarks(
     let mut indices = Vec::new();
     let mut lights = Vec::new();
     let mut footprints: Vec<(f64, f64, f64)> = Vec::new();
+    let mut access_points: Vec<(f64, f64, bool)> = Vec::new();
 
     let east = road_net.east;
     let north = road_net.north;
     let max_verts: usize = if mobile { 6_500 } else { 18_000 };
 
-    let is_clear_fp = |x: f64, z: f64, rad: f64, fps: &[(f64, f64, f64)]| -> bool {
-        fps.iter().all(|&(ox, oz, orad)| (x - ox).hypot(z - oz) >= (rad + orad + 12.0))
+    // Strict inter-landmark separation: NEVER place two landmarks right next to each other in one city!
+    let is_clear_fp = |x: f64, z: f64, rad: f64, min_gap: f64, fps: &[(f64, f64, f64)]| -> bool {
+        fps.iter().all(|&(ox, oz, orad)| (x - ox).hypot(z - oz) >= (rad + orad + min_gap))
     };
 
     // -------------------------------------------------------------------------
     // 1. CITY-HUB ANCHORED TOURIST, CIVIC & INDUSTRIAL LANDMARKS
-    //    Deterministic per-hub slots checked via `sphere_dir_to_tile_key == key`
-    //    -> ZERO duplicates across cell borders, guaranteed in EVERY city!
+    //    Spaced wide apart (`>= 450m` between major landmarks):
+    //    - ONLY ONE iconic tourist centerpiece per city hub (Tower OR Ferris Wheel OR Cathedral/Pagoda OR Arch/Clock)!
+    //    - One Stadium far across town on the opposite quadrant (`680..950m` away)!
+    //    - One heavy Industrial complex strictly in the distant industrial district (`1,180..1,600m`)!
+    //    - One outer infrastructure facility (`1,050..1,450m` orthogonal)!
     // -------------------------------------------------------------------------
     for (hi, hub) in city_hubs.iter().enumerate() {
         if verts.len() / PROP_VERTEX_STRIDE >= max_verts {
@@ -1113,30 +1120,25 @@ pub fn build_cell_landmarks(
             .wrapping_mul(73856093)
             ^ ((hub.dir.z * 1e5) as i32).wrapping_mul(19349663)
             ^ (hi as i32 * 83492791);
-        let s_scale = (0.72 + 0.52 * hub.urban).clamp(0.78, 1.24);
+        let s_scale = (0.76 + 0.50 * hub.urban).clamp(0.82, 1.26);
         let h_ref = if hub.dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
         let h_east = h_ref.cross(hub.dir).normalize();
         let h_north = hub.dir.cross(h_east).normalize();
 
-        // 6 curated landmark slots per city hub:
-        // (slot_id, angle_rad, dist_m, footprint_rad)
         let r0 = hash3a(hi as i32, 1, 7, h_seed);
         let r1 = hash3a(hi as i32, 2, 13, h_seed);
         let r2 = hash3a(hi as i32, 3, 29, h_seed);
         let ind_ang = hub.industrial_angle;
-        let slots: [(u8, f64, f64, f64); 6] = [
-            // 0: Iconic CBD / Park Tower (Eiffel / Tokyo Tower) or Clock Tower / Triumphal Arch!
-            (0, ind_ang + std::f64::consts::PI * (0.85 + 0.30 * r0), (210.0 + 140.0 * r1) * s_scale, 34.0),
-            // 1: Grand Oval Sports Stadium (`スタジアム`) in outer civic park ring!
-            (1, ind_ang + std::f64::consts::PI * (1.32 + 0.28 * r1), (460.0 + 210.0 * r2) * s_scale, 52.0),
-            // 2: Scenic Tourist Attraction (Giant Ferris Wheel OR Regional Pagoda/Cathedral/Mosque)!
-            (2, ind_ang + std::f64::consts::PI * (0.48 + 0.25 * r2), (340.0 + 190.0 * r0) * s_scale, 32.0),
-            // 3: Heavy Industrial Smokestacks & Cooling Towers (`煙突・発電所`) in Industrial Sector!
-            (3, ind_ang + (r0 - 0.5) * 0.28, (1080.0 + 360.0 * r1) * s_scale, 44.0),
-            // 4: Petrochemical Refinery & Spherical Gas Tanks (`石油コンビナート`) in Industrial Sector!
-            (4, ind_ang + 0.34 + (r1 - 0.5) * 0.20, (1180.0 + 380.0 * r2) * s_scale, 44.0),
-            // 5: Suburban Infrastructure (ATC Control Tower, Radio Observatory, or Solar Power Park)!
-            (5, ind_ang - 0.52 + (r2 - 0.5) * 0.24, (860.0 + 320.0 * r0) * s_scale, 38.0),
+        // 4 well-separated quadrant slots per city hub (guaranteed >= 650m apart!)
+        let slots: [(u8, f64, f64, f64); 4] = [
+            // 0: SINGLE Iconic Tourist Centerpiece per city (240..380m from hub)
+            (0, ind_ang + std::f64::consts::PI * (0.72 + 0.16 * r0), (240.0 + 140.0 * r1) * s_scale, 34.0),
+            // 1: Grand Oval Sports Stadium far across town (680..920m on opposite quadrant!)
+            (1, ind_ang + std::f64::consts::PI * (1.38 + 0.14 * r1), (680.0 + 240.0 * r2) * s_scale, 52.0),
+            // 3: Heavy Industrial Complex (Smokestacks OR Refinery) deep in Industrial Sector (1,180..1,560m!)
+            (3, ind_ang + (r0 - 0.5) * 0.22, (1180.0 + 380.0 * r1) * s_scale, 44.0),
+            // 5: Outer Suburban Infrastructure (ATC Tower / Solar Farm / Radio Telescope) on orthogonal fringe!
+            (5, ind_ang - 0.62 + (r2 - 0.5) * 0.18, (1040.0 + 360.0 * r0) * s_scale, 38.0),
         ];
 
         for &(slot_id, ang, dist_m, fp_rad) in &slots {
@@ -1157,7 +1159,6 @@ pub fn build_cell_landmarks(
             let base_x = rel0.dot(east);
             let base_z = rel0.dot(north);
 
-            // Search up to 9 local jitter candidates around the slot to guarantee clean, flat, road-free ground!
             let mut chosen: Option<(f64, f64, f64)> = None;
             for trial in 0..9i32 {
                 let (ox, oz) = if trial == 0 {
@@ -1169,7 +1170,8 @@ pub fn build_cell_landmarks(
                 };
                 let cx = base_x + ox;
                 let cz = base_z + oz;
-                if !is_clear_fp(cx, cz, fp_rad, &footprints) {
+                // Strict >= 420m spacing between any two city landmarks!
+                if !is_clear_fp(cx, cz, fp_rad, 420.0, &footprints) {
                     continue;
                 }
                 let gs = cache.sample(cx, cz);
@@ -1211,22 +1213,29 @@ pub fn build_cell_landmarks(
             };
             match slot_id {
                 0 => {
-                    if variant < 0.68 {
+                    // Curated SINGLE signature tourist icon per city!
+                    if variant < 0.34 {
                         emit_lattice_tower(&mut lb, style == RegionStyle::EastAsian);
-                    } else {
-                        emit_civic_monument(&mut lb, variant < 0.84);
-                    }
-                }
-                1 => emit_stadium(&mut lb),
-                2 => {
-                    if variant < 0.52 {
+                    } else if variant < 0.58 {
                         emit_ferris_wheel(&mut lb);
-                    } else {
+                    } else if variant < 0.82 {
                         emit_regional_monument(&mut lb, style);
+                    } else {
+                        emit_civic_monument(&mut lb, variant < 0.91);
                     }
                 }
-                3 => emit_smokestack_plant(&mut lb, variant),
-                4 => emit_refinery_tanks(&mut lb, variant),
+                1 => {
+                    emit_stadium(&mut lb);
+                    access_points.push((lx, lz, false));
+                }
+                3 => {
+                    if variant < 0.55 {
+                        emit_smokestack_plant(&mut lb, variant);
+                    } else {
+                        emit_refinery_tanks(&mut lb, variant);
+                    }
+                    access_points.push((lx, lz, true));
+                }
                 _ => {
                     if variant < 0.36 {
                         emit_control_tower_hangar(&mut lb);
@@ -1235,6 +1244,7 @@ pub fn build_cell_landmarks(
                     } else {
                         emit_radar_observatory(&mut lb);
                     }
+                    access_points.push((lx, lz, false));
                 }
             }
             footprints.push((lx, lz, fp_rad));
@@ -1308,7 +1318,7 @@ pub fn build_cell_landmarks(
         let is_industrial_coast = near_city_hub || coast_rnd < 0.42;
 
         if let Some((px, pz, sea_yaw, _)) = best_port {
-            if is_industrial_coast && is_clear_fp(px, pz, 52.0, &footprints) {
+            if is_industrial_coast && is_clear_fp(px, pz, 52.0, 80.0, &footprints) {
                 // 1. Container Port Wharf + Gantry Cranes (`海沿いコンテナ港`) at exact sea level (`h = 0m`)!
                 let (origin, right, up, fwd, _, _) =
                     make_lm_frame(cell_dir, cell_center, east, north, px, pz, Some(0.0), sea_yaw);
@@ -1323,9 +1333,11 @@ pub fn build_cell_landmarks(
                 };
                 emit_container_port(&mut lb, coast_rnd);
                 footprints.push((px, pz, 52.0));
+                let (sy, cy) = sea_yaw.sin_cos();
+                // Port gate road & freight rail connection point directly behind the container yard!
+                access_points.push((px - cy * 36.0, pz - sy * 36.0, true));
 
                 // 2. Moored Cargo Ship floating parallel to the quay 29m offshore (`y = 0m`)!
-                let (sy, cy) = sea_yaw.sin_cos();
                 let ship_x = px + cy * 29.0;
                 let ship_z = pz + sy * 29.0;
                 let (so, sr, su, sf, _, _) =
@@ -1341,12 +1353,12 @@ pub fn build_cell_landmarks(
                 };
                 emit_cargo_ship(&mut slb, coast_rnd);
 
-                // 3. Coastal Industrial Smokestacks OR Refinery Tank Farm OR Waterfront Ferris Wheel right behind the port!
-                let back_x = px - cy * 88.0;
-                let back_z = pz - sy * 88.0;
+                // 3. Coastal Industrial Smokestacks OR Refinery Tank Farm right behind the port!
+                let back_x = px - cy * 102.0;
+                let back_z = pz - sy * 102.0;
                 let bd = tangent_to_dir(cell_dir, east, north, back_x, back_z);
                 let bh = terrain_height(bd.x, bd.y, bd.z, 5.45);
-                if bh >= 4.0 && bh <= 85.0 && is_clear_fp(back_x, back_z, 44.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
+                if bh >= 4.0 && bh <= 85.0 && is_clear_fp(back_x, back_z, 44.0, 12.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
                     let (bo, br, bu, bf, _, _) =
                         make_lm_frame(cell_dir, cell_center, east, north, back_x, back_z, Some(bh), sea_yaw);
                     let mut blb = LmBuilder {
@@ -1358,21 +1370,19 @@ pub fn build_cell_landmarks(
                         up: bu,
                         fwd: bf,
                     };
-                    if coast_rnd < 0.45 {
+                    if coast_rnd < 0.52 {
                         emit_smokestack_plant(&mut blb, coast_rnd);
-                    } else if coast_rnd < 0.80 {
-                        emit_refinery_tanks(&mut blb, coast_rnd);
                     } else {
-                        emit_ferris_wheel(&mut blb);
+                        emit_refinery_tanks(&mut blb, coast_rnd);
                     }
                     footprints.push((back_x, back_z, 44.0));
                 }
             }
         }
 
-        // Coastal Lighthouse on headlands/breakwaters (1 per ~2 coastal cells, clear of ports!)
+        // Coastal Lighthouse on headlands/breakwaters (well separated from ports!)
         if let Some((hx, hz, hyaw, _)) = best_headland {
-            if coast_rnd > 0.35 && is_clear_fp(hx, hz, 22.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
+            if coast_rnd > 0.35 && is_clear_fp(hx, hz, 22.0, 220.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
                 let hd = tangent_to_dir(cell_dir, east, north, hx, hz);
                 let hh = terrain_height(hd.x, hd.y, hd.z, 5.45);
                 if hh >= 2.0 && hh <= 35.0 {
@@ -1395,7 +1405,7 @@ pub fn build_cell_landmarks(
 
         // Coastal Wind Turbine Cluster on breezy coastal plains/bluffs!
         if let Some((wx, wz, wh)) = best_wind {
-            if coast_rnd > 0.55 && is_clear_fp(wx, wz, 36.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
+            if coast_rnd > 0.55 && is_clear_fp(wx, wz, 36.0, 260.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
                 let (wo, wr, wu, wf, _, _) =
                     make_lm_frame(cell_dir, cell_center, east, north, wx, wz, Some(wh), coast_rnd * 6.28);
                 let mut wlb = LmBuilder {
@@ -1418,6 +1428,7 @@ pub fn build_cell_landmarks(
         indices,
         lights,
         footprints,
+        access_points,
     }
 }
 

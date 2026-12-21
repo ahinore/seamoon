@@ -2518,6 +2518,124 @@ void main() {
     )
 }
 
+/// Instanced Living-City & 3rd-Person Voxel Actor Vertex Shader (Cars, Buses, Trucks, Trains, Pedestrians, Player Buggy & Airplane).
+pub fn actor_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec4 aColFlag;\n\
+         layout(location = 3) in vec4 iPosScale;\n\
+         layout(location = 4) in vec4 iFwdPhase;\n\
+         layout(location = 5) in vec4 iUpPad;\n\
+         layout(location = 6) in vec4 iTintPad;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColFlag;\nout float vPhase;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 fwd = normalize(iFwdPhase.xyz);
+  vec3 up0 = normalize(iUpPad.xyz);
+  vec3 right = normalize(cross(fwd, up0));
+  vec3 trueUp = normalize(cross(right, fwd));
+
+  vec3 lp = aPos;
+  vec3 ln = aNormal;
+  float flag = aColFlag.a;
+
+  // Smooth GPU-animated walking stride for voxel pedestrian arms & legs (`flag = -2 / -3`)!
+  if (flag < -1.5) {
+    float sgn = (flag < -2.5) ? -1.0 : 1.0;
+    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * 0.48 * sgn;
+    float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
+    float dy = lp.y - pivotY;
+    float ca = cos(ang), sa = sin(ang);
+    lp.y = pivotY + dy * ca - lp.z * sa;
+    lp.z = dy * sa + lp.z * ca;
+    ln = vec3(ln.x, ln.y * ca - ln.z * sa, ln.y * sa + ln.z * ca);
+  }
+
+  float sc = iPosScale.w;
+  vec3 wPos = iPosScale.xyz + (right * lp.x + trueUp * lp.y + fwd * lp.z) * sc;
+  vec3 wNorm = normalize(right * ln.x + trueUp * ln.y + fwd * ln.z);
+
+  vec3 col = aColFlag.rgb;
+  if (flag < -0.5 && flag > -1.5) {
+    col *= iTintPad.rgb; // painted car/bus/truck/train/jacket body!
+  } else if (flag < -1.5 && aPos.y > 0.79) {
+    col *= iTintPad.rgb; // painted pedestrian sleeves!
+  }
+
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 sunDir = uSunDirInt.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (wPos - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
+
+  vWorld = wPos;
+  vNormal = wNorm;
+  vColFlag = vec4(col, flag);
+  vPhase = iFwdPhase.w;
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt);
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// Instanced Living-City & 3rd-Person Voxel Actor Fragment Shader (PBR + Headlights + Brake Lights + Jet Exhaust).
+pub fn actor_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vColFlag;\nin float vPhase;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
+         out vec4 fragColor;\n{}",
+        r#"
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 sunDir = uSunDirInt.xyz;
+  float sunH = dot(uPlanetUpTime.xyz, sunDir);
+  float night = smoothstep(0.18, -0.06, sunH);
+
+  vec3 albedo = vColFlag.rgb;
+  float flag = vColFlag.a;
+  vec3 emissive = vec3(0.0);
+  float specStr = (flag < -0.5 && flag > -1.5) ? 0.42 : 0.20;
+  float specPow = (flag < -0.5 && flag > -1.5) ? 46.0 : 24.0;
+
+  if (flag > 2.5) {
+    // Jet engine afterburner / exhaust glow (boosts strongly with throttle/afterburner in `vPhase`!)
+    float pulse = 0.86 + 0.14 * sin(uPlanetUpTime.w * 28.0);
+    emissive = albedo * (1.2 + 4.8 * clamp(vPhase, 0.2, 1.6)) * pulse;
+  } else if (flag > 1.5) {
+    // Red taillights / brake lights (glows bright on braking or at night!)
+    emissive = albedo * (0.45 + 3.8 * night + 4.5 * clamp(vPhase, 0.0, 1.0));
+  } else if (flag > 0.5) {
+    // Headlights / train passenger windows / aircraft cockpit & wingtip nav lights!
+    emissive = albedo * (0.55 + 5.8 * night);
+  }
+
+  float ndl = max(dot(N, sunDir), 0.0);
+  float camDist = distance(uCamPosAlt.xyz, vWorld);
+  float sunVis = (ndl > 0.001 && camDist < 900.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
+  vec3 H = normalize(sunDir + V);
+  float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
+  vec3 cityDirect = (night > 0.005 && camDist < 320.0) ? evalCityLights(vWorld, N, V, 0.42, albedo) : vec3(0.0);
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + cityDirect + emissive;
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
 /// 1-Draw-Call Batched 3D Streetscape Props Vertex Shader (10-float stride: pos3 + norm3 + colEmis4).
 pub fn prop_vs() -> String {
     format!(

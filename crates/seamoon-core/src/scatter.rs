@@ -6,6 +6,7 @@ use crate::hero_building::{compute_entry_ramp, EnterableSpec};
 use crate::landmarks::build_cell_landmarks;
 use crate::math::DVec3;
 use crate::noise::hash3a;
+use crate::rail_net::{build_cell_rail_network, RailTrackPath};
 use crate::road_net::{
     build_cell_road_network, collect_nearby_city_hubs,
     BuildingCollider, CellRoadCollider, RoadKind,
@@ -34,10 +35,12 @@ pub struct TileScatter {
     /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
     pub prop_verts: Vec<f32>,
     pub prop_indices: Vec<u32>,
-    /// Long-range 3D procedural landmarks, coastal ports, ships, smokestacks, stadiums, towers & Ferris wheels
+    /// Long-range 3D procedural landmarks, coastal ports, ships, smokestacks, stadiums, towers, stations & rails
     /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
     pub landmark_verts: Vec<f32>,
     pub landmark_indices: Vec<u32>,
+    /// Continuous 3D railway track polylines inside this cell for running articulated voxel trains!
+    pub rail_tracks: Vec<RailTrackPath>,
     /// 3D dynamic night light emitters (`[rel_x, rel_y, rel_z, kind_pack]`) relative to `cell_center`!
     pub prop_lights: Vec<[f32; 4]>,
     /// Compact 3D road deck, viaduct guardrail & building collider for Buggy physics!
@@ -57,6 +60,7 @@ impl Default for TileScatter {
             prop_indices: Vec::new(),
             landmark_verts: Vec::new(),
             landmark_indices: Vec::new(),
+            rail_tracks: Vec::new(),
             prop_lights: Vec::new(),
             collider: CellRoadCollider::default(),
             tree_count: 0,
@@ -95,25 +99,19 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     // =========================================================================
     // PHASE 1: GENERATE CONNECTED ORGANIC ROAD NETWORK, EXPRESSWAYS & BRIDGES + 18x18 CACHE!
     // =========================================================================
-    let (road_net, terrain_cache) = build_cell_road_network(key, cd, cell_center, mobile);
+    let (mut road_net, terrain_cache) = build_cell_road_network(key, cd, cell_center, mobile);
     let r_east = road_net.east;
     let r_north = road_net.north;
-    let has_roads = !road_net.segments.is_empty();
+    let mut has_roads = !road_net.segments.is_empty();
 
     // =========================================================================
-    // PHASE 2: GENERATE 2D CITY MASTER MAP FIRST -> PLACE 3D BUILDINGS ALONG IT!
-    //   1. Rasterize concentric zoning (CBD -> Commercial -> Residential -> Greenbelt -> Industrial)
-    //      and the road network onto a 64x64 2D `CellCityMap`.
-    //   2. Query `city_map.sample(px0, pz0)` to drive every 3D building, greenbelt & park tree 1:1!
+    // PHASE 1.5: ICONIC URBAN LANDMARKS, COASTAL PORTS, SHIPS, SMOKESTACKS,
+    //            TRAIN STATIONS, RAILWAY NETWORK & PORT/INDUSTRIAL ACCESS ROADS!
+    //   Generated BEFORE Phase-2 buildings so footprints are 100% reserved!
     // =========================================================================
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
     let city_hubs = if has_roads || ch < 200.0 { collect_nearby_city_hubs(key) } else { Vec::new() };
 
-    // =========================================================================
-    // PHASE 1.5: ICONIC URBAN LANDMARKS, COASTAL PORTS, SHIPS, SMOKESTACKS,
-    //            REFINERIES, STADIUMS, LATTICE TOWERS & FERRIS WHEELS!
-    //   Generated BEFORE Phase-2 buildings so footprints are 100% reserved!
-    // =========================================================================
     let lm = build_cell_landmarks(
         key,
         &road_net,
@@ -127,7 +125,46 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     out.landmark_verts = lm.verts;
     out.landmark_indices = lm.indices;
     out.prop_lights.extend(lm.lights);
-    let lm_footprints = lm.footprints;
+    let mut lm_footprints = lm.footprints;
+
+    // Build Train Stations, Intra-City / Inter-City Railways & Port Freight Rail Spurs!
+    if has_roads || !lm.access_points.is_empty() {
+        let rail = build_cell_rail_network(
+            key,
+            &terrain_cache,
+            &city_hubs,
+            &lm.access_points,
+            cd,
+            cell_center,
+            r_east,
+            r_north,
+            mobile,
+        );
+        if !rail.indices.is_empty() {
+            let base_v = (out.landmark_verts.len() / crate::street_props::PROP_VERTEX_STRIDE) as u32;
+            out.landmark_verts.extend_from_slice(&rail.verts);
+            out.landmark_indices.extend(rail.indices.iter().map(|&ix| ix + base_v));
+        }
+        out.prop_lights.extend(rail.lights);
+        lm_footprints.extend_from_slice(&rail.footprints);
+        out.rail_tracks = rail.tracks;
+
+        // Connect drivable asphalt access roads directly to every coastal port, industrial plant, stadium & train station!
+        for &(ax, az, is_ind) in &lm.access_points {
+            road_net.connect_access_road(
+                &terrain_cache,
+                cell_center,
+                cd,
+                ax,
+                az,
+                if is_ind { RoadKind::Arterial } else { RoadKind::Local },
+            );
+        }
+        for &(sx, sz) in &rail.station_points {
+            road_net.connect_access_road(&terrain_cache, cell_center, cd, sx - 16.0, sz, RoadKind::Arterial);
+        }
+        has_roads = !road_net.segments.is_empty();
+    }
 
     if has_roads {
         let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;

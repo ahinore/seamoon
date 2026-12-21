@@ -4,7 +4,12 @@
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
 use std::collections::{HashMap, HashSet};
+use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
+use seamoon_core::living_city::{
+    build_all_actor_meshes, populate_cell_living_actors, push_actor_instance, ActorKind,
+    ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
+};
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
 use seamoon_core::street_props::PROP_VERTEX_STRIDE;
@@ -202,6 +207,64 @@ impl BatchedRoadMesh {
         if self.index_count > 0 {
             upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.vbo, &self.verts, GL::DYNAMIC_DRAW);
             upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.ibo, &self.indices, GL::DYNAMIC_DRAW);
+        }
+    }
+}
+
+/// Instanced 3D Voxel Actor Mesh (Cars, Buses, Trucks, Trains, Pedestrians, Player Buggy & Airplane).
+pub struct BatchedActorMesh {
+    pub vao: WebGlVertexArrayObject,
+    _vbo: WebGlBuffer,
+    _ibo: WebGlBuffer,
+    inst_vbo: WebGlBuffer,
+    pub index_count: i32,
+    pub inst_count: i32,
+    pub scratch: Vec<f32>,
+}
+
+impl BatchedActorMesh {
+    fn new(gl: &GL, verts: &[f32], indices: &[u16], init_cap: usize) -> Result<Self, String> {
+        let vao = gl.create_vertex_array().ok_or("actor vao failed")?;
+        let vbo = gl.create_buffer().ok_or("actor vbo failed")?;
+        let ibo = gl.create_buffer().ok_or("actor ibo failed")?;
+        let inst_vbo = gl.create_buffer().ok_or("actor inst vbo failed")?;
+
+        gl.bind_vertex_array(Some(&vao));
+        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, verts, GL::STATIC_DRAW);
+        upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, indices, GL::STATIC_DRAW);
+
+        let v_stride = (ACTOR_VERTEX_STRIDE * 4) as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, v_stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, v_stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_with_i32(2, 4, GL::FLOAT, false, v_stride, 24);
+
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&inst_vbo));
+        let i_stride = (ACTOR_INSTANCE_STRIDE * 4) as i32;
+        for loc in 0..4u32 {
+            gl.enable_vertex_attrib_array(3 + loc);
+            gl.vertex_attrib_pointer_with_i32(3 + loc, 4, GL::FLOAT, false, i_stride, (loc * 16) as i32);
+            gl.vertex_attrib_divisor(3 + loc, 1);
+        }
+        gl.bind_vertex_array(None);
+
+        Ok(Self {
+            vao,
+            _vbo: vbo,
+            _ibo: ibo,
+            inst_vbo,
+            index_count: indices.len() as i32,
+            inst_count: 0,
+            scratch: Vec::with_capacity(init_cap * ACTOR_INSTANCE_STRIDE),
+        })
+    }
+
+    pub fn upload(&mut self, gl: &GL) {
+        self.inst_count = (self.scratch.len() / ACTOR_INSTANCE_STRIDE) as i32;
+        if self.inst_count > 0 {
+            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.inst_vbo, &self.scratch, GL::DYNAMIC_DRAW);
         }
     }
 }
@@ -443,6 +506,9 @@ pub struct GpuScatterSystem {
     pub props: BatchedPropMesh,
     /// Single-draw-call batched long-range 3D Landmarks, Coastal Ports, Ships, Smokestacks, Stadiums & Towers!
     pub landmarks: BatchedPropMesh,
+    /// 8 instanced living-city & 3rd-person player voxel actor meshes (Sedan, Bus, Truck, Train, Freight, Pedestrian, Buggy, Airplane)!
+    pub actors: Vec<BatchedActorMesh>,
+    actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
     cache: HashMap<TileKey, CachedCell>,
     hero_cache: HashMap<(TileKey, u8, u32), CachedHero>,
     mobile: bool,
@@ -471,6 +537,11 @@ impl GpuScatterSystem {
         let roads = BatchedRoadMesh::new(gl)?;
         let props = BatchedPropMesh::new(gl)?;
         let landmarks = BatchedPropMesh::new(gl)?;
+        let actor_meshes = build_all_actor_meshes();
+        let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
+        for (av, ai) in &actor_meshes {
+            actors.push(BatchedActorMesh::new(gl, av, ai, 64)?);
+        }
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
@@ -481,6 +552,8 @@ impl GpuScatterSystem {
             roads,
             props,
             landmarks,
+            actors,
+            actor_scratch: std::array::from_fn(|_| Vec::with_capacity(128 * ACTOR_INSTANCE_STRIDE)),
             cache: HashMap::with_capacity(320),
             hero_cache: HashMap::with_capacity(48),
             mobile,
@@ -666,6 +739,69 @@ impl GpuScatterSystem {
             is_bridge: false,
             ceiling_m: best_ceil,
             grip_mu,
+        }
+    }
+
+    /// Update live moving voxel traffic (cars, buses, cargo trucks, articulated 4-car trains, walking pedestrians)
+    /// AND the 3rd-person Voxel Player Buggy / Voxel Player Airplane every frame (<0.25 ms CPU)!
+    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32) {
+        for b in &mut self.actor_scratch {
+            b.clear();
+        }
+        if !sim.on_moon && earth_alt_km < 2.4 {
+            for cell in self.cache.values() {
+                let has_seg = !cell.data.collider.segments.is_empty();
+                let has_rail = !cell.data.rail_tracks.is_empty();
+                if !has_seg && !has_rail {
+                    continue;
+                }
+                if cell.center.dist(sim.cam_abs) > 1_650.0 {
+                    continue;
+                }
+                populate_cell_living_actors(
+                    cell.center,
+                    cell.data.collider.east,
+                    cell.data.collider.north,
+                    &cell.data.collider.segments,
+                    &cell.data.rail_tracks,
+                    sim.cam_abs,
+                    sim.origin,
+                    sim.sim_time,
+                    self.mobile,
+                    &mut self.actor_scratch,
+                );
+            }
+        }
+        // Third-Person Voxel Player Buggy (Earth or Moon!)
+        if sim.mode == FlightMode::Buggy && sim.third_person && sim.vehicle.pos_abs.len_sq() > 1.0 {
+            let brake_glow = (sim.vehicle.brake as f32).max(if sim.vehicle.handbrake { 1.0 } else { 0.0 });
+            push_actor_instance(
+                &mut self.actor_scratch[ActorKind::PlayerBuggy as usize],
+                sim.vehicle.pos_abs.sub(sim.origin),
+                1.0,
+                sim.vehicle.body_fwd,
+                brake_glow,
+                sim.vehicle.body_up,
+                [0.92, 0.18, 0.16], // vibrant rally crimson-red!
+            );
+        }
+        // Third-Person Voxel Player Airplane (Cruise Mode!)
+        if sim.mode == FlightMode::Cruise && sim.third_person && sim.aero.pos_abs.len_sq() > 1.0 {
+            let ab_glow = (sim.aero.throttle as f32) + if sim.aero.afterburner { 0.9 } else { 0.0 };
+            push_actor_instance(
+                &mut self.actor_scratch[ActorKind::PlayerAirplane as usize],
+                sim.aero.pos_abs.sub(sim.origin),
+                1.0,
+                sim.aero.body_fwd(),
+                ab_glow,
+                sim.aero.body_up(),
+                [0.14, 0.48, 0.96], // sleek cobalt-blue & white sport jet!
+            );
+        }
+        for i in 0..NUM_ACTOR_KINDS {
+            self.actors[i].scratch.clear();
+            self.actors[i].scratch.extend_from_slice(&self.actor_scratch[i]);
+            self.actors[i].upload(gl);
         }
     }
 

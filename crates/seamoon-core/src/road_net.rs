@@ -664,6 +664,59 @@ impl CellRoadNetwork {
         }
     }
 
+    /// Connect an access road from the nearest existing road segment (or inland direction on coastal cells)
+    /// directly to a port gate, industrial plant, stadium, or train station!
+    pub fn connect_access_road(
+        &mut self,
+        cache: &CellTerrainCache,
+        cell_center: DVec3,
+        cell_dir: DVec3,
+        tx: f64,
+        tz: f64,
+        kind: RoadKind,
+    ) {
+        let mut best: Option<(f64, f64, f64)> = None;
+        for seg in &self.segments {
+            if seg.is_bridge {
+                continue;
+            }
+            let (cx, cz, d) = seg.closest_point(tx, tz);
+            if d > 16.0 && d < 680.0 && best.map_or(true, |b| d < b.2) {
+                best = Some((cx, cz, d));
+            }
+        }
+        let (ax, az) = if let Some((cx, cz, _)) = best {
+            (cx, cz)
+        } else {
+            let mut best_in: Option<(f64, f64, f64)> = None;
+            for i in 0..8 {
+                let a = (i as f64) * std::f64::consts::FRAC_PI_4;
+                let px = tx + a.cos() * 260.0;
+                let pz = tz + a.sin() * 260.0;
+                let d = tangent_to_dir(cell_dir, self.east, self.north, px, pz);
+                let h = terrain_height(d.x, d.y, d.z, 12.0);
+                if h > 8.0 && h < 180.0 && best_in.map_or(true, |b| h > b.2) {
+                    best_in = Some((px, pz, h));
+                }
+            }
+            let Some((px, pz, _)) = best_in else {
+                return;
+            };
+            (px, pz)
+        };
+        let dist = (tx - ax).hypot(tz - az);
+        if dist < 18.0 {
+            return;
+        }
+        let steps = ((dist / 42.0).ceil() as usize).clamp(3, 18);
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            pts.push((ax + (tx - ax) * t, az + (tz - az) * t));
+        }
+        emit_road_polyline(self, cache, cell_center, cell_dir, &pts, kind);
+    }
+
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
         let rm = radius + margin;
         for seg in &self.segments {

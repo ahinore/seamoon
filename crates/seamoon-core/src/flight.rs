@@ -1,6 +1,7 @@
 //! Real-scale Earth–Moon Camera, Floating Origin, Free Flight, Cruise Mode,
 //! Ground Buggy / Lunar Rover, and Seamless 5-Stage Earth ⇄ Moon Automated Voyage.
 
+use crate::aero::{AeroAircraftState, AeroInput};
 use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::moon_orbit::moon_position;
@@ -65,6 +66,8 @@ pub struct FlightSim {
     pub cruise_yaw_rate: f64,
     pub cruise_pitch_rad: f64,
     pub vehicle: VehicleState,
+    pub aero: AeroAircraftState,
+    pub third_person: bool,
     pub cur_speed_mps: f64,
     pub altitude_m: f64,
     pub agl_m: f64,
@@ -100,6 +103,8 @@ impl FlightSim {
             cruise_yaw_rate: 0.0,
             cruise_pitch_rad: -0.04,
             vehicle: VehicleState::default(),
+            aero: AeroAircraftState::default(),
+            third_person: true,
             cur_speed_mps: 0.0,
             altitude_m: 350.0,
             agl_m: 300.0,
@@ -346,14 +351,7 @@ impl FlightSim {
         self.voyage = None;
         match next {
             FlightMode::Cruise => {
-                self.cruise_bank_rad = 0.0;
-                self.cruise_yaw_rate = 0.0;
-                self.cruise_speed_mps = self.cruise_speed_mps.clamp(55.0, 420.0);
-                let up = self.local_up();
-                self.cruise_pitch_rad = self.cam_fwd().dot(up).clamp(-0.6, 0.6).asin();
-                if self.agl_m < 35.0 {
-                    self.cam_abs = self.cam_abs.add(up.scale(35.0 - self.agl_m));
-                }
+                self.enter_cruise();
             }
             FlightMode::Buggy => {
                 let on_moon = self.on_moon;
@@ -485,10 +483,38 @@ impl FlightSim {
         self.mode = FlightMode::Buggy;
         self.voyage = None;
         let fwd = self.cam_fwd();
-        let (new_cam, new_q) = self.vehicle.reset_at(self.cam_abs, fwd, self.on_moon, self.moon_center, surface_fn);
-        self.cam_abs = new_cam;
-        self.quat = new_q;
+        let (eye_cam, eye_q) = self.vehicle.reset_at(self.cam_abs, fwd, self.on_moon, self.moon_center, surface_fn);
+        if self.third_person {
+            let (cp, cq) = self.vehicle.chase_camera(self.on_moon, self.moon_center, surface_fn);
+            self.cam_abs = cp;
+            self.quat = cq;
+        } else {
+            self.cam_abs = eye_cam;
+            self.quat = eye_q;
+        }
         self.refresh_altitude();
+    }
+
+    /// Enter aerodynamic Cruise flight mode cleanly at current position & heading.
+    pub fn enter_cruise(&mut self) {
+        self.mode = FlightMode::Cruise;
+        self.voyage = None;
+        let fwd = self.cam_fwd();
+        self.aero.reset_at(self.cam_abs, fwd, self.on_moon, self.moon_center);
+        let (cp, cq) = self.aero.camera_transform(self.third_person, self.on_moon, self.moon_center);
+        self.cam_abs = cp;
+        self.quat = cq;
+        self.refresh_altitude();
+    }
+
+    pub fn toggle_third_person(&mut self) -> bool {
+        self.third_person = !self.third_person;
+        if self.mode == FlightMode::Cruise {
+            let (cp, cq) = self.aero.camera_transform(self.third_person, self.on_moon, self.moon_center);
+            self.cam_abs = cp;
+            self.quat = cq;
+        }
+        self.third_person
     }
 
     pub fn step(&mut self, dt_raw: f64, inp: &InputState) {
@@ -528,6 +554,8 @@ impl FlightSim {
             };
             self.cam_abs = self.cam_abs.add(moon_delta.scale(capture));
             self.origin = self.origin.add(moon_delta.scale(capture));
+            self.vehicle.pos_abs = self.vehicle.pos_abs.add(moon_delta.scale(capture));
+            self.aero.pos_abs = self.aero.pos_abs.add(moon_delta.scale(capture));
         }
 
         let prev_pos = self.cam_abs;
@@ -541,6 +569,8 @@ impl FlightSim {
 
         self.cur_speed_mps = if self.mode == FlightMode::Buggy {
             self.vehicle.speed_mps
+        } else if self.mode == FlightMode::Cruise {
+            self.aero.airspeed_mps
         } else {
             self.cam_abs.dist(prev_pos) / dt
         };
@@ -666,72 +696,22 @@ impl FlightSim {
     }
 
     fn step_cruise(&mut self, dt: f64, inp: &InputState) {
-        let up = self.local_up();
-
-        // Throttle control via vertical or forward/boost
-        let thr = inp.vertical;
-        if thr.abs() > 0.05 {
-            self.cruise_speed_mps = (self.cruise_speed_mps + thr * 140.0 * dt).clamp(45.0, 850.0);
-        }
-        let eff_speed = self.cruise_speed_mps * if inp.boost { 2.4 } else { 1.0 };
-
-        // Left stick X / A-D / drag X controls bank & coordinated yaw turn
-        // Positive +Z roll = left wing down (left turn!) — matching our verified fix!
-        let turn_cmd = (inp.strafe + inp.look_dx * 16.0).clamp(-1.0, 1.0);
-        let pitch_cmd = (-inp.forward * 0.65 - inp.look_dy * 14.0).clamp(-1.0, 1.0);
-
-        let target_bank = -turn_cmd * 0.62; // left turn (turn_cmd < 0) => +bank (+Z left wing down!)
-        let bank_lerp = 1.0 - (-dt * 4.5).exp();
-        self.cruise_bank_rad += (target_bank - self.cruise_bank_rad) * bank_lerp;
-
-        // Aerodynamic coordinated turn from bank angle
-        let target_yaw_rate = self.cruise_bank_rad * 0.85;
-        let yaw_lerp = 1.0 - (-dt * 5.2).exp();
-        self.cruise_yaw_rate += (target_yaw_rate - self.cruise_yaw_rate) * yaw_lerp;
-
-        self.cruise_pitch_rad = (self.cruise_pitch_rad + pitch_cmd * 0.9 * dt).clamp(-0.75, 0.75);
-
-        // Update horizontal heading around local up
-        let cur_fwd = self.cam_fwd();
-        let mut horiz = cur_fwd.sub(up.scale(cur_fwd.dot(up)));
-        if horiz.len_sq() < 1e-6 {
-            horiz = DVec3::Y.cross(up);
-        }
-        horiz = horiz.normalize();
-        let q_turn = DQuat::from_axis_angle(up, self.cruise_yaw_rate * dt);
-        let new_horiz = q_turn.rotate_vec(horiz).normalize();
-        let new_fwd = new_horiz.scale(self.cruise_pitch_rad.cos())
-            .add(up.scale(self.cruise_pitch_rad.sin()))
-            .normalize();
-
-        // Build leveled basis then apply +Z roll (`cruise_bank_rad`: >0 rolls left wing down!)
-        let base_right = new_fwd.cross(up).normalize();
-        let base_up = base_right.cross(new_fwd).normalize();
-        let base_q = DQuat::from_basis(base_right, base_up, new_fwd.neg());
-        let roll_axis = new_fwd.neg(); // +Z in camera space
-        let q_bank = DQuat::from_axis_angle(roll_axis, self.cruise_bank_rad);
-        self.quat = q_bank.mul(base_q).normalize();
-
-        self.cam_abs = self.cam_abs.add(new_fwd.scale(eff_speed * dt));
-
-        // Safety terrain clearance in cruise (auto-lift above hills & sea)
-        let dir = if self.on_moon { self.cam_abs.sub(self.moon_center).normalize() } else { self.cam_abs.normalize() };
-        let ground = if self.on_moon {
-            R_MOON + moon_height(dir.x, dir.y, dir.z, 0.0)
-        } else {
-            R_EARTH + terrain_height(dir.x, dir.y, dir.z, 0.0).max(0.0)
+        let ainp = AeroInput {
+            pitch: inp.forward,
+            roll: inp.strafe,
+            yaw: inp.roll_in,
+            throttle_delta: inp.vertical,
+            afterburner: inp.boost,
+            look_dx: inp.look_dx,
+            look_dy: inp.look_dy,
         };
-        let cur_r = if self.on_moon { self.cam_abs.sub(self.moon_center).len() } else { self.cam_abs.len() };
-        if cur_r < ground + 12.0 {
-            if self.on_moon {
-                self.cam_abs = self.moon_center.add(dir.scale(ground + 12.0));
-            } else {
-                self.cam_abs = dir.scale(ground + 12.0);
-            }
-            if self.cruise_pitch_rad < 0.05 {
-                self.cruise_pitch_rad = 0.05;
-            }
-        }
+        self.aero.step(dt, self.on_moon, self.moon_center, &ainp);
+        let (new_cam, new_q) = self.aero.camera_transform(self.third_person, self.on_moon, self.moon_center);
+        self.cam_abs = new_cam;
+        self.quat = new_q;
+        self.cruise_speed_mps = self.aero.airspeed_mps;
+        self.cruise_bank_rad = self.aero.bank_deg.to_radians();
+        self.cruise_pitch_rad = self.aero.pitch_deg.to_radians();
     }
 
     fn step_buggy<FS, FO>(
@@ -753,17 +733,28 @@ impl FlightSim {
             look_dx: inp.look_dx,
             look_dy: inp.look_dy,
         };
-        let (new_cam, new_q) = self.vehicle.step(
+        let phys_pos = if self.vehicle.pos_abs.len_sq() > 1.0 {
+            self.vehicle.pos_abs
+        } else {
+            self.cam_abs
+        };
+        let (eye_cam, eye_q) = self.vehicle.step(
             dt,
-            self.cam_abs,
+            phys_pos,
             self.on_moon,
             self.moon_center,
             &vinp,
             surface_fn,
             obstacle_fn,
         );
-        self.cam_abs = new_cam;
-        self.quat = new_q;
+        if self.third_person {
+            let (cp, cq) = self.vehicle.chase_camera(self.on_moon, self.moon_center, surface_fn);
+            self.cam_abs = cp;
+            self.quat = cq;
+        } else {
+            self.cam_abs = eye_cam;
+            self.quat = eye_q;
+        }
     }
 
     fn step_voyage(&mut self, dt: f64) {

@@ -162,6 +162,14 @@ impl SeamoonEngine {
         }
     }
 
+    pub fn toggle_third_person(&mut self) -> bool {
+        self.sim.toggle_third_person()
+    }
+
+    pub fn third_person(&self) -> bool {
+        self.sim.third_person
+    }
+
     pub fn toggle_voyage(&mut self) -> bool {
         self.sim.toggle_mode(FlightMode::Voyage);
         self.sim.mode == FlightMode::Voyage
@@ -310,6 +318,7 @@ impl SeamoonEngine {
         if self.sim.mode == FlightMode::Buggy {
             let v = &self.sim.vehicle;
             let surf = v.surface_label(self.sim.on_moon);
+            let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
             let drift_tag = if v.is_drifting {
                 format!(" | DRIFT {:.0}°", v.drift_deg)
             } else if v.handbrake {
@@ -320,11 +329,25 @@ impl SeamoonEngine {
                 String::new()
             };
             return format!(
-                "{:.0}fps | BUGGY {:.0} km/h G:{} {:.0}rpm | {surf}{drift_tag}",
+                "{:.0}fps | BUGGY {:.0} km/h G:{} {:.0}rpm | {surf} | {cam_tag}{drift_tag}",
                 self.fps_ema,
                 v.speed_mps * 3.6,
                 v.gear_label(),
                 v.rpm,
+            );
+        }
+        if self.sim.mode == FlightMode::Cruise {
+            let a = &self.sim.aero;
+            let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
+            let ab_tag = if a.afterburner { " [AB]" } else { "" };
+            let stall_tag = if a.is_stalling { " [STALL!]" } else { "" };
+            return format!(
+                "{:.0}fps | AERO {:.0} km/h | THR {:.0}%{ab_tag} | AoA {:.1}° | V/S {:+.1} m/s | {cam_tag}{stall_tag}",
+                self.fps_ema,
+                a.airspeed_mps * 3.6,
+                a.throttle * 100.0,
+                a.aoa_deg,
+                a.vertical_speed_mps,
             );
         }
         let mode_tag = match self.sim.mode {
@@ -366,13 +389,29 @@ impl SeamoonEngine {
             } else {
                 ""
             };
+            let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
             format!(
-                "\nBUGGY {:.0} km/h | Gear {} | [{rev_bar}] {:.0} rpm | {} | slip {:.0}°{state_tag}",
+                "\nBUGGY {:.0} km/h | Gear {} | [{rev_bar}] {:.0} rpm | {} | slip {:.0}° | {cam_tag}{state_tag}",
                 v.speed_mps * 3.6,
                 v.gear_label(),
                 v.rpm,
                 v.surface_label(self.sim.on_moon),
                 v.drift_deg,
+            )
+        } else if self.sim.mode == FlightMode::Cruise {
+            let a = &self.sim.aero;
+            let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
+            let ab_tag = if a.afterburner { " [AFTERBURNER]" } else { "" };
+            let stall_tag = if a.is_stalling { " [STALL!]" } else { "" };
+            format!(
+                "\nAERO {:.0} km/h ({:.0} kt) | THR {:.0}%{ab_tag} | AoA {:.1}° | Bank {:.0}° | V/S {:+.1} m/s | {:.1}G | {cam_tag}{stall_tag}",
+                a.airspeed_mps * 3.6,
+                a.airspeed_mps * 1.94384,
+                a.throttle * 100.0,
+                a.aoa_deg,
+                a.bank_deg,
+                a.vertical_speed_mps,
+                a.g_load,
             )
         } else {
             String::new()

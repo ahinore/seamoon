@@ -30,6 +30,12 @@ pub struct VehicleInput {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VehicleState {
+    /// Physical vehicle world center-of-mass position (at tire ground contact).
+    pub pos_abs: DVec3,
+    /// 3D chassis pitched/rolled forward unit vector (for rendering 3rd-person voxel car!).
+    pub body_fwd: DVec3,
+    /// 3D chassis pitched/rolled up unit vector (for rendering 3rd-person voxel car!).
+    pub body_up: DVec3,
     /// Tangent horizontal heading unit vector (always orthogonal to local planet up).
     pub fwd: DVec3,
     /// Tangent horizontal velocity in world space (m/s) — differs from `fwd` during drifts!
@@ -81,6 +87,9 @@ pub struct VehicleState {
 impl Default for VehicleState {
     fn default() -> Self {
         Self {
+            pos_abs: DVec3::ZERO,
+            body_fwd: DVec3::new(0.0, 0.0, -1.0),
+            body_up: DVec3::Y,
             fwd: DVec3::new(0.0, 0.0, -1.0),
             vel_horiz: DVec3::ZERO,
             vel_up: 0.0,
@@ -161,6 +170,9 @@ impl VehicleState {
         self.on_bridge = hit.is_bridge;
         self.grip_mu = hit.grip_mu;
         self.grounded = true;
+        self.pos_abs = body_center.add(up.scale(planet_r + self.chassis_alt));
+        self.body_fwd = self.fwd;
+        self.body_up = up;
 
         let new_cam_abs = body_center.add(up.scale(planet_r + self.chassis_alt + Self::EYE_HEIGHT_M));
         let right = self.fwd.cross(up).normalize();
@@ -609,6 +621,17 @@ impl VehicleState {
         };
         self.cam_slip_yaw += (target_slip_cam - self.cam_slip_yaw) * (1.0 - (-dt * 6.5).exp());
 
+        // Save exact physical chassis world pose for 3rd-person Voxel Buggy rendering!
+        self.pos_abs = body_center.add(up.scale(planet_r + (self.chassis_alt - self.susp_comp * 0.45)));
+        let b_pitch = (self.ground_pitch + self.body_pitch).clamp(-0.65, 0.65);
+        let b_roll = (self.ground_roll + self.body_roll).clamp(-0.42, 0.42);
+        let b_right0 = self.fwd.cross(up).normalize();
+        let bf = self.fwd.scale(b_pitch.cos()).add(up.scale(b_pitch.sin())).normalize();
+        let qb_roll = DQuat::from_axis_angle(bf, -b_roll);
+        let br = qb_roll.rotate_vec(b_right0).normalize();
+        self.body_fwd = bf;
+        self.body_up = br.cross(bf).normalize();
+
         // ---------------------------------------------------------------------
         // 7. Build Driver's-Eye Camera Transform (`cam_abs`, `quat`)
         // ---------------------------------------------------------------------
@@ -632,6 +655,48 @@ impl VehicleState {
         let new_cam_abs = body_center.add(up.scale(planet_r + eye_alt));
 
         (new_cam_abs, quat)
+    }
+
+    /// Compute smooth Third-Person Chase Camera transform orbiting behind the voxel car!
+    pub fn chase_camera<F>(
+        &self,
+        on_moon: bool,
+        moon_center: DVec3,
+        surface_fn: &F,
+    ) -> (DVec3, DQuat)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+        let planet_r = if on_moon { R_MOON } else { R_EARTH };
+        let up = self.pos_abs.sub(body_center).normalize();
+
+        let yaw_off = self.cam_look_yaw + self.cam_slip_yaw * 0.75;
+        let q_yaw = DQuat::from_axis_angle(up, yaw_off);
+        let trail_dir = q_yaw.rotate_vec(self.fwd).normalize();
+        let pitch_add = (-self.cam_look_pitch * 0.65).clamp(-0.22, 0.45);
+        let chase_dist = 9.2 + (self.speed_mps * 0.055).min(2.8);
+        let chase_h = 3.35 + pitch_add * 4.5;
+
+        let mut cam_p = self
+            .pos_abs
+            .sub(trail_dir.scale(chase_dist))
+            .add(up.scale(chase_h));
+
+        // Clamp chase camera safely above terrain/roads so it never clips underground on hills!
+        let c_up = cam_p.sub(body_center).normalize();
+        let c_hit = surface_fn(cam_p, self.chassis_alt + 2.5);
+        let min_r = planet_r + c_hit.height_m + 1.15;
+        if cam_p.sub(body_center).len() < min_r {
+            cam_p = body_center.add(c_up.scale(min_r));
+        }
+
+        let target = self.pos_abs.add(up.scale(1.55)).add(self.fwd.scale(2.2));
+        let look_fwd = target.sub(cam_p).normalize();
+        let look_right = look_fwd.cross(up).normalize();
+        let look_up = look_right.cross(look_fwd).normalize();
+        let q = DQuat::from_basis(look_right, look_up, look_fwd.neg());
+        (cam_p, q)
     }
 
     /// Compact gear label (`R`, `N`, `1`..`6`).

@@ -31,10 +31,10 @@ use crate::gpu_scatter::GpuScatterSystem;
 use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
 use crate::shaders::{
-    bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs, earth_vs,
-    grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs, present_sharpen_fs, prop_fs, prop_vs,
-    road_fs, road_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs, tree_fs, tree_vs, voxel_bldg_vs,
-    FULLSCREEN_TRI_VS,
+    actor_fs, actor_vs, bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs,
+    earth_vs, grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs, present_sharpen_fs,
+    prop_fs, prop_vs, road_fs, road_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs, tree_fs, tree_vs,
+    voxel_bldg_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -186,6 +186,7 @@ pub struct WebGlRenderer {
     hero_glass_prog: WebGlProgram,
     road_prog: WebGlProgram,
     prop_prog: WebGlProgram,
+    actor_prog: WebGlProgram,
     grass_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
     bloom_down_prog: WebGlProgram,
@@ -296,6 +297,7 @@ impl WebGlRenderer {
         let hero_glass_prog = link_program(&gl, &hero_vs_src, &hero_glass_fs(), "hero_glass")?;
         let road_prog = link_program(&gl, &road_vs(), &road_fs(), "roads")?;
         let prop_prog = link_program(&gl, &prop_vs(), &prop_fs(), "street_props")?;
+        let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
         let bloom_down_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_down_fs(), "bloom_down")?;
@@ -306,15 +308,15 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &actor_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
-        for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog] {
+        for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog] {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
@@ -335,6 +337,7 @@ impl WebGlRenderer {
         set_samplers(&hero_glass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
         set_samplers(&road_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&prop_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
         set_samplers(&bloom_down_prog, &[("uSrcTex", 8)]);
@@ -490,6 +493,7 @@ impl WebGlRenderer {
             hero_glass_prog,
             road_prog,
             prop_prog,
+            actor_prog,
             grass_prog,
             cloud_prog,
             bloom_down_prog,
@@ -729,8 +733,9 @@ impl WebGlRenderer {
             self.scatter.clear_frame();
             0
         };
-        // Update 1-draw-call 3D wind-animated grass ring around the camera near Earth's surface!
+        // Update 1-draw-call 3D wind-animated grass ring + live voxel traffic/trains/pedestrians & 3rd-person player models!
         self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality);
+        self.scatter.prepare_actors(gl, sim, earth_alt_km);
         let scatter_ms = (js_sys::Date::now() - t_sc0) as f32;
         let build_ms = (js_sys::Date::now() - t0) as f32;
         let t_draw0 = js_sys::Date::now();
@@ -1021,6 +1026,25 @@ impl WebGlRenderer {
                     0,
                 );
                 draw_calls += 1;
+            }
+        }
+
+        // 4d0c. Instanced Living-City Voxel Cars, Buses, Trucks, Multi-Car Trains, Walking Pedestrians
+        //       & 3rd-Person Player Voxel Buggy / Voxel Airplane!
+        if self.scatter.actors.iter().any(|a| a.inst_count > 0) {
+            gl.use_program(Some(&self.actor_prog));
+            for actor in &self.scatter.actors {
+                if actor.inst_count > 0 {
+                    gl.bind_vertex_array(Some(&actor.vao));
+                    gl.draw_elements_instanced_with_i32(
+                        GL::TRIANGLES,
+                        actor.index_count,
+                        GL::UNSIGNED_SHORT,
+                        0,
+                        actor.inst_count,
+                    );
+                    draw_calls += 1;
+                }
             }
         }
 
