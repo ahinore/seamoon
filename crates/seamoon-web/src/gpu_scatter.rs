@@ -6,12 +6,15 @@
 use std::collections::{HashMap, HashSet};
 use seamoon_core::math::DVec3;
 use seamoon_core::scatter::{
-    build_broadleaf_unit_mesh, build_building_unit_mesh, build_conifer_unit_mesh,
-    build_tile_scatter, build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS,
-    SCATTER_LEVEL, TREE_VERTEX_STRIDE,
+    build_broadleaf_unit_mesh, build_conifer_unit_mesh, build_tile_scatter,
+    build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
+    TREE_VERTEX_STRIDE,
 };
 use seamoon_core::tiles::{cube_to_sphere_dir, TileKey};
 use seamoon_core::terrain::R_EARTH;
+use seamoon_core::voxel_city::{
+    build_all_voxel_archetypes, NUM_VOXEL_ARCHETYPES, VOXEL_VERTEX_STRIDE,
+};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
 
@@ -27,7 +30,7 @@ pub struct BatchedInstMesh {
 
 impl BatchedInstMesh {
     /// `is_tree = true`: 9-float stride (`pos3 + norm3 + uvPart3` at `loc 0, 1, 2`)
-    /// `is_tree = false`: 7-float stride (`pos3 + norm3 + part1` at `loc 0, 1, 2`)
+    /// `is_tree = false`: 8-float voxel building stride (`pos3 + norm3 + matAo2` at `loc 0, 1, 2`)
     fn new(gl: &GL, verts: &[f32], indices: &[u16], is_tree: bool, init_cap: usize) -> Result<Self, String> {
         let vao = gl.create_vertex_array().ok_or("inst vao failed")?;
         let vbo = gl.create_buffer().ok_or("inst vbo failed")?;
@@ -38,13 +41,13 @@ impl BatchedInstMesh {
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, verts, GL::STATIC_DRAW);
         upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, indices, GL::STATIC_DRAW);
 
-        let v_stride = ((if is_tree { TREE_VERTEX_STRIDE } else { 7 }) * 4) as i32;
+        let v_stride = ((if is_tree { TREE_VERTEX_STRIDE } else { VOXEL_VERTEX_STRIDE }) * 4) as i32;
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, v_stride, 0);
         gl.enable_vertex_attrib_array(1);
         gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, v_stride, 12);
         gl.enable_vertex_attrib_array(2);
-        gl.vertex_attrib_pointer_with_i32(2, if is_tree { 3 } else { 1 }, GL::FLOAT, false, v_stride, 24);
+        gl.vertex_attrib_pointer_with_i32(2, if is_tree { 3 } else { 2 }, GL::FLOAT, false, v_stride, 24);
 
         gl.bind_buffer(GL::ARRAY_BUFFER, Some(&inst_vbo));
         let i_stride = (INSTANCE_STRIDE_FLOATS * 4) as i32;
@@ -116,7 +119,8 @@ pub struct GpuScatterSystem {
     pub conifers: BatchedInstMesh,
     pub broadleafs: BatchedInstMesh,
     pub impostors: BatchedInstMesh,
-    pub buildings: BatchedInstMesh,
+    /// 12 distinct procedural voxel architecture archetype batches (CBD, Shops, Residential, Industrial!)
+    pub buildings: Vec<BatchedInstMesh>,
     cache: HashMap<TileKey, CachedCell>,
     mobile: bool,
     frame: u64,
@@ -132,12 +136,16 @@ impl GpuScatterSystem {
         let (cv, ci) = build_conifer_unit_mesh();
         let (lv, li) = build_broadleaf_unit_mesh();
         let (iv, ii) = build_tree_impostor_mesh();
-        let (bv, bi) = build_building_unit_mesh();
+        let voxel_meshes = build_all_voxel_archetypes();
+        let mut buildings = Vec::with_capacity(NUM_VOXEL_ARCHETYPES);
+        for (bv, bi) in &voxel_meshes {
+            buildings.push(BatchedInstMesh::new(gl, bv, bi, false, 512)?);
+        }
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
             impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
-            buildings: BatchedInstMesh::new(gl, &bv, &bi, false, 4096)?,
+            buildings,
             cache: HashMap::with_capacity(320),
             mobile,
             frame: 0,
@@ -175,12 +183,18 @@ impl GpuScatterSystem {
         self.conifers.begin_frame();
         self.broadleafs.begin_frame();
         self.impostors.begin_frame();
-        self.buildings.begin_frame();
+        for b in &mut self.buildings {
+            b.begin_frame();
+        }
         self.has_packed = false;
     }
 
     pub fn total_tree_count(&self) -> i32 {
         self.conifers.inst_count + self.broadleafs.inst_count + self.impostors.inst_count
+    }
+
+    pub fn total_building_count(&self) -> i32 {
+        self.buildings.iter().map(|b| b.inst_count).sum()
     }
 
     /// Map visible Earth tiles (levels 11..16) to canonical `SCATTER_LEVEL = 13` cells,
@@ -322,13 +336,15 @@ impl GpuScatterSystem {
             || moved
             || turned
             || cells.len() != self.last_cell_count
-            || (self.total_tree_count() == 0 && self.buildings.inst_count == 0 && !cells.is_empty());
+            || (self.total_tree_count() == 0 && self.total_building_count() == 0 && !cells.is_empty());
 
         if need_repack {
             self.conifers.begin_frame();
             self.broadleafs.begin_frame();
             self.impostors.begin_frame();
-            self.buildings.begin_frame();
+            for b in &mut self.buildings {
+                b.begin_frame();
+            }
 
             let cam_rel = cam_abs.sub(origin);
             let cx = cam_rel.x as f32;
@@ -399,8 +415,13 @@ impl GpuScatterSystem {
                         }
                     }
 
-                    if cell.data.building_count > 0 && cell_dist < 8500.0 {
-                        self.buildings.push_tile(&cell.data.buildings, rel, max_bldgs);
+                    if cell.data.building_count > 0 && cell_dist < 9500.0 {
+                        let per_arch_cap = (max_bldgs / 4).max(400);
+                        for a in 0..NUM_VOXEL_ARCHETYPES {
+                            if !cell.data.voxel_buildings[a].is_empty() {
+                                self.buildings[a].push_tile(&cell.data.voxel_buildings[a], rel, per_arch_cap);
+                            }
+                        }
                     }
                 }
             }
@@ -408,7 +429,9 @@ impl GpuScatterSystem {
             self.conifers.upload(gl);
             self.broadleafs.upload(gl);
             self.impostors.upload(gl);
-            self.buildings.upload(gl);
+            for b in &self.buildings {
+                b.upload(gl);
+            }
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;

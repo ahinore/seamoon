@@ -303,22 +303,27 @@ impl ShadowCascades {
                         }
                     }
 
-                    // 2. Draw 3D City Buildings & Near Detailed Forest Trees into Cascades 0 & 1 (~3.7x faster shadows!)
+                    // 2. Draw Procedural Voxel City Buildings & Near Detailed Forest Trees into Cascades 0 & 1!
                     let near_trees = scatter.conifers.inst_count > 0 || scatter.broadleafs.inst_count > 0;
-                    if c <= 1 && (scatter.buildings.inst_count > 0 || (near_trees && (c == 0 || quality >= 1))) {
+                    let has_bldgs = scatter.total_building_count() > 0;
+                    if c <= 1 && (has_bldgs || (near_trees && (c == 0 || quality >= 1))) {
                         gl.use_program(Some(&self.inst_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_inst_vp.as_ref(), false, &l_vp_draw.0);
 
-                        if scatter.buildings.inst_count > 0 {
-                            gl.bind_vertex_array(Some(&scatter.buildings.vao));
-                            gl.draw_elements_instanced_with_i32(
-                                GL::TRIANGLES,
-                                scatter.buildings.index_count,
-                                GL::UNSIGNED_SHORT,
-                                0,
-                                scatter.buildings.inst_count,
-                            );
-                            draw_calls += 1;
+                        if has_bldgs {
+                            for bldg in &scatter.buildings {
+                                if bldg.inst_count > 0 {
+                                    gl.bind_vertex_array(Some(&bldg.vao));
+                                    gl.draw_elements_instanced_with_i32(
+                                        GL::TRIANGLES,
+                                        bldg.index_count,
+                                        GL::UNSIGNED_SHORT,
+                                        0,
+                                        bldg.inst_count,
+                                    );
+                                    draw_calls += 1;
+                                }
+                            }
                         }
                         if near_trees && (c == 0 || quality >= 1) {
                             gl.disable(GL::CULL_FACE);

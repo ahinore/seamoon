@@ -31,8 +31,8 @@ use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
 use crate::shaders::{
     bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs, earth_vs,
-    grass_fs, grass_vs, moon_fs, present_sharpen_fs, scatter_vs, sea_fs, sea_vs, sky_stars_fs,
-    taa_fs, tree_fs, tree_vs, FULLSCREEN_TRI_VS,
+    grass_fs, grass_vs, moon_fs, present_sharpen_fs, sea_fs, sea_vs, sky_stars_fs,
+    taa_fs, tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -269,13 +269,12 @@ impl WebGlRenderer {
         let shadows = ShadowCascades::new(&gl, mobile)?;
 
         let e_vs = earth_vs();
-        let sc_vs = scatter_vs();
         let sky_prog = link_program(&gl, FULLSCREEN_TRI_VS, &sky_stars_fs(), "sky_stars")?;
         let earth_prog = link_program(&gl, &e_vs, &earth_fs(), "earth")?;
         let sea_prog = link_program(&gl, &sea_vs(), &sea_fs(), "sea")?;
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
         let tree_prog = link_program(&gl, &tree_vs(), &tree_fs(), "trees")?;
-        let bldg_prog = link_program(&gl, &sc_vs, &building_fs(), "buildings")?;
+        let bldg_prog = link_program(&gl, &voxel_bldg_vs(), &building_fs(), "buildings")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
         let bloom_down_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_down_fs(), "bloom_down")?;
@@ -307,9 +306,6 @@ impl WebGlRenderer {
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        if let Some(loc) = gl.get_uniform_location(&bldg_prog, "uWindEnable") {
-            gl.uniform1f(Some(&loc), 0.0);
-        }
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
         set_samplers(&bloom_down_prog, &[("uSrcTex", 8)]);
@@ -911,18 +907,22 @@ impl WebGlRenderer {
             gl.enable(GL::CULL_FACE);
         }
 
-        // 4d. Batched GPU Instanced 3D Procedural Cities (1 single draw call for ALL buildings!)
-        if self.scatter.buildings.inst_count > 0 {
+        // 4d. Batched GPU Instanced Procedural Voxel Cities (up to 12 diverse architectural archetype draw calls!)
+        if self.scatter.total_building_count() > 0 {
             gl.use_program(Some(&self.bldg_prog));
-            gl.bind_vertex_array(Some(&self.scatter.buildings.vao));
-            gl.draw_elements_instanced_with_i32(
-                GL::TRIANGLES,
-                self.scatter.buildings.index_count,
-                GL::UNSIGNED_SHORT,
-                0,
-                self.scatter.buildings.inst_count,
-            );
-            draw_calls += 1;
+            for bldg in &self.scatter.buildings {
+                if bldg.inst_count > 0 {
+                    gl.bind_vertex_array(Some(&bldg.vao));
+                    gl.draw_elements_instanced_with_i32(
+                        GL::TRIANGLES,
+                        bldg.index_count,
+                        GL::UNSIGNED_SHORT,
+                        0,
+                        bldg.inst_count,
+                    );
+                    draw_calls += 1;
+                }
+            }
         }
 
         // 4e. Spherical Ocean Tiles (skip from high orbit >140 km where earth_fs renders smooth orbital ocean + sun glint + clouds with ZERO mesh sagitta grid!)
@@ -1126,7 +1126,7 @@ impl WebGlRenderer {
             sea_tris: sea_drawn * ((self.sea_gpu.index_count as usize) / 3),
             moon_tiles: moon_drawn,
             tree_inst: self.scatter.total_tree_count(),
-            bldg_inst: self.scatter.buildings.inst_count,
+            bldg_inst: self.scatter.total_building_count(),
             draw_calls,
             reversed_z: self.reversed_z,
             r11f_hdr: self.scene_rt.uses_r11f,

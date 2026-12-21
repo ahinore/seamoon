@@ -240,18 +240,22 @@ pub fn terrain_features(
     let snow_h = 3400.0 - temp * 3000.0;
 
     let mut urban = 0.0;
-    if h >= 3.0 && h < 520.0 && slope < 0.22 && lat_norm < 0.72 && rc.river < 0.28 && rc.canyon < 0.20 {
+    // Realistic urban siting: strictly INLAND above the sandy beach band (h >= 24m),
+    // on buildable flat plains & gentle valley terraces (slope < 0.13), clear of riverbeds & canyons!
+    if h >= 24.0 && h < 920.0 && slope < 0.13 && lat_norm < 0.72 && rc.river < 0.10 && rc.canyon < 0.14 {
         let hab_lat = 1.0 - smoothstep(0.56, 0.72, lat_norm);
-        let hab_slope = 1.0 - smoothstep(0.08, 0.20, slope);
-        let hab_elev = smoothstep(3.0, 8.0, h) * (1.0 - smoothstep(260.0, 520.0, h));
-        let hab_moist = smoothstep(-0.42, -0.05, moisture);
-        let coast_bonus = 0.24 * (1.0 - smoothstep(6.0, 95.0, h));
-        let river_bonus = 0.28 * rc.river_prox;
+        let hab_slope = 1.0 - smoothstep(0.045, 0.125, slope);
+        let hab_elev = smoothstep(24.0, 40.0, h) * (1.0 - smoothstep(450.0, 920.0, h));
+        let hab_moist = smoothstep(-0.55, -0.10, moisture);
+        // Coastal-adjacent inland terrace bonus (peaks at 40..150m, strictly 0 on sandy beach < 26m!)
+        let coast_bonus = 0.22 * smoothstep(26.0, 42.0, h) * (1.0 - smoothstep(75.0, 175.0, h));
+        // River-valley trade bonus BESIDE rivers, strictly 0 inside riverbeds/wet banks!
+        let river_bonus = 0.28 * rc.river_prox * (1.0 - smoothstep(0.02, 0.09, rc.river));
 
         let reg_pop = grad_fbm3(x * 22.0, y * 22.0, z * 22.0, SEED + 911, 3, 0.0, 0.0);
         let city_blob = grad_fbm3(x * 175.0, y * 175.0, z * 175.0, SEED + 929, 3, 0.0, 0.0);
         let raw_metro = (reg_pop * 0.45 + city_blob * 0.55) + coast_bonus + river_bonus;
-        urban = smoothstep(0.18, 0.52, raw_metro) * hab_lat * hab_slope * hab_elev * hab_moist;
+        urban = smoothstep(0.16, 0.50, raw_metro) * hab_lat * hab_slope * hab_elev * hab_moist;
     }
 
     let mut forest = 0.0;

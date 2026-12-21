@@ -6,4 +6,5 @@ pub mod moon_orbit;
 pub mod tiles;
 pub mod lod;
 pub mod flight;
+pub mod voxel_city;
 pub mod scatter;
