@@ -77,14 +77,21 @@ float sampleSunShadow(vec3 wPos, vec3 N, vec3 sunDir) {
   vec3 sc1 = (uShadowVP[1] * vec4(wPos, 1.0)).xyz;
   vec2 e1 = abs(sc1.xy - 0.5) * 2.0;
   float m1 = max(e1.x, e1.y);
+  bool hasC2 = uShadowRadii.z > 1.0;
   if (m1 < 0.97 && sc1.z > 0.0 && sc1.z < 1.0) {
     float s1 = sampleCascadePcf(1, wPos, N, sunDir, uShadowRadii.y);
-    if (m1 > 0.80) {
-      float s2 = sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z);
-      s1 = mix(s1, s2, smoothstep(0.80, 0.97, m1));
+    if (hasC2) {
+      if (m1 > 0.80) {
+        float s2 = sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z);
+        s1 = mix(s1, s2, smoothstep(0.80, 0.97, m1));
+      }
+      return mix(1.0, s1, uShadowRadii.w);
+    } else {
+      float edgeFade = 1.0 - smoothstep(0.80, 0.97, m1);
+      return mix(1.0, s1, uShadowRadii.w * edgeFade);
     }
-    return mix(1.0, s1, uShadowRadii.w);
   }
+  if (!hasC2) return 1.0;
   vec3 sc2 = (uShadowVP[2] * vec4(wPos, 1.0)).xyz;
   vec2 e2 = abs(sc2.xy - 0.5) * 2.0;
   float m2 = max(e2.x, e2.y);
@@ -3193,21 +3200,27 @@ void main() {
     )
 }
 
-/// Depth-only vertex shader for Earth & Moon terrain tiles in Cascaded Shadow Maps (morph-locked!).
+/// Depth-only vertex shader for Earth & Moon terrain tiles in Cascaded Shadow Maps (exact CDLOD radial morph match!).
 pub fn shadow_terrain_vs() -> String {
-    r#"#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 5) in vec4 aMorphPos;
-uniform mat4 uLightVP;
-uniform vec3 uTileRelCenter;
-uniform float uTileMorph;
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 5) in vec4 aMorphPos;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform mat4 uLightVP;\n\
+         uniform vec3 uTileRelCenter;\n\
+         uniform vec3 uTileMorph;\n{}",
+        r#"
 void main() {
-  float m = clamp(1.0 - uTileMorph, 0.0, 1.0);
+  vec3 childWorld = aPos + uTileRelCenter;
+  float vDist = distance(uCamPosAlt.xyz, childWorld);
+  float radialMorph = 1.0 - smoothstep(uTileMorph.y, uTileMorph.z, vDist);
+  float effMorph = min(uTileMorph.x, radialMorph);
+  float m = clamp(1.0 - effMorph, 0.0, 1.0);
   gl_Position = uLightVP * vec4(aPos + aMorphPos.xyz * m + uTileRelCenter, 1.0);
 }
 "#
-    .to_string()
+    )
 }
 
 /// Depth-only vertex shader for Batched Instanced 3D City Buildings & Forest Trees in Shadow Maps.

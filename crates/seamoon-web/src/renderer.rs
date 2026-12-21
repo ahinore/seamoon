@@ -403,9 +403,9 @@ impl WebGlRenderer {
             tau_px: if mobile { 6.5 } else { 4.0 },
             cap_px: if mobile { 780.0 } else { 540.0 },
             max_level: 15,
-            cache_limit: if mobile { 360 } else { 580 },
+            cache_limit: if mobile { 420 } else { 760 },
             build_budget_per_frame: if mobile { 10 } else { 14 },
-            min_split_k: if mobile { 2.48 } else { 2.68 },
+            min_split_k: if mobile { 2.52 } else { 2.68 },
         });
 
         let earth_gpu = GpuTileLayer::new(&gl, BodyKind::Earth, e_res)?;
@@ -790,7 +790,7 @@ impl WebGlRenderer {
         ]);
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.frame_ubo, &self.ubo_data);
 
-        // 3b. Render 3-Cascade World-Anchored Sun Shadow Maps (rolling C0 every frame, C1/C2 alternate!)
+        // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(
             gl,
             sim,
@@ -799,9 +799,11 @@ impl WebGlRenderer {
             self.reversed_z,
             &earth_plan.draw_list,
             &earth_plan.draw_morph,
+            &earth_plan.draw_morph_range,
             &self.earth_gpu,
             moon_plan.as_ref().map(|m| m.draw_list.as_slice()),
             moon_plan.as_ref().map(|m| m.draw_morph.as_slice()),
+            moon_plan.as_ref().map(|m| m.draw_morph_range.as_slice()),
             &self.moon_gpu,
             &self.scatter,
             self.quality,

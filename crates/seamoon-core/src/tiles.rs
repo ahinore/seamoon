@@ -266,15 +266,9 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             let d = dir_lat[k];
             let h = h_lat[k];
 
-            let s_dir = if skirt {
-                DVec3::new(
-                    d.x - (d.x - center_dir.x) * 0.06,
-                    d.y - (d.y - center_dir.y) * 0.06,
-                    d.z - (d.z - center_dir.z) * 0.06,
-                ).normalize()
-            } else {
-                d
-            };
+            // Strictly vertical skirt (`s_dir = d`, 0% inward tilt!) so skirt normals never tilt downward
+            // and get backface-culled into 1-pixel black space cracks along Moon/Earth tile boundaries!
+            let s_dir = d;
 
             let r = if skirt {
                 radius + h - skirt_depth

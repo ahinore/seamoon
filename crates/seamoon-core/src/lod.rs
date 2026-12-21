@@ -291,13 +291,11 @@ impl QuadTreeLod {
         let geom_err = (spacing * spacing) / (8.0 * self.cfg.radius) + spacing * 0.025;
         let split_dist_base = (chord_edge * proj_scale / self.cfg.cap_px.max(1.0))
             .max(geom_err * proj_scale / self.cfg.tau_px.max(0.1));
-        // Enforce strict CDLOD non-overlapping morph ring invariant:
-        // Use generous 2.65x at orbital levels (L0..L9) and sleek 2.32x at ground levels (L10..L16)
-        // so ground-level tile count & drawcalls drop ~45% while preserving ZERO rectangular LOD seams!
+        // Enforce strict CDLOD non-overlapping morph ring invariant with wide positive [m_start, m_end] band
         let eff_min_k = if self.cfg.min_split_k <= 0.0 {
             0.0
         } else if key.level >= 10 {
-            self.cfg.min_split_k.min(2.32)
+            self.cfg.min_split_k.min(2.56)
         } else {
             self.cfg.min_split_k
         };

@@ -40,11 +40,12 @@ pub struct ShadowCascades {
     hero_prog: WebGlProgram,
     u_hero_vp: Option<WebGlUniformLocation>,
 
-    saved_snap_abs: [DVec3; CASCADE_COUNT],
+    saved_snap_body: [DVec3; CASCADE_COUNT],
     saved_sun: [DVec3; CASCADE_COUNT],
     saved_l_right: [DVec3; CASCADE_COUNT],
     saved_l_up: [DVec3; CASCADE_COUNT],
     initialized: [bool; CASCADE_COUNT],
+    saved_on_moon: bool,
     frame: u64,
     pub enabled: bool,
 }
@@ -108,6 +109,7 @@ impl ShadowCascades {
 
         let fs = shadow_fs();
         let terrain_prog = link_program(gl, &shadow_terrain_vs(), &fs, "shadow_terrain")?;
+        bind_ubo_block(gl, &terrain_prog, "FrameUBO", 0);
         let inst_prog = link_program(gl, &shadow_inst_vs(), &fs, "shadow_inst")?;
         bind_ubo_block(gl, &inst_prog, "FrameUBO", 0);
         let hero_prog = link_program(gl, &hero_shadow_vs(), &fs, "shadow_hero")?;
@@ -132,11 +134,12 @@ impl ShadowCascades {
             u_inst_vp,
             hero_prog,
             u_hero_vp,
-            saved_snap_abs: [DVec3::ZERO; CASCADE_COUNT],
+            saved_snap_body: [DVec3::ZERO; CASCADE_COUNT],
             saved_sun: [DVec3::Y; CASCADE_COUNT],
             saved_l_right: [DVec3::X; CASCADE_COUNT],
             saved_l_up: [DVec3::Z; CASCADE_COUNT],
             initialized: [false; CASCADE_COUNT],
+            saved_on_moon: false,
             frame: 0,
             enabled: true,
         })
@@ -163,20 +166,27 @@ impl ShadowCascades {
         reversed_z: bool,
         earth_draw: &[(TileKey, f64)],
         earth_morph: &[f32],
+        earth_morph_range: &[[f32; 2]],
         earth_gpu: &GpuTileLayer,
         moon_draw: Option<&[(TileKey, f64)]>,
         moon_morph: Option<&[f32]>,
+        moon_morph_range: Option<&[[f32; 2]]>,
         moon_gpu: &GpuTileLayer,
         scatter: &GpuScatterSystem,
         quality: u8,
     ) -> usize {
         self.frame += 1;
+        if sim.on_moon != self.saved_on_moon {
+            self.saved_on_moon = sim.on_moon;
+            self.initialized = [false; CASCADE_COUNT];
+        }
 
         let active_alt_km = if sim.on_moon { moon_alt_km } else { earth_alt_km };
         let sun_dir = sim.sun_dir();
         let local_up = sim.local_up();
         let sun_h = local_up.dot(sun_dir);
         let active = self.enabled && active_alt_km < 32.0 && sun_h > -0.02;
+        let use_c2 = quality >= 1;
 
         if !active {
             // Upload disabled flag cleanly so main shaders skip shadow lookups with zero cost!
@@ -216,30 +226,33 @@ impl ShadowCascades {
         let sun_fade = ((sun_h + 0.02) / 0.12).clamp(0.0, 1.0) as f32;
         let alt_fade = (1.0 - ((active_alt_km - 18.0) / 14.0).clamp(0.0, 1.0)) as f32;
 
+        // Body-centered anchor (`moon_center` on Moon, `ZERO` on Earth) so 1,022 m/s lunar orbital motion
+        // NEVER drifts rolling shadow cascades off the lunar surface!
+        let body_center = if sim.on_moon { sim.moon_center } else { DVec3::ZERO };
+        let ground_drop = sim.agl_m.clamp(0.0, 6_000.0);
+        let ground_body = sim.cam_abs.sub(body_center).sub(local_up.scale(ground_drop));
+
         // Shift cascade center slightly forward along camera look so foreground gets maximum shadow range
         let fwd_shift = sim.cam_fwd().sub(local_up.scale(sim.cam_fwd().dot(local_up)));
         let fwd_h = if fwd_shift.len_sq() > 1e-6 { fwd_shift.normalize() } else { DVec3::ZERO };
 
         for c in 0..CASCADE_COUNT {
-            // Skip distant C2 (10 km) shadow pass completely on Fast quality
-            if c == 2 && quality == 0 && self.initialized[2] {
-                // Keep stale matrix cleanly faded out via uShadowParams
+            // Skip distant C2 (10 km) shadow pass cleanly on Fast quality (`uShadowRadii.z = 0.0` disables C2 in shader!)
+            if c == 2 && !use_c2 {
+                self.initialized[2] = false;
                 continue;
             }
             let r = CASCADE_RADII[c];
             let z_half = CASCADE_Z_HALF[c];
 
             let sun_changed = !self.initialized[c] || self.saved_sun[c].dot(sun_dir) < 0.99992;
-            let focus_abs = sim.cam_abs.add(fwd_h.scale(r * 0.35));
+            let focus_body = ground_body.add(fwd_h.scale(r * 0.35));
             let moved_dist = if self.initialized[c] {
-                focus_abs.dist(self.saved_snap_abs[c])
+                focus_body.dist(self.saved_snap_body[c])
             } else {
                 f64::INFINITY
             };
-            // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero visual lag!):
-            // - C0 (280m): every frame when moving > 0.35m, else every 3 frames
-            // - C1 (1.6km): every 5 frames, or immediately if moved > 60m
-            // - C2 (10km, ~19m/texel): every 12 frames, or immediately if moved > 280m
+            // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero orbital drift!):
             let should_update = match c {
                 0 => sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
                 1 => sun_changed || moved_dist > 60.0 || (self.frame % 5) == 2,
@@ -247,14 +260,15 @@ impl ShadowCascades {
             };
 
             if should_update {
-                // World-anchored f64 texel quantization -> ZERO shadow edge crawling while flying!
+                // Body-anchored f64 texel quantization -> ZERO shadow crawling & ZERO Moon orbital drift!
                 let texel = (2.0 * r) / (self.size as f64);
-                let sx = (focus_abs.dot(l_right) / texel).floor() * texel;
-                let sy = (focus_abs.dot(l_up) / texel).floor() * texel;
-                let sz = focus_abs.dot(l_fwd);
-                let snap_abs = l_right.scale(sx).add(l_up.scale(sy)).add(l_fwd.scale(sz));
+                let sx = (focus_body.dot(l_right) / texel).floor() * texel;
+                let sy = (focus_body.dot(l_up) / texel).floor() * texel;
+                let sz = focus_body.dot(l_fwd);
+                let snap_body = l_right.scale(sx).add(l_up.scale(sy)).add(l_fwd.scale(sz));
+                let snap_abs = body_center.add(snap_body);
 
-                self.saved_snap_abs[c] = snap_abs;
+                self.saved_snap_body[c] = snap_body;
                 self.saved_sun[c] = sun_dir;
                 self.saved_l_right[c] = l_right;
                 self.saved_l_up[c] = l_up;
@@ -271,11 +285,12 @@ impl ShadowCascades {
                 // 1. Draw Terrain Tiles (Earth or Moon) tightly culled to cascade ortho box
                 gl.use_program(Some(&self.terrain_prog));
                 gl.uniform_matrix4fv_with_f32_array(self.u_terrain_vp.as_ref(), false, &l_vp_draw.0);
-                let max_tile_dist = r * 1.95 + 450.0;
+                let max_tile_dist = r * 2.2 + ground_drop + 800.0;
 
                 if sim.on_moon {
                     if let Some(m_list) = moon_draw {
                         let m_morphs = moon_morph.unwrap_or(&[]);
+                        let m_ranges = moon_morph_range.unwrap_or(&[]);
                         for (idx, &(key, dist_surf)) in m_list.iter().enumerate() {
                             if dist_surf > max_tile_dist {
                                 break; // draw_list is sorted front-to-back!
@@ -291,7 +306,9 @@ impl ShadowCascades {
                                 }
                                 let rel = tile_abs.sub(sim.origin);
                                 gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
-                                gl.uniform1f(self.u_terrain_morph.as_ref(), m_morphs.get(idx).copied().unwrap_or(1.0));
+                                let tm = m_morphs.get(idx).copied().unwrap_or(1.0);
+                                let mr = m_ranges.get(idx).copied().unwrap_or([1e18, 2e18]);
+                                gl.uniform3f(self.u_terrain_morph.as_ref(), tm, mr[0], mr[1]);
                                 gl.bind_vertex_array(Some(&tile.vao));
                                 gl.draw_elements_with_i32(GL::TRIANGLES, moon_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                                 draw_calls += 1;
@@ -313,7 +330,9 @@ impl ShadowCascades {
                             }
                             let rel = tile.center.sub(sim.origin);
                             gl.uniform3f(self.u_terrain_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
-                            gl.uniform1f(self.u_terrain_morph.as_ref(), earth_morph.get(idx).copied().unwrap_or(1.0));
+                            let tm = earth_morph.get(idx).copied().unwrap_or(1.0);
+                            let mr = earth_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
+                            gl.uniform3f(self.u_terrain_morph.as_ref(), tm, mr[0], mr[1]);
                             gl.bind_vertex_array(Some(&tile.vao));
                             gl.draw_elements_with_i32(GL::TRIANGLES, earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                             draw_calls += 1;
@@ -384,11 +403,12 @@ impl ShadowCascades {
                 }
             }
 
-            // Always rebase saved cascade matrix relative to CURRENT `sim.origin` in f64
-            // -> even rolling-cached cascades stay 100% locked across floating-origin rebases!
+            // Always rebase saved body-relative cascade matrix to CURRENT `body_center - sim.origin` in f64
+            // -> even rolling-cached cascades stay 100% locked across floating-origin rebases & Moon's 1,022 m/s orbit!
             let s_sun = self.saved_sun[c];
             let s_fwd = s_sun.neg().normalize();
-            let light_eye_rel = self.saved_snap_abs[c].sub(sim.origin).add(s_sun.scale(z_half));
+            let snap_abs_now = body_center.add(self.saved_snap_body[c]);
+            let light_eye_rel = snap_abs_now.sub(sim.origin).add(s_sun.scale(z_half));
             let l_view = Mat4::view_from_basis(light_eye_rel, self.saved_l_right[c], self.saved_l_up[c], s_fwd);
             // Always use [-1, 1] ortho * shadow_bias -> exact [0, 1] UV & depth in BOTH Reversed-Z and Forward-Z!
             let l_tex_vp = bias.mul(Mat4::ortho(r, r, 0.0, z_half * 2.0, false)).mul(l_view);
@@ -401,13 +421,14 @@ impl ShadowCascades {
         gl.bind_framebuffer(GL::FRAMEBUFFER, None);
         gl.bind_vertex_array(None);
 
+        let r2_eff = if use_c2 { CASCADE_RADII[2] as f32 } else { 0.0 };
         self.ubo_data[48] = 1.0;
         self.ubo_data[49] = 1.0 / (self.size as f32);
         self.ubo_data[50] = CASCADE_RADII[0] as f32;
-        self.ubo_data[51] = CASCADE_RADII[2] as f32;
+        self.ubo_data[51] = r2_eff;
         self.ubo_data[52] = CASCADE_RADII[0] as f32;
         self.ubo_data[53] = CASCADE_RADII[1] as f32;
-        self.ubo_data[54] = CASCADE_RADII[2] as f32;
+        self.ubo_data[54] = r2_eff;
         self.ubo_data[55] = sun_fade * alt_fade;
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.shadow_ubo, &self.ubo_data);
 
