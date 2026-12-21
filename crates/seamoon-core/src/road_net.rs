@@ -141,6 +141,8 @@ pub struct BuildingCollider {
     pub top_h: f32,
     pub zone: u8,
     pub arch: u8,
+    pub entry_drop: f32,
+    pub ramp_len: f32,
 }
 
 #[inline]
@@ -288,9 +290,11 @@ impl CellRoadCollider {
             }
         }
 
-        // Enterable Building Interior Floor, Entrance Ramp, Walkable Staircase & 2nd-Floor Mezzanine!
+        // Enterable Building Interior Floor, Grounded Sloped Entrance Ramp, Walkable Staircase & 2nd-Floor Mezzanine!
         for b in &self.buildings {
-            let max_r = (b.width as f64) * 0.78 + 2.4;
+            let ramp_len = (b.ramp_len as f64).max(2.2);
+            let entry_drop = (b.entry_drop as f64).max(0.35);
+            let max_r = (b.width as f64) * 0.78 + ramp_len + 2.2;
             let dx = px - (b.x as f64);
             let dz = pz - (b.z as f64);
             if dx * dx + dz * dz > max_r * max_r {
@@ -303,12 +307,18 @@ impl CellRoadCollider {
             let base_h = b.base_h as f64;
             let floor_abs = base_h + spec.floor_y;
             let ceil_abs = base_h + spec.interior_top;
+            let porch_z = spec.half_d + 1.15;
+            let ramp_end_z = porch_z + ramp_len;
 
-            // Front stone entrance ramp (`+Z` portal threshold)
-            if lx.abs() <= spec.door_half_w + 1.05 && lz > spec.half_d && lz <= spec.half_d + 2.15 {
-                let t = (1.0 - (lz - spec.half_d) / 2.15).clamp(0.0, 1.0);
-                let ramp_h = base_h + t * spec.floor_y;
-                if ref_alt_m >= ramp_h - 3.0 && ref_alt_m <= ceil_abs {
+            // Grounded front stone porch & descending sloped entrance ramp (`+Z` portal threshold)
+            if lx.abs() <= spec.door_half_w + 1.35 && lz > spec.half_d && lz <= ramp_end_z + 0.35 {
+                let ramp_h = if lz <= porch_z {
+                    floor_abs
+                } else {
+                    let t = ((lz - porch_z) / ramp_len).clamp(0.0, 1.0);
+                    floor_abs - t * entry_drop
+                };
+                if ref_alt_m >= ramp_h - 3.2 && ref_alt_m <= ceil_abs {
                     best = Some((ramp_h, false, 0.0));
                 }
             } else if lx.abs() <= spec.half_w + 0.15 && lz.abs() <= spec.half_d + 0.15 {

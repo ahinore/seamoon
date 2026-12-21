@@ -104,6 +104,42 @@ float sampleSunShadow(vec3 wPos, vec3 N, vec3 sunDir) {
 }
 "#;
 
+/// Dynamic Nighttime 3D City Lights UBO (binding = 2, up to 16 nearest streetlamps & commercial neon signs).
+/// Zero cost during daytime (`uCityLightMeta.x < 0.5`).
+const CITY_LIGHT_COMMON_GLSL: &str = r#"
+layout(std140) uniform CityLightUBO {
+  vec4 uCityLightPosRad[16]; // xyz = origin-relative world pos, w = influence radius (m)
+  vec4 uCityLightCol[16];    // rgb = linear HDR color, w = intensity * nightStrength * edgeFade
+  vec4 uCityLightMeta;       // x = active count (0..16), y = nightStrength (0..1)
+};
+
+vec3 evalCityLights(vec3 wPos, vec3 N, vec3 V, float rough, vec3 albedo) {
+  int cnt = int(uCityLightMeta.x + 0.5);
+  if (cnt <= 0) return vec3(0.0);
+  vec3 sum = vec3(0.0);
+  float specPow = mix(42.0, 10.0, rough);
+  float specStr = mix(0.36, 0.05, rough);
+  for (int i = 0; i < 16; i++) {
+    if (i >= cnt) break;
+    vec4 pr = uCityLightPosRad[i];
+    vec4 ci = uCityLightCol[i];
+    vec3 toL = pr.xyz - wPos;
+    float d2 = dot(toL, toL);
+    float r = pr.w;
+    if (d2 >= r * r) continue;
+    float d = sqrt(max(d2, 0.04));
+    vec3 L = toL / d;
+    float u = clamp(1.0 - d2 / (r * r), 0.0, 1.0);
+    float atten = (u * u) / (1.0 + d2 * 0.020);
+    float ndl = clamp((dot(N, L) + 0.22) / 1.22, 0.0, 1.0);
+    vec3 H = normalize(L + V);
+    float sp = pow(max(dot(N, H), 0.0), specPow) * specStr * max(dot(N, L), 0.0);
+    sum += ci.rgb * (ci.w * atten) * (albedo * ndl + vec3(sp));
+  }
+  return sum;
+}
+"#;
+
 const ATMO_COMMON_GLSL: &str = r#"
 const float ATMO_RE = 6371.0;
 const float ATMO_RA = 6471.0;
@@ -662,7 +698,7 @@ void main() {
 
 pub fn earth_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
@@ -697,7 +733,8 @@ void main() {
   float featDistW = 1.0 - smoothstep(55000.0, 135000.0, dist);
   float riverW  = vFeature.x * featDistW;
   float canyonW = vFeature.y * featDistW;
-  float urbanW  = vFeature.z * featDistW;
+  float urbanPlanetary = vFeature.z; // Continuous planetary 2D city master map across L0..L16!
+  float urbanW  = urbanPlanetary * featDistW;
   float forestW = vFeature.w * featDistW;
 
   // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic max-axis grazing anti-aliasing!
@@ -903,18 +940,36 @@ void main() {
       normalGain = mix(normalGain, 0.78, snowW);
     }
 
-    // 9. Urban ground: clean neighborhood lawns, warm courtyard lots & CBD stone plazas!
-    // (Real 3D organic streets, avenues, expressways & river viaducts render crisply via `road_prog`!)
-    if (urbanW > 0.05) {
+    // 9. Urban ground & High-Altitude 2D City Master Map Far-View!
+    // Up close: clean neighborhood lawns, warm courtyard lots & CBD stone plazas under real 3D buildings/roads.
+    // From high altitude (1.5 km .. 450 km): crisp 2D aerial city map (arterial grid, downtown steel core, suburban blocks)!
+    if (urbanPlanetary > 0.05) {
       vec2 lotUv = abs(fract(surfXY * (1.0 / 16.0)) - 0.5);
       float pave = 1.0 - smoothstep(0.45, 0.49, max(lotUv.x, lotUv.y)) * 0.14 * w4;
       vec3 concrete = vec3(0.32, 0.32, 0.31) * pave * (1.0 + (n16.x - 0.5) * 0.16 * w16 + (n1.x - 0.5) * 0.14 * w1);
       vec3 yardLawn = mix(vec3(0.15, 0.26, 0.082), vec3(0.25, 0.28, 0.13), smoothstep(-0.25, 0.05, -moist))
                     * (1.0 + (n4.x - 0.5) * 0.16 * w4);
-      float corePave = smoothstep(0.45, 0.80, urbanW);
-      vec3 uCol = mix(mix(yardLawn, concrete, 0.24), concrete, corePave);
-      albedo = mix(albedo, uCol, urbanW * 0.82);
-      rough = mix(rough, 0.82, urbanW);
+      float corePave = smoothstep(0.45, 0.80, urbanPlanetary);
+      vec3 nearUCol = mix(mix(yardLawn, concrete, 0.24), concrete, corePave);
+      albedo = mix(albedo, nearUCol, urbanW * 0.82);
+
+      // Aerial 2D City Map Far-View (dissolves seamlessly from 3D skyline -> crisp 2D metropolitan plan!)
+      float aerialCityW = smoothstep(1200.0, 5200.0, dist) * (1.0 - smoothstep(260000.0, 950000.0, dist));
+      if (aerialCityW > 0.005) {
+        float cWarp = pNoise3Grad(up * 420.0, 512.0).x;
+        float cGrid = pNoise3Grad(up * 1350.0, 1024.0).x;
+        // Organic street-grid blocks & arterial avenues visible from aircraft & LEO!
+        vec2 gCoord = surfXY * (1.0 / 135.0) + vec2(cWarp * 1.4, (1.0 - cWarp) * 1.4);
+        vec2 gf = abs(fract(gCoord) - 0.5);
+        float streetLine = (1.0 - smoothstep(0.42, 0.48, max(gf.x, gf.y))) * w64;
+        vec3 cbdAerial = vec3(0.34, 0.35, 0.38);
+        vec3 resAerial = mix(vec3(0.38, 0.37, 0.34), vec3(0.26, 0.30, 0.23), 0.35);
+        vec3 mapCol = mix(resAerial, cbdAerial, smoothstep(0.32, 0.72, urbanPlanetary));
+        mapCol *= (0.82 + 0.34 * cGrid) * mix(0.72, 1.06, streetLine);
+        float mapAlpha = clamp(smoothstep(0.06, 0.34, urbanPlanetary) * aerialCityW * 0.90, 0.0, 0.92);
+        albedo = mix(albedo, mapCol, mapAlpha);
+      }
+      rough = mix(rough, 0.82, urbanPlanetary * 0.85);
       normalGain = mix(normalGain, 0.62, urbanW);
     }
 
@@ -978,6 +1033,9 @@ void main() {
   vec3 ambSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) * multiBounceAO(surfAo, albedo);
   vec3 directLit = sunIrrad * sunVis * (albedo * diffLit + albedo * kLeafTransmission * (vegTrans * 0.55));
   vec3 col = directLit + albedo * ambSky + sunIrrad * spec;
+  if (elev > 0.0 && camAltKm < 3.5) {
+    col += evalCityLights(vWorld, N, V, rough, albedo);
+  }
 
   // Seamless physical river water optics matching `sea_fs` (Fresnel uSkyViewLut reflection + GGX glitter + estuary teal blend!)
   if (riverMask > 0.005) {
@@ -1022,9 +1080,29 @@ void main() {
     col += vec3(0.18, 0.48, 0.52) * caust * exp(elev / 22.0) * dayAmt * 0.65;
   }
 
-  if (urbanW > 0.08) {
-    float night = smoothstep(0.06, -0.14, sunH);
-    col += vec3(1.0, 0.72, 0.34) * urbanW * night * 1.35;
+  // Unified Nighttime City Lights & Space-Visible NASA Black-Marble Illumination (0 m -> 384,000 km Moon view!)
+  // At street level (< 750 m), real 3D streetlamps (`evalCityLights`), glowing building windows & lit roads
+  // illuminate a naturally dark night ground; beyond ~750 m and from space, crisp golden metropolitan webs bloom!
+  if (elev > 0.0 && urbanPlanetary > 0.06) {
+    float nightMask = smoothstep(0.08, -0.10, sunH);
+    float farCityLightW = max(smoothstep(700.0, 2400.0, dist), smoothstep(0.85, 3.0, camAltKm));
+    if (nightMask > 0.005 && farCityLightW > 0.002) {
+      float cMacro = pNoise3Grad(up * 260.0, 256.0).x;
+      float cMid   = pNoise3Grad(up * 740.0, 512.0).x;
+      float cFine  = pNoise3Grad(up * 2100.0, 1024.0).x;
+      float cSpark = pNoise3Grad(up * 4800.0, 2048.0).x;
+      // Delicate NASA Black-Marble metropolitan cores + razor-thin branching highway filaments & starry nodes!
+      float uConc  = pow(clamp(urbanPlanetary, 0.0, 1.0), 1.65);
+      float webA   = pow(1.0 - smoothstep(0.0, 0.11, abs(cMid - 0.50)), 2.2);
+      float webB   = pow(1.0 - smoothstep(0.0, 0.13, abs(cFine - 0.50)), 2.0);
+      float hubs   = smoothstep(0.56, 0.90, cMacro * 0.45 + cMid * 0.55) * smoothstep(0.30, 0.78, urbanPlanetary);
+      float nodes  = smoothstep(0.54, 0.92, cFine) * (0.35 + 0.65 * smoothstep(0.35, 0.85, cSpark));
+      float filament = (webA * 0.72 + webB * 0.52) * smoothstep(0.10, 0.55, urbanPlanetary);
+      float pattern = clamp(hubs * (0.85 + 0.95 * nodes) + filament * (0.42 + 0.65 * uConc) + uConc * nodes * 0.95, 0.0, 1.55);
+      vec3 lightCol = mix(vec3(1.00, 0.50, 0.11), vec3(1.00, 0.84, 0.50), clamp(hubs * 0.90 + nodes * 0.45, 0.0, 1.0));
+      float altGain = mix(0.62, 2.05, smoothstep(2.0, 65.0, camAltKm));
+      col += lightCol * pattern * nightMask * farCityLightW * altGain;
+    }
   }
 
   float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
@@ -1032,7 +1110,10 @@ void main() {
     float cov = evalOrbitalCloudCover(up, timeSec);
     float cloudLit = smoothstep(-0.08, 0.18, sunH) * max(dot(up, sunDir), 0.0);
     vec3 cloudCol = vec3(0.95, 0.97, 1.0) * (sunIrrad * cloudLit * 1.1 + skyMs * 0.35 * dayAmt);
-    col = mix(col, cloudCol, cov * spaceCloudW * 0.88);
+    // Thin cloud tops above glowing night metropolises catch a subtle warm city underglow!
+    float nightC = smoothstep(0.06, -0.10, sunH);
+    cloudCol += vec3(1.00, 0.68, 0.28) * urbanPlanetary * nightC * (0.42 * (1.0 - cov * 0.5));
+    col = mix(col, cloudCol, cov * spaceCloudW * 0.82);
   }
 
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -1966,7 +2047,7 @@ void main() {
 /// - Procedural PBR brick/stone/concrete/timber courses, window mullions, marble/oak interior floors & ceiling lights (`matId 0..11`)!
 pub fn building_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          uniform float uFarMode;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
          out vec4 fragColor;\n\
@@ -2158,25 +2239,26 @@ void main() {
     float trimBand = smoothstep(0.04, 0.10, fract(surfUv.y * 1.2));
     albedo = colAcc * smoothVar * mix(1.0, mix(0.86, 1.04, trimBand), microFade) * (1.0 + fineGrain);
   } else if (matId == 3) {
-    // Flicker-free multi-pane reflective architectural glass with crisp mullions & warm interior room depth!
+    // Flicker-free reflective architectural glass (Hero buildings already have real 3D mullions -> skip 2D grid!)
     vec2 winUv = surfUv * vec2(0.55, 0.32);
     vec2 wF = fract(winUv);
-    float mullion = 1.0 - (smoothstep(0.04, 0.08, wF.x) * smoothstep(0.04, 0.08, 1.0 - wF.x)
-                         * smoothstep(0.05, 0.10, wF.y) * smoothstep(0.05, 0.10, 1.0 - wF.y));
+    float isHero = step(uFarMode, -0.5);
+    float mullion = (1.0 - isHero) * (1.0 - (smoothstep(0.04, 0.08, wF.x) * smoothstep(0.04, 0.08, 1.0 - wF.x)
+                         * smoothstep(0.05, 0.10, wF.y) * smoothstep(0.05, 0.10, 1.0 - wF.y)));
     mullion *= microFade;
     vec2 roomId = floor(surfUv * vec2(0.28, 0.26));
     float roomRnd = bHash(roomId + vec2(vSeed * 41.0, float(style) * 13.0));
-    float blindGrad = mix(0.72, 1.18, smoothstep(0.15, 0.85, wF.y));
+    float blindGrad = mix(0.76, 1.14, smoothstep(0.15, 0.85, wF.y));
     vec3 glassCol = mix(vec3(0.08, 0.14, 0.22), vec3(0.17, 0.27, 0.38), (zone == 0 ? 0.58 : 0.28) + 0.34 * roomRnd) * blindGrad;
     vec3 frameCol = colAcc * 0.65;
     albedo = mix(glassCol, frameCol, mullion);
     glassMask = 1.0 - mullion;
-    float night = smoothstep(0.14, -0.06, sunH);
-    float lit = step(zone == 0 ? 0.36 : 0.48, roomRnd) * (1.0 - mullion);
+    float night = smoothstep(0.16, -0.06, sunH);
+    float lit = step(zone == 0 ? 0.34 : 0.44, roomRnd) * (1.0 - mullion);
     vec3 warmLamp = (style == 3 || style == 0)
       ? vec3(1.0, 0.74, 0.36)
       : mix(vec3(1.0, 0.80, 0.46), vec3(0.80, 0.90, 1.0), step(0.78, roomRnd));
-    emissive = warmLamp * lit * (0.04 + 2.2 * night);
+    emissive = warmLamp * lit * (0.04 + 2.6 * night);
   } else if (matId == 4) {
     float tileCourse = 0.90 + 0.18 * sin(surfUv.y * 4.2 + surfUv.x * 0.4);
     albedo = colRoof * mix(1.0, tileCourse, microFade) * smoothVar;
@@ -2234,13 +2316,14 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
-  // Skip shadow-map lookup on far skyline boxes (outside C0/C1 cascades!) -> big fragment GPU savings!
-  float sunVis = (uFarMode < 0.5 && ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
+  // Push Hero recessed glass shadow sample `+0.44m` outward past its own 0.28m window frame (ZERO sub-texel shadow acne!)
+  vec3 shadowPos = (uFarMode < -0.5 && matId == 3) ? (vWorld + N * 0.44) : vWorld;
+  float sunVis = (uFarMode < 0.5 && ndl > 0.001) ? sampleSunShadow(shadowPos, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-  float specPow = mix(22.0, 92.0, max(max(glassMask, metalMask), glossMask));
-  float specStr = 0.06 + 0.58 * glassMask + 0.34 * metalMask + 0.28 * glossMask;
-  float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
+  float specPow = mix(22.0, 48.0, max(max(glassMask, metalMask), glossMask));
+  float specStr = 0.06 + 0.48 * glassMask + 0.34 * metalMask + 0.28 * glossMask;
+  float spec = min(pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis, 1.35);
   vec3 skyRefl = vAmbSky * (0.28 + 0.85 * fresnel) * (glassMask + 0.45 * metalMask + 0.32 * glossMask);
 
   // Combine baked corner voxel AO with gentle ground-contact height AO (preserve indoor ceiling brightness!)
@@ -2248,7 +2331,14 @@ void main() {
   float ao = voxelAo * groundAo;
   // Warm interior architectural lighting fill so rooms glow invitingly even away from direct sunbeams!
   vec3 warmIndoor = vec3(0.32, 0.275, 0.215) * indoorBounce * (0.55 + 0.45 * ao);
-  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky * ao + warmIndoor) + vSunLit * spec + skyRefl + emissive;
+  // Real-time 3D streetlamp & neon illumination + warm urban street-level night bounce on lower floors!
+  float nightCity = smoothstep(0.18, -0.06, sunH);
+  vec3 cityDirect = (uFarMode < 0.5)
+    ? evalCityLights(vWorld, N, V, mix(0.84, 0.24, max(glassMask, glossMask)), albedo)
+    : vec3(0.0);
+  float lowFloorBounce = (1.0 - smoothstep(2.0, 22.0, vLocal.y)) * (1.0 - indoorBounce) * nightCity;
+  vec3 streetGlow = albedo * vec3(0.34, 0.22, 0.10) * lowFloorBounce * (zone == 0 ? 0.65 : 0.36);
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky * ao + warmIndoor) + vSunLit * spec + skyRefl + cityDirect + streetGlow + emissive;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
@@ -2303,7 +2393,7 @@ void main() {
 /// - `kind 3`: Architectural concrete viaduct bridge girders, safety parapets, piers & road skirts
 pub fn road_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vUvKind;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
@@ -2403,10 +2493,25 @@ void main() {
 
   float ndl = max(dot(N, sunDir), 0.0);
   // Skip shadow-map lookup on distant roads (> 1.15 km, outside C0/C1 shadow cascades!)
-  float sunVis = (ndl > 0.001 && distance(uCamPosAlt.xyz, vWorld) < 1150.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
+  float camDist = distance(uCamPosAlt.xyz, vWorld);
+  float sunVis = (ndl > 0.001 && camDist < 1150.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec;
+
+  // Dynamic 3D streetlamp pools up close + rhythmic warm boulevard lamp pools illuminating distant city roads at night!
+  float night = smoothstep(0.18, -0.06, dot(uPlanetUpTime.xyz, sunDir));
+  if (night > 0.005) {
+    col += evalCityLights(vWorld, N, V, rough, albedo);
+    if (kind != 3 && kind != 7) {
+      float poolPeriod = (kind == 1 || kind == 2) ? 34.0 : 44.0;
+      float phase = abs(fract(vM / poolPeriod) - 0.5) * 2.0;
+      float pool = pow(1.0 - smoothstep(0.0, 0.90, phase), 1.8);
+      float farBoost = mix(0.14, 1.10, smoothstep(95.0, 320.0, camDist));
+      vec3 lampTint = (kind == 1 || kind == 2 || kind == 6) ? vec3(1.00, 0.82, 0.52) : vec3(1.00, 0.68, 0.30);
+      col += (albedo * 1.10 + vec3(0.03, 0.022, 0.01)) * lampTint * (0.18 + 0.82 * pool) * night * farBoost;
+    }
+  }
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
@@ -2462,7 +2567,7 @@ void main() {
 /// - Illuminated warm streetlamps & colorful neon commercial shop signs (`emis 1.0`) blooming at dusk/night!
 pub fn prop_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vColEmis;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
          out vec4 fragColor;\n{}",
         r#"
@@ -2513,16 +2618,17 @@ void main() {
       specPow = 64.0;
     }
   } else if (emisFlag > 0.5) {
-    // Illuminated warm streetlamps & vibrant commercial neon signs!
+    // Illuminated warm streetlamps & vibrant commercial neon signs (vivid HDR bloom at dusk/night!)
     albedo = baseCol;
-    emissive = baseCol * (0.45 + 2.4 * night);
+    emissive = baseCol * (0.60 + 8.5 * night);
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
   float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
-  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + emissive;
+  vec3 cityDirect = (night > 0.005) ? evalCityLights(vWorld, N, V, 0.55, albedo) : vec3(0.0);
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + cityDirect + emissive;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#

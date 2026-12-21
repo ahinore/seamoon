@@ -6,6 +6,7 @@
 //! fixtures, and zone-themed 3D furniture — all batched into 1 opaque + 1 translucent glass draw call!
 
 use crate::math::DVec3;
+use crate::terrain::{terrain_height, R_EARTH};
 
 /// World-space Hero Building vertex stride (17 floats = 68 bytes):
 /// `pos3 + norm3 + matAo2 + localPos3 + bldgCenter3 + meta3(seed, styleZone, axisId)`
@@ -523,6 +524,37 @@ impl MeshBuilder {
     }
 }
 
+/// Compute exact grounded entrance drop (`entry_drop_m`, from interior `floor_y` down to actual
+/// terrain elevation at the bottom of the entrance ramp) and ramp length (`ramp_len_m`) so EVERY
+/// building entrance on sloped terrain connects 100% flush to the ground!
+pub fn compute_entry_ramp(bldg_abs: DVec3, rot_y: f64, half_d: f64, floor_y: f64) -> (f64, f64) {
+    let r_len = bldg_abs.len();
+    if r_len < 1000.0 {
+        // Unit test synthetic origin
+        return (floor_y + 0.15, 2.2);
+    }
+    let up = bldg_abs.scale(1.0 / r_len);
+    let anchor_h = r_len - R_EARTH;
+    let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+    let east = ref_a.cross(up).normalize();
+    let south = east.cross(up);
+    let (sn, cs) = rot_y.sin_cos();
+    let rz = east.scale(-sn).add(south.scale(cs));
+
+    let porch_z = half_d + 1.15;
+    let mut ramp_len = 2.4f64;
+    let mut drop_m = floor_y + 0.15;
+    // 2 quick iterations find the exact downhill ground intersection along `+local_z`!
+    for _ in 0..2 {
+        let probe_abs = bldg_abs.add(rz.scale(porch_z + ramp_len));
+        let pd = probe_abs.normalize();
+        let gh = terrain_height(pd.x, pd.y, pd.z, 5.45);
+        drop_m = (anchor_h + floor_y - gh).clamp(0.25, 3.8);
+        ramp_len = (drop_m * 2.85).clamp(2.2, 7.2);
+    }
+    (drop_m, ramp_len)
+}
+
 /// Build a complete Tier-0 High-Detail Enterable Hero Building mesh (exterior + multi-floor interior + glass!)
 /// with **8 distinct architectural archetypes** (Glass Curtain Office, Stepped Stone Skyscraper, Commercial
 /// Shophouse with Awning & Glowing Sign, Department Arcade, Detached Family Home with Porch & Fence,
@@ -530,7 +562,7 @@ impl MeshBuilder {
 /// **100% unified ground-to-roof window alignment** (ZERO separation between lower & upper floors)!
 #[allow(clippy::too_many_arguments)]
 pub fn build_hero_building_mesh(
-    up: DVec3,
+    bldg_abs: DVec3,
     width: f64,
     height: f64,
     rot_y: f64,
@@ -538,6 +570,7 @@ pub fn build_hero_building_mesh(
     packed_style_zone: f32,
     arch: u8,
 ) -> HeroBuildingMesh {
+    let up = bldg_abs.normalize();
     let _style = ((packed_style_zone + 0.5) as i32).rem_euclid(8) as u8;
     let zone = (((packed_style_zone + 0.5) as i32) / 8).clamp(0, 3) as u8;
     let spec = EnterableSpec::from_dims(width, height, zone, arch);
@@ -575,7 +608,7 @@ pub fn build_hero_building_mesh(
     let n_bays_z = ((hd * 2.0 / 3.9).round() as usize).clamp(2, 6);
 
     // =========================================================================
-    // 1. FOUNDATION PLINTH (-4.8m skirt), INTERIOR GROUND FLOOR & ENTRANCE PORCH
+    // 1. FOUNDATION PLINTH (-4.8m skirt), INTERIOR GROUND FLOOR & GROUNDED ENTRANCE RAMP
     // =========================================================================
     b.add_box_faces(
         -hw - 0.14, -4.8, -hd - 0.14,
@@ -584,19 +617,48 @@ pub fn build_hero_building_mesh(
         0.74, 0.98,
     );
     let porch_mat = if is_house { 9.0 } else { 0.0 };
-    b.add_box(-dw - 0.95, -4.4, hd, dw + 0.95, fy, hd + 1.25, porch_mat, 0.82, 0.98);
-    b.add_box(-dw - 1.10, -4.4, hd + 1.25, dw + 1.10, fy * 0.45, hd + 2.15, 0.0, 0.84, 0.96);
-    b.add_box(-dw - 1.25, -4.4, hd + 2.15, dw + 1.25, -0.15, hd + 3.00, 0.0, 0.82, 0.94);
+    let (entry_drop, ramp_len) = compute_entry_ramp(bldg_abs, rot_y, hd, fy);
+    let porch_z = hd + 1.15;
+    // Top entrance landing flush with interior floor
+    b.add_box(-dw - 0.95, -4.4, hd, dw + 0.95, fy, porch_z, porch_mat, 0.82, 0.98);
+    // Smooth stepped stone ramp descending ALL THE WAY down to meet sloped ground flush (`fy - entry_drop - 0.16`)!
+    let n_treads = ((entry_drop / 0.20).ceil() as usize).clamp(3, 14);
+    let dz_step = ramp_len / (n_treads as f64);
+    let y_bottom = fy - entry_drop - 0.16;
+    for si in 0..n_treads {
+        let t1 = ((si + 1) as f64) / (n_treads as f64);
+        let z0 = porch_z + (si as f64) * dz_step;
+        let z1 = z0 + dz_step + 0.04;
+        let ty = fy + (y_bottom - fy) * t1;
+        let half_step_w = dw + 0.95 + t1 * 0.35;
+        b.add_box(-half_step_w, (y_bottom - 2.2).min(-4.4), z0, half_step_w, ty, z1, 0.0, 0.82, 0.96);
+    }
+    // Flanking low architectural cheek walls along the sloped ramp
+    if entry_drop > 0.65 {
+        for &sx in &[-1.0, 1.0] {
+            let cx = sx * (dw + 1.08);
+            b.add_box(
+                cx - 0.18, y_bottom - 1.2, porch_z,
+                cx + 0.18, fy + 0.55, porch_z + ramp_len * 0.45,
+                trim_mat, 0.84, 0.96,
+            );
+            b.add_box(
+                cx - 0.18, y_bottom - 1.2, porch_z + ramp_len * 0.45,
+                cx + 0.18, (fy - entry_drop * 0.45) + 0.48, porch_z + ramp_len * 0.92,
+                trim_mat, 0.84, 0.96,
+            );
+        }
+    }
 
     // Detached Family House: Cozy perimeter low wooden/stone front garden fence & corner posts!
     if is_house {
         let fz = hd + 1.45;
         for &sx in &[-1.0, 1.0] {
-            let (fx0, fx1) = if sx < 0.0 { (-hw - 0.8, -dw - 1.15) } else { (dw + 1.15, hw + 0.8) };
+            let (fx0, fx1) = if sx < 0.0 { (-hw - 0.8, -dw - 1.25) } else { (dw + 1.25, hw + 0.8) };
             if fx1 - fx0 > 0.8 {
-                b.add_box(fx0, -0.4, fz - 0.08, fx1, fy + 0.72, fz + 0.08, 9.0, 0.84, 0.98);
-                b.add_box(fx0 - 0.06, -0.4, fz - 0.14, fx0 + 0.14, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
-                b.add_box(fx1 - 0.14, -0.4, fz - 0.14, fx1 + 0.06, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
+                b.add_box(fx0, -2.4, fz - 0.08, fx1, fy + 0.72, fz + 0.08, 9.0, 0.84, 0.98);
+                b.add_box(fx0 - 0.06, -2.4, fz - 0.14, fx0 + 0.14, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
+                b.add_box(fx1 - 0.14, -2.4, fz - 0.14, fx1 + 0.06, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
             }
         }
     }

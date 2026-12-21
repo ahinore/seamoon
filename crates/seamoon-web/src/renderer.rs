@@ -173,6 +173,8 @@ pub struct WebGlRenderer {
     empty_vao: WebGlVertexArrayObject,
     frame_ubo: WebGlBuffer,
     ubo_data: [f32; 52],
+    city_light_ubo: WebGlBuffer,
+    city_light_ubo_data: [f32; 132],
 
     sky_prog: WebGlProgram,
     earth_prog: WebGlProgram,
@@ -311,6 +313,9 @@ impl WebGlRenderer {
         for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
+        for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog] {
+            bind_ubo_block(&gl, p, "CityLightUBO", 2);
+        }
 
         let set_samplers = |p: &WebGlProgram, list: &[(&str, i32)]| {
             gl.use_program(Some(p));
@@ -372,6 +377,11 @@ impl WebGlRenderer {
         let ubo_data = [0.0f32; 52];
         upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &frame_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 0, Some(&frame_ubo));
+
+        let city_light_ubo = gl.create_buffer().ok_or("create_buffer CityLightUBO failed")?;
+        let city_light_ubo_data = [0.0f32; 132];
+        upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &city_light_ubo, &city_light_ubo_data, GL::DYNAMIC_DRAW);
+        gl.bind_buffer_base(GL::UNIFORM_BUFFER, 2, Some(&city_light_ubo));
 
         let (e_res, s_res, m_res) = if mobile { (21, 15, 21) } else { (29, 19, 25) };
         let earth_lod = QuadTreeLod::new(LodConfig {
@@ -466,6 +476,8 @@ impl WebGlRenderer {
             empty_vao,
             frame_ubo,
             ubo_data,
+            city_light_ubo,
+            city_light_ubo_data,
             sky_prog,
             earth_prog,
             sea_prog,
@@ -789,6 +801,25 @@ impl WebGlRenderer {
             1.0,
         ]);
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.frame_ubo, &self.ubo_data);
+
+        // 3a. Upload Dynamic 3D City Night Light UBO (up to 16 nearest streetlamps & neon signs around camera!)
+        let sun_h_cam = earth_up.dot(sun_dir) as f32;
+        let night_t = ((0.18 - sun_h_cam) / 0.24).clamp(0.0, 1.0);
+        let night_w = night_t * night_t * (3.0 - 2.0 * night_t);
+        if !sim.on_moon && earth_alt_km < 3.5 && night_w > 0.005 {
+            self.scatter.collect_nearest_city_lights(
+                sim.cam_abs,
+                sim.origin,
+                night_w,
+                &mut self.city_light_ubo_data,
+            );
+        } else {
+            self.city_light_ubo_data[128] = 0.0;
+            self.city_light_ubo_data[129] = night_w;
+            self.city_light_ubo_data[130] = 0.0;
+            self.city_light_ubo_data[131] = 0.0;
+        }
+        update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.city_light_ubo, &self.city_light_ubo_data);
 
         // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(

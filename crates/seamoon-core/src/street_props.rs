@@ -355,8 +355,13 @@ fn classify_prop_zone(
     }
 }
 
-/// Generate all batched 3D streetscape props for a canonical L13 cell!
+/// Generate all batched 3D streetscape props AND 3D dynamic night light emitters for a canonical L13 cell!
 /// Output vertices are relative to `cell_center` (`PROP_VERTEX_STRIDE = 10` floats/vert).
+/// Output `lights` holds `[rel_x, rel_y, rel_z, kind_pack]` relative to `cell_center`:
+/// - `0.0`: Warm sodium residential streetlamp
+/// - `1.0`: Crisp warm-white arterial / roundabout / industrial streetlamp
+/// - `2.0`: Overhead intersection traffic-signal ambient glow
+/// - `3.0..8.0`: Colorful commercial neon blade / storefront sign wash!
 #[allow(clippy::too_many_arguments)]
 pub fn build_cell_street_props(
     road_net: &CellRoadNetwork,
@@ -366,9 +371,10 @@ pub fn build_cell_street_props(
     cell_center: DVec3,
     seed_base: i32,
     mobile: bool,
-) -> (Vec<f32>, Vec<u32>) {
+) -> (Vec<f32>, Vec<u32>, Vec<[f32; 4]>) {
     let mut verts = Vec::with_capacity(if mobile { 12_000 } else { 36_000 });
     let mut indices = Vec::with_capacity(if mobile { 18_000 } else { 54_000 });
+    let mut lights: Vec<[f32; 4]> = Vec::with_capacity(if mobile { 64 } else { 192 });
     let east = road_net.east;
     let north = road_net.north;
     let max_verts: usize = if mobile { 2_200 } else { 6_500 };
@@ -406,7 +412,11 @@ pub fn build_cell_street_props(
 
         if arm.is_roundabout {
             // Roundabouts get tall boulevard/highway streetlamps + blue/green directional guide signs!
-            emit_streetlamp(&mut pb, if arm.kind == RoadKind::Highway { 8.4 } else { 7.0 }, 0.3);
+            let lamp_h = if arm.kind == RoadKind::Highway { 8.4 } else { 7.0 };
+            let arm_len = if lamp_h > 7.2 { 2.15 } else { 1.55 };
+            let lp = pb.pt(-arm_len + 0.15, lamp_h - 0.35, 0.0);
+            lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 1.0]);
+            emit_streetlamp(&mut pb, lamp_h, 0.3);
             if arm.kind != RoadKind::Local {
                 let gx = arm.sx + app_rx * (arm.half_w - 0.50) + arm.dx * 11.5;
                 let gz = arm.sz + app_rz * (arm.half_w - 0.50) + arm.dz * 11.5;
@@ -433,6 +443,8 @@ pub fn build_cell_street_props(
             || matches!(zone, UrbanZone::CommercialCore | UrbanZone::CommercialStrip);
 
         if use_traffic_light {
+            let lp = pb.pt(-2.5, 4.72, 0.28);
+            lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 2.0]);
             emit_traffic_light(&mut pb, arm.phase_group);
 
             // Corner pedestrian guardrail behind the signal along the sidewalk (`+dx, +dz`)
@@ -535,6 +547,14 @@ pub fn build_cell_street_props(
                             (RoadKind::Arterial, _) | (_, UrbanZone::Industrial) => 7.6,
                             _ => 6.0,
                         };
+                        let arm_len = if lamp_h > 7.2 { 2.15 } else { 1.55 };
+                        let kind_pack = if seg.kind == RoadKind::Arterial
+                            || matches!(zone, UrbanZone::CommercialCore | UrbanZone::CommercialStrip | UrbanZone::Industrial)
+                        {
+                            1.0f32
+                        } else {
+                            0.0f32
+                        };
                         let mut pb = PropBuilder {
                             verts: &mut verts,
                             indices: &mut indices,
@@ -543,6 +563,8 @@ pub fn build_cell_street_props(
                             up,
                             fwd,
                         };
+                        let lp = pb.pt(-arm_len + 0.15, lamp_h - 0.35, 0.0);
+                        lights.push([lp.x as f32, lp.y as f32, lp.z as f32, kind_pack]);
                         emit_streetlamp(&mut pb, lamp_h, warm);
                     }
 
@@ -562,6 +584,7 @@ pub fn build_cell_street_props(
                             ) {
                                 let r_var = hash3a(si as i32, step_i, 11, p_seed);
                                 let c_idx = (hash3a(si as i32, step_i, 19, p_seed) * 12.0) as usize;
+                                let var_i = if r_var < 0.62 { 0 } else { 1 };
                                 let mut spb = PropBuilder {
                                     verts: &mut verts,
                                     indices: &mut indices,
@@ -570,7 +593,13 @@ pub fn build_cell_street_props(
                                     up: su,
                                     fwd: sf,
                                 };
-                                emit_commercial_sign(&mut spb, if r_var < 0.62 { 0 } else { 1 }, c_idx);
+                                let lp = if var_i == 0 {
+                                    spb.pt(-0.55, 3.75, 0.0)
+                                } else {
+                                    spb.pt(0.0, 1.15, 0.0)
+                                };
+                                lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 3.0 + (c_idx % 6) as f32]);
+                                emit_commercial_sign(&mut spb, var_i, c_idx);
                             }
                         }
                     } else if !mobile && zone == UrbanZone::Residential {
@@ -612,7 +641,7 @@ pub fn build_cell_street_props(
         }
     }
 
-    (verts, indices)
+    (verts, indices, lights)
 }
 
 #[cfg(test)]
@@ -635,9 +664,10 @@ mod tests {
 
         let (rnet, cache) = build_cell_road_network(ck, cd, cc, false);
         let hubs = collect_nearby_city_hubs(ck);
-        let (verts, indices) = build_cell_street_props(&rnet, &cache, &hubs, cd, cc, 42, false);
+        let (verts, indices, lights) = build_cell_street_props(&rnet, &cache, &hubs, cd, cc, 42, false);
         let v_cnt = (verts.len() / PROP_VERTEX_STRIDE) as u32;
         assert!(v_cnt > 200, "expected rich street props in urban cell, got {v_cnt} verts");
+        assert!(!lights.is_empty(), "expected 3D streetlamp/neon light emitters in urban cell");
         assert_eq!(verts.len() % PROP_VERTEX_STRIDE, 0);
         assert_eq!(indices.len() % 3, 0);
         assert!(indices.iter().all(|&i| i < v_cnt), "prop index out of bounds");

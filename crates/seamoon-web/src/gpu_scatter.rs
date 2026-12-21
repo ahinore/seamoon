@@ -664,6 +664,92 @@ impl GpuScatterSystem {
         }
     }
 
+    /// Collect the 16 closest active 3D streetlamp / intersection / neon sign light sources around `cam_abs`
+    /// into a `std140` `CityLightUBO` buffer (`16 * vec4 posRad + 16 * vec4 colInt + vec4 meta = 132 floats`).
+    /// Zero work when daytime (`night_strength <= 0.005`).
+    pub fn collect_nearest_city_lights(
+        &self,
+        cam_abs: DVec3,
+        origin: DVec3,
+        night_strength: f32,
+        out_ubo: &mut [f32; 132],
+    ) {
+        if night_strength <= 0.005 {
+            out_ubo[128] = 0.0;
+            out_ubo[129] = 0.0;
+            out_ubo[130] = 0.0;
+            out_ubo[131] = 0.0;
+            return;
+        }
+        let max_light_d = if self.mobile { 125.0 } else { 185.0 };
+        let max_light_d2 = max_light_d * max_light_d;
+        // `(d2, rel_pos3, kind_pack)`
+        let mut cands: Vec<(f64, [f32; 3], f32)> = Vec::with_capacity(64);
+        for cell in self.cache.values() {
+            if cell.data.prop_lights.is_empty() {
+                continue;
+            }
+            if cell.center.dist(cam_abs) > 1250.0 {
+                continue;
+            }
+            let cell_rel = cell.center.sub(origin);
+            let cam_rel = cam_abs.sub(origin);
+            for l in &cell.data.prop_lights {
+                let lx = cell_rel.x + l[0] as f64;
+                let ly = cell_rel.y + l[1] as f64;
+                let lz = cell_rel.z + l[2] as f64;
+                let dx = lx - cam_rel.x;
+                let dy = ly - cam_rel.y;
+                let dz = lz - cam_rel.z;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 <= max_light_d2 {
+                    cands.push((d2, [lx as f32, ly as f32, lz as f32], l[3]));
+                }
+            }
+        }
+        cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let max_cnt = if self.mobile { 10 } else { 16 };
+        let count = cands.len().min(max_cnt);
+        let neon_cols: [[f32; 3]; 6] = [
+            [1.00, 0.30, 0.24],
+            [0.16, 0.72, 1.00],
+            [1.00, 0.78, 0.20],
+            [0.20, 0.92, 0.58],
+            [0.98, 0.34, 0.74],
+            [1.00, 0.92, 0.76],
+        ];
+        for i in 0..count {
+            let (d2, pos, kind) = cands[i];
+            let ki = kind.round() as i32;
+            let (radius, col, intensity) = match ki {
+                0 => (34.0f32, [1.00f32, 0.70, 0.32], 5.2f32), // warm sodium residential streetlamp
+                1 => (44.0f32, [1.00f32, 0.85, 0.58], 6.8f32), // crisp warm-white arterial / boulevard LED lamp
+                2 => (28.0f32, [0.96f32, 0.88, 0.70], 3.0f32), // intersection overhead ambient wash
+                n => {
+                    let nc = neon_cols[((n - 3).rem_euclid(6)) as usize];
+                    (24.0f32, nc, 3.6f32) // colorful commercial neon sign wash
+                }
+            };
+            // Smooth edge fadeout near `max_light_d` so distant lights never pop as camera moves!
+            let d = d2.sqrt() as f32;
+            let edge_fade = 1.0 - ((d - (max_light_d as f32) * 0.78) / ((max_light_d as f32) * 0.22)).clamp(0.0, 1.0);
+            let p_off = i * 4;
+            out_ubo[p_off] = pos[0];
+            out_ubo[p_off + 1] = pos[1];
+            out_ubo[p_off + 2] = pos[2];
+            out_ubo[p_off + 3] = radius;
+            let c_off = 64 + i * 4;
+            out_ubo[c_off] = col[0];
+            out_ubo[c_off + 1] = col[1];
+            out_ubo[c_off + 2] = col[2];
+            out_ubo[c_off + 3] = intensity * night_strength * edge_fade;
+        }
+        out_ubo[128] = count as f32;
+        out_ubo[129] = night_strength;
+        out_ubo[130] = 0.0;
+        out_ubo[131] = 0.0;
+    }
+
     /// Resolve horizontal collisions against city buildings & elevated bridge guardrails!
     pub fn resolve_earth_obstacles(
         &self,
@@ -917,7 +1003,7 @@ impl GpuScatterSystem {
                         self.hero_pending = true;
                         continue; // Keep solid Tier-1 Voxel until next frame builds it!
                     }
-                    let mesh = build_hero_building_mesh(bldg_abs.normalize(), bw, bh, rot_y, seed, sz, a);
+                    let mesh = build_hero_building_mesh(bldg_abs, bw, bh, rot_y, seed, sz, a);
                     self.hero_cache.insert(hkey, CachedHero { mesh, last_used: f });
                     new_heroes_built += 1;
                 }

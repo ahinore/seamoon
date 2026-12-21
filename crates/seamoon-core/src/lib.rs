@@ -9,6 +9,7 @@ pub mod flight;
 pub mod voxel_city;
 pub mod hero_building;
 pub mod road_net;
+pub mod city_map;
 pub mod street_props;
 pub mod scatter;
 pub mod vehicle;

@@ -1,14 +1,16 @@
 //! Procedural Batched Scatter Generator (Forest-only 3D Trees & 3D Procedural Cities)
 //! + 2D Surface Topographic / Nearest-City Map Sampler in pure Rust.
 
+use crate::city_map::{CellCityMap, MapZone};
+use crate::hero_building::{compute_entry_ramp, EnterableSpec};
 use crate::math::DVec3;
-use crate::noise::{grad_fbm3, hash3a};
+use crate::noise::hash3a;
 use crate::road_net::{
-    build_cell_road_network, collect_nearby_city_hubs, query_nearest_city_hub,
+    build_cell_road_network, collect_nearby_city_hubs,
     BuildingCollider, CellRoadCollider, RoadKind,
 };
 use crate::street_props::build_cell_street_props;
-use crate::terrain::{terrain_height, terrain_moisture, R_EARTH, SEED};
+use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use crate::voxel_city::{
     classify_region_style, pick_voxel_building, UrbanZone, NUM_VOXEL_ARCHETYPES,
@@ -31,6 +33,8 @@ pub struct TileScatter {
     /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
     pub prop_verts: Vec<f32>,
     pub prop_indices: Vec<u32>,
+    /// 3D dynamic night light emitters (`[rel_x, rel_y, rel_z, kind_pack]`) relative to `cell_center`!
+    pub prop_lights: Vec<[f32; 4]>,
     /// Compact 3D road deck, viaduct guardrail & building collider for Buggy physics!
     pub collider: CellRoadCollider,
     pub tree_count: usize,
@@ -46,6 +50,7 @@ impl Default for TileScatter {
             road_indices: Vec::new(),
             prop_verts: Vec::new(),
             prop_indices: Vec::new(),
+            prop_lights: Vec::new(),
             collider: CellRoadCollider::default(),
             tree_count: 0,
             building_count: 0,
@@ -89,17 +94,24 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let has_roads = !road_net.segments.is_empty();
 
     // =========================================================================
-    // PHASE 2: CONCENTRIC CLUSTERED URBAN ZONING & ROAD-FRONTING PARCEL SUBDIVISION!
-    //   City Master Plan anchored to nearest L11 city center hub:
-    //   1. Commercial CBD Core (`< 330m * s`): dense skyscrapers & glass office towers
-    //   2. Commercial Shopping Ring (`330..700m * s` + arterial frontage): dense shops, cafés & arcades
-    //   3. Residential Neighborhoods (`> 700m * s` spreading around commercial): dense apartments & family homes
-    //   4. Greenbelt Buffer (`980..1280m * s` in downwind industrial sector): park trees cleanly separating housing & factories!
-    //   5. Clustered Industrial Park (`>= 1280m * s` in downwind industrial sector): dense factories, warehouses & silos!
+    // PHASE 2: GENERATE 2D CITY MASTER MAP FIRST -> PLACE 3D BUILDINGS ALONG IT!
+    //   1. Rasterize concentric zoning (CBD -> Commercial -> Residential -> Greenbelt -> Industrial)
+    //      and the road network onto a 64x64 2D `CellCityMap`.
+    //   2. Query `city_map.sample(px0, pz0)` to drive every 3D building, greenbelt & park tree 1:1!
     // =========================================================================
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
     let city_hubs = if has_roads { collect_nearby_city_hubs(key) } else { Vec::new() };
     if has_roads {
+        let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;
+        let city_map = CellCityMap::build(
+            cd,
+            r_east,
+            r_north,
+            half_cell_m + 60.0,
+            &terrain_cache,
+            &city_hubs,
+            &road_net,
+        );
         let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(380);
         let max_cell_bldgs: usize = if mobile { 130 } else { 360 };
         bldg_colliders.reserve(max_cell_bldgs);
@@ -148,52 +160,24 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let px0 = seg.x0 + dx * dist_along + nx * side * probe_off;
                         let pz0 = seg.z0 + dz * dist_along + nz * side * probe_off;
 
-                        // Fast O(1) bilinear terrain/urban/river/slope screening!
+                        // Fast O(1) bilinear terrain/urban/river/slope screening + 2D City Master Map lookup!
                         let gs = terrain_cache.sample(px0, pz0);
                         if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.12 || gs.river > 0.08 || gs.canyon > 0.12 {
                             dist_along += 20.0;
                             continue;
                         }
-                        let pd = cd.scale(R_EARTH).add(r_east.scale(px0)).add(r_north.scale(pz0)).normalize();
-
-                        // Concentric Clustered City Master Plan anchored to nearest L11 city center hub!
-                        let edge_warp = grad_fbm3(pd.x * 320.0, pd.y * 320.0, pd.z * 320.0, SEED + 1277, 2, 0.0, 0.0) * 80.0;
-                        let is_arterial = seg.kind == RoadKind::Arterial && row == 0;
-                        let mut in_greenbelt = false;
-                        let mut is_inner_res = false;
-                        let zone = if let Some((dist_m, sector_ang, ind_ang, hub_u)) = query_nearest_city_hub(&city_hubs, pd) {
-                            let city_scale = (0.68 + 0.58 * hub_u).clamp(0.76, 1.26);
-                            let d_eff = (dist_m + edge_warp).max(0.0);
-                            let mut ang_diff = (sector_ang - ind_ang).rem_euclid(std::f64::consts::TAU);
-                            if ang_diff > std::f64::consts::PI {
-                                ang_diff = std::f64::consts::TAU - ang_diff;
-                            }
-                            let in_ind_sector = ang_diff < 0.68;
-                            let r_cbd = 330.0 * city_scale;
-                            let r_comm = 700.0 * city_scale;
-                            let r_buf0 = 980.0 * city_scale;
-                            let r_buf1 = 1280.0 * city_scale;
-
-                            if d_eff < r_cbd {
-                                UrbanZone::CommercialCore
-                            } else if d_eff < r_comm {
-                                UrbanZone::CommercialStrip
-                            } else if in_ind_sector && d_eff >= r_buf1 {
-                                UrbanZone::Industrial
-                            } else if in_ind_sector && d_eff >= r_buf0 {
-                                in_greenbelt = true;
-                                UrbanZone::Residential
-                            } else if is_arterial && d_eff < r_comm + 190.0 * city_scale {
-                                UrbanZone::CommercialStrip
-                            } else {
-                                is_inner_res = d_eff < r_comm + 380.0 * city_scale;
-                                UrbanZone::Residential
-                            }
-                        } else if is_arterial || gs.urban > 0.68 {
-                            UrbanZone::CommercialStrip
-                        } else {
+                        let map_px = city_map.sample(px0, pz0);
+                        let in_greenbelt = map_px.zone == MapZone::GreenbeltPark;
+                        let is_inner_res = map_px.zone == MapZone::InnerResidential;
+                        let zone = if let Some(uz) = map_px.zone.to_urban_zone() {
+                            uz
+                        } else if in_greenbelt {
                             UrbanZone::Residential
+                        } else {
+                            dist_along += 20.0;
+                            continue;
                         };
+                        let pd = cd.scale(R_EARTH).add(r_east.scale(px0)).add(r_north.scale(pz0)).normalize();
 
                         // Greenbelt park belt separating Industrial Park from Residential + neighborhood pocket parks!
                         let make_park = in_greenbelt
@@ -325,15 +309,17 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let h3 = terrain_height(c3.x, c3.y, c3.z, 5.45);
                         let min_h = bh.min(h0).min(h1).min(h2).min(h3);
                         let max_h = bh.max(h0).max(h1).max(h2).max(h3);
-                        if min_h < 22.0 || (max_h - min_h) > 3.6 {
+                        if min_h < 22.0 || (max_h - min_h) > 2.6 {
                             continue;
                         }
 
                         // Anchor building base at `max_h + 0.06` (stone plinth drops `-4.8m` underground on downhill side!)
-                        // -> guarantees 100% of every enterable lobby/room floor is clean above sloped terrain!
+                        // and compute exact grounded entrance ramp to actual terrain at the front doorway!
                         let anchor_h = max_h + 0.06;
                         let q_rot = -road_ang + if side > 0.0 { 0.0 } else { std::f64::consts::PI };
                         let bwp = bd.scale(R_EARTH + anchor_h);
+                        let spec = EnterableSpec::from_dims(width, height, zone as u8, arch as u8);
+                        let (entry_drop, ramp_len) = compute_entry_ramp(bwp, q_rot, spec.half_d, spec.floor_y);
                         let brel = bwp.sub(cell_center);
                         let packed_style_zone = (style as u8) as f32 + ((zone as u8) as f32) * 8.0;
                         out.voxel_buildings[arch].extend_from_slice(&[
@@ -352,6 +338,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             top_h: (anchor_h + height) as f32,
                             zone: zone as u8,
                             arch: arch as u8,
+                            entry_drop: entry_drop as f32,
+                            ramp_len: ramp_len as f32,
                         });
                     }
                 }
@@ -468,7 +456,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     }
 
     if has_roads {
-        let (pv, pi) = build_cell_street_props(
+        let (pv, pi, pl) = build_cell_street_props(
             &road_net,
             &terrain_cache,
             &city_hubs,
@@ -479,6 +467,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         );
         out.prop_verts = pv;
         out.prop_indices = pi;
+        out.prop_lights = pl;
     }
 
     out.road_verts = road_net.verts;

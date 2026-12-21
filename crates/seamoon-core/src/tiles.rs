@@ -1,6 +1,7 @@
 //! CubeSphere tile geometry builder producing compact interleaved vertex buffers
 //! + shared static 16-bit index buffers (zero JS allocations, single VBO per tile!).
 
+use crate::city_map::sample_planetary_city_density;
 use crate::math::DVec3;
 use crate::moon::{moon_color, moon_height, MOON_MAX_ELEV, R_MOON};
 use crate::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, MAX_ELEV, R_EARTH};
@@ -320,16 +321,25 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 _ => {
                     let m = terrain_moisture(d.x, d.y, d.z);
                     let c = terrain_color(d.x, d.y, d.z, h, slope, m);
-                    // Smoothly fade fine terrain features over spacing (ZERO hard binary block jump at L6->L7!)
+                    // Smoothly fade fine terrain features (river/canyon/forest) over spacing,
+                    // while keeping unified 2D planetary city map (`aFeature.z`) continuous across ALL levels L0..L16
+                    // for high-altitude aerial city visibility & NASA Black-Marble orbital night lights!
                     let feat_w = (1.0 - crate::math::smoothstep(1400.0, 4200.0, spacing)) as f32;
-                    let f = if !skirt && h > 0.5 && feat_w > 0.005 {
-                        let tf = terrain_features(d.x, d.y, d.z, h, slope, m);
-                        [
-                            tf.river as f32 * feat_w,
-                            tf.canyon as f32 * feat_w,
-                            tf.urban as f32 * feat_w,
-                            tf.forest as f32 * feat_w,
-                        ]
+                    let f = if !skirt && h > 0.5 {
+                        if feat_w > 0.005 {
+                            let tf = terrain_features(d.x, d.y, d.z, h, slope, m);
+                            let orb_u = sample_planetary_city_density(d, h, slope, m, spacing);
+                            let u_blend = (tf.urban as f32) * feat_w + (orb_u as f32) * (1.0 - feat_w);
+                            [
+                                tf.river as f32 * feat_w,
+                                tf.canyon as f32 * feat_w,
+                                u_blend,
+                                tf.forest as f32 * feat_w,
+                            ]
+                        } else {
+                            let orb_u = sample_planetary_city_density(d, h, slope, m, spacing) as f32;
+                            [0.0f32, 0.0, orb_u, 0.0]
+                        }
                     } else {
                         [0.0f32; 4]
                     };
