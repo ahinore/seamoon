@@ -2113,7 +2113,11 @@ void main() {
   vec3 albedo = asphalt;
   float rough = 0.58;
 
-  if (kind == 3) {
+  if (kind == 4) {
+    // Flush Asphalt Intersection Junction Pad: clean unbroken asphalt unifying all incoming streets!
+    albedo = asphalt * 0.96;
+    rough = 0.54;
+  } else if (kind == 3) {
     // Concrete bridge piers, box girders, parapets & curb skirts with subtle formwork joint seams
     float joint = 1.0 - 0.10 * smoothstep(0.92, 1.0, abs(sin(vM * 0.25)));
     albedo = vec3(0.44, 0.43, 0.41) * (1.0 + grit * 0.9) * joint;
