@@ -151,7 +151,8 @@ impl GpuGrassField {
 
         let cam_dir = cam_abs.normalize();
         let anchor_dist = cam_dir.dist(self.anchor_dir) * R_EARTH;
-        if !self.has_built || anchor_dist > 260.0 {
+        // Tangent-plane re-anchoring every 900m (d is re-normalized to exact sphere!) -> zero grid shifts while driving!
+        if !self.has_built || anchor_dist > 900.0 {
             self.anchor_dir = cam_dir;
             let ref_a = if cam_dir.y.abs() < 0.92 {
                 DVec3::new(0.0, 1.0, 0.0)
@@ -165,7 +166,7 @@ impl GpuGrassField {
 
         let origin_changed = origin.dist(self.last_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_build_cam);
-        if self.has_built && !origin_changed && moved < 4.8 {
+        if self.has_built && !origin_changed && moved < 4.0 {
             return;
         }
 
@@ -174,59 +175,61 @@ impl GpuGrassField {
         self.has_built = true;
         self.scratch.clear();
 
-        // 4 seamless perspective-scaled concentric rings (~3x farther draw distance, single draw call!)
-        // (r_min, r_max, step, width_mul, salt)
-        let (rings, max_r): ([(f64, f64, f64, f32, u32); 4], f64) = if self.mobile {
+        // 4 NESTED (additive, 0..r_max) density layers with guaranteed >= +6m fade buffer (> 4.0m rebuild stride)!
+        // Every tuft enters the GPU buffer while 100% invisible and fades in smoothly across staggered radii
+        // -> ZERO sudden mid-distance grass pops when driving in buggy mode!
+        // (cpu_r_max, fade_lo, fade_hi, step, salt)
+        let (layers, max_r): ([(f64, f64, f64, f64, u32); 4], f64) = if self.mobile {
             if quality == 0 {
                 (
                     [
-                        (0.0, 14.0, 0.90, 1.08, 101),
-                        (14.0, 36.0, 1.72, 1.62, 211),
-                        (36.0, 68.0, 2.80, 2.55, 307),
-                        (68.0, 105.0, 4.20, 3.65, 419),
+                        (20.0, 10.0, 14.0, 1.05, 101),
+                        (44.0, 26.0, 37.0, 1.95, 211),
+                        (76.0, 48.0, 68.0, 3.10, 307),
+                        (112.0, 76.0, 104.0, 4.40, 419),
                     ],
-                    105.0,
+                    112.0,
                 )
             } else {
                 (
                     [
-                        (0.0, 16.0, 0.74, 1.04, 101),
-                        (16.0, 42.0, 1.48, 1.58, 211),
-                        (42.0, 82.0, 2.55, 2.50, 307),
-                        (82.0, 130.0, 3.95, 3.65, 419),
+                        (24.0, 12.0, 17.5, 0.88, 101),
+                        (52.0, 30.0, 44.0, 1.70, 211),
+                        (92.0, 56.0, 82.0, 2.80, 307),
+                        (138.0, 94.0, 128.0, 4.10, 419),
                     ],
-                    130.0,
+                    138.0,
                 )
             }
         } else if quality == 0 {
             (
                 [
-                    (0.0, 18.0, 0.70, 1.02, 101),
-                    (18.0, 46.0, 1.42, 1.55, 211),
-                    (46.0, 90.0, 2.45, 2.45, 307),
-                    (90.0, 145.0, 3.85, 3.65, 419),
+                    (24.0, 12.0, 17.5, 0.84, 101),
+                    (54.0, 32.0, 46.0, 1.60, 211),
+                    (98.0, 60.0, 88.0, 2.65, 307),
+                    (152.0, 104.0, 142.0, 3.95, 419),
                 ],
-                145.0,
+                152.0,
             )
         } else if quality == 1 {
             (
                 [
-                    (0.0, 20.0, 0.58, 1.00, 101),
-                    (20.0, 52.0, 1.24, 1.50, 211),
-                    (52.0, 108.0, 2.25, 2.35, 307),
-                    (108.0, 185.0, 3.65, 3.60, 419),
+                    (28.0, 14.0, 21.0, 0.72, 101),
+                    (62.0, 36.0, 53.0, 1.40, 211),
+                    (116.0, 70.0, 105.0, 2.45, 307),
+                    (192.0, 130.0, 182.0, 3.75, 419),
                 ],
-                185.0,
+                192.0,
             )
         } else {
             (
                 [
-                    (0.0, 22.0, 0.52, 0.98, 101),
-                    (22.0, 58.0, 1.15, 1.48, 211),
-                    (58.0, 125.0, 2.20, 2.35, 307),
-                    (125.0, 220.0, 3.60, 3.55, 419),
+                    (32.0, 16.0, 25.0, 0.65, 101),
+                    (70.0, 40.0, 61.0, 1.30, 211),
+                    (132.0, 80.0, 120.0, 2.35, 307),
+                    (226.0, 152.0, 215.0, 3.65, 419),
                 ],
-                220.0,
+                226.0,
             )
         };
         self.max_dist_m = max_r as f32;
@@ -344,10 +347,9 @@ impl GpuGrassField {
         let origin_z = (gz0 as f64) * grid_step;
         let max_g = (g_dim - 2) as f64;
 
-        // 2. Scatter world-locked tufts via O(1) bilinear lookup into the local eco cache grid (ZERO noise calls!)
+        // 2. Scatter world-locked tufts across 4 nested additive layers via O(1) bilinear lookup!
         let mut count = 0usize;
-        for &(r_min, r_max, step, w_mul, salt) in &rings {
-            let r_min2 = r_min * r_min;
+        for &(r_max, fade_lo, fade_hi, step, salt) in &layers {
             let r_max2 = r_max * r_max;
             let ix0 = ((cam_x - r_max) / step).floor() as i32;
             let ix1 = ((cam_x + r_max) / step).ceil() as i32;
@@ -363,7 +365,7 @@ impl GpuGrassField {
                     let dx = wx - cam_x;
                     let dz = wz - cam_z;
                     let d2 = dx * dx + dz * dz;
-                    if d2 < r_min2 || d2 > r_max2 {
+                    if d2 > r_max2 {
                         continue;
                     }
 
@@ -410,10 +412,10 @@ impl GpuGrassField {
 
                     let h_rnd = g_hash2(ix, iz, salt + 53);
                     let rot = (g_hash2(ix, iz, salt + 71) * std::f64::consts::TAU) as f32;
-                    let height_m = (0.38 + 0.54 * h_rnd * h_rnd)
-                        * (0.78 + 0.40 * lush)
-                        * (1.0 + 0.22 * ((w_mul as f64) - 1.0).min(2.6));
-                    let width_m = (0.068 + 0.030 * g_hash2(ix, iz, salt + 89)) as f32 * w_mul;
+                    let fade_rnd = g_hash2(ix, iz, salt + 89);
+                    // Per-tuft staggered fade-out radius (strictly <= cpu_r_max - 6m so ZERO pop-in while driving!)
+                    let fade_max_m = (fade_lo + (fade_hi - fade_lo) * fade_rnd) as f32;
+                    let height_m = (0.38 + 0.54 * h_rnd * h_rnd) * (0.78 + 0.40 * lush);
                     let dry_moist = ((moist + 0.35) / 0.85).clamp(0.0, 1.0) as f32;
 
                     let fl_cluster = ((wx * 0.14).sin() * (wz * 0.13).cos() + 1.0) * 0.5;
@@ -430,7 +432,7 @@ impl GpuGrassField {
                     self.scratch.push(rel.z as f32);
                     self.scratch.push(height_m as f32);
                     self.scratch.push(rot);
-                    self.scratch.push(width_m);
+                    self.scratch.push(fade_max_m);
                     self.scratch.push(dry_moist);
                     self.scratch.push(flower_hue);
                     count += 1;

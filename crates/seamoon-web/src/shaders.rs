@@ -2392,7 +2392,7 @@ pub fn grass_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform float uGrassMaxDist;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\nout float vFadeAlpha;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -2409,12 +2409,12 @@ void main() {
     return;
   }
 
-  // Stochastic per-tuft horizon fade (76%..100% of uGrassMaxDist) -> lush continuous meadow to 185-220m!
+  // Nested-layer per-tuft staggered fade (`iParams.y = fadeMaxM`, strictly inside CPU layer radius!)
+  // -> ZERO mid-distance density jump or sprouting when driving in buggy mode!
   float maxD = max(uGrassMaxDist, 60.0);
-  float tuftJitter = fract(sin(iParams.x * 31.7 + iPosH.w * 19.3) * 43758.5453);
-  float maxFadeD = maxD * (0.76 + 0.24 * tuftJitter);
-  float distFade = 1.0 - smoothstep(maxFadeD * 0.62, maxFadeD, dist);
-  if (distFade <= 0.01) {
+  float fadeMax = min(max(iParams.y, 10.0), maxD);
+  float distFade = 1.0 - smoothstep(fadeMax * 0.56, fadeMax, dist);
+  if (distFade <= 0.008) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -2426,20 +2426,25 @@ void main() {
   float hMul = abs(aBlade.w);
   float rot = iParams.x + subAng;
   float moist = iParams.z;
-  float flower = (isCenterStalk && dist < 72.0) ? iParams.w : 0.0;
+  float flower = (isCenterStalk && dist < 68.0) ? iParams.w : 0.0;
   bool hasBloom = (flower > 0.01 && t > 0.62);
 
-  // Spread 3 blades organically within a wider perspective-compensated clump footprint at distance
-  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.34 * smoothstep(18.0, 150.0, dist));
+  // Continuous perspective-compensated blade width & tuft spread (ZERO ring boundary size jumps!)
+  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.36 * smoothstep(14.0, 155.0, dist));
   vec3 bladeFwd = east * cos(rot) + north * sin(rot);
   vec3 bladeSide = cross(up, bladeFwd);
   vec3 basePos = iPosH.xyz + bladeFwd * tuftRad;
 
+  float widthRnd = fract(sin(iParams.x * 53.1 + iPosH.w * 29.7) * 43758.5453);
+  float baseW = 0.068 + 0.030 * widthRnd;
+  float distW = 1.0 + 3.2 * smoothstep(12.0, 155.0, dist);
+  float distH = 1.0 + 0.45 * smoothstep(18.0, 150.0, dist);
   float taper = hasBloom
     ? (1.0 + 1.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
     : (1.0 - 0.80 * t * t);
-  float widthM = iParams.y * taper * (1.0 + 0.55 * smoothstep(16.0, 130.0, dist));
-  float heightM = iPosH.w * hMul * (hasBloom ? 1.04 : 1.0) * distFade;
+  float widthM = baseW * distW * taper;
+  // Keep blade height mostly stable during dither fade-in so grass dissolves seamlessly instead of popping up!
+  float heightM = iPosH.w * hMul * distH * (hasBloom ? 1.04 : 1.0) * mix(0.72, 1.0, distFade);
 
   // Compute exact same flowing downwind gust wave as `earth_fs`!
   vec3 dp = basePos + uOriginModMobile.xyz;
@@ -2504,6 +2509,7 @@ void main() {
   vBend = bendAmt;
   vFlower = (flower > 0.01) ? flower : 0.0;
   vBladeUv = vec2(xSide, t);
+  vFadeAlpha = distFade;
   gl_Position = uViewProj * vec4(wPos, 1.0);
 }
 "#
@@ -2515,11 +2521,17 @@ void main() {
 pub fn grass_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vHeight;\nin float vBend;\nin float vFlower;\nin vec2 vBladeUv;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vHeight;\nin float vBend;\nin float vFlower;\nin vec2 vBladeUv;\nin float vFadeAlpha;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
+  // Smooth screen-space IGN dither fade across nested grass layers (ZERO sudden mid-distance popping!)
+  if (vFadeAlpha < 0.995) {
+    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (dither >= vFadeAlpha) discard;
+  }
+
   vec3 up = uPlanetUpTime.xyz;
   vec3 sunDir = uSunDirInt.xyz;
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
