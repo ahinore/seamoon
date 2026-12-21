@@ -196,6 +196,8 @@ pub struct WebGlRenderer {
     u_moon_morph: Option<WebGlUniformLocation>,
     u_tree_lod: Option<WebGlUniformLocation>,
     u_tree_impostor: Option<WebGlUniformLocation>,
+    u_bldg_lod: Option<WebGlUniformLocation>,
+    u_bldg_far: Option<WebGlUniformLocation>,
     u_grass_max_dist: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
@@ -334,6 +336,8 @@ impl WebGlRenderer {
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
         let u_tree_lod = gl.get_uniform_location(&tree_prog, "uLodParams");
         let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
+        let u_bldg_lod = gl.get_uniform_location(&bldg_prog, "uBldgLod");
+        let u_bldg_far = gl.get_uniform_location(&bldg_prog, "uFarMode");
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
@@ -463,6 +467,8 @@ impl WebGlRenderer {
             u_moon_morph,
             u_tree_lod,
             u_tree_impostor,
+            u_bldg_lod,
+            u_bldg_far,
             u_grass_max_dist,
             u_bloom_mode,
             u_taa_prev_vp,
@@ -924,21 +930,40 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 4d. Batched GPU Instanced Procedural Voxel Cities (up to 12 diverse architectural archetype draw calls!)
+        // 4d. 2-Tier GPU Instanced Procedural Voxel Cities:
+        // Near/Mid (< 1.8 km): 12 greedy-meshed voxel archetypes | Far (1.5..9.5 km): 1-draw-call 10-tri skyline!
         if self.scatter.total_building_count() > 0 {
+            let (b_in, b_out) = GpuScatterSystem::near_bldg_lod_dist(self.mobile, self.quality);
             gl.use_program(Some(&self.bldg_prog));
-            for bldg in &self.scatter.buildings {
-                if bldg.inst_count > 0 {
-                    gl.bind_vertex_array(Some(&bldg.vao));
-                    gl.draw_elements_instanced_with_i32(
-                        GL::TRIANGLES,
-                        bldg.index_count,
-                        GL::UNSIGNED_SHORT,
-                        0,
-                        bldg.inst_count,
-                    );
-                    draw_calls += 1;
+            if self.scatter.near_building_count() > 0 {
+                gl.uniform4f(self.u_bldg_lod.as_ref(), 0.0, 0.0, b_in, b_out);
+                gl.uniform1f(self.u_bldg_far.as_ref(), 0.0);
+                for bldg in &self.scatter.buildings {
+                    if bldg.inst_count > 0 {
+                        gl.bind_vertex_array(Some(&bldg.vao));
+                        gl.draw_elements_instanced_with_i32(
+                            GL::TRIANGLES,
+                            bldg.index_count,
+                            GL::UNSIGNED_SHORT,
+                            0,
+                            bldg.inst_count,
+                        );
+                        draw_calls += 1;
+                    }
                 }
+            }
+            if self.scatter.far_buildings.inst_count > 0 {
+                gl.uniform4f(self.u_bldg_lod.as_ref(), b_in, b_out, 0.0, 0.0);
+                gl.uniform1f(self.u_bldg_far.as_ref(), 1.0);
+                gl.bind_vertex_array(Some(&self.scatter.far_buildings.vao));
+                gl.draw_elements_instanced_with_i32(
+                    GL::TRIANGLES,
+                    self.scatter.far_buildings.index_count,
+                    GL::UNSIGNED_SHORT,
+                    0,
+                    self.scatter.far_buildings.inst_count,
+                );
+                draw_calls += 1;
             }
         }
 

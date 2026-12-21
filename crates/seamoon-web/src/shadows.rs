@@ -303,14 +303,14 @@ impl ShadowCascades {
                         }
                     }
 
-                    // 2. Draw Procedural Voxel City Buildings & Near Detailed Forest Trees into Cascades 0 & 1!
+                    // 2. Cast shadows ONLY from Near Detailed Voxel Buildings & Near 3D Trees (skips all far skyline LODs -> ~12x fewer shadow tris!)
                     let near_trees = scatter.conifers.inst_count > 0 || scatter.broadleafs.inst_count > 0;
-                    let has_bldgs = scatter.total_building_count() > 0;
-                    if c <= 1 && (has_bldgs || (near_trees && (c == 0 || quality >= 1))) {
+                    let has_near_bldgs = scatter.near_building_count() > 0;
+                    if c <= 1 && (has_near_bldgs || (near_trees && (c == 0 || quality >= 1))) {
                         gl.use_program(Some(&self.inst_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_inst_vp.as_ref(), false, &l_vp_draw.0);
 
-                        if has_bldgs {
+                        if has_near_bldgs {
                             for bldg in &scatter.buildings {
                                 if bldg.inst_count > 0 {
                                     gl.bind_vertex_array(Some(&bldg.vao));

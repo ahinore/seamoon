@@ -1510,7 +1510,8 @@ pub fn voxel_bldg_vs() -> String {
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout float vFarAlpha;\n\
+         uniform vec4 uBldgLod;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -1522,8 +1523,11 @@ void main() {
   }
 
   float maxDist = min(max(uCamUpPad.w, 4000.0), 9500.0);
+  float lodIn  = (uBldgLod.y > uBldgLod.x) ? smoothstep(uBldgLod.x, uBldgLod.y, instDist) : 1.0;
+  float lodOut = (uBldgLod.w > uBldgLod.z) ? (1.0 - smoothstep(uBldgLod.z, uBldgLod.w, instDist)) : 1.0;
+  float lodAlpha = lodIn * lodOut;
   float farAlpha = 1.0 - smoothstep(maxDist * 0.72, maxDist, instDist);
-  if (farAlpha <= 0.005) {
+  if (lodAlpha <= 0.005 || farAlpha <= 0.005) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -1550,7 +1554,8 @@ void main() {
   vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
-  float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
+  // Skip expensive 3D cloud-shadow noise on distant skyline boxes (> 2.2 km) for huge vertex GPU savings!
+  float cloudVis = (instDist < 2200.0) ? evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm) : 1.0;
 
   vWorld = wPos;
   vNormal = wNorm;
@@ -1560,7 +1565,7 @@ void main() {
   vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt);
   vSeed = iScaleYRotSeedKind.z;
   vStyleZone = iScaleYRotSeedKind.w;
-  vFarAlpha = farAlpha;
+  vLodFar = vec2(lodAlpha, farAlpha);
   gl_Position = uViewProj * vec4(wPos, 1.0);
 }
 "#
@@ -1852,7 +1857,8 @@ void main() {
 pub fn building_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin float vFarAlpha;\n\
+         uniform float uFarMode;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{}",
         r#"
@@ -1863,9 +1869,17 @@ float bHash(vec2 p) {
 }
 
 void main() {
-  if (vFarAlpha < 0.995) {
+  // Complementary screen-space IGN dithered 2-tier Building LOD (Near Voxel <-> Far 10-tri Skyline!)
+  float lodAlpha = vLodFar.x;
+  float farAlpha = vLodFar.y;
+  if (lodAlpha < 0.995 || farAlpha < 0.995) {
     float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    if (dither >= vFarAlpha) discard;
+    if (uFarMode < 0.5) {
+      if (lodAlpha < 0.995 && dither >= lodAlpha) discard;
+    } else {
+      if (lodAlpha < 0.995 && dither < (1.0 - lodAlpha)) discard;
+      if (farAlpha < 0.995 && dither >= farAlpha) discard;
+    }
   }
 
   vec3 N = normalize(vNormal);
@@ -1962,6 +1976,20 @@ void main() {
     albedo = colFound * voxVar;
   } else if (matId == 1) {
     albedo = colWall * voxVar;
+    // Procedural facade window grid on 10-tri Far Skyline LOD boxes so they match near voxel buildings seamlessly!
+    if (uFarMode > 0.5) {
+      float fy = fract(vLocal.y * 0.25);
+      float fx = fract((vLocal.x + vLocal.z) * 0.30);
+      float winBand = step(0.24, fy) * step(fy, 0.78) * step(0.22, fx) * step(fx, 0.78);
+      if (winBand > 0.5) {
+        glassMask = 0.75;
+        vec3 roomCell = floor(vLocal * vec3(0.28, 0.25, 0.28));
+        float roomRnd = bHash(roomCell.xz + vec2(roomCell.y * 17.3, vSeed * 41.0));
+        albedo = mix(vec3(0.08, 0.14, 0.22), vec3(0.16, 0.26, 0.36), 0.35 + 0.35 * roomRnd);
+        float night = smoothstep(0.14, -0.06, sunH);
+        emissive = vec3(1.0, 0.78, 0.44) * step(0.45, roomRnd) * (0.02 + 2.0 * night);
+      }
+    }
   } else if (matId == 2) {
     albedo = colAcc * voxVar;
   } else if (matId == 3) {
@@ -1988,7 +2016,8 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
-  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 0.0;
+  // Skip shadow-map lookup on far skyline boxes (outside C0/C1 cascades!) -> big fragment GPU savings!
+  float sunVis = (uFarMode < 0.5 && ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
   float specPow = mix(22.0, 88.0, max(glassMask, metalMask));
@@ -2119,7 +2148,8 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
-  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 0.0;
+  // Skip shadow-map lookup on distant roads (> 1.15 km, outside C0/C1 shadow cascades!)
+  float sunVis = (ndl > 0.001 && distance(uCamPosAlt.xyz, vWorld) < 1150.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec;

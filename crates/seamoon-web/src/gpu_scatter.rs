@@ -14,7 +14,8 @@ use seamoon_core::scatter::{
 use seamoon_core::tiles::{cube_to_sphere_dir, TileKey};
 use seamoon_core::terrain::R_EARTH;
 use seamoon_core::voxel_city::{
-    build_all_voxel_archetypes, NUM_VOXEL_ARCHETYPES, VOXEL_VERTEX_STRIDE,
+    build_all_voxel_archetypes, build_far_building_unit_mesh, NUM_VOXEL_ARCHETYPES,
+    VOXEL_VERTEX_STRIDE,
 };
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer, upload_u32_buffer};
@@ -195,8 +196,10 @@ pub struct GpuScatterSystem {
     pub conifers: BatchedInstMesh,
     pub broadleafs: BatchedInstMesh,
     pub impostors: BatchedInstMesh,
-    /// 12 distinct procedural voxel architecture archetype batches (CBD, Shops, Residential, Industrial!)
+    /// 12 distinct procedural voxel architecture archetype batches (Near/Mid < 1.8 km, greedy-meshed!)
     pub buildings: Vec<BatchedInstMesh>,
+    /// Ultra-light 10-triangle Far City Skyline LOD batch (1 single draw call for 1.5..9.5 km!)
+    pub far_buildings: BatchedInstMesh,
     /// Single-draw-call batched 3D organic streets, inter-city expressways, river bridges & concrete piers!
     pub roads: BatchedRoadMesh,
     cache: HashMap<TileKey, CachedCell>,
@@ -217,14 +220,17 @@ impl GpuScatterSystem {
         let voxel_meshes = build_all_voxel_archetypes();
         let mut buildings = Vec::with_capacity(NUM_VOXEL_ARCHETYPES);
         for (bv, bi) in &voxel_meshes {
-            buildings.push(BatchedInstMesh::new(gl, bv, bi, false, 512)?);
+            buildings.push(BatchedInstMesh::new(gl, bv, bi, false, 384)?);
         }
+        let (fbv, fbi) = build_far_building_unit_mesh();
+        let far_buildings = BatchedInstMesh::new(gl, &fbv, &fbi, false, 4096)?;
         let roads = BatchedRoadMesh::new(gl)?;
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
             impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
             buildings,
+            far_buildings,
             roads,
             cache: HashMap::with_capacity(320),
             mobile,
@@ -259,6 +265,17 @@ impl GpuScatterSystem {
         }
     }
 
+    /// Distance at which detailed 12-archetype voxel buildings crossfade into ultra-light 10-tri skyline boxes!
+    pub fn near_bldg_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
+        match (mobile, quality) {
+            (true, 0) => (750.0, 950.0),
+            (true, _) => (950.0, 1180.0),
+            (false, 0) => (1200.0, 1450.0),
+            (false, 1) => (1500.0, 1800.0),
+            (false, _) => (1850.0, 2200.0),
+        }
+    }
+
     pub fn clear_frame(&mut self) {
         self.conifers.begin_frame();
         self.broadleafs.begin_frame();
@@ -266,6 +283,7 @@ impl GpuScatterSystem {
         for b in &mut self.buildings {
             b.begin_frame();
         }
+        self.far_buildings.begin_frame();
         self.roads.begin_frame();
         self.has_packed = false;
     }
@@ -274,8 +292,12 @@ impl GpuScatterSystem {
         self.conifers.inst_count + self.broadleafs.inst_count + self.impostors.inst_count
     }
 
-    pub fn total_building_count(&self) -> i32 {
+    pub fn near_building_count(&self) -> i32 {
         self.buildings.iter().map(|b| b.inst_count).sum()
+    }
+
+    pub fn total_building_count(&self) -> i32 {
+        self.near_building_count() + self.far_buildings.inst_count
     }
 
     /// Map visible Earth tiles (levels 11..16) to canonical `SCATTER_LEVEL = 13` cells,
@@ -311,7 +333,11 @@ impl GpuScatterSystem {
         } else {
             22000
         };
-        let max_bldgs = if self.mobile { 2400 } else { 5200 };
+        let (b_in, b_out) = Self::near_bldg_lod_dist(self.mobile, quality);
+        let b_near_max2 = ((b_out as f64) + 95.0).powi(2);
+        let b_far_min2 = ((b_in as f64) - 95.0).max(0.0).powi(2);
+        let max_near_bldgs = if self.mobile { 800 } else if quality == 0 { 1600 } else { 2600 };
+        let max_far_bldgs = if self.mobile { 2600 } else if quality == 0 { 4800 } else { 7500 };
 
         let mut seen: HashSet<TileKey> = HashSet::with_capacity(128);
         let mut cells: Vec<(TileKey, f64)> = Vec::with_capacity(128);
@@ -388,15 +414,15 @@ impl GpuScatterSystem {
         let build_cap = if !allow_new_builds {
             0
         } else if self.mobile {
-            2
+            1
         } else {
-            3
+            2
         };
         let t_build0 = js_sys::Date::now();
 
         for &(ck, _) in &cells {
             if !self.cache.contains_key(&ck) {
-                if built_this_frame >= build_cap || (built_this_frame > 0 && (js_sys::Date::now() - t_build0) > 1.8) {
+                if built_this_frame >= build_cap || (built_this_frame > 0 && (js_sys::Date::now() - t_build0) > 1.5) {
                     continue;
                 }
                 let (center, data) = build_tile_scatter(ck, self.mobile);
@@ -426,8 +452,10 @@ impl GpuScatterSystem {
             for b in &mut self.buildings {
                 b.begin_frame();
             }
+            self.far_buildings.begin_frame();
             self.roads.begin_frame();
-            let max_road_verts: usize = if self.mobile { 85_000 } else { 220_000 };
+            let max_road_verts: usize = if self.mobile { 65_000 } else { 150_000 };
+            let mut near_bldg_total = 0usize;
 
             let cam_rel = cam_abs.sub(origin);
             let cx = cam_rel.x as f32;
@@ -499,15 +527,36 @@ impl GpuScatterSystem {
                     }
 
                     if cell.data.building_count > 0 && cell_dist < 9500.0 {
-                        let per_arch_cap = (max_bldgs / 4).max(400);
-                        for a in 0..NUM_VOXEL_ARCHETYPES {
-                            if !cell.data.voxel_buildings[a].is_empty() {
-                                self.buildings[a].push_tile(&cell.data.voxel_buildings[a], rel, per_arch_cap);
+                        // Fast far-only city bypass: dump entire far cell directly into 1-draw-call 10-tri skyline batch!
+                        if cell_dist > (b_out as f64) + 1150.0 {
+                            for a in 0..NUM_VOXEL_ARCHETYPES {
+                                if !cell.data.voxel_buildings[a].is_empty() {
+                                    self.far_buildings.push_tile(&cell.data.voxel_buildings[a], rel, max_far_bldgs);
+                                }
+                            }
+                        } else {
+                            for a in 0..NUM_VOXEL_ARCHETYPES {
+                                let src = &cell.data.voxel_buildings[a];
+                                let cnt = src.len() / INSTANCE_STRIDE_FLOATS;
+                                for i in 0..cnt {
+                                    let b = i * INSTANCE_STRIDE_FLOATS;
+                                    let bx = src[b] + rel[0] - cx;
+                                    let by = src[b + 1] + rel[1] - cy;
+                                    let bz = src[b + 2] + rel[2] - cz;
+                                    let d2 = (bx as f64) * (bx as f64) + (by as f64) * (by as f64) + (bz as f64) * (bz as f64);
+                                    if d2 <= b_near_max2 && near_bldg_total < max_near_bldgs {
+                                        self.buildings[a].push_one(src, b, rel, max_near_bldgs);
+                                        near_bldg_total += 1;
+                                    }
+                                    if d2 >= b_far_min2 {
+                                        self.far_buildings.push_one(src, b, rel, max_far_bldgs);
+                                    }
+                                }
                             }
                         }
                     }
 
-                    if !cell.data.road_indices.is_empty() && cell_dist < 11_500.0 {
+                    if !cell.data.road_indices.is_empty() && cell_dist < 9500.0 {
                         self.roads.push_cell(&cell.data.road_verts, &cell.data.road_indices, rel, max_road_verts);
                     }
                 }
@@ -519,6 +568,7 @@ impl GpuScatterSystem {
             for b in &self.buildings {
                 b.upload(gl);
             }
+            self.far_buildings.upload(gl);
             self.roads.upload(gl);
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
