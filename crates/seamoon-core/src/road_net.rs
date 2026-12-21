@@ -63,9 +63,9 @@ impl RoadKind {
     #[inline]
     pub fn layer_bias_m(self) -> f64 {
         match self {
-            RoadKind::Local => 0.02,
-            RoadKind::Arterial => 0.02,
-            RoadKind::Highway => 0.07,
+            RoadKind::Local => 0.015,
+            RoadKind::Arterial => 0.015,
+            RoadKind::Highway => 0.045,
         }
     }
 }
@@ -240,7 +240,7 @@ impl CellRoadCollider {
                 let d = (px - jp[0]).hypot(pz - jp[1]);
                 if d <= jp[2] + 0.5 && ref_alt_m >= jp[3] - 4.5 {
                     let (_, base_h, _) = iso_road_base_h_world(pos_abs.normalize());
-                    let jh = base_h + 0.02;
+                    let jh = base_h + 0.015;
                     if best.map_or(true, |b| d < b.2) {
                         best = Some((jh, false, d));
                     }
@@ -527,6 +527,33 @@ pub fn tangent_to_dir(cell_dir: DVec3, east: DVec3, north: DVec3, x: f64, z: f64
         .normalize()
 }
 
+/// Thin, realistic road deck lift above terrain (~13.5cm on flat ground vs 52cm before),
+/// scaling just enough on cross-slopes so asphalt clears uphill terrain without thick slab walls.
+#[inline]
+fn road_base_lift(slope: f64) -> f64 {
+    (slope * 4.8).min(0.85) + 0.12
+}
+
+/// Emit a natural low-profile beveled curb/verge skirt along an outer road/sidewalk edge `p0 -> p1`
+/// where `(p1 - p0) x up` points OUTWARD away from the road.
+#[inline]
+fn push_curb_skirt(verts: &mut Vec<f32>, indices: &mut Vec<u32>, p0: DVec3, p1: DVec3, up: DVec3) {
+    let edge = p1.sub(p0);
+    let mut out_n = edge.cross(up);
+    let slen = out_n.len();
+    out_n = if slen > 1e-5 { out_n.scale(1.0 / slen) } else { up };
+    // Gently sloped curb embankment (+0.48m outward, -1.15m into ground) with upward-blended shading normal
+    let shade_n = out_n.scale(0.55).add(up.scale(0.835)).normalize();
+    let offset = out_n.scale(0.48).sub(up.scale(1.15));
+    let b0 = p0.add(offset);
+    let b1 = p1.add(offset);
+    let v_b0 = push_road_vert(verts, b0, shade_n, 0.0, 0.0, 3.0);
+    let v_b1 = push_road_vert(verts, b1, shade_n, 1.0, 0.0, 3.0);
+    let v_t1 = push_road_vert(verts, p1, shade_n, 1.0, 1.0, 3.0);
+    let v_t0 = push_road_vert(verts, p0, shade_n, 0.0, 1.0, 3.0);
+    indices.extend_from_slice(&[v_b0, v_b1, v_t1, v_b0, v_t1, v_t0]);
+}
+
 /// Canonical world-space deterministic road deck elevation & slope normal at sphere direction `d`.
 /// 100% independent of `cell_dir` or `CellTerrainCache` -> neighboring L13 cells agree to 0.000m at shared borders!
 #[inline]
@@ -543,7 +570,7 @@ fn iso_road_base_h_world(d: DVec3) -> (f64, f64, DVec3) {
     let sx = (h_e - gh) / 10.0;
     let sz = (h_n - gh) / 10.0;
     let slope = sx.abs().max(sz.abs());
-    let base_h = gh + (slope * 8.5).min(1.6) + 0.50;
+    let base_h = gh + road_base_lift(slope);
     let nrm = d.sub(e.scale(sx.clamp(-0.5, 0.5))).sub(n.scale(sz.clamp(-0.5, 0.5))).normalize();
     (gh, base_h, nrm)
 }
@@ -689,7 +716,7 @@ fn road_pt_nrm_fast(
     let d = tangent_to_dir(cell_dir, east, north, x, z);
     let gh = terrain_height(d.x, d.y, d.z, 5.45);
     let gs = cache.sample(x, z);
-    let base_h = gh + (gs.slope * 8.5).min(1.6) + 0.50;
+    let base_h = gh + road_base_lift(gs.slope);
     let h = base_h + lift;
     let p = d.scale(R_EARTH + h).sub(cell_center);
     let nrm = d
@@ -719,7 +746,7 @@ fn emit_filleted_junction_prefab(
     let east = net.east;
     let north = net.north;
     let up = net.up;
-    let deck_lift = 0.02;
+    let deck_lift = 0.015;
 
     let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift);
     let mut max_r = 8.0f64;
@@ -877,28 +904,14 @@ fn emit_filleted_junction_prefab(
             arc_out.push((po, no));
         }
 
-        // Emit Curved Concrete Sidewalk Strip (`kind = 3.0`) + Outer Curb Skirt (`-2.2m` drop)
+        // Emit Curved Concrete Sidewalk Strip (`kind = 3.0`) + Low-Profile Beveled Outer Curb Skirt
         let mut prev_i = push_road_vert(&mut net.verts, arc_in[0].0, arc_in[0].1, 0.0, 0.0, 3.0);
         let mut prev_o = push_road_vert(&mut net.verts, arc_out[0].0, arc_out[0].1, 1.0, 0.0, 3.0);
         for s in 1..=N_ARC {
             let cur_i = push_road_vert(&mut net.verts, arc_in[s].0, arc_in[s].1, 0.0, s as f32, 3.0);
             let cur_o = push_road_vert(&mut net.verts, arc_out[s].0, arc_out[s].1, 1.0, s as f32, 3.0);
             net.indices.extend_from_slice(&[prev_i, prev_o, cur_o, prev_i, cur_o, cur_i]);
-
-            let p0 = arc_out[s - 1].0;
-            let p1 = arc_out[s].0;
-            let edge = p1.sub(p0);
-            let mut skirt_n = edge.cross(up);
-            let slen = skirt_n.len();
-            skirt_n = if slen > 1e-5 { skirt_n.scale(1.0 / slen) } else { up };
-            let b0 = p0.sub(up.scale(2.2));
-            let b1 = p1.sub(up.scale(2.2));
-            let v_b0 = push_road_vert(&mut net.verts, b0, skirt_n, 0.0, 0.0, 3.0);
-            let v_b1 = push_road_vert(&mut net.verts, b1, skirt_n, 1.0, 0.0, 3.0);
-            let v_t1 = push_road_vert(&mut net.verts, p1, skirt_n, 1.0, 1.0, 3.0);
-            let v_t0 = push_road_vert(&mut net.verts, p0, skirt_n, 0.0, 1.0, 3.0);
-            net.indices.extend_from_slice(&[v_b0, v_b1, v_t1, v_b0, v_t1, v_t0]);
-
+            push_curb_skirt(&mut net.verts, &mut net.indices, arc_out[s - 1].0, arc_out[s].0, up);
             prev_i = cur_i;
             prev_o = cur_o;
         }
@@ -921,11 +934,12 @@ fn emit_filleted_junction_prefab(
 
 /// Modular Intersection Prefab Builder for **Roundabout** (ロータリー交差点)!
 ///
-/// Builds a 36-segment slope-conforming circular traffic circle with:
-/// - Raised curbed landscaped central park island (`r = 6.8m`, `kind = 7.0`)
-/// - Circular 2-lane asphalt roadway (`r = 6.8..14.4m`, `kind = 6.0` with dashed circular lane line!)
-/// - Outer circular concrete sidewalk (`r = 14.4..16.4m`) seamlessly joined to flared curved-corner
-///   entry aprons + painted zebra crosswalks (`kind = 5.0`) at every socket (`setback = 19.6m`)!
+/// Builds a 100% WATERTIGHT, shared-vertex circular traffic circle where every entry arm's mouth angles
+/// are exact vertices of the roundabout ring (ZERO triangular grass gaps or sharp corner notches!):
+/// - Raised curbed landscaped central park island (`r = 6.8m`, `+11cm` curb, `kind = 7.0`)
+/// - Circular 2-lane asphalt roadway (`r = 6.8..14.4m`, `kind = 6.0`, solid outer line on curbs & dashed yield line across entries!)
+/// - Outer circular concrete sidewalk (`r = 14.4..16.2m`) joined vertex-to-vertex to 4-step curved flared entry sidewalks
+/// - Non-overlapping zebra crosswalks (`kind = 5.0`) + watertight fan-triangulated entry aprons (`kind = 4.0`)!
 #[allow(clippy::too_many_arguments)]
 fn emit_roundabout_prefab(
     net: &mut CellRoadNetwork,
@@ -936,118 +950,165 @@ fn emit_roundabout_prefab(
     jz: f64,
     arms: &[JunctionArm],
 ) -> Vec<(usize, SocketAnchor)> {
+    let m = arms.len();
     let east = net.east;
     let north = net.north;
     let up = net.up;
     const R_ISLAND: f64 = 6.8;
     const R_ASPHALT: f64 = 14.4;
-    const R_WALK: f64 = 16.4;
-    const SETBACK: f64 = 19.6;
-    const RING_N: usize = 36;
-    let deck_lift = 0.02;
+    const R_WALK: f64 = 16.2;
+    const SETBACK: f64 = 20.0;
+    const CW_R: f64 = 17.0;
+    const ISLAND_CURB: f64 = 0.11;
+    const N_MOUTH: usize = 6;
+    const N_FILLET: usize = 4;
+    let deck_lift = 0.015;
 
-    let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift + 0.16);
-    net.junction_pads.push([jx, jz, SETBACK + 3.0, c_h - 0.16]);
+    let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift + ISLAND_CURB);
+    net.junction_pads.push([jx, jz, SETBACK + 3.0, c_h - ISLAND_CURB]);
 
-    // 1. Landscaped Central Island (`r = 0..R_ISLAND`, raised +0.16m, `kind = 7.0`) + curb skirt!
-    let c_idx = push_road_vert(&mut net.verts, c_pos, c_nrm, 0.0, 0.0, 7.0);
-    let mut isl_top = Vec::with_capacity(RING_N);
-    let mut isl_pts = Vec::with_capacity(RING_N);
-    let mut road_in = Vec::with_capacity(RING_N);
-    let mut road_out = Vec::with_capacity(RING_N);
-    let mut walk_in = Vec::with_capacity(RING_N);
-    let mut walk_out = Vec::with_capacity(RING_N);
-    let mut walk_out_pts = Vec::with_capacity(RING_N);
-
-    for i in 0..RING_N {
-        let a = (i as f64) * std::f64::consts::TAU / (RING_N as f64);
-        let ca = a.cos();
-        let sa = a.sin();
-        let arc_v = (a * 0.5 * (R_ISLAND + R_ASPHALT)) as f32;
-
-        let (pi_t, ni_t, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ISLAND, jz + sa * R_ISLAND, deck_lift + 0.16);
-        isl_pts.push(pi_t);
-        isl_top.push(push_road_vert(&mut net.verts, pi_t, ni_t, 1.0, a as f32, 7.0));
-
-        let pr_i = pi_t.sub(up.scale(0.16));
-        let (pr_o, nr_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ASPHALT, jz + sa * R_ASPHALT, deck_lift);
-        road_in.push(push_road_vert(&mut net.verts, pr_i, ni_t, 0.0, arc_v, 6.0));
-        road_out.push(push_road_vert(&mut net.verts, pr_o, nr_o, 1.0, arc_v, 6.0));
-
-        let pw_i = pr_o.add(up.scale(0.01));
-        let (pw_o, nw_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_WALK, jz + sa * R_WALK, deck_lift + 0.01);
-        walk_in.push(push_road_vert(&mut net.verts, pw_i, nr_o, 0.0, arc_v, 3.0));
-        walk_out.push(push_road_vert(&mut net.verts, pw_o, nw_o, 1.0, arc_v, 3.0));
-        walk_out_pts.push(pw_o);
+    // 1. Compute exact non-overlapping entry-mouth angular spans `[angle - phi_r, angle + phi_l]` on `R_ASPHALT`!
+    let mut phi_r = vec![0.0f64; m];
+    let mut phi_l = vec![0.0f64; m];
+    for i in 0..m {
+        let prev = (i + m - 1) % m;
+        let next = (i + 1) % m;
+        let mut da_prev = arms[i].angle - arms[prev].angle;
+        if da_prev <= 0.0 {
+            da_prev += std::f64::consts::TAU;
+        }
+        let mut da_next = arms[next].angle - arms[i].angle;
+        if da_next <= 0.0 {
+            da_next += std::f64::consts::TAU;
+        }
+        let aw = arms[i].kind.half_width() * arms[i].kind.asphalt_frac();
+        let target_phi = ((aw + 1.8) / R_ASPHALT).min(0.82).asin();
+        phi_r[i] = target_phi.min(da_prev * 0.38);
+        phi_l[i] = target_phi.min(da_next * 0.38);
     }
 
-    // Check which ring sectors fall inside an entry arm's asphalt opening (don't draw sidewalk across entry lanes!)
-    let mut is_entry_sector = [false; RING_N];
-    for a in arms {
-        let half_ang = ((a.kind.half_width() * a.kind.asphalt_frac() + 1.0) / R_ASPHALT).atan();
-        for i in 0..RING_N {
-            let ang_mid = ((i as f64) + 0.5) * std::f64::consts::TAU / (RING_N as f64);
-            let mut diff = (ang_mid - a.angle).rem_euclid(std::f64::consts::TAU);
-            if diff > std::f64::consts::PI {
-                diff = std::f64::consts::TAU - diff;
-            }
-            if diff < half_ang {
-                is_entry_sector[i] = true;
-            }
+    // 2. Partition the full 360° circle into exact alternating Entry Mouths & Curbed Sidewalk Arcs!
+    // Every arm's entry mouth starts at `mouth_start_idx[i]` and ends at `mouth_end_idx[i]` (exact shared ring indices!).
+    let mut ring_angles: Vec<f64> = Vec::with_capacity(64);
+    let mut seg_is_mouth: Vec<bool> = Vec::with_capacity(64);
+    let mut mouth_start_idx = vec![0usize; m];
+    let mut mouth_end_idx = vec![0usize; m];
+
+    for i in 0..m {
+        let a_m0 = arms[i].angle - phi_r[i];
+        let a_m1 = arms[i].angle + phi_l[i];
+        let a_c1 = if i + 1 < m {
+            arms[i + 1].angle - phi_r[i + 1]
+        } else {
+            arms[0].angle - phi_r[0] + std::f64::consts::TAU
+        };
+
+        mouth_start_idx[i] = ring_angles.len();
+        for s in 0..N_MOUTH {
+            let t = (s as f64) / (N_MOUTH as f64);
+            ring_angles.push(a_m0 + (a_m1 - a_m0) * t);
+            seg_is_mouth.push(true);
+        }
+        mouth_end_idx[i] = ring_angles.len();
+
+        let curb_span = (a_c1 - a_m1).max(0.05);
+        let n_curb = ((curb_span / 0.14).ceil() as usize).max(3);
+        for s in 0..n_curb {
+            let t = (s as f64) / (n_curb as f64);
+            ring_angles.push(a_m1 + curb_span * t);
+            seg_is_mouth.push(false);
         }
     }
 
-    for i in 0..RING_N {
-        let ni = (i + 1) % RING_N;
-        // Central island fan (CCW)
-        net.indices.extend_from_slice(&[c_idx, isl_top[i], isl_top[ni]]);
-        // Circular asphalt roadway quad (`road_in[i] -> road_out[i] -> road_out[ni] -> road_in[ni]` CCW)
-        net.indices.extend_from_slice(&[road_in[i], road_out[i], road_out[ni], road_in[i], road_out[ni], road_in[ni]]);
-        // Island vertical curb rim
+    let n_ring = ring_angles.len();
+    let mut isl_pts = Vec::with_capacity(n_ring);
+    let mut isl_nrms = Vec::with_capacity(n_ring);
+    let mut isl_top_idx = Vec::with_capacity(n_ring);
+    let mut r_in_pts = Vec::with_capacity(n_ring);
+    let mut r_out_pts = Vec::with_capacity(n_ring);
+    let mut r_out_nrms = Vec::with_capacity(n_ring);
+    let mut w_out_pts = Vec::with_capacity(n_ring);
+    let mut w_out_nrms = Vec::with_capacity(n_ring);
+
+    for &a in &ring_angles {
+        let ca = a.cos();
+        let sa = a.sin();
+        let (pi_t, ni_t, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ISLAND, jz + sa * R_ISLAND, deck_lift + ISLAND_CURB);
+        let pr_i = pi_t.sub(up.scale(ISLAND_CURB));
+        let (pr_o, nr_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ASPHALT, jz + sa * R_ASPHALT, deck_lift);
+        let (pw_o, nw_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_WALK, jz + sa * R_WALK, deck_lift);
+
+        isl_pts.push(pi_t);
+        isl_nrms.push(ni_t);
+        isl_top_idx.push(push_road_vert(&mut net.verts, pi_t, ni_t, 1.0, a as f32, 7.0));
+        r_in_pts.push(pr_i);
+        r_out_pts.push(pr_o);
+        r_out_nrms.push(nr_o);
+        w_out_pts.push(pw_o);
+        w_out_nrms.push(nw_o);
+    }
+
+    // 3. Emit Central Island + Circular 2-Lane Roadway (`kind = 6.0`) + Curbed Outer Sidewalk (`kind = 3.0`)
+    let c_idx = push_road_vert(&mut net.verts, c_pos, c_nrm, 0.0, 0.0, 7.0);
+    let r_mid = 0.5 * (R_ISLAND + R_ASPHALT);
+    let a0_base = ring_angles[0];
+
+    for i in 0..n_ring {
+        let ni = (i + 1) % n_ring;
+        // Central landscaped island fan (CCW)
+        net.indices.extend_from_slice(&[c_idx, isl_top_idx[i], isl_top_idx[ni]]);
+
+        // Island low-profile vertical curb rim (`11cm`)
         let p0 = isl_pts[i];
         let p1 = isl_pts[ni];
         let mut cn = p1.sub(p0).cross(up);
         let cl = cn.len();
         cn = if cl > 1e-5 { cn.scale(1.0 / cl) } else { up };
-        let b0 = p0.sub(up.scale(0.18));
-        let b1 = p1.sub(up.scale(0.18));
+        let b0 = p0.sub(up.scale(ISLAND_CURB + 0.02));
+        let b1 = p1.sub(up.scale(ISLAND_CURB + 0.02));
         let vb0 = push_road_vert(&mut net.verts, b0, cn, 0.0, 0.0, 3.0);
         let vb1 = push_road_vert(&mut net.verts, b1, cn, 1.0, 0.0, 3.0);
         let vt1 = push_road_vert(&mut net.verts, p1, cn, 1.0, 1.0, 3.0);
         let vt0 = push_road_vert(&mut net.verts, p0, cn, 0.0, 1.0, 3.0);
         net.indices.extend_from_slice(&[vb0, vb1, vt1, vb0, vt1, vt0]);
 
-        // Outer circular sidewalk & skirt ONLY between arm openings (NEVER slicing across entry lanes!)
-        if !is_entry_sector[i] {
-            net.indices.extend_from_slice(&[walk_in[i], walk_out[i], walk_out[ni], walk_in[i], walk_out[ni], walk_in[ni]]);
-            let q0 = walk_out_pts[i];
-            let q1 = walk_out_pts[ni];
-            let mut sn = q1.sub(q0).cross(up);
-            let sl = sn.len();
-            sn = if sl > 1e-5 { sn.scale(1.0 / sl) } else { up };
-            let sb0 = q0.sub(up.scale(2.2));
-            let sb1 = q1.sub(up.scale(2.2));
-            let sv0 = push_road_vert(&mut net.verts, sb0, sn, 0.0, 0.0, 3.0);
-            let sv1 = push_road_vert(&mut net.verts, sb1, sn, 1.0, 0.0, 3.0);
-            let sv2 = push_road_vert(&mut net.verts, q1, sn, 1.0, 1.0, 3.0);
-            let sv3 = push_road_vert(&mut net.verts, q0, sn, 0.0, 1.0, 3.0);
-            net.indices.extend_from_slice(&[sv0, sv1, sv2, sv0, sv2, sv3]);
+        // Circular 2-lane roadway quad: positive `u` = solid outer edge line; negative `u` = dashed yield line across entries!
+        let v0 = ((ring_angles[i] - a0_base) * r_mid) as f32;
+        let a_next = if ni == 0 { a0_base + std::f64::consts::TAU } else { ring_angles[ni] };
+        let v1 = ((a_next - a0_base) * r_mid) as f32;
+        let u_sgn = if seg_is_mouth[i] { -1.0f32 } else { 1.0f32 };
+        let qi0 = push_road_vert(&mut net.verts, r_in_pts[i], isl_nrms[i], 0.001 * u_sgn, v0, 6.0);
+        let qo0 = push_road_vert(&mut net.verts, r_out_pts[i], r_out_nrms[i], 1.0 * u_sgn, v0, 6.0);
+        let qo1 = push_road_vert(&mut net.verts, r_out_pts[ni], r_out_nrms[ni], 1.0 * u_sgn, v1, 6.0);
+        let qi1 = push_road_vert(&mut net.verts, r_in_pts[ni], isl_nrms[ni], 0.001 * u_sgn, v1, 6.0);
+        net.indices.extend_from_slice(&[qi0, qo0, qo1, qi0, qo1, qi1]);
+
+        // Outer circular concrete sidewalk + beveled skirt ONLY on curbed arcs (vertex-locked to entry fillets!)
+        if !seg_is_mouth[i] {
+            let wi0 = push_road_vert(&mut net.verts, r_out_pts[i], r_out_nrms[i], 0.0, v0, 3.0);
+            let wo0 = push_road_vert(&mut net.verts, w_out_pts[i], w_out_nrms[i], 1.0, v0, 3.0);
+            let wo1 = push_road_vert(&mut net.verts, w_out_pts[ni], w_out_nrms[ni], 1.0, v1, 3.0);
+            let wi1 = push_road_vert(&mut net.verts, r_out_pts[ni], r_out_nrms[ni], 0.0, v1, 3.0);
+            net.indices.extend_from_slice(&[wi0, wo0, wo1, wi0, wo1, wi1]);
+            push_curb_skirt(&mut net.verts, &mut net.indices, w_out_pts[i], w_out_pts[ni], up);
         }
     }
 
-    // 2. Watertight Flared Entry Aprons + Non-Overlapping Zebra Crosswalks at every arm socket (`SETBACK = 19.6m`)!
-    // Uses exact flat socket cross-sections matching `emit_road_polyline` bit-for-bit -> ZERO gaps, ZERO clipped crosswalks!
-    let mut sockets = Vec::with_capacity(arms.len());
-    for a in arms {
+    // 4. Watertight Flared Entry Aprons, Curved Sidewalk Fillets & Zebra Crosswalks at every Arm Socket!
+    let mut sockets = Vec::with_capacity(m);
+    for i in 0..m {
+        let a = &arms[i];
         let dx = a.angle.cos();
         let dz = a.angle.sin();
+        let rx = dz;
+        let rz = -dx;
         let hw = a.kind.half_width();
         let aw = hw * a.kind.asphalt_frac();
         let sx = jx + dx * SETBACK;
         let sz = jz + dz * SETBACK;
         sockets.push((a.edge_idx, SocketAnchor { sx, sz, dx, dz }));
 
-        // Exact socket cross-section (matches `emit_road_polyline` endpoint to 0.000mm!)
+        // Exact flat socket cross-section (matches `emit_road_polyline` endpoint to 0.000mm!)
         let (c_s, n_s, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, sx, sz, deck_lift);
         let d_s = tangent_to_dir(cell_dir, east, north, sx, sz);
         let dir3 = east.scale(dx).add(north.scale(dz)).normalize();
@@ -1057,60 +1118,161 @@ fn emit_roundabout_prefab(
         let p_ar = c_s.add(right3.scale(aw));
         let p_sr = c_s.add(right3.scale(hw));
 
-        // Crosswalk inner edge (`3.0m` inward from socket) — non-overlapping!
-        let cw_r = SETBACK - 3.0;
-        let cwx = jx + dx * cw_r;
-        let cwz = jz + dz * cw_r;
-        let (c_cw, n_cw, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, cwx, cwz, deck_lift + 0.004);
-        let cw_aw = aw * 1.07;
-        let cw_hw = hw * 1.06;
-        let p_cwl_w = c_cw.sub(right3.scale(cw_hw));
-        let p_cwl_a = c_cw.sub(right3.scale(cw_aw));
-        let p_cwr_a = c_cw.add(right3.scale(cw_aw));
-        let p_cwr_w = c_cw.add(right3.scale(cw_hw));
+        // Crosswalk inner edge (`CW_R = 17.0m`, flush at exact same `deck_lift`!)
+        let cwx = jx + dx * CW_R;
+        let cwz = jz + dz * CW_R;
+        let (c_cw, n_cw, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, cwx, cwz, deck_lift);
+        let d_cw = tangent_to_dir(cell_dir, east, north, cwx, cwz);
+        let right3_cw = dir3.cross(d_cw).normalize();
+        let p_cwl_w = c_cw.sub(right3_cw.scale(hw));
+        let p_cwl_a = c_cw.sub(right3_cw.scale(aw));
+        let p_cwr_a = c_cw.add(right3_cw.scale(aw));
+        let p_cwr_w = c_cw.add(right3_cw.scale(hw));
 
-        // Inner merge edge right on roundabout outer asphalt (`R_ASPHALT - 0.5m`, raised +0.010m above ring)
-        let r_m = R_ASPHALT - 0.5;
-        let mx = jx + dx * r_m;
-        let mz = jz + dz * r_m;
-        let (c_m, n_m, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, mx, mz, deck_lift + 0.010);
-        let flare_a = aw * 1.24;
-        let flare_w = hw * 1.18;
-        let p_mlw = c_m.sub(right3.scale(flare_w));
-        let p_mla = c_m.sub(right3.scale(flare_a));
-        let p_mra = c_m.add(right3.scale(flare_a));
-        let p_mrw = c_m.add(right3.scale(flare_w));
-
-        // A. Non-overlapping Zebra Crosswalk (`kind = 5.0`): socket `(p_ar..p_al)` -> `(p_cwl_a..p_cwr_a)`!
+        // A. Non-overlapping Zebra Crosswalk (`kind = 5.0`)
         let vc0 = push_road_vert(&mut net.verts, p_ar, n_s, 1.0, 0.0, 5.0);
         let vc1 = push_road_vert(&mut net.verts, p_al, n_s, -1.0, 0.0, 5.0);
         let vc2 = push_road_vert(&mut net.verts, p_cwl_a, n_cw, -1.0, 1.0, 5.0);
         let vc3 = push_road_vert(&mut net.verts, p_cwr_a, n_cw, 1.0, 1.0, 5.0);
         net.indices.extend_from_slice(&[vc0, vc1, vc2, vc0, vc2, vc3]);
 
-        // B. Asphalt Flare Apron (`kind = 4.0`): `(p_cwr_a..p_cwl_a)` -> `(p_mla..p_mra)`!
-        let va0 = push_road_vert(&mut net.verts, p_cwr_a, n_cw, 1.0, 0.0, 4.0);
-        let va1 = push_road_vert(&mut net.verts, p_cwl_a, n_cw, -1.0, 0.0, 4.0);
-        let va2 = push_road_vert(&mut net.verts, p_mla, n_m, -1.0, 1.0, 4.0);
-        let va3 = push_road_vert(&mut net.verts, p_mra, n_m, 1.0, 1.0, 4.0);
-        net.indices.extend_from_slice(&[va0, va1, va2, va0, va2, va3]);
-
-        // C. Left & Right Flared Concrete Sidewalks (`kind = 3.0`, 2-segment matching socket -> cw -> ring!)
+        // B. Straight Concrete Sidewalks beside Crosswalk + Beveled Outer Curb Skirts
         let vl0 = push_road_vert(&mut net.verts, p_al, n_s, 0.0, 0.0, 3.0);
         let vl1 = push_road_vert(&mut net.verts, p_sl, n_s, 1.0, 0.0, 3.0);
-        let vl2 = push_road_vert(&mut net.verts, p_cwl_w, n_cw, 1.0, 0.5, 3.0);
-        let vl3 = push_road_vert(&mut net.verts, p_cwl_a, n_cw, 0.0, 0.5, 3.0);
-        let vl4 = push_road_vert(&mut net.verts, p_mlw, n_m, 1.0, 1.0, 3.0);
-        let vl5 = push_road_vert(&mut net.verts, p_mla, n_m, 0.0, 1.0, 3.0);
-        net.indices.extend_from_slice(&[vl0, vl1, vl2, vl0, vl2, vl3, vl3, vl2, vl4, vl3, vl4, vl5]);
+        let vl2 = push_road_vert(&mut net.verts, p_cwl_w, n_cw, 1.0, 1.0, 3.0);
+        let vl3 = push_road_vert(&mut net.verts, p_cwl_a, n_cw, 0.0, 1.0, 3.0);
+        net.indices.extend_from_slice(&[vl0, vl1, vl2, vl0, vl2, vl3]);
+        push_curb_skirt(&mut net.verts, &mut net.indices, p_sl, p_cwl_w, up);
 
         let vr0 = push_road_vert(&mut net.verts, p_sr, n_s, 1.0, 0.0, 3.0);
         let vr1 = push_road_vert(&mut net.verts, p_ar, n_s, 0.0, 0.0, 3.0);
-        let vr2 = push_road_vert(&mut net.verts, p_cwr_a, n_cw, 0.0, 0.5, 3.0);
-        let vr3 = push_road_vert(&mut net.verts, p_cwr_w, n_cw, 1.0, 0.5, 3.0);
-        let vr4 = push_road_vert(&mut net.verts, p_mra, n_m, 0.0, 1.0, 3.0);
-        let vr5 = push_road_vert(&mut net.verts, p_mrw, n_m, 1.0, 1.0, 3.0);
-        net.indices.extend_from_slice(&[vr0, vr1, vr2, vr0, vr2, vr3, vr3, vr2, vr4, vr3, vr4, vr5]);
+        let vr2 = push_road_vert(&mut net.verts, p_cwr_a, n_cw, 0.0, 1.0, 3.0);
+        let vr3 = push_road_vert(&mut net.verts, p_cwr_w, n_cw, 1.0, 1.0, 3.0);
+        net.indices.extend_from_slice(&[vr0, vr1, vr2, vr0, vr2, vr3]);
+        push_curb_skirt(&mut net.verts, &mut net.indices, p_cwr_w, p_sr, up);
+
+        // C. Smooth 4-Step Curved Sidewalk Fillets joining `(p_cwl, p_cwr)` -> EXACT Ring Mouth Vertices!
+        let m_start = mouth_start_idx[i];
+        let m_end = mouth_end_idx[i];
+        let th_l = ring_angles[m_end];
+        let th_r = ring_angles[m_start];
+
+        let cwl_a2 = (cwx - rx * aw, cwz - rz * aw);
+        let cwl_w2 = (cwx - rx * hw, cwz - rz * hw);
+        let cwr_a2 = (cwx + rx * aw, cwz + rz * aw);
+        let cwr_w2 = (cwx + rx * hw, cwz + rz * hw);
+
+        let rl_a2 = (jx + th_l.cos() * R_ASPHALT, jz + th_l.sin() * R_ASPHALT);
+        let rl_w2 = (jx + th_l.cos() * R_WALK, jz + th_l.sin() * R_WALK);
+        let rr_a2 = (jx + th_r.cos() * R_ASPHALT, jz + th_r.sin() * R_ASPHALT);
+        let rr_w2 = (jx + th_r.cos() * R_WALK, jz + th_r.sin() * R_WALK);
+
+        // Compute smooth Bezier control points via inward-arm x ring-tangent ray intersection
+        let neg_d = (-dx, -dz);
+        let tan_l = (th_l.sin(), -th_l.cos()); // CW tangent along circle toward arm
+        let tan_r = (-th_r.sin(), th_r.cos()); // CCW tangent along circle toward arm
+        let ctrl_pt = |p0: (f64, f64), p1: (f64, f64), t1: (f64, f64)| -> (f64, f64) {
+            if let Some((t, u)) = ray_intersect_2d(p0, neg_d, p1, t1) {
+                if t > 0.25 && t < 5.2 && u > 0.25 && u < 5.2 {
+                    return (p0.0 + neg_d.0 * t, p0.1 + neg_d.1 * t);
+                }
+            }
+            (0.5 * (p0.0 + p1.0) + neg_d.0 * 0.45, 0.5 * (p0.1 + p1.1) + neg_d.1 * 0.45)
+        };
+        let cl_in = ctrl_pt(cwl_a2, rl_a2, tan_l);
+        let cl_out = ctrl_pt(cwl_w2, rl_w2, tan_l);
+        let cr_in = ctrl_pt(cwr_a2, rr_a2, tan_r);
+        let cr_out = ctrl_pt(cwr_w2, rr_w2, tan_r);
+
+        let mut left_in: Vec<(DVec3, DVec3)> = Vec::with_capacity(N_FILLET + 1);
+        let mut left_out: Vec<(DVec3, DVec3)> = Vec::with_capacity(N_FILLET + 1);
+        let mut right_in: Vec<(DVec3, DVec3)> = Vec::with_capacity(N_FILLET + 1);
+        let mut right_out: Vec<(DVec3, DVec3)> = Vec::with_capacity(N_FILLET + 1);
+
+        for s in 0..=N_FILLET {
+            if s == 0 {
+                left_in.push((p_cwl_a, n_cw));
+                left_out.push((p_cwl_w, n_cw));
+                right_in.push((p_cwr_a, n_cw));
+                right_out.push((p_cwr_w, n_cw));
+            } else if s == N_FILLET {
+                // Exact ring vertex match -> 0.000mm watertight join with roundabout outer sidewalk & roadway!
+                left_in.push((r_out_pts[m_end], r_out_nrms[m_end]));
+                left_out.push((w_out_pts[m_end], w_out_nrms[m_end]));
+                right_in.push((r_out_pts[m_start], r_out_nrms[m_start]));
+                right_out.push((w_out_pts[m_start], w_out_nrms[m_start]));
+            } else {
+                let t = (s as f64) / (N_FILLET as f64);
+                let omt = 1.0 - t;
+                let li_x = omt * omt * cwl_a2.0 + 2.0 * omt * t * cl_in.0 + t * t * rl_a2.0;
+                let li_z = omt * omt * cwl_a2.1 + 2.0 * omt * t * cl_in.1 + t * t * rl_a2.1;
+                let lo_x = omt * omt * cwl_w2.0 + 2.0 * omt * t * cl_out.0 + t * t * rl_w2.0;
+                let lo_z = omt * omt * cwl_w2.1 + 2.0 * omt * t * cl_out.1 + t * t * rl_w2.1;
+                let (pli, nli, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, li_x, li_z, deck_lift);
+                let (plo, nlo, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, lo_x, lo_z, deck_lift);
+                left_in.push((pli, nli));
+                left_out.push((plo, nlo));
+
+                let ri_x = omt * omt * cwr_a2.0 + 2.0 * omt * t * cr_in.0 + t * t * rr_a2.0;
+                let ri_z = omt * omt * cwr_a2.1 + 2.0 * omt * t * cr_in.1 + t * t * rr_a2.1;
+                let ro_x = omt * omt * cwr_w2.0 + 2.0 * omt * t * cr_out.0 + t * t * rr_w2.0;
+                let ro_z = omt * omt * cwr_w2.1 + 2.0 * omt * t * cr_out.1 + t * t * rr_w2.1;
+                let (pri, nri, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, ri_x, ri_z, deck_lift);
+                let (pro, nro, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, ro_x, ro_z, deck_lift);
+                right_in.push((pri, nri));
+                right_out.push((pro, nro));
+            }
+        }
+
+        // Emit Left Curved Sidewalk + Beveled Outer Curb Skirt
+        let mut p_li = push_road_vert(&mut net.verts, left_in[0].0, left_in[0].1, 0.0, 0.0, 3.0);
+        let mut p_lo = push_road_vert(&mut net.verts, left_out[0].0, left_out[0].1, 1.0, 0.0, 3.0);
+        for s in 1..=N_FILLET {
+            let c_li = push_road_vert(&mut net.verts, left_in[s].0, left_in[s].1, 0.0, s as f32, 3.0);
+            let c_lo = push_road_vert(&mut net.verts, left_out[s].0, left_out[s].1, 1.0, s as f32, 3.0);
+            net.indices.extend_from_slice(&[p_li, p_lo, c_lo, p_li, c_lo, c_li]);
+            push_curb_skirt(&mut net.verts, &mut net.indices, left_out[s - 1].0, left_out[s].0, up);
+            p_li = c_li;
+            p_lo = c_lo;
+        }
+
+        // Emit Right Curved Sidewalk + Beveled Outer Curb Skirt
+        let mut p_ri = push_road_vert(&mut net.verts, right_in[0].0, right_in[0].1, 0.0, 0.0, 3.0);
+        let mut p_ro = push_road_vert(&mut net.verts, right_out[0].0, right_out[0].1, 1.0, 0.0, 3.0);
+        for s in 1..=N_FILLET {
+            let c_ri = push_road_vert(&mut net.verts, right_in[s].0, right_in[s].1, 0.0, s as f32, 3.0);
+            let c_ro = push_road_vert(&mut net.verts, right_out[s].0, right_out[s].1, 1.0, s as f32, 3.0);
+            net.indices.extend_from_slice(&[p_ro, p_ri, c_ri, p_ro, c_ri, c_ro]);
+            push_curb_skirt(&mut net.verts, &mut net.indices, right_out[s].0, right_out[s - 1].0, up);
+            p_ri = c_ri;
+            p_ro = c_ro;
+        }
+
+        // D. 100% Watertight Flared Asphalt Entry Apron (`kind = 4.0`) sharing EVERY boundary vertex!
+        let mut apron_loop: Vec<(DVec3, DVec3)> = Vec::with_capacity(2 * N_FILLET + N_MOUTH + 2);
+        apron_loop.push((p_cwr_a, n_cw));
+        apron_loop.push((p_cwl_a, n_cw));
+        for s in 1..=N_FILLET {
+            apron_loop.push(left_in[s]);
+        }
+        for k in (m_start..m_end).rev() {
+            apron_loop.push((r_out_pts[k], r_out_nrms[k]));
+        }
+        for s in (1..N_FILLET).rev() {
+            apron_loop.push(right_in[s]);
+        }
+
+        let mid_r = 0.5 * (R_ASPHALT + CW_R);
+        let (p_mid, n_mid, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + dx * mid_r, jz + dz * mid_r, deck_lift);
+        let mid_idx = push_road_vert(&mut net.verts, p_mid, n_mid, 0.0, 0.0, 4.0);
+        let mut a_idx = Vec::with_capacity(apron_loop.len());
+        for &(pp, nn) in &apron_loop {
+            a_idx.push(push_road_vert(&mut net.verts, pp, nn, 0.5, 0.5, 4.0));
+        }
+        let alen = a_idx.len();
+        for k in 0..alen {
+            net.indices.extend_from_slice(&[mid_idx, a_idx[k], a_idx[(k + 1) % alen]]);
+        }
     }
 
     sockets
@@ -1169,7 +1331,7 @@ fn emit_road_polyline(
             let d = tangent_to_dir(cell_dir, east, north, x, z);
             let gs = cache.sample(x, z);
             let gh = terrain_height(d.x, d.y, d.z, 5.45);
-            let base_h = gh + (gs.slope * 8.5).min(1.6) + 0.50;
+            let base_h = gh + road_base_lift(gs.slope);
             let wet = gs.river > 0.07 || base_h < 5.0;
             samples.push(Sample {
                 x,
@@ -1250,7 +1412,7 @@ fn emit_road_polyline(
                 let lin = h_a + (h_b - h_a) * u;
                 let s = (u * std::f64::consts::PI).sin();
                 let deck = (lin + arch_h * s * s)
-                    .max(samples[k].ground_h.max(0.0) + if samples[k].is_bridge { 6.5 } else { 0.55 });
+                    .max(samples[k].ground_h.max(0.0) + if samples[k].is_bridge { 6.5 } else { 0.16 });
                 samples[k].deck_h = deck;
                 if deck - samples[k].ground_h > 1.8 {
                     samples[k].is_bridge = true;
@@ -1433,13 +1595,8 @@ fn emit_road_polyline(
                 }
             }
         } else {
-            let drop = 2.2;
-            let l0_b = l0.sub(up.scale(drop));
-            let l1_b = l1.sub(up.scale(drop));
-            let r0_b = r0.sub(up.scale(drop));
-            let r1_b = r1.sub(up.scale(drop));
-            push_quad(&mut net.verts, &mut net.indices, l1_b, l0_b, l0, l1, right.scale(-1.0), [0.0, v1], [0.0, v0], [1.0, v0], [1.0, v1], k_concrete);
-            push_quad(&mut net.verts, &mut net.indices, r0_b, r1_b, r1, r0, right, [0.0, v0], [0.0, v1], [1.0, v1], [1.0, v0], k_concrete);
+            push_curb_skirt(&mut net.verts, &mut net.indices, l1, l0, up);
+            push_curb_skirt(&mut net.verts, &mut net.indices, r0, r1, up);
         }
     }
 }

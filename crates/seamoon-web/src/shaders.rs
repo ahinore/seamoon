@@ -2122,10 +2122,14 @@ void main() {
     albedo = mix(lawn, plaza, clamp(centerStone + rim, 0.0, 1.0));
     rough = mix(0.88, 0.76, clamp(centerStone + rim, 0.0, 1.0));
   } else if (kind == 6) {
-    // Roundabout Circular Roadway (`u` in 0..1 radially from inner island curb to outer asphalt edge):
+    // Roundabout Circular Roadway (`|u|` in 0..1 radially from inner island curb to outer asphalt edge):
+    // Positive `u` = curbed outer arc (solid white edge line); negative `u` = entry mouth (dashed white yield line!)
     float inCurb = 1.0 - smoothstep(0.04, 0.09, au);
     float edgeIn = smoothstep(0.10, 0.13, au) * (1.0 - smoothstep(0.15, 0.18, au));
     float edgeOut = smoothstep(0.86, 0.89, au) * (1.0 - smoothstep(0.92, 0.95, au));
+    if (u < 0.0) {
+      edgeOut *= step(0.45, fract(vM * 0.45));
+    }
     float laneDash = smoothstep(0.47, 0.50, au) * (1.0 - smoothstep(0.54, 0.57, au))
                    * step(0.45, fract(vM * 0.14));
     albedo = mix(asphalt, concrete * 1.08, inCurb);
