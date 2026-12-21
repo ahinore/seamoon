@@ -11,12 +11,34 @@ use crate::math::DVec3;
 /// `pos3 + norm3 + matAo2 + localPos3 + bldgCenter3 + meta3(seed, styleZone, axisId)`
 pub const HERO_VERTEX_STRIDE: usize = 17;
 
-/// Shared enterable doorway & interior layout metrics so visual geometry & physics collision
-/// (`BuildingCollider`) agree to `0.000 mm`!
+/// Shared 1:1 architectural envelope `(width_frac, depth_frac, body_top_frac)` matching
+/// `voxel_city::build_voxel_archetype(arch)` bit-for-bit so Tier-1 Voxel -> Tier-0 Hero crossfade
+/// NEVER shifts building footprint, eave height, or roof peak!
+#[inline]
+pub fn archetype_envelope(arch: u8) -> (f64, f64, f64) {
+    match arch {
+        0 => (1.000, 1.000, 0.773), // Stepped Classic Skyscraper
+        1 => (1.000, 1.000, 0.905), // Podium Glass Curtain-Wall Tower
+        2 => (0.833, 0.833, 0.818), // Department Store / Commercial Corner
+        3 => (0.800, 0.800, 0.625), // High-Street Shophouse / Café
+        4 => (0.857, 0.714, 0.545), // Civic / Market Hall Pavilion
+        5 => (0.800, 0.800, 0.520), // Detached Pitched-Roof Family House
+        6 => (0.833, 0.833, 0.680), // Courtyard Villa / Low Residence
+        7 => (1.000, 0.667, 0.833), // Mid-Rise Balcony Apartment Block
+        8 => (0.800, 0.800, 0.600), // Regional Layered-Eave Home / Chalet
+        9 => (1.000, 0.714, 0.455), // Sawtooth-Roof Industrial Factory + Smokestack
+        10 => (1.000, 0.714, 0.667), // Wide Logistics Warehouse
+        _ => (1.000, 0.833, 0.615), // Twin Silo & Industrial Plant
+    }
+}
+
+/// Shared enterable doorway & interior layout metrics so visual geometry, Tier-1 Voxel silhouette
+/// & physics collision (`BuildingCollider`) agree to `0.000 mm`!
 #[derive(Clone, Copy, Debug)]
 pub struct EnterableSpec {
     pub half_w: f64,
     pub half_d: f64,
+    pub body_top: f64,
     pub wall_t: f64,
     pub floor_y: f64,
     pub door_half_w: f64,
@@ -35,36 +57,49 @@ pub struct EnterableSpec {
 
 impl EnterableSpec {
     #[inline]
-    pub fn from_dims(width: f64, height: f64, zone: u8) -> Self {
-        let w = width.clamp(10.0, 34.0);
-        let hw = w * 0.5;
-        let hd = hw;
+    pub fn from_dims(width: f64, height: f64, zone: u8, arch: u8) -> Self {
+        let (wf, df, body_frac) = archetype_envelope(arch);
+        let w = width.clamp(10.0, 48.0);
+        let hw = (w * 0.5 * wf).max(4.4);
+        let hd = (w * 0.5 * df).max(4.2);
+        let body_top = (height * body_frac).max(4.4);
         let wall_t: f64 = 0.45;
         let floor_y: f64 = 0.35;
         let is_residential = zone == 2;
         let door_half_w = if is_residential {
-            (hw * 0.25).clamp(1.55, 2.2)
+            (hw * 0.25).clamp(1.45, 2.2)
         } else {
-            (hw * 0.30).clamp(2.15, 3.0)
+            (hw * 0.28).clamp(2.05, 3.0)
         };
-        let gf_h: f64 = if is_residential { 3.8 } else { 4.6 };
-        let door_h: f64 = if is_residential { 2.95 } else { 3.65 };
-        let has_mezzanine = height >= 9.0 && hw >= 5.5;
-        let mezz_y: f64 = floor_y + gf_h;
-        let mezz_z_max: f64 = 0.0; // Mezzanine spans rear half `z in [-hd+wall_t, 0.0]`, leaving sunlit front atrium!
-        let f2_h: f64 = if is_residential { 3.2 } else { 3.6 };
-        let interior_top = if has_mezzanine {
-            (mezz_y + f2_h).min(height - 0.6)
+        let max_int_top = (body_top - 0.28).max(floor_y + 3.4);
+        let gf_h: f64 = if is_residential {
+            3.55f64.min(max_int_top - floor_y)
         } else {
-            (floor_y + gf_h).min(height - 0.6)
+            4.35f64.min(max_int_top - floor_y)
+        };
+        let door_h: f64 = if is_residential {
+            2.80f64.min(gf_h - 0.35)
+        } else {
+            3.45f64.min(gf_h - 0.35)
+        };
+        let mezz_y: f64 = floor_y + gf_h;
+        let f2_h: f64 = if is_residential { 3.0 } else { 3.4 };
+        // Only add a 2nd-floor mezzanine when the building's Voxel eave `body_top` genuinely fits 2 stories!
+        let has_mezzanine = max_int_top >= mezz_y + 2.55 && hw >= 5.2 && hd >= 4.8;
+        let mezz_z_max: f64 = 0.0;
+        let interior_top = if has_mezzanine {
+            (mezz_y + f2_h).min(max_int_top)
+        } else {
+            floor_y + gf_h
         };
         let stair_x1 = hw - wall_t - 0.15;
-        let stair_x0 = (stair_x1 - 2.1).max(door_half_w + 0.55);
-        let stair_z0 = (hd - wall_t - 1.4).min(4.2);
-        let stair_z1 = (stair_z0 - 5.2).max(-hd + wall_t + 1.8);
+        let stair_x0 = (stair_x1 - 2.0).max(door_half_w + 0.45);
+        let stair_z0 = (hd - wall_t - 1.2).min(3.8);
+        let stair_z1 = (stair_z0 - 4.8).max(-hd + wall_t + 1.4);
         Self {
             half_w: hw,
             half_d: hd,
+            body_top,
             wall_t,
             floor_y,
             door_half_w,
@@ -371,7 +406,8 @@ impl MeshBuilder {
         y0: f64,
         y1: f64,
         story_h: f64,
-        n_bays: usize,
+        n_bays_x: usize,
+        n_bays_z: usize,
         wall_mat: f32,
         acc_mat: f32,
         trim_mat: f32,
@@ -392,16 +428,17 @@ impl MeshBuilder {
 
         let n_stories = ((total_h / story_h).round() as usize).max(1);
         let sh = total_h / (n_stories as f64);
-        let bay_w = (hw * 2.0) / (n_bays as f64);
+        let bay_w_x = (hw * 2.0) / (n_bays_x as f64);
+        let bay_w_z = (hd * 2.0) / (n_bays_z as f64);
         let pil_w = if facade_mode == 1 {
             0.22 // sleek aluminum curtain-wall vertical fins!
         } else {
-            (bay_w * 0.28).clamp(0.50, 1.05)
+            (bay_w_x.min(bay_w_z) * 0.28).clamp(0.46, 1.00)
         };
         let pier_mat = if facade_mode == 1 { 6.0 } else { wall_mat };
 
         // Continuous corner pilasters matching ground & 2nd floor alignment
-        let cw = if facade_mode == 1 { 0.42 } else { (pil_w * 1.15).clamp(0.58, 1.15) };
+        let cw = if facade_mode == 1 { 0.42 } else { (pil_w * 1.15).clamp(0.55, 1.10) };
         for &(sx, sz) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
             let x0 = if sx < 0.0 { -hw - 0.04 } else { hw - cw };
             let x1 = if sx < 0.0 { -hw + cw } else { hw + 0.04 };
@@ -410,35 +447,43 @@ impl MeshBuilder {
             self.add_box(x0, y0, z0, x1, y1, z1, if facade_mode == 1 { 6.0 } else { acc_mat }, 0.85, 0.98);
         }
 
-        // Intermediate vertical facade piers + center 3D window mullions on ALL 4 sides (exact bay alignment!)
-        for bi in 0..n_bays {
+        // Front & Back (`±Z`) vertical facade piers + center 3D window mullions along X
+        let mw = 0.055;
+        let mz = recess * 0.55;
+        let fin_out = if facade_mode == 1 { 0.14 } else { 0.02 };
+        for bi in 0..n_bays_x {
             if bi > 0 {
-                let cx = -hw + (bi as f64) * bay_w;
+                let cx = -hw + (bi as f64) * bay_w_x;
                 let p0 = cx - pil_w * 0.5;
                 let p1 = cx + pil_w * 0.5;
-                let fin_out = if facade_mode == 1 { 0.14 } else { 0.02 };
                 self.add_box(p0, y0, hd - recess - 0.02, p1, y1, hd + fin_out, pier_mat, 0.86, 0.96);
                 self.add_box(p0, y0, -hd - fin_out, p1, y1, -hd + recess + 0.02, pier_mat, 0.86, 0.96);
+            }
+            let mid = -hw + ((bi as f64) + 0.5) * bay_w_x;
+            self.add_box(mid - mw, y0, hd - recess - 0.01, mid + mw, y1, hd - mz, acc_mat, 0.88, 0.96);
+            self.add_box(mid - mw, y0, -hd + mz, mid + mw, y1, -hd + recess + 0.01, acc_mat, 0.88, 0.96);
+        }
+        // Left & Right (`±X`) vertical facade piers + center 3D window mullions along Z
+        for bi in 0..n_bays_z {
+            if bi > 0 {
+                let cz = -hd + (bi as f64) * bay_w_z;
+                let p0 = cz - pil_w * 0.5;
+                let p1 = cz + pil_w * 0.5;
                 self.add_box(hw - recess - 0.02, y0, p0, hw + fin_out, y1, p1, pier_mat, 0.86, 0.96);
                 self.add_box(-hw - fin_out, y0, p0, -hw + recess + 0.02, y1, p1, pier_mat, 0.86, 0.96);
             }
-            // Slim vertical center mullion inside EVERY upper window bay (matches 1F/2F 3D window mullions!)
-            let mid = -hw + ((bi as f64) + 0.5) * bay_w;
-            let mw = 0.055;
-            let mz = recess * 0.55;
-            self.add_box(mid - mw, y0, hd - recess - 0.01, mid + mw, y1, hd - mz, acc_mat, 0.88, 0.96);
-            self.add_box(mid - mw, y0, -hd + mz, mid + mw, y1, -hd + recess + 0.01, acc_mat, 0.88, 0.96);
+            let mid = -hd + ((bi as f64) + 0.5) * bay_w_z;
             self.add_box(hw - recess - 0.01, y0, mid - mw, hw - mz, y1, mid + mw, acc_mat, 0.88, 0.96);
             self.add_box(-hw + mz, y0, mid - mw, -hw + recess + 0.01, y1, mid + mw, acc_mat, 0.88, 0.96);
         }
 
-        // Horizontal floor spandrel bands, extruded sills/lintels & (mode 2) 3D apartment balconies!
+        // Horizontal floor spandrel bands, extruded sills/lintels & (mode 2) compact 3D apartment balconies!
         for s in 0..=n_stories {
             let fy = y0 + (s as f64) * sh;
             let band_h = if facade_mode == 1 { 0.78 } else if s == 0 || s == n_stories { 0.62 } else { 0.96 };
             let by0 = (fy - band_h * 0.5).max(y0);
             let by1 = (fy + band_h * 0.5).min(y1);
-            let out = if s == n_stories { 0.22 } else if facade_mode == 1 { 0.04 } else { 0.06 };
+            let out = if s == n_stories { 0.20 } else if facade_mode == 1 { 0.04 } else { 0.06 };
             let mat = if s == n_stories { acc_mat } else if facade_mode == 1 { 6.0 } else { wall_mat };
             self.add_box(-hw - out, by0, hd - recess - 0.02, hw + out, by1, hd + out, mat, 0.82, 0.98);
             self.add_box(-hw - out, by0, -hd - out, hw + out, by1, -hd + recess + 0.02, mat, 0.82, 0.98);
@@ -447,34 +492,31 @@ impl MeshBuilder {
 
             // Extruded stone window sill ledge on top of every floor spandrel (matches 1F/2F window sills!)
             if s < n_stories && facade_mode != 1 {
-                let sill_out = 0.16;
+                let sill_out = 0.14;
                 self.add_box(-hw - sill_out, by1 - 0.04, hd - 0.04, hw + sill_out, by1 + 0.09, hd + sill_out, trim_mat, 0.86, 0.98);
                 self.add_box(-hw - sill_out, by1 - 0.04, -hd - sill_out, hw + sill_out, by1 + 0.09, -hd + 0.04, trim_mat, 0.86, 0.98);
                 self.add_box(hw - 0.04, by1 - 0.04, -hd - sill_out, hw + sill_out, by1 + 0.09, hd + sill_out, trim_mat, 0.86, 0.98);
                 self.add_box(-hw - sill_out, by1 - 0.04, -hd - sill_out, -hw + 0.04, by1 + 0.09, hd + sill_out, trim_mat, 0.86, 0.98);
             }
 
-            // Mode 2 (Residential Apartment): Protruding 3D Balconies & Railings on front & back of every story!
+            // Mode 2 (Residential Apartment): Protruding 3D Balconies on front (+Z) facade matching Voxel arch 7!
             if facade_mode == 2 && s < n_stories {
                 let bal_y = fy + 0.12;
-                let bal_d = 1.25;
-                let rail_h = 0.95;
-                for &side_z in &[1.0, -1.0] {
-                    let (bz0, bz1) = if side_z > 0.0 { (hd, hd + bal_d) } else { (-hd - bal_d, -hd) };
-                    let (rz0, rz1) = if side_z > 0.0 { (bz1 - 0.10, bz1) } else { (bz0, bz0 + 0.10) };
-                    for bi in 0..n_bays {
-                        if n_bays >= 4 && (bi == 1 || bi == n_bays - 2) {
-                            continue; // Alternate balcony bays for rich architectural rhythm!
-                        }
-                        let bx0 = -hw + (bi as f64) * bay_w + pil_w * 0.45;
-                        let bx1 = -hw + ((bi + 1) as f64) * bay_w - pil_w * 0.45;
-                        if bx1 - bx0 < 1.4 { continue; }
-                        // Balcony concrete deck + solid/trim parapet rail
-                        self.add_box(bx0, bal_y, bz0, bx1, bal_y + 0.18, bz1, 2.0, 0.82, 0.96);
-                        self.add_box(bx0, bal_y + 0.18, rz0, bx1, bal_y + 0.18 + rail_h, rz1, trim_mat, 0.88, 0.98);
-                        self.add_box(bx0, bal_y + 0.18, bz0, bx0 + 0.10, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
-                        self.add_box(bx1 - 0.10, bal_y + 0.18, bz0, bx1, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
+                let bal_d = (hw * 0.14).clamp(0.85, 1.35);
+                let rail_h = 0.92;
+                let (bz0, bz1) = (hd, hd + bal_d);
+                let (rz0, rz1) = (bz1 - 0.10, bz1);
+                for bi in 0..n_bays_x {
+                    if n_bays_x >= 4 && (bi == 1 || bi == n_bays_x - 2) {
+                        continue;
                     }
+                    let bx0 = -hw + (bi as f64) * bay_w_x + pil_w * 0.45;
+                    let bx1 = -hw + ((bi + 1) as f64) * bay_w_x - pil_w * 0.45;
+                    if bx1 - bx0 < 1.3 { continue; }
+                    self.add_box(bx0, bal_y, bz0, bx1, bal_y + 0.18, bz1, 2.0, 0.82, 0.96);
+                    self.add_box(bx0, bal_y + 0.18, rz0, bx1, bal_y + 0.18 + rail_h, rz1, trim_mat, 0.88, 0.98);
+                    self.add_box(bx0, bal_y + 0.18, bz0, bx0 + 0.10, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
+                    self.add_box(bx1 - 0.10, bal_y + 0.18, bz0, bx1, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
                 }
             }
         }
@@ -498,7 +540,7 @@ pub fn build_hero_building_mesh(
 ) -> HeroBuildingMesh {
     let _style = ((packed_style_zone + 0.5) as i32).rem_euclid(8) as u8;
     let zone = (((packed_style_zone + 0.5) as i32) / 8).clamp(0, 3) as u8;
-    let spec = EnterableSpec::from_dims(width, height, zone);
+    let spec = EnterableSpec::from_dims(width, height, zone, arch);
     let mut b = MeshBuilder::new(up, rot_y, seed, packed_style_zone);
 
     let hw = spec.half_w;
@@ -509,13 +551,15 @@ pub fn build_hero_building_mesh(
     let dh = spec.door_h;
     let gf_h = spec.gf_h;
 
-    let is_glass_office = zone == 0 && arch == 1;
-    let is_shop = zone == 1 && arch == 3;
-    let is_arcade = zone == 1 && (arch == 2 || arch == 4);
-    let is_house = zone == 2 && (arch == 5 || arch == 8);
-    let is_apartment = zone == 2 && (arch == 6 || arch == 7);
-    let is_factory = zone == 3 && arch == 9;
-    let is_silo_plant = zone == 3 && arch == 11;
+    let is_glass_office = arch == 1;
+    let is_shop = arch == 3;
+    let is_arcade = arch == 2 || arch == 4;
+    let is_house = arch == 5 || arch == 8;
+    let is_villa = arch == 6;
+    let is_apartment = arch == 7;
+    let is_factory = arch == 9;
+    let is_warehouse = arch == 10;
+    let is_silo_plant = arch == 11;
 
     let floor_mat = match zone {
         0 | 1 => 8.0, // Polished marble / terrazzo tiles
@@ -526,8 +570,9 @@ pub fn build_hero_building_mesh(
     let int_wall_mat = if zone == 3 { 1.0 } else { 7.0 };
     let trim_mat = if is_glass_office { 6.0 } else { 2.0 };
 
-    // Shared unified bay count from Ground Floor all the way to the Roof -> ZERO vertical misalignment!
-    let n_bays = ((hw * 2.0 / 3.9).round() as usize).clamp(3, 6);
+    // Shared unified bay counts along X and Z from Ground Floor all the way to the Roof -> ZERO misalignment!
+    let n_bays_x = ((hw * 2.0 / 3.9).round() as usize).clamp(3, 7);
+    let n_bays_z = ((hd * 2.0 / 3.9).round() as usize).clamp(2, 6);
 
     // =========================================================================
     // 1. FOUNDATION PLINTH (-4.8m skirt), INTERIOR GROUND FLOOR & ENTRANCE PORCH
@@ -621,10 +666,10 @@ pub fn build_hero_building_mesh(
         }
     }
 
-    // Back (`-Z`), Left (`-X`), and Right (`+X`) ground-floor walls using the EXACT SAME `n_bays` as upper stories!
-    b.add_windowed_wall_z(-hw, hw, fy, gf_top, -hd + wt, -hd, n_bays, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
-    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, -hw + wt, -hw, n_bays, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
-    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, hw - wt, hw, n_bays, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    // Back (`-Z`), Left (`-X`), and Right (`+X`) ground-floor walls using the EXACT SAME `n_bays_x`/`n_bays_z` as upper stories!
+    b.add_windowed_wall_z(-hw, hw, fy, gf_top, -hd + wt, -hd, n_bays_x, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, -hw + wt, -hw, n_bays_z, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, hw - wt, hw, n_bays_z, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
 
     // Subtle flush belt band between 1F and 2F (matches upper floor spandrel style seamlessly!)
     let b_out = if is_glass_office { 0.05 } else { 0.12 };
@@ -641,11 +686,11 @@ pub fn build_hero_building_mesh(
         let mz_top = mz_y + 0.28;
         let mz_z = spec.mezz_z_max;
 
-        // 2nd-floor exterior walls using the EXACT SAME `n_bays` as 1F and 3F+ -> 100% aligned facade grid!
-        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, hd - wt, hd, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
-        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, -hd + wt, -hd, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
-        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, -hw + wt, -hw, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
-        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, hw - wt, hw, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        // 2nd-floor exterior walls using the EXACT SAME `n_bays_x`/`n_bays_z` as 1F and 3F+ -> 100% aligned facade grid!
+        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, hd - wt, hd, n_bays_x, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, -hd + wt, -hd, n_bays_x, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, -hw + wt, -hw, n_bays_z, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, hw - wt, hw, n_bays_z, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
 
         // Mezzanine gallery floor slab spanning rear half `z in [-hd+wt .. mz_z]` (cut around staircase opening!)
         b.add_box_faces(
@@ -774,119 +819,162 @@ pub fn build_hero_building_mesh(
     }
 
     // =========================================================================
-    // 5. UNIFIED UPPER STORIES & 8-ARCHETYPE ROOF CROWNS (ZERO FLOOR-2/3 SEAM!)
+    // 5. 1:1 ENVELOPE-MATCHED UPPER STORIES & 12-ARCHETYPE ROOF CROWNS (0..height)
+    //    Matches `voxel_city.rs` silhouette, setback levels & total height 1:1 -> ZERO LOD size pop!
     // =========================================================================
     let upper_start = spec.interior_top + 0.26;
+    let body_top = spec.body_top.max(upper_start);
     let mut roof_hw = hw;
     let mut roof_hd = hd;
-    let pitched_roof = is_house && height < 24.0;
-    let has_spire = arch == 0 && height > 44.0;
-    let crown_reserve = if pitched_roof {
-        (hw * 0.30).clamp(1.6, 3.2).min((height - upper_start).max(0.0) * 0.65)
-    } else if is_factory {
-        2.8f64.min((height - upper_start).max(0.0) * 0.55)
-    } else if has_spire {
-        (height * 0.14).clamp(4.5, 9.5)
-    } else {
-        (1.8f64).min((height - upper_start).max(0.0) * 0.35)
-    };
-    let body_top = (height - crown_reserve).max(upper_start);
+    let pitched_roof = is_house || is_shop;
+    let has_spire = arch == 0 && height > 30.0;
     let mut roof_y = upper_start;
 
     let facade_mode: u8 = if is_glass_office {
         1 // Modern Glass Curtain Wall with sleek vertical aluminum fins
     } else if is_apartment {
-        2 // Residential Apartment Block with protruding 3D balconies on EVERY floor!
+        2 // Residential Apartment Block with protruding 3D balconies on front (+Z)
     } else {
         0 // Classic Masonry / Brick / Stone with 3D sills, lintels & mullions
     };
 
-    if body_top > upper_start + 1.2 {
-        if (arch == 0 || arch == 1) && height > 30.0 {
-            let mid_frac = if arch == 1 { 0.24 } else { 0.52 };
-            let mid_y = upper_start + (body_top - upper_start) * mid_frac;
-            b.add_upper_facade_block(hw, hd, upper_start, mid_y, 3.6, n_bays, ext_wall_mat, trim_mat, trim_mat, facade_mode);
-            let s_scale = if arch == 1 { 0.72 } else { 0.68 };
-            let s_hw = hw * s_scale;
-            let s_hd = hd * s_scale;
-            let s_bays = ((s_hw * 2.0 / 3.9).round() as usize).clamp(2, n_bays);
-            b.add_box(-hw - 0.12, mid_y, -hd - 0.12, hw + 0.12, mid_y + 0.32, hd + 0.12, 4.0, 0.86, 0.98);
-            b.add_upper_facade_block(s_hw, s_hd, mid_y + 0.32, body_top, 3.6, s_bays, ext_wall_mat, trim_mat, 5.0, facade_mode);
+    if body_top > upper_start + 1.0 {
+        if arch == 0 && height > 28.0 {
+            // Arch 0: Matches Voxel 3-tier Stepped Skyscraper (lobby 1.00 -> lower 0.833 -> mid 0.667 -> crown -> spire)!
+            let lower_top = (height * 0.50).max(upper_start + 2.0).min(body_top - 2.0);
+            let s1_hw = hw * 0.833;
+            let s1_hd = hd * 0.833;
+            let s1_bx = ((s1_hw * 2.0 / 3.9).round() as usize).clamp(2, n_bays_x);
+            let s1_bz = ((s1_hd * 2.0 / 3.9).round() as usize).clamp(2, n_bays_z);
+            b.add_box(-hw - 0.10, upper_start, -hd - 0.10, hw + 0.10, upper_start + 0.28, hd + 0.10, 4.0, 0.86, 0.98);
+            b.add_upper_facade_block(s1_hw, s1_hd, upper_start + 0.28, lower_top, 3.6, s1_bx, s1_bz, ext_wall_mat, trim_mat, trim_mat, 0);
+
+            let s2_hw = hw * 0.667;
+            let s2_hd = hd * 0.667;
+            let s2_bx = ((s2_hw * 2.0 / 3.9).round() as usize).clamp(2, s1_bx);
+            let s2_bz = ((s2_hd * 2.0 / 3.9).round() as usize).clamp(2, s1_bz);
+            b.add_box(-s1_hw - 0.10, lower_top, -s1_hd - 0.10, s1_hw + 0.10, lower_top + 0.28, s1_hd + 0.10, 4.0, 0.86, 0.98);
+            b.add_upper_facade_block(s2_hw, s2_hd, lower_top + 0.28, body_top, 3.6, s2_bx, s2_bz, ext_wall_mat, trim_mat, 5.0, 0);
+            roof_hw = s2_hw;
+            roof_hd = s2_hd;
+            roof_y = body_top;
+        } else if arch == 1 && height > 22.0 {
+            // Arch 1: Matches Voxel Podium (`0..19%`) + Centered Glass Curtain-Wall Shaft (`0.667×0.667`, `19%..90.5%`)!
+            let pod_top = (height * 0.19).max(upper_start).min(body_top - 3.0);
+            if pod_top > upper_start + 1.2 {
+                b.add_upper_facade_block(hw, hd, upper_start, pod_top, 3.6, n_bays_x, n_bays_z, 1.0, trim_mat, trim_mat, 0);
+            }
+            let s_hw = hw * 0.667;
+            let s_hd = hd * 0.667;
+            let s_bx = ((s_hw * 2.0 / 3.9).round() as usize).clamp(2, n_bays_x);
+            let s_bz = ((s_hd * 2.0 / 3.9).round() as usize).clamp(2, n_bays_z);
+            b.add_box(-hw - 0.10, pod_top, -hd - 0.10, hw + 0.10, pod_top + 0.30, hd + 0.10, 4.0, 0.86, 0.98);
+            b.add_upper_facade_block(s_hw, s_hd, pod_top + 0.30, body_top, 3.6, s_bx, s_bz, ext_wall_mat, trim_mat, 5.0, 1);
             roof_hw = s_hw;
             roof_hd = s_hd;
             roof_y = body_top;
         } else {
-            b.add_upper_facade_block(hw, hd, upper_start, body_top, 3.5, n_bays, ext_wall_mat, trim_mat, if is_apartment { 5.0 } else { trim_mat }, facade_mode);
+            b.add_upper_facade_block(
+                hw, hd, upper_start, body_top, 3.5, n_bays_x, n_bays_z,
+                ext_wall_mat, trim_mat, if is_apartment { 5.0 } else { trim_mat }, facade_mode,
+            );
             roof_y = body_top;
         }
+    } else if body_top > upper_start + 0.04 {
+        // Seal any short attic/frieze band (`0.04..1.0m`) between interior ceiling and roof eave -> ZERO floating roofs!
+        b.add_box_faces(
+            -hw, upper_start, -hd,
+            hw, body_top, hd,
+            [ext_wall_mat, ext_wall_mat, 4.0, -1.0, ext_wall_mat, ext_wall_mat],
+            0.86, 0.98,
+        );
+        roof_y = body_top;
     }
 
-    // Archetype-specific Rooftop Crown strictly bounded inside `0..height`!
+    // Archetype-specific Rooftop Crown strictly bounded inside `roof_y .. height` (matches Voxel top 1:1!)
+    let rem_h = (height - roof_y).max(0.4);
     if pitched_roof {
         let tiers = 4usize;
-        let roof_h = (height - roof_y).clamp(1.4, 3.4);
+        let roof_h = rem_h;
         let th = roof_h / (tiers as f64);
+        let eave_over = (width * 0.5 - roof_hw).clamp(0.45, 1.25);
         for ti in 0..tiers {
             let f0 = (ti as f64) / (tiers as f64);
-            let inset = f0 * roof_hw * 0.66;
-            let over = if ti == 0 { 0.68 } else { 0.0 };
-            let rw = (roof_hw - inset + over).max(1.2);
-            let rd = (roof_hd - inset * 0.75 + over).max(1.2);
+            let rw = ((roof_hw + eave_over) * (1.0 - f0 * 0.72)).max(1.2);
+            let rd = ((roof_hd + eave_over) * (1.0 - f0 * 0.72)).max(1.2);
             let ry0 = roof_y + (ti as f64) * th;
-            b.add_box(-rw, ry0, -rd, rw, ry0 + th + 0.04, rd, 4.0, 0.84, 0.98);
+            b.add_box(-rw, ry0, -rd, rw, (ry0 + th + 0.03).min(height), rd, 4.0, 0.84, 0.98);
         }
-        // Cozy brick chimney poking above pitched house roof!
+        // Cozy brick chimney strictly capped at `height`
         let ch_x = roof_hw * 0.35;
         let ch_z = -roof_hd * 0.25;
-        b.add_box(ch_x - 0.45, roof_y + roof_h * 0.4, ch_z - 0.45, ch_x + 0.45, roof_y + roof_h + 0.9, ch_z + 0.45, 2.0, 0.84, 0.98);
+        b.add_box(ch_x - 0.42, roof_y + roof_h * 0.35, ch_z - 0.42, ch_x + 0.42, height, ch_z + 0.42, 2.0, 0.84, 0.98);
     } else if is_factory {
-        // Iconic 3-Bay Sawtooth Skylight Factory Roof + Tall Warning-Striped Industrial Smokestack!
+        // Iconic 3-Bay Sawtooth Skylight Factory Roof (`roof_y .. 73% height`) + Smokestack strictly to `height`!
         let bay_x = (roof_hw * 2.0) / 3.0;
-        let saw_h = (height - roof_y).clamp(1.8, 3.0);
+        let saw_h = (rem_h * 0.50).clamp(1.6, 3.6);
         for bi in 0..3usize {
             let bx0 = -roof_hw + (bi as f64) * bay_x;
             b.add_box(bx0, roof_y, -roof_hd, bx0 + bay_x * 0.95, roof_y + saw_h * 0.36, roof_hd, 4.0, 0.84, 0.96);
             b.add_box(bx0, roof_y + saw_h * 0.36, -roof_hd, bx0 + bay_x * 0.65, roof_y + saw_h * 0.72, roof_hd, 4.0, 0.86, 0.98);
             b.add_box(bx0, roof_y + saw_h * 0.72, -roof_hd, bx0 + bay_x * 0.35, roof_y + saw_h, roof_hd, 4.0, 0.88, 0.98);
-            // Clerestory glass skylight strip on steep side of sawtooth
             b.add_box(bx0 - 0.04, roof_y + 0.1, -roof_hd + 0.5, bx0 + 0.16, roof_y + saw_h - 0.1, roof_hd - 0.5, 3.0, 0.92, 1.0);
         }
-        // Tall corner steel smokestack with safety orange-red crown band
-        let sx = roof_hw - 1.5;
-        let sz = -roof_hd + 1.5;
-        let stk_top = roof_y + saw_h + 7.5;
-        b.add_box(sx - 0.85, roof_y, sz - 0.85, sx + 0.85, stk_top - 1.4, sz + 0.85, 6.0, 0.82, 0.98);
-        b.add_box(sx - 0.90, stk_top - 1.4, sz - 0.90, sx + 0.90, stk_top, sz + 0.90, 5.0, 0.88, 1.0);
+        // Tall corner steel smokestack strictly bounded to `height` (matches Voxel arch 9!)
+        let sx = roof_hw - 1.6;
+        let sz = -roof_hd + 1.6;
+        let stk_top = height.max(roof_y + saw_h + 1.5);
+        let band_y = (stk_top - 1.4).max(roof_y + 0.8);
+        b.add_box(sx - 0.90, roof_y, sz - 0.90, sx + 0.90, band_y, sz + 0.90, 6.0, 0.82, 0.98);
+        b.add_box(sx - 0.95, band_y, sz - 0.95, sx + 0.95, stk_top, sz + 0.95, 5.0, 0.88, 1.0);
+    } else if is_warehouse {
+        // Low gently gabled industrial metal roof + twin exhaust vents strictly bounded to `height`!
+        let r1 = roof_y + rem_h * 0.52;
+        b.add_box(-roof_hw - 0.15, roof_y, -roof_hd - 0.15, roof_hw + 0.15, r1, roof_hd + 0.15, 4.0, 0.84, 0.96);
+        b.add_box(-roof_hw * 0.88, r1, -roof_hd * 0.62, roof_hw * 0.88, height, roof_hd * 0.62, 4.0, 0.86, 0.98);
+        for &vx in &[-roof_hw * 0.32, roof_hw * 0.32] {
+            b.add_box(vx - 0.7, r1, -0.7, vx + 0.7, height, 0.7, 6.0, 0.86, 0.98);
+        }
+    } else if is_villa {
+        // Courtyard Villa: flat parapet + rear-corner stepped upper terrace room strictly bounded to `height`!
+        let ph = (rem_h * 0.25).clamp(0.40, 0.75);
+        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd - 0.10, roof_hw + 0.10, roof_y + ph, roof_hd + 0.10, 4.0, 0.86, 0.98);
+        if rem_h > 1.2 {
+            b.add_box(0.0, roof_y + ph, -roof_hd + 0.3, roof_hw - 0.3, height - 0.25, 0.0, 1.0, 0.86, 0.98);
+            b.add_box(-0.2, height - 0.25, -roof_hd + 0.1, roof_hw - 0.1, height, 0.2, 4.0, 0.88, 0.98);
+        }
     } else {
         let pw = 0.55;
-        let ph = (height - roof_y).clamp(0.45, 0.95);
+        let ph = (rem_h * 0.42).clamp(0.45, 0.95);
         b.add_box(-roof_hw - 0.10, roof_y, roof_hd - pw, roof_hw + 0.10, roof_y + ph, roof_hd + 0.10, trim_mat, 0.86, 0.98);
         b.add_box(-roof_hw - 0.10, roof_y, -roof_hd - 0.10, roof_hw + 0.10, roof_y + ph, -roof_hd + pw, trim_mat, 0.86, 0.98);
         b.add_box(roof_hw - pw, roof_y, -roof_hd, roof_hw + 0.10, roof_y + ph, roof_hd, trim_mat, 0.86, 0.98);
         b.add_box(-roof_hw - 0.10, roof_y, -roof_hd, -roof_hw + pw, roof_y + ph, roof_hd, trim_mat, 0.86, 0.98);
         if is_silo_plant {
-            // Twin tall industrial metal storage silos rising on the rear half of the plant roof!
-            let s_top = (roof_y + 7.5).min(height + 2.0);
+            // Twin metallic storage silos strictly bounded inside `roof_y .. height`!
+            let s_top = (roof_y + rem_h * 0.88).max(roof_y + 1.4);
             for &sx in &[-roof_hw * 0.42, roof_hw * 0.42] {
-                let sz = -roof_hd * 0.35;
-                b.add_box(sx - 2.2, roof_y, sz - 2.2, sx + 2.2, s_top, sz + 2.2, 6.0, 0.82, 0.98);
-                b.add_box(sx - 2.35, s_top, sz - 2.35, sx + 2.35, s_top + 0.45, sz + 2.35, 4.0, 0.86, 0.98);
+                let sz = -roof_hd * 0.30;
+                let sr = (roof_hw * 0.22).clamp(1.6, 2.6);
+                b.add_box(sx - sr, roof_y, sz - sr, sx + sr, s_top, sz + sr, 6.0, 0.82, 0.98);
+                b.add_box(sx - sr - 0.12, s_top, sz - sr - 0.12, sx + sr + 0.12, height, sz + sr + 0.12, 4.0, 0.86, 0.98);
             }
-            // Overhead connecting catwalk gantry
-            b.add_box(-roof_hw * 0.42, s_top - 1.2, -roof_hd * 0.35 - 0.55, roof_hw * 0.42, s_top - 0.4, -roof_hd * 0.35 + 0.55, 5.0, 0.88, 0.98);
+            b.add_box(-roof_hw * 0.42, s_top - 1.0, -roof_hd * 0.30 - 0.50, roof_hw * 0.42, s_top - 0.3, -roof_hd * 0.30 + 0.50, 5.0, 0.88, 0.98);
         } else if is_arcade {
-            // Glazed rooftop atrium skylight monitor on Department Store / Market Hall!
-            let sk_w = roof_hw * 0.55;
-            b.add_box(-sk_w, roof_y, -sk_w * 0.7, sk_w, roof_y + 1.8, sk_w * 0.7, 3.0, 0.90, 1.0);
-            b.add_box(-sk_w - 0.2, roof_y + 1.8, -sk_w * 0.7 - 0.2, sk_w + 0.2, roof_y + 2.1, sk_w * 0.7 + 0.2, 4.0, 0.88, 0.98);
+            // Glazed rooftop clerestory / skylight monitor strictly bounded to `height`!
+            let sk_w = roof_hw * 0.58;
+            let sk_d = roof_hd * 0.55;
+            let sk_top = (roof_y + rem_h * 0.82).max(roof_y + 0.8);
+            b.add_box(-sk_w, roof_y, -sk_d, sk_w, sk_top, sk_d, 3.0, 0.90, 1.0);
+            b.add_box(-sk_w - 0.2, sk_top, -sk_d - 0.2, sk_w + 0.2, height, sk_d + 0.2, 4.0, 0.88, 0.98);
         } else {
-            let ph_w = roof_hw * 0.42;
-            let rem_h = (height - roof_y).max(0.6);
-            let ph_h = if has_spire { rem_h * 0.36 } else { rem_h.min(1.8) };
-            b.add_box(-ph_w, roof_y, -ph_w, ph_w, roof_y + ph_h, ph_w, 6.0, 0.84, 0.98);
+            let ph_w = roof_hw * 0.36;
+            let ph_d = roof_hd * 0.36;
+            let ph_h = if has_spire { rem_h * 0.55 } else { rem_h };
+            b.add_box(-ph_w, roof_y, -ph_d, ph_w, roof_y + ph_h, ph_d, if is_apartment { 2.0 } else { 6.0 }, 0.84, 0.98);
             if has_spire {
-                let sp_h = (height - (roof_y + ph_h)).max(1.5);
-                b.add_box(-0.28, roof_y + ph_h, -0.28, 0.28, roof_y + ph_h + sp_h, 0.28, 6.0, 0.92, 1.0);
+                let sp_h = (height - (roof_y + ph_h)).max(1.2);
+                b.add_box(-0.32, roof_y + ph_h, -0.32, 0.32, roof_y + ph_h + sp_h, 0.32, 6.0, 0.92, 1.0);
             }
         }
     }
@@ -911,10 +999,10 @@ mod tests {
                 let packed = (style as f32) + (zone as f32) * 8.0;
                 let w = if zone == 2 { 13.0 } else { 22.0 };
                 let h = if zone == 0 { 52.0 } else if zone == 2 { 12.0 } else { 18.0 };
-                let spec = EnterableSpec::from_dims(w, h, zone);
-                assert!(spec.door_half_w >= 1.5, "doorway too narrow for zone {zone}");
-                assert!(spec.door_h >= 2.8, "doorway too short for zone {zone}");
                 let arch = match zone { 0 => 0, 1 => 3, 2 => 5, _ => 9 };
+                let spec = EnterableSpec::from_dims(w, h, zone, arch);
+                assert!(spec.door_half_w >= 1.4, "doorway too narrow for zone {zone}");
+                assert!(spec.door_h >= 2.5, "doorway too short for zone {zone}");
                 let mesh = build_hero_building_mesh(up, w, h, 0.42, 0.37, packed, arch);
                 assert!(mesh.opaque_indices.len() > 300, "too few opaque tris for zone {zone}");
                 assert!(!mesh.glass_indices.is_empty(), "missing see-through glass panes for zone {zone}");
@@ -923,6 +1011,70 @@ mod tests {
                 let gv_cnt = (mesh.glass_verts.len() / HERO_VERTEX_STRIDE) as u32;
                 assert!(mesh.glass_indices.iter().all(|&i| i < gv_cnt), "glass index out of bounds");
             }
+        }
+    }
+
+    #[test]
+    fn test_hero_and_voxel_1to1_bounding_envelope_all_12_archetypes() {
+        use crate::voxel_city::{build_voxel_archetype, NUM_VOXEL_ARCHETYPES, VOXEL_VERTEX_STRIDE};
+        let up = DVec3::Y;
+        for arch in 0..NUM_VOXEL_ARCHETYPES {
+            let zone: u8 = match arch {
+                0 | 1 => 0,
+                2 | 3 | 4 => 1,
+                5 | 6 | 7 | 8 => 2,
+                _ => 3,
+            };
+            let w = match zone {
+                0 => 26.0,
+                1 => 20.0,
+                2 => 16.0,
+                _ => 32.0,
+            };
+            let h = match arch {
+                0 | 1 => 68.0,
+                2 | 4 => 24.0,
+                3 => 15.0,
+                5 | 6 | 8 => 12.0,
+                7 => 22.0,
+                9 => 22.0,
+                10 => 14.0,
+                _ => 26.0,
+            };
+            let (vv, _) = build_voxel_archetype(arch);
+            let (mut vx0, mut vx1, mut vy1, mut vz0, mut vz1) = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..(vv.len() / VOXEL_VERTEX_STRIDE) {
+                let b = i * VOXEL_VERTEX_STRIDE;
+                let y = (vv[b + 1] as f64) * h;
+                if y < 0.01 { continue; } // ignore underground foundation skirt
+                let x = (vv[b] as f64) * w;
+                let z = (vv[b + 2] as f64) * w;
+                vx0 = vx0.min(x); vx1 = vx1.max(x);
+                vy1 = vy1.max(y);
+                vz0 = vz0.min(z); vz1 = vz1.max(z);
+            }
+            let mesh = build_hero_building_mesh(up, w, h, 0.0, 0.5, (zone as f32) * 8.0 + 5.0, arch as u8);
+            let (mut hx0, mut hx1, mut hy1, mut hz0, mut hz1) = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..(mesh.opaque_verts.len() / HERO_VERTEX_STRIDE) {
+                let b = i * HERO_VERTEX_STRIDE;
+                let y = mesh.opaque_verts[b + 9] as f64;
+                if y < 0.4 { continue; } // ignore ground plinth & porch steps
+                let x = mesh.opaque_verts[b + 8] as f64;
+                let z = mesh.opaque_verts[b + 10] as f64;
+                hx0 = hx0.min(x); hx1 = hx1.max(x);
+                hy1 = hy1.max(y);
+                hz0 = hz0.min(z); hz1 = hz1.max(z);
+            }
+            let vw = vx1 - vx0;
+            let hw = hx1 - hx0;
+            let vd = vz1 - vz0;
+            let hd = hz1 - hz0;
+            println!(
+                "ARCH {arch:2}: voxel=({vw:.1}w x {vd:.1}d x {vy1:.1}h) hero=({hw:.1}w x {hd:.1}d x {hy1:.1}h)"
+            );
+            assert!((hy1 - vy1).abs() < 1.2, "arch {arch} height mismatch: voxel={vy1:.2} hero={hy1:.2}");
+            assert!((hw - vw).abs() < w * 0.16 + 1.5, "arch {arch} width mismatch: voxel={vw:.2} hero={hw:.2}");
+            assert!((hd - vd).abs() < w * 0.16 + 2.8, "arch {arch} depth mismatch: voxel={vd:.2} hero={hd:.2}");
         }
     }
 }

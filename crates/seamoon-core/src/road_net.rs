@@ -140,6 +140,7 @@ pub struct BuildingCollider {
     pub base_h: f32,
     pub top_h: f32,
     pub zone: u8,
+    pub arch: u8,
 }
 
 #[inline]
@@ -298,7 +299,7 @@ impl CellRoadCollider {
             let (sn, cs) = (b.rot as f64).sin_cos();
             let lx = dx * cs - dz * sn;
             let lz = -dx * sn - dz * cs;
-            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone);
+            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone, b.arch);
             let base_h = b.base_h as f64;
             let floor_abs = base_h + spec.floor_y;
             let ceil_abs = base_h + spec.interior_top;
@@ -378,7 +379,7 @@ impl CellRoadCollider {
             let (sn, cs) = (b.rot as f64).sin_cos();
             let lx = dx * cs - dz * sn;
             let lz = -dx * sn - dz * cs;
-            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone);
+            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone, b.arch);
             let hw = spec.half_w;
             let hd = spec.half_d;
             let wt = spec.wall_t;

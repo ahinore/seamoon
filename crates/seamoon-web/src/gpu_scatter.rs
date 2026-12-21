@@ -494,11 +494,11 @@ impl GpuScatterSystem {
     /// between Tier-1 Voxel Buildings and Tier-0 Enterable Hero Buildings!
     pub fn hero_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
         match (mobile, quality) {
-            (true, 0) => (72.0, 108.0),
-            (true, _) => (85.0, 128.0),
-            (false, 0) => (115.0, 165.0),
-            (false, 1) => (135.0, 190.0),
-            (false, _) => (150.0, 210.0),
+            (true, 0) => (78.0, 108.0),
+            (true, _) => (90.0, 122.0),
+            (false, 0) => (125.0, 162.0),
+            (false, 1) => (145.0, 185.0),
+            (false, _) => (158.0, 200.0),
         }
     }
 

@@ -351,6 +351,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             base_h: anchor_h as f32,
                             top_h: (anchor_h + height) as f32,
                             zone: zone as u8,
+                            arch: arch as u8,
                         });
                     }
                 }

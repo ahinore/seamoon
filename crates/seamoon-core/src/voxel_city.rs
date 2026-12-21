@@ -534,15 +534,15 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill_story_box(0, 2, 0, 12, 6, 12, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
             g.fill(0, 5, 0, 12, 6, 12, VoxelMat::Trim);
             g.fill(1, 6, 1, 11, 7, 11, VoxelMat::Roof);
-            // Cantilevered asymmetric glass shaft (y=6..21)
-            g.fill_story_box(2, 6, 1, 10, 21, 9, VoxelMat::Window, VoxelMat::WallAccent, 2, 1, 0);
+            // Centered sleek glass curtain-wall shaft (y=6..21, matches Hero arch 1 1:1!)
+            g.fill_story_box(2, 6, 2, 10, 21, 10, VoxelMat::Window, VoxelMat::WallAccent, 2, 1, 0);
             // Structural vertical mullions & floor spandrel bands
             for y in [9, 13, 17, 20] {
-                g.fill(2, y, 1, 10, y + 1, 9, VoxelMat::WallAccent);
+                g.fill(2, y, 2, 10, y + 1, 10, VoxelMat::WallAccent);
             }
             // Rooftop crown & HVAC
-            g.fill(2, 21, 1, 10, 22, 9, VoxelMat::Roof);
-            g.fill(4, 21, 3, 8, 23, 7, VoxelMat::MetalStack);
+            g.fill(2, 21, 2, 10, 22, 10, VoxelMat::Roof);
+            g.fill(4, 21, 4, 8, 23, 8, VoxelMat::MetalStack);
             g.to_mesh(2)
         }
 
@@ -572,9 +572,9 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
         3 => {
             let mut g = VoxelGrid::new(10, 10, 10);
             g.fill(0, 0, 0, 10, 2, 10, VoxelMat::Foundation);
-            // Ground-floor storefront with glazed display + projecting awning
+            // Ground-floor storefront with glazed display + projecting awning on +Z front!
             g.fill_story_box(1, 2, 1, 9, 5, 9, VoxelMat::WallAccent, VoxelMat::WallPrimary, 2, 2, 1);
-            g.fill(1, 4, 0, 9, 5, 1, VoxelMat::Trim);
+            g.fill(1, 4, 9, 9, 5, 10, VoxelMat::Trim);
             // Upper residential floor
             g.fill_story_box(1, 5, 1, 9, 7, 9, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 0);
             // Stepped pitched roof with generous overhanging eaves
@@ -604,61 +604,56 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.to_mesh(2)
         }
 
-        // 5: Classic Pitched-Roof Family House with Porch & Chimney (Residential)
+        // 5: Classic Pitched-Roof Family House with Front (+Z) Porch & Chimney (Residential)
         5 => {
             let mut g = VoxelGrid::new(10, 10, 10);
             g.fill(1, 0, 1, 9, 2, 9, VoxelMat::Foundation);
-            // Main 2-story house body
-            g.fill_story_box(1, 2, 2, 9, 6, 9, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            // Front porch overhang & entry posts
-            g.fill(3, 4, 0, 7, 5, 2, VoxelMat::Trim);
-            g.fill(3, 2, 0, 4, 4, 1, VoxelMat::WallAccent);
-            g.fill(6, 2, 0, 7, 4, 1, VoxelMat::WallAccent);
-            // Gabled pitched voxel roof (ridge along X)
+            // Centered main house body (`1..9 x 1..9` = 80%x80%, matches Hero arch 5 1:1!)
+            g.fill_story_box(1, 2, 1, 9, 6, 9, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            // Front (+Z) porch overhang & entry posts
+            g.fill(3, 4, 9, 7, 5, 10, VoxelMat::Trim);
+            g.fill(3, 2, 9, 4, 4, 10, VoxelMat::WallAccent);
+            g.fill(6, 2, 9, 7, 4, 10, VoxelMat::WallAccent);
+            // Gabled pitched voxel roof (ridge along X, centered over `0..10`)
             for step in 0..4usize {
-                let z0 = 1 + step;
+                let z0 = step;
                 let z1 = 10 - step;
                 if z0 < z1 {
                     g.fill(0, 6 + step, z0, 10, 7 + step, z1, VoxelMat::Roof);
                 }
             }
-            // Brick chimney poking through roof
-            g.fill(7, 6, 6, 8, 10, 7, VoxelMat::WallAccent);
+            // Brick chimney poking through rear-right roof
+            g.fill(7, 6, 3, 8, 10, 4, VoxelMat::WallAccent);
             g.to_mesh(2)
         }
 
-        // 6: L-Shaped Courtyard Villa / Mediterranean & Arid Residence (Residential)
+        // 6: Courtyard Villa / Mediterranean & Arid Residence (Residential)
         6 => {
             let mut g = VoxelGrid::new(12, 9, 12);
-            g.fill(0, 0, 0, 12, 2, 12, VoxelMat::Foundation);
-            // L-shaped wings enclosing an open front-left sunny courtyard (x=0..6, z=0..6)
-            g.fill_story_box(0, 2, 5, 12, 6, 12, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            g.fill_story_box(6, 2, 0, 12, 6, 6, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            // Low courtyard garden wall
-            g.fill(0, 2, 0, 6, 3, 1, VoxelMat::WallAccent);
-            g.fill(0, 2, 0, 1, 3, 5, VoxelMat::WallAccent);
-            // Second-story stepped terrace tower on back corner
-            g.fill_story_box(6, 6, 6, 11, 8, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 0);
-            // Warm terracotta / flat parapet roofs with overhanging eaves
-            g.fill(0, 6, 5, 12, 7, 12, VoxelMat::Roof);
-            g.fill(6, 6, 0, 12, 7, 6, VoxelMat::Roof);
-            g.fill(5, 8, 5, 12, 9, 12, VoxelMat::Roof);
+            g.fill(1, 0, 1, 11, 2, 11, VoxelMat::Foundation);
+            // Main 2-story villa body (`1..11 x 1..11` = 83.3%x83.3%, matches Hero arch 6 1:1!)
+            g.fill_story_box(1, 2, 1, 11, 6, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            // Second-story stepped terrace room on back-right corner
+            g.fill_story_box(6, 6, 1, 11, 8, 6, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 0);
+            // Warm terracotta / flat parapet roofs
+            g.fill(1, 6, 1, 11, 7, 11, VoxelMat::Roof);
+            g.fill(6, 8, 1, 11, 9, 6, VoxelMat::Roof);
             g.to_mesh(2)
         }
 
-        // 7: Low-Rise Residential Apartment Block with Recessed Balconies (Residential)
+        // 7: Low-Rise Residential Apartment Block with Front (+Z) Balconies (Residential)
         7 => {
             let mut g = VoxelGrid::new(12, 14, 10);
-            g.fill(0, 0, 0, 12, 2, 10, VoxelMat::Foundation);
+            g.fill(0, 0, 1, 12, 2, 9, VoxelMat::Foundation);
             g.fill_story_box(0, 2, 1, 12, 12, 9, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            // Projecting voxel balcony slabs & trim railings along front facade (z=0)
+            // Projecting voxel balcony slabs & trim railings along front (+Z) facade (`z=9..10`!)
             for y in [4, 7, 10] {
-                g.fill(1, y, 0, 5, y + 1, 1, VoxelMat::Trim);
-                g.fill(7, y, 0, 11, y + 1, 1, VoxelMat::Trim);
+                g.fill(1, y, 9, 5, y + 1, 10, VoxelMat::Trim);
+                g.fill(7, y, 9, 11, y + 1, 10, VoxelMat::Trim);
             }
             // Central glazed stairwell core
-            g.fill(5, 2, 1, 7, 13, 2, VoxelMat::Window);
-            // Slightly pitched parapet roof + stairwell penthouse
+            g.fill(5, 2, 8, 7, 13, 9, VoxelMat::Window);
+            // Parapet roof + central stairwell penthouse
             g.fill(0, 12, 1, 12, 13, 9, VoxelMat::Roof);
             g.fill(4, 12, 3, 8, 14, 7, VoxelMat::WallAccent);
             g.to_mesh(2)
@@ -668,14 +663,12 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
         8 => {
             let mut g = VoxelGrid::new(12, 12, 12);
             g.fill(1, 0, 1, 11, 2, 11, VoxelMat::Foundation);
-            // Ground floor with dark timber frame & recessed entry
-            g.fill_story_box(2, 2, 2, 10, 5, 10, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            // Wide lower overhanging roof eave tier
+            // Ground + upper walls (`1..11` = 83% -> matches Hero arch 8 80% cleanly!)
+            g.fill_story_box(1, 2, 1, 11, 5, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
             g.fill(0, 5, 0, 12, 6, 12, VoxelMat::Roof);
-            // Upper story with wrap-around trim balcony
-            g.fill_story_box(3, 6, 3, 9, 9, 9, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            g.fill(2, 6, 2, 10, 7, 3, VoxelMat::Trim);
-            // Prominent dramatic upper pitched roof with flared eaves
+            g.fill_story_box(2, 6, 2, 10, 8, 10, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 0);
+            // Prominent upper pitched roof with flared eaves (`y=8..12` = 60%..100%)
+            g.fill(0, 8, 0, 12, 9, 12, VoxelMat::Roof);
             g.fill(1, 9, 1, 11, 10, 11, VoxelMat::Roof);
             g.fill(2, 10, 2, 10, 11, 10, VoxelMat::Roof);
             g.fill(4, 11, 3, 8, 12, 9, VoxelMat::Roof);
@@ -685,40 +678,37 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
         // 9: Sawtooth-Roof Industrial Factory + Tall Smokestack (Industrial)
         9 => {
             let mut g = VoxelGrid::new(14, 13, 12);
-            g.fill(0, 0, 0, 14, 2, 12, VoxelMat::Foundation);
-            // Main factory hall
-            g.fill_story_box(0, 2, 1, 14, 6, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 3, 2, 2);
-            // Loading dock canopy
-            g.fill(2, 4, 0, 8, 5, 1, VoxelMat::Trim);
+            g.fill(0, 0, 1, 14, 2, 11, VoxelMat::Foundation);
+            // Main factory hall (`0..14 x 1..11`, matches Hero arch 9 1:1!)
+            g.fill_story_box(0, 2, 1, 14, 7, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 3, 2, 2);
+            // Loading dock canopy on front (+Z)
+            g.fill(4, 4, 11, 10, 5, 12, VoxelMat::Trim);
             // 3 iconic angled sawtooth skylight roof bays!
             for bay in 0..3usize {
                 let x0 = bay * 4 + 1;
-                g.fill(x0, 6, 1, x0 + 4, 7, 11, VoxelMat::Roof);
-                g.fill(x0, 7, 1, x0 + 3, 8, 11, VoxelMat::Roof);
-                g.fill(x0, 8, 1, x0 + 2, 9, 11, VoxelMat::Roof);
-                // Vertical clerestory glass face on steep side of each sawtooth!
-                g.fill(x0, 6, 2, x0 + 1, 9, 10, VoxelMat::Window);
+                g.fill(x0, 7, 1, x0 + 4, 8, 11, VoxelMat::Roof);
+                g.fill(x0, 8, 1, x0 + 3, 9, 11, VoxelMat::Roof);
+                g.fill(x0, 9, 1, x0 + 2, 10, 11, VoxelMat::Roof);
+                g.fill(x0, 7, 2, x0 + 1, 10, 10, VoxelMat::Window);
             }
-            // Tall industrial smokestack on corner
-            g.fill(11, 2, 8, 13, 12, 10, VoxelMat::MetalStack);
-            g.fill(11, 12, 8, 13, 13, 10, VoxelMat::Trim);
+            // Tall industrial smokestack on rear-right corner (matches Hero arch 9!)
+            g.fill(11, 2, 2, 13, 12, 4, VoxelMat::MetalStack);
+            g.fill(11, 12, 2, 13, 13, 4, VoxelMat::Trim);
             g.to_mesh(2)
         }
 
-        // 10: Broad Logistics Warehouse with Clerestory & Loading Bays (Industrial)
+        // 10: Broad Logistics Warehouse with Clerestory & Front (+Z) Loading Bays (Industrial)
         10 => {
             let mut g = VoxelGrid::new(14, 8, 12);
-            g.fill(0, 0, 0, 14, 2, 12, VoxelMat::Foundation);
-            // Low wide warehouse hall with structural ribs
+            g.fill(0, 0, 1, 14, 2, 11, VoxelMat::Foundation);
             g.fill(0, 2, 1, 14, 6, 11, VoxelMat::WallPrimary);
             for x in [0, 3, 6, 10, 13] {
                 g.fill(x, 2, 1, x + 1, 6, 11, VoxelMat::WallAccent);
             }
-            // High clerestory window ribbon along both long sides
             g.fill(1, 5, 1, 13, 6, 2, VoxelMat::Window);
             g.fill(1, 5, 10, 13, 6, 11, VoxelMat::Window);
-            // Freight bay doors + canopy
-            g.fill(2, 2, 0, 12, 3, 1, VoxelMat::Trim);
+            // Freight bay canopy on front (+Z)
+            g.fill(3, 4, 11, 11, 5, 12, VoxelMat::Trim);
             // Gently gabled low metal roof + exhaust vents
             g.fill(0, 6, 1, 14, 7, 11, VoxelMat::Roof);
             g.fill(1, 7, 3, 13, 8, 9, VoxelMat::Roof);
@@ -730,19 +720,16 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
         // 11: Twin Industrial Silos & Processing Control Plant (Industrial)
         _ => {
             let mut g = VoxelGrid::new(12, 15, 12);
-            g.fill(0, 0, 0, 12, 2, 12, VoxelMat::Foundation);
-            // Twin octagonal-voxel silos on left half (y=2..13)
-            for &cz in &[3usize, 8usize] {
-                g.fill(1, 2, cz - 1, 5, 13, cz + 2, VoxelMat::MetalStack);
-                g.fill(2, 2, cz - 2, 4, 13, cz + 3, VoxelMat::MetalStack);
-                g.fill(2, 13, cz - 1, 4, 14, cz + 2, VoxelMat::Roof);
+            g.fill(0, 0, 1, 12, 2, 11, VoxelMat::Foundation);
+            // Main processing plant base (`0..12 x 1..11`, matches Hero arch 11 1:1!)
+            g.fill_story_box(0, 2, 1, 12, 10, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            g.fill(0, 10, 1, 12, 11, 11, VoxelMat::Roof);
+            // Twin silos rising cleanly from rear half (`z=2..6`) matching Hero arch 11!
+            for &cx in &[3usize, 9usize] {
+                g.fill(cx - 2, 10, 2, cx + 1, 14, 6, VoxelMat::MetalStack);
+                g.fill(cx - 2, 14, 2, cx + 1, 15, 6, VoxelMat::Roof);
             }
-            // Elevated overhead conveyor gantry linking silos to plant
-            g.fill(3, 10, 3, 10, 11, 9, VoxelMat::Trim);
-            // Right-side boxy control & processing building
-            g.fill_story_box(6, 2, 2, 12, 10, 10, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            g.fill(6, 10, 2, 12, 11, 10, VoxelMat::Roof);
-            g.fill(9, 10, 7, 10, 15, 8, VoxelMat::MetalStack); // exhaust pipe
+            g.fill(3, 13, 3, 9, 14, 5, VoxelMat::Trim);
             g.to_mesh(2)
         }
     }
