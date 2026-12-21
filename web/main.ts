@@ -35,11 +35,19 @@ function showError(err: unknown) {
   console.error(err);
 }
 
-function getDprCap(mobile: boolean, quality: number): number {
+function getPixelBudget(mobile: boolean, quality: number): { dprCap: number; maxPixels: number } {
   if (mobile) {
-    return quality === 0 ? 0.78 : quality === 1 ? 1.0 : 1.35;
+    return quality === 0
+      ? { dprCap: 0.78, maxPixels: 620_000 }
+      : quality === 1
+      ? { dprCap: 1.0, maxPixels: 1_050_000 }
+      : { dprCap: 1.35, maxPixels: 1_850_000 };
   }
-  return quality === 0 ? 0.9 : quality === 1 ? 1.25 : Math.min(window.devicePixelRatio || 1, 2.0);
+  return quality === 0
+    ? { dprCap: 0.9, maxPixels: 1_050_000 }   // ~720p
+    : quality === 1
+    ? { dprCap: 1.15, maxPixels: 2_150_000 }  // ~1080p (crisply upscaled via FSR RCAS on 3K/4K displays!)
+    : { dprCap: Math.min(window.devicePixelRatio || 1, 2.0), maxPixels: 8_500_000 }; // native up to 4K
 }
 
 async function boot() {
@@ -48,8 +56,12 @@ async function boot() {
   const forceForwardZ = params.get('revz') === '0';
   let quality = isTouchDevice ? 0 : 1;
   const applyCanvasSize = (eng?: SeamoonEngine) => {
-    const cap = getDprCap(isTouchDevice, quality);
-    const dpr = Math.min(window.devicePixelRatio || 1, cap);
+    const { dprCap, maxPixels } = getPixelBudget(isTouchDevice, quality);
+    let dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+    const cssArea = Math.max(1, window.innerWidth * window.innerHeight);
+    if (cssArea * dpr * dpr > maxPixels) {
+      dpr = Math.sqrt(maxPixels / cssArea);
+    }
     const w = Math.max(1, Math.round(window.innerWidth * dpr));
     const h = Math.max(1, Math.round(window.innerHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) {

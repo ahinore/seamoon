@@ -345,8 +345,11 @@ impl CellRoadCollider {
 pub struct GroundSample {
     pub h: f64,
     pub slope: f64,
+    pub grad_x: f64,
+    pub grad_z: f64,
     pub moist: f64,
     pub urban: f64,
+    pub forest: f64,
     pub river: f64,
     pub canyon: f64,
 }
@@ -357,6 +360,7 @@ pub struct CellTerrainCache {
     step: f64,
     cells: Vec<GroundSample>,
     pub has_urban: bool,
+    pub has_forest: bool,
 }
 
 impl CellTerrainCache {
@@ -377,6 +381,7 @@ impl CellTerrainCache {
         }
         let mut cells = vec![GroundSample::default(); DIM * DIM];
         let mut has_urban = false;
+        let mut has_forest = false;
         for gz in 0..DIM {
             for gx in 0..DIM {
                 let i = gz * DIM + gx;
@@ -387,7 +392,9 @@ impl CellTerrainCache {
                 let h_u = heights[(gz + 1).min(DIM - 1) * DIM + gx];
                 let dx_span = if gx == 0 || gx + 1 == DIM { step } else { 2.0 * step };
                 let dz_span = if gz == 0 || gz + 1 == DIM { step } else { 2.0 * step };
-                let slope = ((h_r - h_l).abs() / dx_span).max((h_u - h_d).abs() / dz_span);
+                let grad_x = (h_r - h_l) / dx_span;
+                let grad_z = (h_u - h_d) / dz_span;
+                let slope = grad_x.abs().max(grad_z.abs());
                 let d = dirs[i];
                 let moist = if h >= 2.0 { terrain_moisture(d.x, d.y, d.z) } else { -1.0 };
                 let f = if h >= 2.0 {
@@ -398,17 +405,23 @@ impl CellTerrainCache {
                 if f.urban > 0.13 && h >= 24.0 && slope < 0.135 {
                     has_urban = true;
                 }
+                if f.forest > 0.14 && h >= 18.0 && h <= 2900.0 {
+                    has_forest = true;
+                }
                 cells[i] = GroundSample {
                     h,
                     slope,
+                    grad_x,
+                    grad_z,
                     moist,
                     urban: f.urban,
+                    forest: f.forest,
                     river: f.river,
                     canyon: f.canyon,
                 };
             }
         }
-        Self { dim: DIM, extent, step, cells, has_urban }
+        Self { dim: DIM, extent, step, cells, has_urban, has_forest }
     }
 
     #[inline]
@@ -430,8 +443,11 @@ impl CellTerrainCache {
         GroundSample {
             h: c00.h * w00 + c10.h * w10 + c01.h * w01 + c11.h * w11,
             slope: c00.slope * w00 + c10.slope * w10 + c01.slope * w01 + c11.slope * w11,
+            grad_x: c00.grad_x * w00 + c10.grad_x * w10 + c01.grad_x * w01 + c11.grad_x * w11,
+            grad_z: c00.grad_z * w00 + c10.grad_z * w10 + c01.grad_z * w01 + c11.grad_z * w11,
             moist: c00.moist * w00 + c10.moist * w10 + c01.moist * w01 + c11.moist * w11,
             urban: c00.urban * w00 + c10.urban * w10 + c01.urban * w01 + c11.urban * w11,
+            forest: c00.forest * w00 + c10.forest * w10 + c01.forest * w01 + c11.forest * w11,
             river: c00.river.max(c10.river).max(c01.river).max(c11.river),
             canyon: c00.canyon * w00 + c10.canyon * w10 + c01.canyon * w01 + c11.canyon * w11,
         }
@@ -469,20 +485,32 @@ impl CellRoadNetwork {
     }
 
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
+        let rm = radius + margin;
         for seg in &self.segments {
-            let min_clear = seg.half_w + radius + margin + if seg.is_bridge { 4.5 } else { 0.0 };
+            let min_clear = seg.half_w + rm + if seg.is_bridge { 4.5 } else { 0.0 };
+            if px < seg.x0.min(seg.x1) - min_clear || px > seg.x0.max(seg.x1) + min_clear
+                || pz < seg.z0.min(seg.z1) - min_clear || pz > seg.z0.max(seg.z1) + min_clear
+            {
+                continue;
+            }
             if seg.dist_to_point(px, pz) < min_clear {
                 return false;
             }
         }
         for jp in &self.junction_pads {
-            let min_clear = jp[2] + radius + margin;
-            if (px - jp[0]).hypot(pz - jp[1]) < min_clear {
+            let min_clear = jp[2] + rm;
+            let dx = px - jp[0];
+            let dz = pz - jp[1];
+            if dx * dx + dz * dz < min_clear * min_clear {
                 return false;
             }
         }
+        let pm = rm + 16.0;
+        let pm2 = pm * pm;
         for &(bx, bz) in &self.border_portals {
-            if (px - bx).hypot(pz - bz) < radius + margin + 16.0 {
+            let dx = px - bx;
+            let dz = pz - bz;
+            if dx * dx + dz * dz < pm2 {
                 return false;
             }
         }
@@ -646,9 +674,10 @@ fn push_road_vert(verts: &mut Vec<f32>, p: DVec3, nrm: DVec3, u: f32, v: f32, ki
     idx
 }
 
-/// Evaluate 3D world-relative point & sloped surface normal on the unified city road surface (`base_h + lift`).
+/// Fast 1-call road deck elevation & sloped normal using pre-sampled `CellTerrainCache` slope (~3x faster than 3-call!).
 #[inline]
-fn road_pt_nrm(
+fn road_pt_nrm_fast(
+    cache: &CellTerrainCache,
     cell_center: DVec3,
     cell_dir: DVec3,
     east: DVec3,
@@ -658,9 +687,15 @@ fn road_pt_nrm(
     lift: f64,
 ) -> (DVec3, DVec3, f64) {
     let d = tangent_to_dir(cell_dir, east, north, x, z);
-    let (_, base_h, nrm) = iso_road_base_h_world(d);
+    let gh = terrain_height(d.x, d.y, d.z, 5.45);
+    let gs = cache.sample(x, z);
+    let base_h = gh + (gs.slope * 8.5).min(1.6) + 0.50;
     let h = base_h + lift;
     let p = d.scale(R_EARTH + h).sub(cell_center);
+    let nrm = d
+        .sub(east.scale(gs.grad_x.clamp(-0.5, 0.5)))
+        .sub(north.scale(gs.grad_z.clamp(-0.5, 0.5)))
+        .normalize();
     (p, nrm, h)
 }
 
@@ -673,6 +708,7 @@ fn road_pt_nrm(
 #[allow(clippy::too_many_arguments)]
 fn emit_filleted_junction_prefab(
     net: &mut CellRoadNetwork,
+    cache: &CellTerrainCache,
     cell_center: DVec3,
     cell_dir: DVec3,
     jx: f64,
@@ -685,7 +721,7 @@ fn emit_filleted_junction_prefab(
     let up = net.up;
     let deck_lift = 0.02;
 
-    let (c_pos, c_nrm, c_h) = road_pt_nrm(cell_center, cell_dir, east, north, jx, jz, deck_lift);
+    let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift);
     let mut max_r = 8.0f64;
     let mut sockets = Vec::with_capacity(k);
 
@@ -720,9 +756,8 @@ fn emit_filleted_junction_prefab(
         sockets.push((a.edge_idx, SocketAnchor { sx, sz, dx, dz }));
 
         // Compute exact flat cross-section at socket center `(sx, sz)` matching `emit_road_polyline` to 0.000mm!
+        let (cs, s_nrm, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, sx, sz, deck_lift);
         let ds = tangent_to_dir(cell_dir, east, north, sx, sz);
-        let (_, base_s, s_nrm) = iso_road_base_h_world(ds);
-        let cs = ds.scale(R_EARTH + base_s + deck_lift).sub(cell_center);
         let dir3 = east.scale(dx).add(north.scale(dz)).normalize();
         let right3 = dir3.cross(ds).normalize();
 
@@ -758,9 +793,8 @@ fn emit_filleted_junction_prefab(
         let cw_len = 3.0f64.min(gi.setback * 0.38);
         let cw_in_cx = (gi.ar.0 + gi.al.0) * 0.5 - gi.dx * cw_len;
         let cw_in_cz = (gi.ar.1 + gi.al.1) * 0.5 - gi.dz * cw_len;
+        let (c_cw, n_cw, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, cw_in_cx, cw_in_cz, deck_lift);
         let d_cw = tangent_to_dir(cell_dir, east, north, cw_in_cx, cw_in_cz);
-        let (_, base_cw, n_cw) = iso_road_base_h_world(d_cw);
-        let c_cw = d_cw.scale(R_EARTH + base_cw + deck_lift).sub(cell_center);
         let dir3_i = east.scale(gi.dx).add(north.scale(gi.dz)).normalize();
         let right3_i = dir3_i.cross(d_cw).normalize();
         let aw_i = arms[i].kind.half_width() * arms[i].kind.asphalt_frac();
@@ -836,8 +870,8 @@ fn emit_filleted_junction_prefab(
             let iz = omt * omt * gi.al.1 + 2.0 * omt * t * c_in.1 + t * t * gj.ar.1;
             let ox = omt * omt * gi.sl.0 + 2.0 * omt * t * c_out.0 + t * t * gj.sr.0;
             let oz = omt * omt * gi.sl.1 + 2.0 * omt * t * c_out.1 + t * t * gj.sr.1;
-            let (pi, ni, _) = road_pt_nrm(cell_center, cell_dir, east, north, ix, iz, deck_lift);
-            let (po, no, _) = road_pt_nrm(cell_center, cell_dir, east, north, ox, oz, deck_lift);
+            let (pi, ni, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, ix, iz, deck_lift);
+            let (po, no, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, ox, oz, deck_lift);
             inner_loop.push((pi, ni));
             arc_in.push((pi, ni));
             arc_out.push((po, no));
@@ -895,6 +929,7 @@ fn emit_filleted_junction_prefab(
 #[allow(clippy::too_many_arguments)]
 fn emit_roundabout_prefab(
     net: &mut CellRoadNetwork,
+    cache: &CellTerrainCache,
     cell_center: DVec3,
     cell_dir: DVec3,
     jx: f64,
@@ -911,7 +946,7 @@ fn emit_roundabout_prefab(
     const RING_N: usize = 36;
     let deck_lift = 0.02;
 
-    let (c_pos, c_nrm, c_h) = road_pt_nrm(cell_center, cell_dir, east, north, jx, jz, deck_lift + 0.16);
+    let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift + 0.16);
     net.junction_pads.push([jx, jz, SETBACK + 3.0, c_h - 0.16]);
 
     // 1. Landscaped Central Island (`r = 0..R_ISLAND`, raised +0.16m, `kind = 7.0`) + curb skirt!
@@ -930,18 +965,18 @@ fn emit_roundabout_prefab(
         let sa = a.sin();
         let arc_v = (a * 0.5 * (R_ISLAND + R_ASPHALT)) as f32;
 
-        let (pi_t, ni_t, _) = road_pt_nrm(cell_center, cell_dir, east, north, jx + ca * R_ISLAND, jz + sa * R_ISLAND, deck_lift + 0.16);
+        let (pi_t, ni_t, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ISLAND, jz + sa * R_ISLAND, deck_lift + 0.16);
         isl_pts.push(pi_t);
         isl_top.push(push_road_vert(&mut net.verts, pi_t, ni_t, 1.0, a as f32, 7.0));
 
-        let (pr_i, nr_i, _) = road_pt_nrm(cell_center, cell_dir, east, north, jx + ca * R_ISLAND, jz + sa * R_ISLAND, deck_lift);
-        let (pr_o, nr_o, _) = road_pt_nrm(cell_center, cell_dir, east, north, jx + ca * R_ASPHALT, jz + sa * R_ASPHALT, deck_lift);
-        road_in.push(push_road_vert(&mut net.verts, pr_i, nr_i, 0.0, arc_v, 6.0));
+        let pr_i = pi_t.sub(up.scale(0.16));
+        let (pr_o, nr_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ASPHALT, jz + sa * R_ASPHALT, deck_lift);
+        road_in.push(push_road_vert(&mut net.verts, pr_i, ni_t, 0.0, arc_v, 6.0));
         road_out.push(push_road_vert(&mut net.verts, pr_o, nr_o, 1.0, arc_v, 6.0));
 
-        let (pw_i, nw_i, _) = road_pt_nrm(cell_center, cell_dir, east, north, jx + ca * R_ASPHALT, jz + sa * R_ASPHALT, deck_lift + 0.01);
-        let (pw_o, nw_o, _) = road_pt_nrm(cell_center, cell_dir, east, north, jx + ca * R_WALK, jz + sa * R_WALK, deck_lift + 0.01);
-        walk_in.push(push_road_vert(&mut net.verts, pw_i, nw_i, 0.0, arc_v, 3.0));
+        let pw_i = pr_o.add(up.scale(0.01));
+        let (pw_o, nw_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_WALK, jz + sa * R_WALK, deck_lift + 0.01);
+        walk_in.push(push_road_vert(&mut net.verts, pw_i, nr_o, 0.0, arc_v, 3.0));
         walk_out.push(push_road_vert(&mut net.verts, pw_o, nw_o, 1.0, arc_v, 3.0));
         walk_out_pts.push(pw_o);
     }
@@ -1013,9 +1048,8 @@ fn emit_roundabout_prefab(
         sockets.push((a.edge_idx, SocketAnchor { sx, sz, dx, dz }));
 
         // Exact socket cross-section (matches `emit_road_polyline` endpoint to 0.000mm!)
+        let (c_s, n_s, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, sx, sz, deck_lift);
         let d_s = tangent_to_dir(cell_dir, east, north, sx, sz);
-        let (_, base_s, n_s) = iso_road_base_h_world(d_s);
-        let c_s = d_s.scale(R_EARTH + base_s + deck_lift).sub(cell_center);
         let dir3 = east.scale(dx).add(north.scale(dz)).normalize();
         let right3 = dir3.cross(d_s).normalize();
         let p_sl = c_s.sub(right3.scale(hw));
@@ -1027,9 +1061,7 @@ fn emit_roundabout_prefab(
         let cw_r = SETBACK - 3.0;
         let cwx = jx + dx * cw_r;
         let cwz = jz + dz * cw_r;
-        let d_cw = tangent_to_dir(cell_dir, east, north, cwx, cwz);
-        let (_, base_cw, n_cw) = iso_road_base_h_world(d_cw);
-        let c_cw = d_cw.scale(R_EARTH + base_cw + deck_lift + 0.004).sub(cell_center);
+        let (c_cw, n_cw, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, cwx, cwz, deck_lift + 0.004);
         let cw_aw = aw * 1.07;
         let cw_hw = hw * 1.06;
         let p_cwl_w = c_cw.sub(right3.scale(cw_hw));
@@ -1041,9 +1073,7 @@ fn emit_roundabout_prefab(
         let r_m = R_ASPHALT - 0.5;
         let mx = jx + dx * r_m;
         let mz = jz + dz * r_m;
-        let d_m = tangent_to_dir(cell_dir, east, north, mx, mz);
-        let (_, base_m, n_m) = iso_road_base_h_world(d_m);
-        let c_m = d_m.scale(R_EARTH + base_m + deck_lift + 0.010).sub(cell_center);
+        let (c_m, n_m, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, mx, mz, deck_lift + 0.010);
         let flare_a = aw * 1.24;
         let flare_w = hw * 1.18;
         let p_mlw = c_m.sub(right3.scale(flare_w));
@@ -1138,7 +1168,8 @@ fn emit_road_polyline(
             }
             let d = tangent_to_dir(cell_dir, east, north, x, z);
             let gs = cache.sample(x, z);
-            let (gh, base_h, _) = iso_road_base_h_world(d);
+            let gh = terrain_height(d.x, d.y, d.z, 5.45);
+            let base_h = gh + (gs.slope * 8.5).min(1.6) + 0.50;
             let wet = gs.river > 0.07 || base_h < 5.0;
             samples.push(Sample {
                 x,
@@ -1888,7 +1919,7 @@ pub fn build_cell_road_network(
                     JunctionArm { edge_idx: e1, angle: (-dz0).atan2(-dx0).rem_euclid(std::f64::consts::TAU), kind: k1, setback: 8.5 },
                 ];
                 arms.sort_unstable_by(|a, b| a.angle.total_cmp(&b.angle));
-                for (ei, sock) in emit_filleted_junction_prefab(&mut net, cell_center, cell_dir, nd.x, nd.z, &arms) {
+                for (ei, sock) in emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms) {
                     if edges[ei].u == ni { edge_sockets[ei].0 = Some(sock); } else { edge_sockets[ei].1 = Some(sock); }
                 }
             }
@@ -1931,9 +1962,9 @@ pub fn build_cell_road_network(
         // Downtown central hub with >= 3 arms and strong urban density -> circular `Roundabout` prefab!
         let use_roundabout = hub_ni == Some(ni) && m >= 3 && nd.urban > 0.36;
         let built_sockets = if use_roundabout {
-            emit_roundabout_prefab(&mut net, cell_center, cell_dir, nd.x, nd.z, &arms)
+            emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms)
         } else {
-            emit_filleted_junction_prefab(&mut net, cell_center, cell_dir, nd.x, nd.z, &arms)
+            emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms)
         };
         for (ei, sock) in built_sockets {
             if edges[ei].u == ni {

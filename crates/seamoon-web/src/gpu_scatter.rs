@@ -547,13 +547,8 @@ impl GpuScatterSystem {
 
         let f = self.frame;
         let mut built_this_frame = 0usize;
-        let build_cap = if !allow_new_builds {
-            0
-        } else if self.mobile {
-            1
-        } else {
-            2
-        };
+        // Strictly cap to 1 scatter cell build per frame so frame pacing stays silky-smooth!
+        let build_cap = if !allow_new_builds { 0 } else { 1 };
         let t_build0 = js_sys::Date::now();
 
         for &(ck, _) in &cells {

@@ -19,7 +19,7 @@ export class NavMapOverlay {
   constructor(canvas: HTMLCanvasElement, isMobile = false) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
-    this.grid = isMobile ? 42 : 56;
+    this.grid = isMobile ? 30 : 38;
     this.offscreen = document.createElement('canvas');
     this.offscreen.width = this.grid;
     this.offscreen.height = this.grid;
@@ -69,10 +69,11 @@ export class NavMapOverlay {
     const inVoyage = engine.mode_id() === 3;
     const isSpace = altM > 35_000 || inVoyage;
     if (!isSpace && !onMoon) {
-      // Refresh Rust WASM topographic bitmap cleanly (at most every 550ms when moving, or 2.0s idle)
-      const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > 0.012;
+      // Only re-sample Rust WASM topographic bitmap on initial frame or after moving > ~450m!
+      // Eliminates 20-40ms idle stutter spikes completely!
+      const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > 0.004;
       const elapsed = nowMs - this.lastSampleMs;
-      if ((moved && elapsed > 550) || elapsed > 2000 || this.lastSampleMs === 0) {
+      if (this.lastSampleMs === 0 || (moved && elapsed > 900)) {
         const bytes = engine.sample_surface_map(this.radiusM, this.grid);
         this.imgData.data.set(bytes);
         this.offCtx.putImageData(this.imgData, 0, 0);

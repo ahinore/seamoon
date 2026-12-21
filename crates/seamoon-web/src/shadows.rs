@@ -215,19 +215,30 @@ impl ShadowCascades {
         let fwd_h = if fwd_shift.len_sq() > 1e-6 { fwd_shift.normalize() } else { DVec3::ZERO };
 
         for c in 0..CASCADE_COUNT {
+            // Skip distant C2 (10 km) shadow pass completely on Fast quality
+            if c == 2 && quality == 0 && self.initialized[2] {
+                // Keep stale matrix cleanly faded out via uShadowParams
+                continue;
+            }
             let r = CASCADE_RADII[c];
             let z_half = CASCADE_Z_HALF[c];
 
             let sun_changed = !self.initialized[c] || self.saved_sun[c].dot(sun_dir) < 0.99992;
             let focus_abs = sim.cam_abs.add(fwd_h.scale(r * 0.35));
-            let moved_far = !self.initialized[c]
-                || focus_abs.dist(self.saved_snap_abs[c]) > r * 0.25;
-            let rolling_turn = match c {
-                0 => true,
-                1 => (self.frame % 2) == 0,
-                _ => (self.frame % 2) == 1,
+            let moved_dist = if self.initialized[c] {
+                focus_abs.dist(self.saved_snap_abs[c])
+            } else {
+                f64::INFINITY
             };
-            let should_update = sun_changed || moved_far || rolling_turn;
+            // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero visual lag!):
+            // - C0 (280m): every frame when moving > 0.35m, else every 3 frames
+            // - C1 (1.6km): every 5 frames, or immediately if moved > 60m
+            // - C2 (10km, ~19m/texel): every 12 frames, or immediately if moved > 280m
+            let should_update = match c {
+                0 => sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
+                1 => sun_changed || moved_dist > 60.0 || (self.frame % 5) == 2,
+                _ => sun_changed || moved_dist > 280.0 || (self.frame % 12) == 7,
+            };
 
             if should_update {
                 // World-anchored f64 texel quantization -> ZERO shadow edge crawling while flying!

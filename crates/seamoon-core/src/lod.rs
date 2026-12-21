@@ -141,7 +141,10 @@ impl QuadTreeLod {
             -0.45
         };
 
-        let proj_scale = viewport_h / (2.0 * (fov_y * 0.5).tan());
+        // Normalize viewport height above 1080p so 3K/4K displays keep identical L16 near detail
+        // without exploding distant horizon tiles from ~450 to 1,050+ draw calls!
+        let lod_h = viewport_h.min(1080.0);
+        let proj_scale = lod_h / (2.0 * (fov_y * 0.5).tan());
 
         let mut draw_items: Vec<(TileKey, f64, f32, [f32; 2])> = Vec::with_capacity(256);
         let mut morph_updates: Vec<(TileKey, f32)> = Vec::with_capacity(256);

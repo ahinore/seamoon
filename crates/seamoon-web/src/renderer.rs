@@ -357,8 +357,8 @@ impl WebGlRenderer {
             radius: R_EARTH,
             max_elev: MAX_ELEV,
             res: e_res,
-            tau_px: if mobile { 9.0 } else { 3.8 },
-            cap_px: if mobile { 1050.0 } else { 580.0 },
+            tau_px: if mobile { 10.5 } else { 4.6 },
+            cap_px: if mobile { 1150.0 } else { 660.0 },
             max_level: 16,
             cache_limit: if mobile { 380 } else { 720 },
             build_budget_per_frame: if mobile { 8 } else { 14 },
@@ -368,8 +368,8 @@ impl WebGlRenderer {
             radius: R_EARTH,
             max_elev: 50.0,
             res: s_res,
-            tau_px: if mobile { 11.0 } else { 6.5 },
-            cap_px: if mobile { 1300.0 } else { 850.0 },
+            tau_px: if mobile { 11.0 } else { 7.0 },
+            cap_px: if mobile { 1350.0 } else { 880.0 },
             max_level: 13,
             cache_limit: if mobile { 200 } else { 340 },
             build_budget_per_frame: if mobile { 6 } else { 10 },
@@ -551,9 +551,9 @@ impl WebGlRenderer {
             (true, 0) => { self.earth_lod.cfg.cap_px = 1150.0; self.earth_lod.cfg.tau_px = 10.5; self.sea_lod.cfg.cap_px = 1350.0; }
             (true, 1) => { self.earth_lod.cfg.cap_px = 900.0; self.earth_lod.cfg.tau_px = 7.5; self.sea_lod.cfg.cap_px = 1060.0; }
             (true, _) => { self.earth_lod.cfg.cap_px = 700.0; self.earth_lod.cfg.tau_px = 5.5; self.sea_lod.cfg.cap_px = 860.0; }
-            (false, 0) => { self.earth_lod.cfg.cap_px = 860.0; self.earth_lod.cfg.tau_px = 6.5; self.sea_lod.cfg.cap_px = 1040.0; }
-            (false, 1) => { self.earth_lod.cfg.cap_px = 580.0; self.earth_lod.cfg.tau_px = 3.8; self.sea_lod.cfg.cap_px = 780.0; }
-            (false, _) => { self.earth_lod.cfg.cap_px = 460.0; self.earth_lod.cfg.tau_px = 2.8; self.sea_lod.cfg.cap_px = 640.0; }
+            (false, 0) => { self.earth_lod.cfg.cap_px = 920.0; self.earth_lod.cfg.tau_px = 7.0; self.sea_lod.cfg.cap_px = 1120.0; }
+            (false, 1) => { self.earth_lod.cfg.cap_px = 660.0; self.earth_lod.cfg.tau_px = 4.6; self.sea_lod.cfg.cap_px = 880.0; }
+            (false, _) => { self.earth_lod.cfg.cap_px = 480.0; self.earth_lod.cfg.tau_px = 3.0; self.sea_lod.cfg.cap_px = 660.0; }
         }
         let _ = self.rebuild_cloud_rt();
     }
@@ -604,24 +604,11 @@ impl WebGlRenderer {
         } else {
             None
         };
-        let t_e0 = js_sys::Date::now();
-        let earth_plan = self.earth_lod.update_with_lookahead(
-            sim.cam_abs, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
-        );
-        let t_s0 = js_sys::Date::now();
-        let sea_plan = self.sea_lod.update_with_lookahead(
-            sim.cam_abs, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
-        );
-
-        let late_visible = earth_plan.late_count > 0 || moon_plan.as_ref().map_or(false, |m| m.late_count > 0);
-        let (build_budget_ms, max_earth_builds, max_sea_builds) =
-            self.governor.budget(self.mobile, in_voyage, late_visible);
-
         let mut moon_built = 0usize;
         if let Some(mp) = &moon_plan {
             self.moon_gpu.evict(gl, &mp.evicted);
             for (idx, &(k, _)) in mp.build_queue.iter().enumerate() {
-                if idx >= max_earth_builds || (idx > 0 && (js_sys::Date::now() - t0) >= build_budget_ms) {
+                if idx >= 4 || (idx > 0 && (js_sys::Date::now() - t0) >= 4.0) {
                     break;
                 }
                 self.moon_gpu.build_and_upload(gl, k)?;
@@ -630,6 +617,14 @@ impl WebGlRenderer {
             }
         }
         let moon_lod_ms = (js_sys::Date::now() - t_m0) as f32;
+
+        let t_e0 = js_sys::Date::now();
+        let earth_plan = self.earth_lod.update_with_lookahead(
+            sim.cam_abs, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
+        );
+        let late_visible = earth_plan.late_count > 0 || moon_plan.as_ref().map_or(false, |m| m.late_count > 0);
+        let (build_budget_ms, max_earth_builds, max_sea_builds) =
+            self.governor.budget(self.mobile, in_voyage, late_visible);
 
         let mut earth_built = 0usize;
         self.earth_gpu.evict(gl, &earth_plan.evicted);
@@ -651,6 +646,10 @@ impl WebGlRenderer {
         }
         let earth_lod_ms = (js_sys::Date::now() - t_e0) as f32;
 
+        let t_s0 = js_sys::Date::now();
+        let sea_plan = self.sea_lod.update_with_lookahead(
+            sim.cam_abs, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
+        );
         let mut sea_built = 0usize;
         self.sea_gpu.evict(gl, &sea_plan.evicted);
         if !near_moon && earth_alt_km < 140.0 {
@@ -668,10 +667,11 @@ impl WebGlRenderer {
         let sea_lod_ms = (js_sys::Date::now() - t_s0) as f32;
 
         // Pack batched instanced Forest Trees & 3D Procedural Cities anchored to canonical L13 cells!
-        // Skip generating NEW scatter cells during high-speed Voyage takeoff, but always allow fast streaming
-        // when cruising/hovering near Earth so cities & forests appear immediately!
+        // Never stack a new scatter cell build on top of heavy terrain tile builds on the same frame!
         let t_sc0 = js_sys::Date::now();
-        let allow_new_scatter = !in_voyage && (js_sys::Date::now() - t0) < build_budget_ms + 3.0;
+        let allow_new_scatter = !in_voyage
+            && (earth_built + sea_built) <= 1
+            && (js_sys::Date::now() - t0) < build_budget_ms;
         let scatter_built = if !sim.on_moon && earth_alt_km < 24.0 {
             self.scatter.prepare_frame(
                 gl,
