@@ -68,6 +68,8 @@ pub struct RoadSegment {
     pub z0: f64,
     pub x1: f64,
     pub z1: f64,
+    pub h0: f64,
+    pub h1: f64,
     pub half_w: f64,
     pub kind: RoadKind,
     pub is_bridge: bool,
@@ -80,22 +82,214 @@ impl RoadSegment {
     }
 
     #[inline]
-    pub fn closest_point(&self, px: f64, pz: f64) -> (f64, f64, f64) {
+    pub fn closest_point_t(&self, px: f64, pz: f64) -> (f64, f64, f64, f64) {
         let vx = self.x1 - self.x0;
         let vz = self.z1 - self.z0;
         let l2 = vx * vx + vz * vz;
         if l2 < 1e-6 {
-            return (self.x0, self.z0, (px - self.x0).hypot(pz - self.z0));
+            return (self.x0, self.z0, (px - self.x0).hypot(pz - self.z0), 0.0);
         }
         let t = (((px - self.x0) * vx + (pz - self.z0) * vz) / l2).clamp(0.0, 1.0);
         let cx = self.x0 + vx * t;
         let cz = self.z0 + vz * t;
-        (cx, cz, (px - cx).hypot(pz - cz))
+        (cx, cz, (px - cx).hypot(pz - cz), t)
+    }
+
+    #[inline]
+    pub fn closest_point(&self, px: f64, pz: f64) -> (f64, f64, f64) {
+        let (cx, cz, d, _) = self.closest_point_t(px, pz);
+        (cx, cz, d)
     }
 
     #[inline]
     pub fn dist_to_point(&self, px: f64, pz: f64) -> f64 {
         self.closest_point(px, pz).2
+    }
+}
+
+/// Result of querying the drivable 3D surface (terrain + road deck + viaduct bridge) at a world position.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceHit {
+    /// Exact drivable surface altitude above sea level (or Moon datum), in meters.
+    pub height_m: f64,
+    /// True if on asphalt road or intersection pad.
+    pub is_road: bool,
+    /// True if on an elevated viaduct/bridge deck.
+    pub is_bridge: bool,
+    /// Optional bridge underside ceiling altitude (meters) when driving underneath a viaduct.
+    pub ceiling_m: Option<f64>,
+    /// Tire friction coefficient multiplier (1.18 asphalt, 0.85 grass/dirt, 0.65 sand/snow, 0.55 moon).
+    pub grip_mu: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BuildingCollider {
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub base_h: f32,
+    pub top_h: f32,
+}
+
+/// Compact per-L13-cell 3D road deck, viaduct guardrail & building collider kept in `TileScatter`.
+#[derive(Default)]
+pub struct CellRoadCollider {
+    pub center: DVec3,
+    pub east: DVec3,
+    pub north: DVec3,
+    pub up: DVec3,
+    pub segments: Vec<RoadSegment>,
+    /// `[jx, jz, radius, pad_h]`
+    pub junction_pads: Vec<[f64; 4]>,
+    pub buildings: Vec<BuildingCollider>,
+}
+
+impl CellRoadCollider {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.junction_pads.is_empty() && self.buildings.is_empty()
+    }
+
+    /// Query road/viaduct deck elevation at `pos_abs` given vehicle's current altitude `ref_alt_m` (meters above `R_EARTH`).
+    /// Returns `(best_deck_h, is_bridge, ceiling_under_bridge)`.
+    pub fn query_road_deck(&self, pos_abs: DVec3, ref_alt_m: f64) -> (Option<(f64, bool)>, Option<f64>) {
+        if self.segments.is_empty() && self.junction_pads.is_empty() {
+            return (None, None);
+        }
+        let rel = pos_abs.sub(self.center);
+        let px = rel.dot(self.east);
+        let pz = rel.dot(self.north);
+
+        let mut best: Option<(f64, bool)> = None;
+        let mut ceiling: Option<f64> = None;
+
+        for seg in &self.segments {
+            let pad = seg.half_w + 1.0;
+            if px < seg.x0.min(seg.x1) - pad || px > seg.x0.max(seg.x1) + pad
+                || pz < seg.z0.min(seg.z1) - pad || pz > seg.z0.max(seg.z1) + pad
+            {
+                continue;
+            }
+            let (_, _, dist, t) = seg.closest_point_t(px, pz);
+            if dist <= seg.half_w + 0.45 {
+                let deck_h = seg.h0 + (seg.h1 - seg.h0) * t;
+                let reachable = if seg.is_bridge {
+                    ref_alt_m >= deck_h - 3.8
+                } else {
+                    ref_alt_m >= deck_h - 5.5
+                };
+                if reachable {
+                    if best.map_or(true, |b| deck_h > b.0) {
+                        best = Some((deck_h, seg.is_bridge));
+                    }
+                } else if seg.is_bridge {
+                    // Driving underneath an elevated viaduct: record deck underside as ceiling!
+                    let under = deck_h - 1.55;
+                    if under > ref_alt_m {
+                        ceiling = Some(ceiling.map_or(under, |c| c.min(under)));
+                    }
+                }
+            }
+        }
+
+        for jp in &self.junction_pads {
+            let d = (px - jp[0]).hypot(pz - jp[1]);
+            if d <= jp[2] + 0.35 && ref_alt_m >= jp[3] - 4.5 {
+                if best.map_or(true, |b| jp[3] > b.0) {
+                    best = Some((jp[3], false));
+                }
+            }
+        }
+
+        (best, ceiling)
+    }
+
+    /// Resolve horizontal obstacle collisions against buildings and elevated viaduct parapets/guardrails!
+    /// Returns `(push_world_vec, hit_normal_opt)` in absolute tangent meters.
+    pub fn resolve_obstacles(
+        &self,
+        pos_abs: DVec3,
+        car_alt_m: f64,
+        car_radius: f64,
+        on_bridge: bool,
+    ) -> Option<(DVec3, DVec3)> {
+        if self.buildings.is_empty() && (!on_bridge || self.segments.is_empty()) {
+            return None;
+        }
+        let rel = pos_abs.sub(self.center);
+        let px = rel.dot(self.east);
+        let pz = rel.dot(self.north);
+
+        let mut total_push = DVec3::ZERO;
+        let mut hit_nrm = DVec3::ZERO;
+        let mut any_hit = false;
+
+        // 1. Solid building wall collisions (smooth slide-along-wall!)
+        for b in &self.buildings {
+            if car_alt_m < (b.base_h as f64) - 2.0 || car_alt_m > (b.top_h as f64) + 1.5 {
+                continue;
+            }
+            let dx = px - (b.x as f64);
+            let dz = pz - (b.z as f64);
+            let min_d = (b.radius as f64) + car_radius;
+            let d2 = dx * dx + dz * dz;
+            if d2 < min_d * min_d {
+                let d = d2.sqrt().max(1e-4);
+                let nx = dx / d;
+                let nz = dz / d;
+                let pen = min_d - d;
+                let wn = self.east.scale(nx).add(self.north.scale(nz));
+                total_push = total_push.add(wn.scale(pen));
+                hit_nrm = hit_nrm.add(wn);
+                any_hit = true;
+            }
+        }
+
+        // 2. Elevated viaduct concrete parapet guardrail containment!
+        if on_bridge {
+            let mut best_br: Option<(f64, f64, f64, f64)> = None; // (dist, cx, cz, half_w)
+            for seg in &self.segments {
+                if !seg.is_bridge {
+                    continue;
+                }
+                let pad = seg.half_w + 4.5;
+                if px < seg.x0.min(seg.x1) - pad || px > seg.x0.max(seg.x1) + pad
+                    || pz < seg.z0.min(seg.z1) - pad || pz > seg.z0.max(seg.z1) + pad
+                {
+                    continue;
+                }
+                let (cx, cz, dist, t) = seg.closest_point_t(px, pz);
+                let deck_h = seg.h0 + (seg.h1 - seg.h0) * t;
+                if (car_alt_m - deck_h).abs() < 4.5 && dist < seg.half_w + 3.5 {
+                    if best_br.map_or(true, |b| dist < b.0) {
+                        best_br = Some((dist, cx, cz, seg.half_w));
+                    }
+                }
+            }
+            if let Some((dist, cx, cz, hw)) = best_br {
+                let rail_lim = (hw - car_radius * 0.72).max(2.0);
+                if dist > rail_lim {
+                    let dx = cx - px;
+                    let dz = cz - pz;
+                    let dl = dx.hypot(dz).max(1e-4);
+                    let nx = dx / dl;
+                    let nz = dz / dl;
+                    let pen = dist - rail_lim;
+                    let wn = self.east.scale(nx).add(self.north.scale(nz));
+                    total_push = total_push.add(wn.scale(pen));
+                    hit_nrm = hit_nrm.add(wn);
+                    any_hit = true;
+                }
+            }
+        }
+
+        if any_hit {
+            let nlen = hit_nrm.len();
+            let nrm = if nlen > 1e-6 { hit_nrm.scale(1.0 / nlen) } else { DVec3::ZERO };
+            Some((total_push, nrm))
+        } else {
+            None
+        }
     }
 }
 
@@ -200,6 +394,7 @@ impl CellTerrainCache {
 pub struct CellRoadNetwork {
     pub segments: Vec<RoadSegment>,
     pub lot_edges: Vec<RoadSegment>,
+    pub junction_pads: Vec<[f64; 4]>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub east: DVec3,
@@ -215,6 +410,7 @@ impl CellRoadNetwork {
         Self {
             segments: Vec::new(),
             lot_edges: Vec::new(),
+            junction_pads: Vec::new(),
             verts: Vec::new(),
             indices: Vec::new(),
             east,
@@ -350,6 +546,7 @@ fn emit_intersection_pad(
     let d = tangent_to_dir(cell_dir, net.east, net.north, jx, jz);
     // Raised +0.055m above arterial/local decks -> ZERO Z-fighting and cleanly caps sidewalk/line overlaps!
     let pad_h = iso_road_base_h(d, gs) + 0.055;
+    net.junction_pads.push([jx, jz, radius, pad_h]);
     let center = d.scale(R_EARTH + pad_h).sub(cell_center);
     let up = net.up;
     let nf = [up.x as f32, up.y as f32, up.z as f32];
@@ -463,6 +660,8 @@ fn emit_road_polyline(
                     z0,
                     x1,
                     z1,
+                    h0: 0.0,
+                    h1: 0.0,
                     half_w: hw,
                     kind,
                     is_bridge: br,
@@ -515,13 +714,15 @@ fn emit_road_polyline(
         }
     }
 
-    // Record exact collision segments
+    // Record exact 3D collision segments (with exact deck_h at both endpoints!)
     for i in 0..(samples.len() - 1) {
         net.segments.push(RoadSegment {
             x0: samples[i].x,
             z0: samples[i].z,
             x1: samples[i + 1].x,
             z1: samples[i + 1].z,
+            h0: samples[i].deck_h,
+            h1: samples[i + 1].deck_h,
             half_w: hw,
             kind,
             is_bridge: samples[i].is_bridge || samples[i + 1].is_bridge,
@@ -748,7 +949,10 @@ pub fn build_cell_road_network(
                     continue;
                 }
 
-                let edge_seed = hubs[i].2 * 73856093 ^ hubs[i].3 * 19349663 ^ hubs[j].2 * 83492791 ^ hubs[j].3 * 297121507;
+                let edge_seed = hubs[i].2.wrapping_mul(73856093)
+                    ^ hubs[i].3.wrapping_mul(19349663)
+                    ^ hubs[j].2.wrapping_mul(83492791)
+                    ^ hubs[j].3.wrapping_mul(297121507);
                 let bend_sgn = (hash3a(hubs[i].2, hubs[j].3, 1, edge_seed) - 0.5) * 2.0;
                 let dx = b.0 - a.0;
                 let dz = b.1 - a.1;
@@ -1011,7 +1215,7 @@ pub fn build_cell_road_network(
                     // Keep minimum parallel spacing >= 40m so blocks always fit buildings cleanly!
                     let mx_m = 0.5 * (ray.x + nx);
                     let mz_m = 0.5 * (ray.z + nz);
-                    let seg_tmp = RoadSegment { x0: e.x0, z0: e.z0, x1: e.x1, z1: e.z1, half_w: e.kind.half_width(), kind: e.kind, is_bridge: false };
+                    let seg_tmp = RoadSegment { x0: e.x0, z0: e.z0, x1: e.x1, z1: e.z1, h0: 0.0, h1: 0.0, half_w: e.kind.half_width(), kind: e.kind, is_bridge: false };
                     let min_sep = if cos_par > 0.64 { 42.0 } else { 22.0 };
                     if seg_tmp.dist_to_point(mx_m, mz_m) < min_sep {
                         bad_overlap = true;
@@ -1042,7 +1246,7 @@ pub fn build_cell_road_network(
                     if cos_par > 0.64 {
                         continue;
                     }
-                    let seg_tmp = RoadSegment { x0: e.x0, z0: e.z0, x1: e.x1, z1: e.z1, half_w: e.kind.half_width(), kind: e.kind, is_bridge: false };
+                    let seg_tmp = RoadSegment { x0: e.x0, z0: e.z0, x1: e.x1, z1: e.z1, h0: 0.0, h1: 0.0, half_w: e.kind.half_width(), kind: e.kind, is_bridge: false };
                     let (cx, cz, d) = seg_tmp.closest_point(nx, nz);
                     if d < 36.0 && (cx - ray.x).hypot(cz - ray.z) > 22.0 {
                         if best_near.map_or(true, |b| d < b.0) {
@@ -1108,7 +1312,7 @@ pub fn build_cell_road_network(
                 if cos_par > 0.70 {
                     continue;
                 }
-                let seg_tmp = RoadSegment { x0: e.x0, z0: e.z0, x1: e.x1, z1: e.z1, half_w: e.kind.half_width(), kind: e.kind, is_bridge: false };
+                let seg_tmp = RoadSegment { x0: e.x0, z0: e.z0, x1: e.x1, z1: e.z1, h0: 0.0, h1: 0.0, half_w: e.kind.half_width(), kind: e.kind, is_bridge: false };
                 let (cx, cz, d) = seg_tmp.closest_point(lx, lz);
                 if d > 14.0 && d < 66.0 {
                     // Only snap forward-ish (`dot > -0.15`), never U-turn backward!

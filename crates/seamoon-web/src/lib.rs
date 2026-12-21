@@ -94,12 +94,21 @@ impl SeamoonEngine {
         self.renderer.resize(width, height).map_err(|e| JsValue::from_str(&e))
     }
 
-    pub fn set_move_input(&mut self, forward: f64, strafe: f64, vertical: f64, roll: f64, boost: bool) {
+    pub fn set_move_input(
+        &mut self,
+        forward: f64,
+        strafe: f64,
+        vertical: f64,
+        roll: f64,
+        boost: bool,
+        handbrake: bool,
+    ) {
         self.input.forward = forward;
         self.input.strafe = strafe;
         self.input.vertical = vertical;
         self.input.roll_in = roll;
         self.input.boost = boost;
+        self.input.handbrake = handbrake;
     }
 
     pub fn toggle_auto_level(&mut self) -> bool {
@@ -138,8 +147,19 @@ impl SeamoonEngine {
     }
 
     pub fn toggle_buggy(&mut self) -> bool {
-        self.sim.toggle_mode(FlightMode::Buggy);
-        self.sim.mode == FlightMode::Buggy
+        if self.sim.mode == FlightMode::Buggy {
+            self.sim.set_mode(FlightMode::Free);
+            false
+        } else {
+            if !self.sim.on_moon {
+                self.renderer.ensure_local_collider_cells(self.sim.cam_abs);
+                let renderer = &self.renderer;
+                self.sim.enter_buggy_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
+            } else {
+                self.sim.set_mode(FlightMode::Buggy);
+            }
+            true
+        }
     }
 
     pub fn toggle_voyage(&mut self) -> bool {
@@ -183,7 +203,18 @@ impl SeamoonEngine {
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
         let t_sim = js_sys::Date::now();
-        self.sim.step(dt_sec, &self.input);
+        if self.sim.mode == FlightMode::Buggy && !self.sim.on_moon {
+            self.renderer.ensure_local_collider_cells(self.sim.cam_abs);
+            let renderer = &self.renderer;
+            self.sim.step_with_surface(
+                dt_sec,
+                &self.input,
+                &|p, alt| renderer.query_earth_surface(p, alt),
+                &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br),
+            );
+        } else {
+            self.sim.step(dt_sec, &self.input);
+        }
         self.input.look_dx = 0.0;
         self.input.look_dy = 0.0;
         self.last_sim_ms = (js_sys::Date::now() - t_sim) as f32;
@@ -276,6 +307,26 @@ impl SeamoonEngine {
             format!("{:.0} km/h", self.sim.cur_speed_mps * 3.6)
         };
         let voyage = self.sim.voyage_stage_label();
+        if self.sim.mode == FlightMode::Buggy {
+            let v = &self.sim.vehicle;
+            let surf = v.surface_label(self.sim.on_moon);
+            let drift_tag = if v.is_drifting {
+                format!(" | DRIFT {:.0}°", v.drift_deg)
+            } else if v.handbrake {
+                " | E-BRAKE".to_string()
+            } else if v.brake > 0.1 {
+                " | BRAKE".to_string()
+            } else {
+                String::new()
+            };
+            return format!(
+                "{:.0}fps | BUGGY {:.0} km/h G:{} {:.0}rpm | {surf}{drift_tag}",
+                self.fps_ema,
+                v.speed_mps * 3.6,
+                v.gear_label(),
+                v.rpm,
+            );
+        }
         let mode_tag = match self.sim.mode {
             FlightMode::Free => "",
             FlightMode::Cruise => "CRUISE",
@@ -298,6 +349,34 @@ impl SeamoonEngine {
             1 => "Balanced",
             _ => "High",
         };
+        let buggy_line = if self.sim.mode == FlightMode::Buggy {
+            let v = &self.sim.vehicle;
+            let bars = (((v.rpm - 950.0) / 6500.0).clamp(0.0, 1.0) * 10.0).round() as usize;
+            let rev_bar = format!("{}{}", "█".repeat(bars), "░".repeat(10 - bars));
+            let state_tag = if !v.grounded {
+                " [AIRBORNE]"
+            } else if v.is_drifting {
+                " [DRIFT!]"
+            } else if v.handbrake {
+                " [HANDBRAKE]"
+            } else if v.brake > 0.1 {
+                " [BRAKE]"
+            } else if v.turbo {
+                " [TURBO]"
+            } else {
+                ""
+            };
+            format!(
+                "\nBUGGY {:.0} km/h | Gear {} | [{rev_bar}] {:.0} rpm | {} | slip {:.0}°{state_tag}",
+                v.speed_mps * 3.6,
+                v.gear_label(),
+                v.rpm,
+                v.surface_label(self.sim.on_moon),
+                v.drift_deg,
+            )
+        } else {
+            String::new()
+        };
         format!(
             "fps {:.0} (Rust+WASM+WebGL2)\n\
              alt {:.1} m ({body}) agl {:.1} m | speed {:.1} m/s\n\
@@ -305,7 +384,7 @@ impl SeamoonEngine {
              revz {} | hdr {} | level {}(L)\n\
              earth tiles {} ({:.1}k tris, maxLvl {}, res {}, evict {})\n\
              sea tiles {} ({:.1}k tris) | trees {} bldgs {}\n\
-             drawcalls {} | tileBuild {:.2} ms | quality {qname}(V)",
+             drawcalls {} | tileBuild {:.2} ms | quality {qname}(V){buggy_line}",
             self.fps_ema,
             self.sim.altitude_m,
             self.sim.agl_m,

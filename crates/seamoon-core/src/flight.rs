@@ -4,7 +4,9 @@
 use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::moon_orbit::moon_position;
+use crate::road_net::SurfaceHit;
 use crate::terrain::{terrain_height, R_EARTH};
+use crate::vehicle::{VehicleInput, VehicleState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlightMode {
@@ -20,6 +22,7 @@ pub struct InputState {
     pub strafe: f64,    // -1..+1 (D/A or left stick X)
     pub vertical: f64,  // -1..+1 (E/Q or touch up/down)
     pub boost: bool,
+    pub handbrake: bool,
     pub look_dx: f64,   // accumulated mouse/touch yaw delta (radians)
     pub look_dy: f64,   // accumulated mouse/touch pitch delta (radians)
     pub roll_in: f64,   // -1..+1 optional manual roll
@@ -61,8 +64,7 @@ pub struct FlightSim {
     pub cruise_bank_rad: f64,
     pub cruise_yaw_rate: f64,
     pub cruise_pitch_rad: f64,
-    pub buggy_speed_mps: f64,
-    pub buggy_heading_rad: f64,
+    pub vehicle: VehicleState,
     pub cur_speed_mps: f64,
     pub altitude_m: f64,
     pub agl_m: f64,
@@ -97,8 +99,7 @@ impl FlightSim {
             cruise_bank_rad: 0.0,
             cruise_yaw_rate: 0.0,
             cruise_pitch_rad: -0.04,
-            buggy_speed_mps: 0.0,
-            buggy_heading_rad: 0.0,
+            vehicle: VehicleState::default(),
             cur_speed_mps: 0.0,
             altitude_m: 350.0,
             agl_m: 300.0,
@@ -355,14 +356,10 @@ impl FlightSim {
                 }
             }
             FlightMode::Buggy => {
-                self.buggy_speed_mps = 0.0;
-                let up = self.local_up();
-                let fwd = self.cam_fwd();
-                let horiz = fwd.sub(up.scale(fwd.dot(up)));
-                if horiz.len_sq() > 1e-6 {
-                    self.look_along(horiz.normalize(), up);
-                }
-                self.snap_to_ground(2.2);
+                let on_moon = self.on_moon;
+                let mc = self.moon_center;
+                let default_surf = |p: DVec3, _alt: f64| Self::default_surface_hit(p, on_moon, mc);
+                self.enter_buggy_with_surface(&default_surf);
             }
             FlightMode::Voyage => {
                 self.start_voyage();
@@ -456,7 +453,63 @@ impl FlightSim {
         self.quat = self.quat.slerp(target_q, t);
     }
 
+    pub fn default_surface_hit(pos_abs: DVec3, on_moon: bool, moon_center: DVec3) -> SurfaceHit {
+        if on_moon {
+            let dir = pos_abs.sub(moon_center).normalize();
+            let h = moon_height(dir.x, dir.y, dir.z, 0.0);
+            SurfaceHit {
+                height_m: h,
+                is_road: false,
+                is_bridge: false,
+                ceiling_m: None,
+                grip_mu: 0.58,
+            }
+        } else {
+            let dir = pos_abs.normalize();
+            let h_raw = terrain_height(dir.x, dir.y, dir.z, 5.45);
+            SurfaceHit {
+                height_m: h_raw.max(0.0),
+                is_road: false,
+                is_bridge: false,
+                ceiling_m: None,
+                grip_mu: if h_raw < 14.0 { 0.68 } else { 0.88 },
+            }
+        }
+    }
+
+    /// Enter Buggy mode using an explicit 3D road/viaduct surface sampler (so pressing `B` over a viaduct lands on the deck!).
+    pub fn enter_buggy_with_surface<F>(&mut self, surface_fn: &F)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        self.mode = FlightMode::Buggy;
+        self.voyage = None;
+        let fwd = self.cam_fwd();
+        let (new_cam, new_q) = self.vehicle.reset_at(self.cam_abs, fwd, self.on_moon, self.moon_center, surface_fn);
+        self.cam_abs = new_cam;
+        self.quat = new_q;
+        self.refresh_altitude();
+    }
+
     pub fn step(&mut self, dt_raw: f64, inp: &InputState) {
+        let on_moon = self.on_moon;
+        let mc = self.moon_center;
+        let default_surf = |p: DVec3, _alt: f64| Self::default_surface_hit(p, on_moon, mc);
+        let no_obs = |_p: DVec3, _alt: f64, _r: f64, _br: bool| -> Option<(DVec3, DVec3)> { None };
+        self.step_with_surface(dt_raw, inp, &default_surf, &no_obs);
+    }
+
+    pub fn step_with_surface<FS, FO>(
+        &mut self,
+        dt_raw: f64,
+        inp: &InputState,
+        surface_fn: &FS,
+        obstacle_fn: &FO,
+    )
+    where
+        FS: Fn(DVec3, f64) -> SurfaceHit,
+        FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
+    {
         let dt = dt_raw.clamp(0.0005, 0.05);
         self.sim_time += dt;
 
@@ -482,11 +535,15 @@ impl FlightSim {
         match self.mode {
             FlightMode::Free => self.step_free(dt, inp),
             FlightMode::Cruise => self.step_cruise(dt, inp),
-            FlightMode::Buggy => self.step_buggy(dt, inp),
+            FlightMode::Buggy => self.step_buggy(dt, inp, surface_fn, obstacle_fn),
             FlightMode::Voyage => self.step_voyage(dt),
         }
 
-        self.cur_speed_mps = self.cam_abs.dist(prev_pos) / dt;
+        self.cur_speed_mps = if self.mode == FlightMode::Buggy {
+            self.vehicle.speed_mps
+        } else {
+            self.cam_abs.dist(prev_pos) / dt
+        };
 
         // Track smooth angular turn rate for 0.25s look-ahead LOD (`lookingSoon`)
         let cur_fwd = self.cam_fwd();
@@ -672,63 +729,36 @@ impl FlightSim {
         }
     }
 
-    fn step_buggy(&mut self, dt: f64, inp: &InputState) {
-        let up = self.local_up();
-        let max_v = if inp.boost { 55.0 } else { 26.0 };
-        let accel = inp.forward * 28.0;
-        self.buggy_speed_mps += accel * dt;
-        self.buggy_speed_mps *= 1.0 - (dt * 1.4).min(0.9);
-        self.buggy_speed_mps = self.buggy_speed_mps.clamp(-14.0, max_v);
-
-        let steer = -(inp.strafe * 1.55 + inp.look_dx * 2.5);
-        let q_steer = DQuat::from_axis_angle(up, steer * dt);
-        let fwd0 = self.cam_fwd();
-        let mut horiz = fwd0.sub(up.scale(fwd0.dot(up)));
-        if horiz.len_sq() < 1e-6 {
-            horiz = DVec3::Y.cross(up);
-        }
-        horiz = q_steer.rotate_vec(horiz.normalize()).normalize();
-
-        self.cam_abs = self.cam_abs.add(horiz.scale(self.buggy_speed_mps * dt));
-        self.snap_to_ground(2.4);
-
-        // Estimate local terrain slope forward/right for realistic buggy tilt!
-        let new_up = self.local_up();
-        let right_h = horiz.cross(new_up).normalize();
-        let sample_h = |p: DVec3| -> f64 {
-            if self.on_moon {
-                let d = p.sub(self.moon_center).normalize();
-                moon_height(d.x, d.y, d.z, 0.0)
-            } else {
-                let d = p.normalize();
-                terrain_height(d.x, d.y, d.z, 0.0).max(0.0)
-            }
+    fn step_buggy<FS, FO>(
+        &mut self,
+        dt: f64,
+        inp: &InputState,
+        surface_fn: &FS,
+        obstacle_fn: &FO,
+    )
+    where
+        FS: Fn(DVec3, f64) -> SurfaceHit,
+        FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
+    {
+        let vinp = VehicleInput {
+            throttle_brake: inp.forward,
+            steer: inp.strafe,
+            handbrake: inp.handbrake,
+            boost: inp.boost,
+            look_dx: inp.look_dx,
+            look_dy: inp.look_dy,
         };
-        let h_f = sample_h(self.cam_abs.add(horiz.scale(3.0)));
-        let h_b = sample_h(self.cam_abs.sub(horiz.scale(3.0)));
-        let h_r = sample_h(self.cam_abs.add(right_h.scale(2.0)));
-        let h_l = sample_h(self.cam_abs.sub(right_h.scale(2.0)));
-        let slope_f = ((h_f - h_b) / 6.0).clamp(-0.6, 0.6);
-        let slope_r = ((h_r - h_l) / 4.0).clamp(-0.6, 0.6);
-
-        let tilt_fwd = horiz.add(new_up.scale(slope_f)).normalize();
-        let tilt_up = new_up.sub(horiz.scale(slope_f)).sub(right_h.scale(slope_r)).normalize();
-        let target_right = tilt_fwd.cross(tilt_up).normalize();
-        let target_up = target_right.cross(tilt_fwd).normalize();
-        let target_q = DQuat::from_basis(target_right, target_up, tilt_fwd.neg());
-        self.quat = self.quat.slerp(target_q, (dt * 8.0).min(1.0));
-    }
-
-    fn snap_to_ground(&mut self, eye_h: f64) {
-        if self.on_moon {
-            let dir = self.cam_abs.sub(self.moon_center).normalize();
-            let h = moon_height(dir.x, dir.y, dir.z, 0.0);
-            self.cam_abs = self.moon_center.add(dir.scale(R_MOON + h + eye_h));
-        } else {
-            let dir = self.cam_abs.normalize();
-            let h = terrain_height(dir.x, dir.y, dir.z, 0.0).max(0.0);
-            self.cam_abs = dir.scale(R_EARTH + h + eye_h);
-        }
+        let (new_cam, new_q) = self.vehicle.step(
+            dt,
+            self.cam_abs,
+            self.on_moon,
+            self.moon_center,
+            &vinp,
+            surface_fn,
+            obstacle_fn,
+        );
+        self.cam_abs = new_cam;
+        self.quat = new_q;
     }
 
     fn step_voyage(&mut self, dt: f64) {
@@ -938,8 +968,12 @@ impl FlightSim {
             };
         }
 
-        // True AGL near plane (as close as 0.18 m to ground without clipping, scaling cleanly to space!)
-        let eff_agl = self.agl_m.abs();
+        // True AGL near plane (keep 0.18m in Buggy mode even when driving across elevated viaduct decks!)
+        let eff_agl = if self.mode == FlightMode::Buggy {
+            (self.altitude_m - self.vehicle.chassis_alt).abs().min(self.agl_m.abs())
+        } else {
+            self.agl_m.abs()
+        };
         self.near_plane = (eff_agl * 0.08).clamp(0.18, 50_000.0);
         self.far_plane = 6.0e8;
     }

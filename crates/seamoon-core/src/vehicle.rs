@@ -1,0 +1,812 @@
+//! Authentic Automotive Vehicle Physics for Seamoon Buggy / Lunar Rover Mode.
+//!
+//! Features:
+//! - Dynamic bicycle + longitudinal/lateral weight-transfer & Pacejka-style tire grip model
+//! - Separate Accelerator, Foot Brake, Automatic Reverse, 6-Speed Gearbox & Engine RPM
+//! - Handbrake (`Space`) & Power-Oversteer Drift mechanics with natural counter-steer stability
+//! - 4-Wheel surface sampling conforming to terrain slopes, asphalt roads & elevated viaduct bridges
+//! - Spring-damper suspension, dynamic squat/dive pitch & cornering roll, real Earth/Moon gravity jumps
+//! - Solid guardrail containment on elevated viaducts & smooth slide-along-wall building collisions
+
+use crate::math::{DQuat, DVec3};
+use crate::moon::R_MOON;
+use crate::road_net::SurfaceHit;
+use crate::terrain::R_EARTH;
+
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleInput {
+    /// `-1..+1`: positive = accelerator (or brake if reversing), negative = foot brake / reverse.
+    pub throttle_brake: f64,
+    /// `-1..+1`: negative = steer left (`A`), positive = steer right (`D`).
+    pub steer: f64,
+    /// `Space` / touch Drift button: handbrake (cuts rear lateral grip to initiate/hold drift).
+    pub handbrake: bool,
+    /// `Shift` / touch Boost button: turbo power boost.
+    pub boost: bool,
+    /// Optional mouse/touch free-look deltas (radians).
+    pub look_dx: f64,
+    pub look_dy: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleState {
+    /// Tangent horizontal heading unit vector (always orthogonal to local planet up).
+    pub fwd: DVec3,
+    /// Tangent horizontal velocity in world space (m/s) — differs from `fwd` during drifts!
+    pub vel_horiz: DVec3,
+    /// Vertical radial velocity along local up (m/s) for crests, jumps & landings.
+    pub vel_up: f64,
+    /// Altitude of bottom of tires above planet datum (`R_EARTH` or `R_MOON`), in meters.
+    pub chassis_alt: f64,
+    /// Clockwise yaw angular velocity around planet surface normal (rad/s; >0 = turning right).
+    pub yaw_rate: f64,
+    /// Current front-wheel steering angle (rad; >0 = steered right).
+    pub steer_angle: f64,
+
+    // Powertrain & telemetry
+    pub throttle: f64,
+    pub brake: f64,
+    pub handbrake: bool,
+    pub turbo: bool,
+    /// Gear: `-1` = Reverse (`R`), `0` = Neutral (`N`), `1..=6` = Forward gears.
+    pub gear: i8,
+    pub rpm: f64,
+    pub speed_mps: f64,
+    /// Forward/reverse speed component along `fwd` (m/s).
+    pub v_long: f64,
+    /// Sideways slip velocity along `right` (m/s).
+    pub v_lat: f64,
+    /// Slip / drift angle in degrees (`0..90`).
+    pub drift_deg: f64,
+    pub is_drifting: bool,
+
+    // Surface & suspension state
+    pub grounded: bool,
+    pub on_road: bool,
+    pub on_bridge: bool,
+    pub grip_mu: f64,
+    pub susp_comp: f64,
+    pub susp_vel: f64,
+    pub body_pitch: f64,
+    pub body_roll: f64,
+    pub ground_pitch: f64,
+    pub ground_roll: f64,
+
+    // Camera look-around offset & drift-apex smoothing
+    pub cam_look_yaw: f64,
+    pub cam_look_pitch: f64,
+    pub cam_slip_yaw: f64,
+}
+
+impl Default for VehicleState {
+    fn default() -> Self {
+        Self {
+            fwd: DVec3::new(0.0, 0.0, -1.0),
+            vel_horiz: DVec3::ZERO,
+            vel_up: 0.0,
+            chassis_alt: 0.0,
+            yaw_rate: 0.0,
+            steer_angle: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: false,
+            turbo: false,
+            gear: 1,
+            rpm: 950.0,
+            speed_mps: 0.0,
+            v_long: 0.0,
+            v_lat: 0.0,
+            drift_deg: 0.0,
+            is_drifting: false,
+            grounded: true,
+            on_road: false,
+            on_bridge: false,
+            grip_mu: 1.0,
+            susp_comp: 0.0,
+            susp_vel: 0.0,
+            body_pitch: 0.0,
+            body_roll: 0.0,
+            ground_pitch: 0.0,
+            ground_roll: 0.0,
+            cam_look_yaw: 0.0,
+            cam_look_pitch: -0.05,
+            cam_slip_yaw: 0.0,
+        }
+    }
+}
+
+/// Pacejka Magic Formula-inspired normalized lateral tire force curve (`-1..+1`).
+/// Produces realistic linear grip up to peak slip (~9-11 deg), then smooth controllable breakaway for drifting!
+#[inline]
+fn pacejka_norm(slip_rad: f64, b: f64, c: f64, e: f64) -> f64 {
+    let bx = b * slip_rad;
+    (c * (bx - e * (bx - bx.atan())).atan()).sin()
+}
+
+impl VehicleState {
+    /// Driver eye height above tire contact patch when suspension is at rest (meters).
+    pub const EYE_HEIGHT_M: f64 = 1.92;
+    /// Effective horizontal collision radius of the vehicle (meters).
+    pub const CAR_RADIUS_M: f64 = 1.45;
+
+    /// Initialize vehicle cleanly on the ground or viaduct deck directly beneath `pos_abs`.
+    pub fn reset_at<F>(
+        &mut self,
+        pos_abs: DVec3,
+        fwd_hint: DVec3,
+        on_moon: bool,
+        moon_center: DVec3,
+        surface_fn: &F,
+    ) -> (DVec3, DQuat)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        *self = Self::default();
+        let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+        let planet_r = if on_moon { R_MOON } else { R_EARTH };
+        let rel = pos_abs.sub(body_center);
+        let up = rel.normalize();
+        let cur_alt = rel.len() - planet_r;
+
+        let mut h_fwd = fwd_hint.sub(up.scale(fwd_hint.dot(up)));
+        if h_fwd.len_sq() < 1e-6 {
+            let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+            h_fwd = ref_a.cross(up);
+        }
+        self.fwd = h_fwd.normalize();
+
+        let hit = surface_fn(pos_abs, cur_alt);
+        self.chassis_alt = hit.height_m;
+        self.on_road = hit.is_road;
+        self.on_bridge = hit.is_bridge;
+        self.grip_mu = hit.grip_mu;
+        self.grounded = true;
+
+        let new_cam_abs = body_center.add(up.scale(planet_r + self.chassis_alt + Self::EYE_HEIGHT_M));
+        let right = self.fwd.cross(up).normalize();
+        let q = DQuat::from_basis(right, up, self.fwd.neg());
+        (new_cam_abs, q)
+    }
+
+    /// Step authentic automotive physics with fixed sub-stepping (`<= 1/120 s`) and return updated `(cam_abs, quat)`.
+    pub fn step<FS, FO>(
+        &mut self,
+        dt: f64,
+        cam_abs: DVec3,
+        on_moon: bool,
+        moon_center: DVec3,
+        inp: &VehicleInput,
+        surface_fn: &FS,
+        obstacle_fn: &FO,
+    ) -> (DVec3, DQuat)
+    where
+        FS: Fn(DVec3, f64) -> SurfaceHit,
+        FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
+    {
+        let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+        let planet_r = if on_moon { R_MOON } else { R_EARTH };
+        let g = if on_moon { 1.62 } else { 9.81 };
+
+        // Vehicle physical constants (sporty AWD/RWD-biased rally buggy / GT coupe)
+        const MASS: f64 = 1280.0;
+        const I_Z: f64 = 1920.0;
+        const HALF_WB_F: f64 = 1.26; // a: CG to front axle (m)
+        const HALF_WB_R: f64 = 1.42; // b: CG to rear axle (m)
+        const WHEELBASE: f64 = HALF_WB_F + HALF_WB_R;
+        const HALF_TRACK: f64 = 0.88;
+        const CG_HEIGHT: f64 = 0.54;
+        const WHEEL_R: f64 = 0.38;
+        const GEAR_RATIOS: [f64; 6] = [4.10, 2.65, 1.85, 1.38, 1.08, 0.86];
+        const FINAL_DRIVE: f64 = 3.90;
+
+        // Free-look camera offset (mouse / touch drag), gently re-centers when driving forward
+        self.cam_look_yaw = (self.cam_look_yaw - inp.look_dx).clamp(-1.85, 1.85);
+        self.cam_look_pitch = (self.cam_look_pitch - inp.look_dy).clamp(-0.55, 0.72);
+        if self.speed_mps > 3.5 && inp.look_dx.abs() < 1e-5 {
+            let recenter = 1.0 - (-dt * 1.4).exp();
+            self.cam_look_yaw *= 1.0 - recenter;
+        }
+        if self.speed_mps > 3.5 && inp.look_dy.abs() < 1e-5 {
+            let recenter_p = 1.0 - (-dt * 1.1).exp();
+            self.cam_look_pitch += (-0.045 - self.cam_look_pitch) * recenter_p;
+        }
+
+        // Start from current vehicle horizontal surface anchor
+        let rel0 = cam_abs.sub(body_center);
+        let mut up = rel0.normalize();
+        // Keep `fwd` and `vel_horiz` strictly tangent to the curved planet surface
+        self.fwd = self.fwd.sub(up.scale(self.fwd.dot(up)));
+        if self.fwd.len_sq() < 1e-8 {
+            let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+            self.fwd = ref_a.cross(up).normalize();
+        } else {
+            self.fwd = self.fwd.normalize();
+        }
+        self.vel_horiz = self.vel_horiz.sub(up.scale(self.vel_horiz.dot(up)));
+
+        // Reconstruct current tire-base position on planet
+        let mut pos_base = body_center.add(up.scale(planet_r + self.chassis_alt));
+
+        // Fixed substeps (<= 1/120 s) for rock-solid Pacejka tires & suspension at any FPS!
+        let n_sub = ((dt / 0.0083).ceil() as usize).clamp(1, 6);
+        let hdt = dt / (n_sub as f64);
+
+        let mut last_accel_long = 0.0f64;
+        let mut last_accel_lat = 0.0f64;
+
+        for _ in 0..n_sub {
+            up = pos_base.sub(body_center).normalize();
+            self.fwd = self.fwd.sub(up.scale(self.fwd.dot(up))).normalize();
+            let right = self.fwd.cross(up).normalize();
+            self.vel_horiz = self.vel_horiz.sub(up.scale(self.vel_horiz.dot(up)));
+
+            let v_long = self.vel_horiz.dot(self.fwd);
+            let v_lat = self.vel_horiz.dot(right);
+            let speed = v_long.hypot(v_lat);
+
+            // -----------------------------------------------------------------
+            // 1. 4-Wheel Terrain & Viaduct Bridge Surface Sampling
+            // -----------------------------------------------------------------
+            let p_fl = pos_base.add(self.fwd.scale(HALF_WB_F)).sub(right.scale(HALF_TRACK));
+            let p_fr = pos_base.add(self.fwd.scale(HALF_WB_F)).add(right.scale(HALF_TRACK));
+            let p_rl = pos_base.sub(self.fwd.scale(HALF_WB_R)).sub(right.scale(HALF_TRACK));
+            let p_rr = pos_base.sub(self.fwd.scale(HALF_WB_R)).add(right.scale(HALF_TRACK));
+
+            let s_c = surface_fn(pos_base, self.chassis_alt);
+            let s_fl = surface_fn(p_fl, self.chassis_alt);
+            let s_fr = surface_fn(p_fr, self.chassis_alt);
+            let s_rl = surface_fn(p_rl, self.chassis_alt);
+            let s_rr = surface_fn(p_rr, self.chassis_alt);
+
+            let avg_4w = 0.25 * (s_fl.height_m + s_fr.height_m + s_rl.height_m + s_rr.height_m);
+            let surf_h = avg_4w.max(s_c.height_m - 0.15);
+            let h_front = 0.5 * (s_fl.height_m + s_fr.height_m);
+            let h_rear = 0.5 * (s_rl.height_m + s_rr.height_m);
+            let h_right = 0.5 * (s_fr.height_m + s_rr.height_m);
+            let h_left = 0.5 * (s_fl.height_m + s_rl.height_m);
+
+            let g_pitch = ((h_front - h_rear) / WHEELBASE).atan().clamp(-0.65, 0.65);
+            let g_roll = ((h_right - h_left) / (2.0 * HALF_TRACK)).atan().clamp(-0.55, 0.55);
+
+            self.on_road = s_c.is_road || (s_fl.is_road && s_fr.is_road);
+            self.on_bridge = s_c.is_bridge || s_fl.is_bridge || s_fr.is_bridge || s_rl.is_bridge || s_rr.is_bridge;
+            self.grip_mu = if on_moon { 0.58 } else { s_c.grip_mu };
+
+            // -----------------------------------------------------------------
+            // 2. Vertical Dynamics, Crest Launches, Gravity & Spring Suspension
+            // -----------------------------------------------------------------
+            // Use smooth geometric slope vertical speed (NEVER finite-difference step jumps over curbs!)
+            let slope_v_up = (v_long * self.ground_pitch.tan()).clamp(-10.0, 12.0);
+            let gap = self.chassis_alt - surf_h;
+            let was_grounded = self.grounded;
+
+            if gap <= 0.42 && self.vel_up <= slope_v_up + 2.4 {
+                if !was_grounded && self.vel_up < -1.2 {
+                    // Absorb landing shock into suspension spring!
+                    self.susp_vel += (-self.vel_up * 0.42).min(4.0);
+                }
+                self.grounded = true;
+                // Smoothly follow road/bridge deck height (compresses suspension gently over curbs instead of hopping!)
+                let follow = 1.0 - (-hdt * 26.0).exp();
+                let step_delta = surf_h - self.chassis_alt;
+                if step_delta > 0.12 {
+                    // Curb or ramp step-up compresses the suspension slightly instead of launching upward
+                    self.susp_vel += (step_delta * 2.2).min(1.8);
+                }
+                self.chassis_alt += step_delta * follow;
+                if self.chassis_alt < surf_h {
+                    self.chassis_alt = surf_h;
+                }
+                // Only carry smooth geometric slope velocity -> real hill crest jumps at high speed, ZERO curb hops!
+                self.vel_up = slope_v_up;
+            } else {
+                // Airborne ballistic arc under planet gravity!
+                self.grounded = false;
+                self.vel_up -= g * hdt;
+                self.chassis_alt += self.vel_up * hdt;
+                // Check bridge underside ceiling if jumping underneath an elevated viaduct
+                if let Some(ceil_h) = s_c.ceiling_m {
+                    let top_alt = self.chassis_alt + Self::EYE_HEIGHT_M + 0.3;
+                    if top_alt > ceil_h && self.vel_up > 0.0 {
+                        self.chassis_alt = ceil_h - Self::EYE_HEIGHT_M - 0.3;
+                        self.vel_up = -self.vel_up * 0.25;
+                    }
+                }
+                if self.chassis_alt <= surf_h {
+                    self.susp_vel += (-self.vel_up * 0.45).min(4.5);
+                    self.chassis_alt = surf_h;
+                    self.vel_up = slope_v_up.min(0.0);
+                    self.grounded = true;
+                }
+            }
+
+            // Damped harmonic suspension spring (natural freq ~10.5 rad/s, zeta ~0.72)
+            let susp_acc = -110.0 * self.susp_comp - 15.2 * self.susp_vel;
+            self.susp_vel += susp_acc * hdt;
+            self.susp_comp = (self.susp_comp + self.susp_vel * hdt).clamp(-0.24, 0.32);
+
+            // Smooth ground pitch/roll tracking
+            let g_lerp = 1.0 - (-hdt * if self.grounded { 14.0 } else { 2.0 }).exp();
+            let target_gp = if self.grounded { g_pitch } else { (self.vel_up / speed.max(8.0)).atan().clamp(-0.4, 0.4) };
+            let target_gr = if self.grounded { g_roll } else { 0.0 };
+            self.ground_pitch += (target_gp - self.ground_pitch) * g_lerp;
+            self.ground_roll += (target_gr - self.ground_roll) * g_lerp;
+
+            // -----------------------------------------------------------------
+            // 3. Pedals, 6-Speed Automatic Gearbox, Handbrake & Steering Actuator
+            // -----------------------------------------------------------------
+            let tb = inp.throttle_brake.clamp(-1.0, 1.0);
+            let mut throttle = 0.0f64;
+            let mut brake = 0.0f64;
+            let mut reverse_thr = 0.0f64;
+
+            if tb > 0.03 {
+                if v_long < -0.7 {
+                    brake = tb;
+                } else {
+                    throttle = tb;
+                }
+            } else if tb < -0.03 {
+                if v_long > 0.85 {
+                    brake = -tb;
+                } else {
+                    reverse_thr = -tb;
+                }
+            }
+
+            self.throttle = throttle.max(reverse_thr);
+            self.brake = brake;
+            self.handbrake = inp.handbrake;
+            self.turbo = inp.boost && (throttle > 0.1 || reverse_thr > 0.1);
+
+            // Automatic 6-speed gear selection + RPM
+            if reverse_thr > 0.05 || v_long < -0.4 {
+                self.gear = -1;
+                let rev_rpm = 1000.0 + (v_long.abs() / WHEEL_R) * 3.4 * FINAL_DRIVE * (60.0 / std::f64::consts::TAU);
+                self.rpm += (rev_rpm.clamp(950.0, 6200.0) - self.rpm) * (1.0 - (-hdt * 12.0).exp());
+            } else if speed < 0.35 && throttle < 0.05 {
+                self.gear = 1;
+                self.rpm += (950.0 - self.rpm) * (1.0 - (-hdt * 10.0).exp());
+            } else {
+                if self.gear < 1 {
+                    self.gear = 1;
+                }
+                let gi = (self.gear - 1) as usize;
+                let wheel_rpm = (v_long.max(0.0) / WHEEL_R) * (60.0 / std::f64::consts::TAU);
+                let target_rpm = (wheel_rpm * GEAR_RATIOS[gi] * FINAL_DRIVE).max(1050.0 + throttle * 1600.0);
+                if target_rpm > 6100.0 && self.gear < 6 {
+                    self.gear += 1;
+                } else if target_rpm < 2450.0 && self.gear > 1 {
+                    self.gear -= 1;
+                }
+                let gi2 = (self.gear - 1) as usize;
+                let rpm_now = (wheel_rpm * GEAR_RATIOS[gi2] * FINAL_DRIVE)
+                    .max(950.0 + throttle * 1850.0)
+                    .clamp(950.0, 7450.0);
+                self.rpm += (rpm_now - self.rpm) * (1.0 - (-hdt * 14.0).exp());
+            }
+
+            // Speed-sensitive progressive front-wheel steering actuator
+            let max_steer = (0.58 / (1.0 + 0.024 * speed)).clamp(0.16, 0.58);
+            let target_steer = inp.steer.clamp(-1.0, 1.0) * max_steer;
+            let steer_speed = if target_steer.abs() > self.steer_angle.abs() { 3.6 } else { 5.4 };
+            let max_step = steer_speed * hdt;
+            let ds = (target_steer - self.steer_angle).clamp(-max_step, max_step);
+            self.steer_angle += ds;
+
+            // -----------------------------------------------------------------
+            // 4. Longitudinal & Lateral Tire Physics (Pacejka + Weight Transfer + Drift!)
+            // -----------------------------------------------------------------
+            let mut ax_local;
+            let mut ay_local = 0.0f64;
+            let mut yaw_acc = 0.0f64;
+
+            if self.grounded {
+                // Aerodynamic drag (zero in lunar vacuum!) + rolling resistance + gravity slope
+                let rho_air = if on_moon { 0.0 } else { 1.225 };
+                let f_aero_x = -0.5 * rho_air * 0.34 * 2.15 * v_long * v_long.abs();
+                let c_rr = if on_moon { 0.055 } else if self.on_road { 0.014 } else { 0.036 };
+                let f_roll_x = if v_long.abs() > 0.05 { -c_rr * MASS * g * v_long.signum() } else { 0.0 };
+                let f_slope_x = -MASS * g * self.ground_pitch.sin();
+                // Right side higher (`ground_roll > 0`) => gravity pulls downhill toward `-right`!
+                let f_slope_y = -MASS * g * self.ground_roll.sin();
+
+                // Engine drive force (bell-shaped torque curve × gear ratio × turbo)
+                let rpm_n = ((self.rpm - 950.0) / 6400.0).clamp(0.0, 1.0);
+                let torque_curve = 0.68 + 0.32 * (1.0 - (rpm_n - 0.58).powi(2) * 2.2).max(0.2);
+                let turbo_mult = if self.turbo { 1.55 } else { 1.0 };
+                let top_v = if self.turbo { 66.0 } else { 45.5 }; // ~238 km/h turbo, ~164 km/h normal
+                let f_drive = if throttle > 0.0 && v_long < top_v {
+                    let gi = (self.gear.max(1) - 1) as usize;
+                    let base_t = 340.0 * torque_curve * GEAR_RATIOS[gi] * FINAL_DRIVE / WHEEL_R;
+                    // Smooth traction ceiling so launch feels punchy without absurd wheelspin
+                    let max_launch = MASS * (if self.turbo { 11.8 } else { 8.4 }) * self.grip_mu.min(1.25);
+                    (base_t * throttle * turbo_mult).min(max_launch)
+                } else if reverse_thr > 0.0 && v_long > -14.5 {
+                    -MASS * 5.8 * reverse_thr
+                } else if v_long.abs() > 0.3 {
+                    // Natural engine braking when coasting off-throttle
+                    -MASS * 0.72 * v_long.signum()
+                } else {
+                    0.0
+                };
+
+                // Foot brake & handbrake longitudinal braking force
+                let f_brake = if brake > 0.0 && v_long.abs() > 0.08 {
+                    -MASS * 15.2 * self.grip_mu.clamp(0.55, 1.25) * brake * v_long.signum()
+                } else {
+                    0.0
+                };
+                let f_hbrake = if inp.handbrake && v_long.abs() > 0.3 {
+                    -MASS * 5.2 * self.grip_mu.clamp(0.55, 1.2) * v_long.signum()
+                } else {
+                    0.0
+                };
+
+                let f_long_total = f_drive + f_brake + f_hbrake + f_aero_x + f_roll_x + f_slope_x;
+                ax_local = f_long_total / MASS;
+
+                // Longitudinal weight transfer: braking loads front tires (sharp turn-in), accel loads rear!
+                let transfer = (MASS * ax_local * CG_HEIGHT / WHEELBASE).clamp(-0.32 * MASS * g, 0.32 * MASS * g);
+                let fz_front = (MASS * g * (HALF_WB_R / WHEELBASE) - transfer).max(MASS * g * 0.18);
+                let fz_rear = (MASS * g * (HALF_WB_F / WHEELBASE) + transfer).max(MASS * g * 0.18);
+
+                // Slip angle of whole chassis (positive when nose points right of velocity -> right-hand drift!)
+                let chassis_slip = if speed > 2.5 {
+                    (-v_lat).atan2(v_long.abs().max(1.0))
+                } else {
+                    0.0
+                };
+
+                // Blend kinematic Ackermann steering at very low speed (< 2.8 m/s) into full Pacejka tire dynamics!
+                if speed < 2.2 {
+                    // Clean low-speed parking / U-turn kinematics with zero slip jitter
+                    let kin_yaw = (v_long / WHEELBASE) * self.steer_angle.tan();
+                    self.yaw_rate += (kin_yaw - self.yaw_rate) * (1.0 - (-hdt * 18.0).exp());
+                    // Strong lateral tire scrub when rolling slowly
+                    ay_local = -v_lat * 14.0 + f_slope_y / MASS;
+                    // Clean dead-stop hold when pedals released & nearly stopped
+                    if throttle < 0.02 && reverse_thr < 0.02 && (brake > 0.05 || speed < 0.35) {
+                        if v_long.abs() < 0.45 && f_slope_x.abs() < MASS * 2.2 {
+                            ax_local = -v_long * 12.0;
+                        }
+                    }
+                } else {
+                    // Gentle counter-steer stability assist when sliding sideways so keyboard/touch drifts feel heroic!
+                    let assist_steer = if chassis_slip.abs() > 0.12 && v_long > 5.0 {
+                        // Gently counter-steers into the skid if player isn't actively spinning deeper
+                        let counter = -chassis_slip * 0.34;
+                        (self.steer_angle + counter).clamp(-0.62, 0.62)
+                    } else {
+                        self.steer_angle
+                    };
+
+                    let vx_eff = v_long.abs().max(2.2);
+                    let dir_s = if v_long >= 0.0 { 1.0 } else { -1.0 };
+
+                    // Front & Rear lateral tire slip angles
+                    let alpha_f = (v_lat + HALF_WB_F * self.yaw_rate).atan2(vx_eff) - assist_steer * dir_s;
+                    let alpha_r = (v_lat - HALF_WB_R * self.yaw_rate).atan2(vx_eff);
+
+                    // Friction-circle rear grip reduction under hard power-oversteer OR handbrake drift!
+                    let power_slip = if throttle > 0.65 && speed > 11.0 && (self.steer_angle.abs() > 0.10 || chassis_slip.abs() > 0.14) {
+                        if self.turbo { 0.56 } else { 0.72 }
+                    } else {
+                        1.0
+                    };
+                    let rear_grip_k = if inp.handbrake {
+                        0.26 // handbrake breaks rear traction cleanly into a sweeping drift!
+                    } else {
+                        power_slip
+                    };
+
+                    // Pacejka lateral tire forces (asphalt: crisp peak; off-road: progressive rally slide)
+                    let stiffness = if self.on_road { 6.8 } else { 5.2 };
+                    let fy_front = -self.grip_mu * fz_front * pacejka_norm(alpha_f, stiffness, 1.38, 0.35);
+                    let fy_rear = -self.grip_mu * rear_grip_k * fz_rear * pacejka_norm(alpha_r, stiffness * 0.92, 1.32, 0.40);
+
+                    // Slight drift-initiation yaw impulse when tapping handbrake while steering at speed
+                    let drift_kick = if inp.handbrake && v_long > 7.0 && self.steer_angle.abs() > 0.06 {
+                        self.steer_angle.signum() * 2400.0 * (1.0 - (chassis_slip.abs() / 0.58).min(1.0))
+                    } else {
+                        0.0
+                    };
+
+                    // Yaw damping prevents uncontrollable high-speed spinouts while preserving 20-45 deg drifts
+                    let yaw_damp = -self.yaw_rate * (420.0 + 38.0 * speed);
+                    let torque_z = HALF_WB_F * fy_front - HALF_WB_R * fy_rear + drift_kick + yaw_damp;
+
+                    ay_local = (fy_front + fy_rear + f_slope_y) / MASS;
+                    yaw_acc = torque_z / I_Z;
+                }
+            } else {
+                // Airborne: only light air drag & gentle yaw damping
+                let rho_air = if on_moon { 0.0 } else { 1.225 };
+                ax_local = -0.5 * rho_air * 0.34 * 2.15 * v_long * v_long.abs() / MASS;
+                yaw_acc = -self.yaw_rate * 1.4;
+            }
+
+            // Integrate chassis velocity in local frame, then map back to world tangent vector!
+            let new_v_long = v_long + (ax_local + v_lat * self.yaw_rate) * hdt;
+            let new_v_lat = v_lat + (ay_local - v_long * self.yaw_rate) * hdt;
+            self.yaw_rate = (self.yaw_rate + yaw_acc * hdt).clamp(-2.6, 2.6);
+
+            // Prevent brake from reversing velocity across zero in one substep
+            let new_v_long = if brake > 0.1 && (v_long * new_v_long) < 0.0 {
+                0.0
+            } else {
+                new_v_long
+            };
+
+            // Rotate heading `fwd` around planet `up` by `-yaw_rate * hdt` (positive yaw_rate = RIGHT!)
+            let q_yaw = DQuat::from_axis_angle(up, -self.yaw_rate * hdt);
+            self.fwd = q_yaw.rotate_vec(self.fwd);
+            self.fwd = self.fwd.sub(up.scale(self.fwd.dot(up))).normalize();
+            let new_right = self.fwd.cross(up).normalize();
+
+            self.vel_horiz = self.fwd.scale(new_v_long).add(new_right.scale(new_v_lat));
+
+            // Advance horizontal position along the sphere surface
+            pos_base = pos_base.add(self.vel_horiz.scale(hdt));
+
+            // -----------------------------------------------------------------
+            // 5. Solid Obstacle Deflection (Buildings & Elevated Bridge Guardrails!)
+            // -----------------------------------------------------------------
+            if let Some((push_vec, hit_nrm)) = obstacle_fn(pos_base, self.chassis_alt, Self::CAR_RADIUS_M, self.on_bridge) {
+                pos_base = pos_base.add(push_vec);
+                let vn = self.vel_horiz.dot(hit_nrm);
+                if vn < 0.0 {
+                    // Slide cleanly along guardrail or building facade with mild restitution & scrape damping
+                    let v_norm = hit_nrm.scale(vn);
+                    let v_tang = self.vel_horiz.sub(v_norm);
+                    self.vel_horiz = v_tang.scale(0.92).sub(v_norm.scale(0.24));
+                    self.yaw_rate *= 0.65;
+                }
+            }
+
+            // Re-project `pos_base` cleanly onto exact planet radius + `chassis_alt`
+            let new_up = pos_base.sub(body_center).normalize();
+            pos_base = body_center.add(new_up.scale(planet_r + self.chassis_alt));
+
+            last_accel_long = ax_local;
+            last_accel_lat = ay_local;
+        }
+
+        // ---------------------------------------------------------------------
+        // 6. Dynamic Body Pitch (Squat/Dive), Cornering Roll & Drift Telemetry
+        // ---------------------------------------------------------------------
+        let up = pos_base.sub(body_center).normalize();
+        self.fwd = self.fwd.sub(up.scale(self.fwd.dot(up))).normalize();
+        let right = self.fwd.cross(up).normalize();
+        self.vel_horiz = self.vel_horiz.sub(up.scale(self.vel_horiz.dot(up)));
+
+        self.v_long = self.vel_horiz.dot(self.fwd);
+        self.v_lat = self.vel_horiz.dot(right);
+        self.speed_mps = self.v_long.hypot(self.v_lat);
+
+        let slip_rad = if self.speed_mps > 4.5 && self.v_long > 1.5 {
+            (-self.v_lat).atan2(self.v_long)
+        } else {
+            0.0
+        };
+        self.drift_deg = slip_rad.abs().to_degrees();
+        self.is_drifting = self.grounded && self.speed_mps > 7.5 && self.drift_deg > 10.0;
+
+        // Dynamic body pitch (nose up on hard accel, nose dive on hard braking) & outward corner roll
+        let target_bp = (last_accel_long * 0.0068).clamp(-0.068, 0.055);
+        let target_br = (last_accel_lat * 0.0085).clamp(-0.095, 0.095);
+        let dyn_lerp = 1.0 - (-dt * 8.5).exp();
+        self.body_pitch += (target_bp - self.body_pitch) * dyn_lerp;
+        self.body_roll += (target_br - self.body_roll) * dyn_lerp;
+
+        // Smooth camera look-into-travel-direction offset during drifts (positive slip_rad = right drift -> travel is +left around +up!)
+        let target_slip_cam = if self.speed_mps > 6.0 && self.v_long > 1.0 {
+            (slip_rad * 0.36).clamp(-0.30, 0.30)
+        } else {
+            0.0
+        };
+        self.cam_slip_yaw += (target_slip_cam - self.cam_slip_yaw) * (1.0 - (-dt * 6.5).exp());
+
+        // ---------------------------------------------------------------------
+        // 7. Build Driver's-Eye Camera Transform (`cam_abs`, `quat`)
+        // ---------------------------------------------------------------------
+        let total_pitch = (self.ground_pitch + self.body_pitch + self.cam_look_pitch).clamp(-0.75, 0.78);
+        let total_roll = (self.ground_roll + self.body_roll).clamp(-0.45, 0.45);
+        let total_yaw_off = self.cam_look_yaw + self.cam_slip_yaw;
+
+        // Rotate horizontal heading by camera yaw offset
+        let q_cam_yaw = DQuat::from_axis_angle(up, total_yaw_off);
+        let cam_horiz = q_cam_yaw.rotate_vec(self.fwd).normalize();
+        let cam_right0 = cam_horiz.cross(up).normalize();
+
+        // Apply pitch around `cam_right0` and roll around `cam_fwd` (`-total_roll` raises right side when `total_roll > 0`!)
+        let cam_fwd = cam_horiz.scale(total_pitch.cos()).add(up.scale(total_pitch.sin())).normalize();
+        let q_roll = DQuat::from_axis_angle(cam_fwd, -total_roll);
+        let cam_right = q_roll.rotate_vec(cam_right0).normalize();
+        let cam_up = cam_right.cross(cam_fwd).normalize();
+
+        let quat = DQuat::from_basis(cam_right, cam_up, cam_fwd.neg());
+        let eye_alt = self.chassis_alt + Self::EYE_HEIGHT_M - self.susp_comp;
+        let new_cam_abs = body_center.add(up.scale(planet_r + eye_alt));
+
+        (new_cam_abs, quat)
+    }
+
+    /// Compact gear label (`R`, `N`, `1`..`6`).
+    pub fn gear_label(&self) -> &'static str {
+        match self.gear {
+            -1 => "R",
+            0 => "N",
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            4 => "4",
+            5 => "5",
+            _ => "6",
+        }
+    }
+
+    /// Surface label in Japanese for the Driving HUD.
+    pub fn surface_label(&self, on_moon: bool) -> &'static str {
+        if !self.grounded {
+            "空中"
+        } else if on_moon {
+            "月面"
+        } else if self.on_bridge {
+            "高架橋"
+        } else if self.on_road {
+            "舗装路"
+        } else {
+            "オフロード"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::road_net::{CellRoadCollider, RoadKind, RoadSegment};
+
+    #[test]
+    fn test_accel_brake_reverse_drift_and_viaduct_collision() {
+        let up = DVec3::new(0.0, 1.0, 0.0);
+        let east = DVec3::new(1.0, 0.0, 0.0);
+        let north = DVec3::new(0.0, 0.0, -1.0);
+        let center = up.scale(R_EARTH);
+
+        // Build a synthetic elevated viaduct bridge along +north from z=-20..+220 at deck_h=45m over river at 30m
+        let collider = CellRoadCollider {
+            center,
+            east,
+            north,
+            up,
+            segments: vec![RoadSegment {
+                x0: 0.0,
+                z0: -20.0,
+                x1: 0.0,
+                z1: 220.0,
+                h0: 45.0,
+                h1: 45.0,
+                half_w: 9.5,
+                kind: RoadKind::Highway,
+                is_bridge: true,
+            }],
+            junction_pads: Vec::new(),
+            buildings: Vec::new(),
+        };
+
+        let surf = |pos_abs: DVec3, ref_alt: f64| -> SurfaceHit {
+            let (deck, ceil) = collider.query_road_deck(pos_abs, ref_alt);
+            if let Some((dh, is_br)) = deck {
+                SurfaceHit { height_m: dh, is_road: true, is_bridge: is_br, ceiling_m: ceil, grip_mu: 1.18 }
+            } else {
+                SurfaceHit { height_m: 30.0, is_road: false, is_bridge: false, ceiling_m: ceil, grip_mu: 0.88 }
+            }
+        };
+        let obs = |pos_abs: DVec3, alt: f64, rad: f64, on_br: bool| -> Option<(DVec3, DVec3)> {
+            collider.resolve_obstacles(pos_abs, alt, rad, on_br)
+        };
+
+        // 1. Spawn above viaduct -> must land ON deck (45m), NOT fall through to river (30m)!
+        let mut v = VehicleState::default();
+        let spawn = up.scale(R_EARTH + 55.0);
+        let (mut cam, _) = v.reset_at(spawn, north, false, DVec3::ZERO, &surf);
+        assert!((v.chassis_alt - 45.0).abs() < 0.1, "expected deck_h=45m, got {}", v.chassis_alt);
+        assert!(v.on_bridge, "must detect viaduct bridge deck");
+
+        // 2. Accelerate straight for 3.5s on viaduct -> speed rises, gear upshifts, stays on deck!
+        let gas = VehicleInput { throttle_brake: 1.0, steer: 0.0, handbrake: false, boost: false, look_dx: 0.0, look_dy: 0.0 };
+        for _ in 0..210 {
+            let (c, _) = v.step(1.0 / 60.0, cam, false, DVec3::ZERO, &gas, &surf, &obs);
+            cam = c;
+        }
+        assert!(v.speed_mps > 20.0, "expected >20 m/s after 3.5s accel, got {}", v.speed_mps);
+        assert!(v.gear >= 2, "expected upshift to gear >= 2, got {}", v.gear);
+        assert!((v.chassis_alt - 45.0).abs() < 0.25, "must stay on viaduct deck, got {}", v.chassis_alt);
+
+        // 3. Initiate Handbrake Drift (steer right + handbrake on flat open asphalt)
+        let flat_asphalt = |_p: DVec3, _alt: f64| SurfaceHit {
+            height_m: 45.0, is_road: true, is_bridge: false, ceiling_m: None, grip_mu: 1.18,
+        };
+        let no_obs = |_p: DVec3, _alt: f64, _r: f64, _b: bool| None;
+        let drift_inp = VehicleInput { throttle_brake: 0.8, steer: 1.0, handbrake: true, boost: false, look_dx: 0.0, look_dy: 0.0 };
+        let mut max_drift = 0.0f64;
+        for _ in 0..45 {
+            let (c, _) = v.step(1.0 / 60.0, cam, false, DVec3::ZERO, &drift_inp, &flat_asphalt, &no_obs);
+            cam = c;
+            max_drift = max_drift.max(v.drift_deg);
+        }
+        assert!(max_drift > 14.0, "expected handbrake drift > 14 deg, got {}", max_drift);
+
+        // 4. Full foot brake -> stop -> continue holding S -> engage Reverse!
+        let brake_inp = VehicleInput { throttle_brake: -1.0, steer: 0.0, handbrake: false, boost: false, look_dx: 0.0, look_dy: 0.0 };
+        for _ in 0..240 {
+            let (c, _) = v.step(1.0 / 60.0, cam, false, DVec3::ZERO, &brake_inp, &flat_asphalt, &no_obs);
+            cam = c;
+        }
+        assert_eq!(v.gear, -1, "expected reverse gear R");
+        assert!(v.v_long < -3.0, "expected reversing velocity < -3 m/s, got {}", v.v_long);
+
+        // 5. Driving UNDERNEATH viaduct (starting at ground 30m) must stay at 30m with ceiling!
+        let under_hit = surf(up.scale(R_EARTH + 30.0), 30.0);
+        assert!((under_hit.height_m - 30.0).abs() < 0.1, "under-bridge must stay at ground 30m");
+        assert!(under_hit.ceiling_m.is_some(), "under-bridge should report underside ceiling");
+    }
+
+    #[test]
+    fn test_real_procedural_earth_viaduct_drivable() {
+        use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
+        use crate::terrain::terrain_height;
+        use crate::tiles::sphere_dir_to_tile_key;
+
+        let lat0 = 44.365f64.to_radians();
+        let lon0 = (-120.595f64).to_radians();
+        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
+        let ck0 = sphere_dir_to_tile_key(d0, SCATTER_LEVEL);
+
+        let mut found = None;
+        for dy in -3i32..=3 {
+            for dx in -3i32..=3 {
+                let ck = crate::tiles::TileKey {
+                    face: ck0.face,
+                    level: SCATTER_LEVEL,
+                    ix: (ck0.ix as i32 + dx) as u32,
+                    iy: (ck0.iy as i32 + dy) as u32,
+                };
+                let (center, data) = build_tile_scatter(ck, false);
+                let col = &data.collider;
+                for seg in &col.segments {
+                    if seg.is_bridge && seg.kind == RoadKind::Highway {
+                        let mx = 0.5 * (seg.x0 + seg.x1);
+                        let mz = 0.5 * (seg.z0 + seg.z1);
+                        let mh = 0.5 * (seg.h0 + seg.h1);
+                        let p = center.add(col.east.scale(mx)).add(col.north.scale(mz));
+                        let pd = p.normalize();
+                        let gh = terrain_height(pd.x, pd.y, pd.z, 5.45);
+                        if mh - gh > 4.0 {
+                            let lat = pd.y.asin().to_degrees();
+                            let lon = pd.z.atan2(pd.x).to_degrees();
+                            let seg_dir = col.east.scale(seg.x1 - seg.x0).add(col.north.scale(seg.z1 - seg.z0)).normalize();
+                            let ref_a = if pd.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
+                            let e_loc = ref_a.cross(pd).normalize();
+                            let n_loc = pd.cross(e_loc).normalize();
+                            let hdg = seg_dir.dot(e_loc).atan2(seg_dir.dot(n_loc)).to_degrees().rem_euclid(360.0);
+                            println!("REAL_VIADUCT lat={:.6} lon={:.6} deck_h={:.2} ground_h={:.2} hdg={:.1}", lat, lon, mh, gh, hdg);
+                            found = Some((col.query_road_deck(p, mh + 5.0), mh, gh));
+                            break;
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let ((deck_opt, _), mh, gh) = found.expect("expected a real highway viaduct near city");
+        let (dh, is_br) = deck_opt.expect("query_road_deck must hit real viaduct deck");
+        assert!(is_br && (dh - mh).abs() < 0.5 && dh > gh + 3.5);
+    }
+}

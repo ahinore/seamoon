@@ -33,6 +33,34 @@ pub fn cube_to_sphere_dir(face: u8, u: f64, v: f64) -> DVec3 {
     ).normalize()
 }
 
+/// Exact inverse of `cube_to_sphere_dir`: maps a unit sphere direction to its CubeSphere `TileKey` at `level`.
+#[inline]
+pub fn sphere_dir_to_tile_key(dir: DVec3, level: u8) -> TileKey {
+    let ax = dir.x.abs();
+    let ay = dir.y.abs();
+    let az = dir.z.abs();
+    let face: u8 = if ax >= ay && ax >= az {
+        if dir.x >= 0.0 { 0 } else { 1 }
+    } else if ay >= ax && ay >= az {
+        if dir.y >= 0.0 { 2 } else { 3 }
+    } else if dir.z >= 0.0 {
+        4
+    } else {
+        5
+    };
+    let f = &FACES[face as usize];
+    let denom = (dir.x * f.axis[0] + dir.y * f.axis[1] + dir.z * f.axis[2]).max(1e-9);
+    let s = (dir.x * f.u[0] + dir.y * f.u[1] + dir.z * f.u[2]) / denom;
+    let t = (dir.x * f.v[0] + dir.y * f.v[1] + dir.z * f.v[2]) / denom;
+    let u = (s.atan() / std::f64::consts::FRAC_PI_4).clamp(-1.0, 1.0);
+    let v = (t.atan() / std::f64::consts::FRAC_PI_4).clamp(-1.0, 1.0);
+    let n = 1u32 << level;
+    let max_i = (n - 1) as f64;
+    let ix = (((u + 1.0) * 0.5) * (n as f64)).floor().clamp(0.0, max_i) as u32;
+    let iy = (((v + 1.0) * 0.5) * (n as f64)).floor().clamp(0.0, max_i) as u32;
+    TileKey { face, level, ix, iy }
+}
+
 /// Terrain / Moon interleaved vertex stride:
 /// - loc 0: aPos (vec3)       offset 0
 /// - loc 1: aNormal (vec3)    offset 3

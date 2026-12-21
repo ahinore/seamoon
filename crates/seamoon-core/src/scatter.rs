@@ -3,7 +3,7 @@
 
 use crate::math::DVec3;
 use crate::noise::{grad_fbm3, hash3a};
-use crate::road_net::{build_cell_road_network, RoadKind};
+use crate::road_net::{build_cell_road_network, BuildingCollider, CellRoadCollider, RoadKind};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
 use crate::tiles::{cube_to_sphere_dir, TileKey};
 use crate::voxel_city::{
@@ -23,6 +23,8 @@ pub struct TileScatter {
     /// positions stored relative to `cell_center`!
     pub road_verts: Vec<f32>,
     pub road_indices: Vec<u32>,
+    /// Compact 3D road deck, viaduct guardrail & building collider for Buggy physics!
+    pub collider: CellRoadCollider,
     pub tree_count: usize,
     pub building_count: usize,
 }
@@ -34,6 +36,7 @@ impl Default for TileScatter {
             voxel_buildings: std::array::from_fn(|_| Vec::new()),
             road_verts: Vec::new(),
             road_indices: Vec::new(),
+            collider: CellRoadCollider::default(),
             tree_count: 0,
             building_count: 0,
         }
@@ -80,8 +83,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     // Uses O(1) `terrain_cache` for fast zoning/slope screening (~6x faster CPU!),
     // exact `terrain_height` only for accepted building grounding!
     // =========================================================================
+    let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
     if has_roads {
         let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(320);
+        bldg_colliders.reserve(if mobile { 120 } else { 300 });
         let max_cell_bldgs: usize = if mobile { 120 } else { 300 };
 
         for row in 0..2usize {
@@ -237,6 +242,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         ]);
                         out.building_count += 1;
                         placed_footprints.push((bx, bz, bldg_rad));
+                        bldg_colliders.push(BuildingCollider {
+                            x: bx as f32,
+                            z: bz as f32,
+                            radius: (width * 0.54) as f32,
+                            base_h: min_h as f32,
+                            top_h: (min_h + height) as f32,
+                        });
                     }
                 }
             }
@@ -355,6 +367,15 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
     out.road_verts = road_net.verts;
     out.road_indices = road_net.indices;
+    out.collider = CellRoadCollider {
+        center: cell_center,
+        east: road_net.east,
+        north: road_net.north,
+        up: road_net.up,
+        segments: road_net.segments,
+        junction_pads: road_net.junction_pads,
+        buildings: bldg_colliders,
+    };
 
     (cell_center, out)
 }

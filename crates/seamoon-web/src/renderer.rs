@@ -13,6 +13,7 @@ use seamoon_core::flight::FlightSim;
 use seamoon_core::lod::{LodConfig, QuadTreeLod};
 use seamoon_core::math::{DVec3, Mat4};
 use seamoon_core::moon::{MOON_MAX_ELEV, R_MOON};
+use seamoon_core::road_net::SurfaceHit;
 use seamoon_core::terrain::{MAX_ELEV, R_EARTH};
 use seamoon_core::tiles::{build_moon_fallback_mesh, BodyKind, TileKey, TERRAIN_STRIDE_FLOATS};
 use web_sys::{
@@ -1184,5 +1185,23 @@ impl WebGlRenderer {
             moon_built,
             scatter_built,
         })
+    }
+
+    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3) {
+        self.scatter.ensure_local_collider_cells(pos_abs);
+    }
+
+    pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {
+        self.scatter.query_earth_surface(pos_abs, ref_alt_m)
+    }
+
+    pub fn resolve_earth_obstacles(
+        &self,
+        pos_abs: DVec3,
+        car_alt_m: f64,
+        car_radius: f64,
+        on_bridge: bool,
+    ) -> Option<(DVec3, DVec3)> {
+        self.scatter.resolve_earth_obstacles(pos_abs, car_alt_m, car_radius, on_bridge)
     }
 }

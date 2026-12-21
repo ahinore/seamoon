@@ -5,14 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use seamoon_core::math::DVec3;
-use seamoon_core::road_net::ROAD_VERTEX_STRIDE;
+use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
 use seamoon_core::scatter::{
     build_broadleaf_unit_mesh, build_conifer_unit_mesh, build_tile_scatter,
     build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
     TREE_VERTEX_STRIDE,
 };
-use seamoon_core::tiles::{cube_to_sphere_dir, TileKey};
-use seamoon_core::terrain::R_EARTH;
+use seamoon_core::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
+use seamoon_core::terrain::{terrain_height, R_EARTH};
 use seamoon_core::voxel_city::{
     build_all_voxel_archetypes, build_far_building_unit_mesh, NUM_VOXEL_ARCHETYPES,
     VOXEL_VERTEX_STRIDE,
@@ -298,6 +298,130 @@ impl GpuScatterSystem {
 
     pub fn total_building_count(&self) -> i32 {
         self.near_building_count() + self.far_buildings.inst_count
+    }
+
+    /// Ensure the canonical L13 scatter/road cell under `pos_abs` (plus any adjacent cell within 140m)
+    /// is built in cache so Buggy viaduct/road collision works immediately even on frame 0 after teleport!
+    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3) {
+        let dir = pos_abs.normalize();
+        let ck = sphere_dir_to_tile_key(dir, SCATTER_LEVEL);
+        let f = self.frame;
+        let max_i = (1u32 << SCATTER_LEVEL) - 1;
+        // Build center cell immediately if missing, plus up to 1 nearby neighbor crossing the border
+        let mut keys = Vec::with_capacity(5);
+        keys.push(ck);
+        let ref_a = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+        let east = ref_a.cross(dir).normalize();
+        let north = dir.cross(east).normalize();
+        let off = 140.0 / R_EARTH;
+        for &(ox, oz) in &[(off, 0.0), (-off, 0.0), (0.0, off), (0.0, -off)] {
+            let nd = dir.add(east.scale(ox)).add(north.scale(oz)).normalize();
+            let nk = sphere_dir_to_tile_key(nd, SCATTER_LEVEL);
+            if nk.ix <= max_i && nk.iy <= max_i && !keys.contains(&nk) {
+                keys.push(nk);
+            }
+        }
+        for k in keys {
+            if !self.cache.contains_key(&k) {
+                let (center, data) = build_tile_scatter(k, self.mobile);
+                self.cache.insert(k, CachedCell { center, data, last_used: f });
+            } else if let Some(cell) = self.cache.get_mut(&k) {
+                cell.last_used = f;
+            }
+        }
+    }
+
+    /// Query exact 3D drivable Earth surface height (terrain + asphalt roads + arched viaduct bridges!)
+    /// at `pos_abs`, using `ref_alt_m` (vehicle's current altitude above sea level) to cleanly distinguish
+    /// driving ON TOP of a viaduct vs driving UNDERNEATH a viaduct!
+    pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {
+        let dir = pos_abs.normalize();
+        let ground_raw = terrain_height(dir.x, dir.y, dir.z, 5.45);
+        let ground_h = ground_raw.max(0.0);
+
+        let mut best_deck: Option<(f64, bool)> = None;
+        let mut best_ceil: Option<f64> = None;
+
+        // Check nearby cached L13 road/viaduct colliders (typically 1-4 cells within 1450m -> <2 us!)
+        for cell in self.cache.values() {
+            if cell.data.collider.is_empty() {
+                continue;
+            }
+            if cell.center.dist(pos_abs) > 1450.0 {
+                continue;
+            }
+            let (deck_opt, ceil_opt) = cell.data.collider.query_road_deck(pos_abs, ref_alt_m);
+            if let Some((dh, is_br)) = deck_opt {
+                if best_deck.map_or(true, |b| dh > b.0) {
+                    best_deck = Some((dh, is_br));
+                }
+            }
+            if let Some(ch) = ceil_opt {
+                best_ceil = Some(best_ceil.map_or(ch, |c| c.min(ch)));
+            }
+        }
+
+        if let Some((deck_h, is_br)) = best_deck {
+            if deck_h >= ground_h - 0.25 {
+                return SurfaceHit {
+                    height_m: deck_h,
+                    is_road: true,
+                    is_bridge: is_br && (deck_h - ground_h > 1.5),
+                    ceiling_m: best_ceil,
+                    grip_mu: 1.18, // crisp asphalt traction
+                };
+            }
+        }
+
+        // Off-road surface grip by elevation/biome (sand beach vs grass/dirt vs high alpine snow)
+        let grip_mu = if ground_raw < 14.0 {
+            0.68 // coastal sand / wet shore
+        } else if ground_raw > 1450.0 {
+            0.62 // alpine rock / snow
+        } else {
+            0.88 // grass / dirt rally surface
+        };
+
+        SurfaceHit {
+            height_m: ground_h,
+            is_road: false,
+            is_bridge: false,
+            ceiling_m: best_ceil,
+            grip_mu,
+        }
+    }
+
+    /// Resolve horizontal collisions against city buildings & elevated bridge guardrails!
+    pub fn resolve_earth_obstacles(
+        &self,
+        pos_abs: DVec3,
+        car_alt_m: f64,
+        car_radius: f64,
+        on_bridge: bool,
+    ) -> Option<(DVec3, DVec3)> {
+        let mut total_push = DVec3::ZERO;
+        let mut total_nrm = DVec3::ZERO;
+        let mut hit = false;
+        for cell in self.cache.values() {
+            if cell.data.collider.is_empty() {
+                continue;
+            }
+            if cell.center.dist(pos_abs) > 1450.0 {
+                continue;
+            }
+            if let Some((p, n)) = cell.data.collider.resolve_obstacles(pos_abs, car_alt_m, car_radius, on_bridge) {
+                total_push = total_push.add(p);
+                total_nrm = total_nrm.add(n);
+                hit = true;
+            }
+        }
+        if hit {
+            let nl = total_nrm.len();
+            let nrm = if nl > 1e-6 { total_nrm.scale(1.0 / nl) } else { DVec3::ZERO };
+            Some((total_push, nrm))
+        } else {
+            None
+        }
     }
 
     /// Map visible Earth tiles (levels 11..16) to canonical `SCATTER_LEVEL = 13` cells,

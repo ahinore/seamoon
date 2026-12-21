@@ -21,8 +21,13 @@ if (isTouchDevice) {
 
 const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement;
 const hudEl = document.getElementById('hud') as HTMLDivElement;
+const helpBarEl = document.getElementById('help-bar') as HTMLDivElement;
 const reticleEl = document.getElementById('reticle') as SVGElement;
 const errBanner = document.getElementById('err-banner') as HTMLDivElement;
+const FLIGHT_HELP_TEXT =
+  'クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / T: 時間 / V: 画質 / M: 地図 / H: 詳細';
+const BUGGY_HELP_TEXT =
+  'W: アクセル / S: ブレーキ・後退 / A・D: ステア / Space: サイドブレーキ(ドリフト) / Shift: ターボ / マウス: 周囲視点 / B: バギー解除 / T: 時間 / M: 地図 / H: 詳細';
 
 function showError(err: unknown) {
   errBanner.style.display = 'block';
@@ -93,6 +98,9 @@ async function boot() {
 
   // Desktop keyboard & pointer lock
   window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code.startsWith('Arrow')) {
+      e.preventDefault();
+    }
     if (e.repeat) return;
     keys.add(e.code);
     switch (e.code) {
@@ -139,17 +147,25 @@ async function boot() {
   const btnQuality = document.getElementById('btn-quality')!;
   const btnMap = document.getElementById('btn-map')!;
   const btnDetails = document.getElementById('btn-details')!;
+  const actUpEl = document.getElementById('act-up')!;
+  const actDownEl = document.getElementById('act-down')!;
+  const actBoostEl = document.getElementById('act-boost')!;
 
   const syncButtons = () => {
     const mode = engine.mode_id();
+    const isBuggy = mode === 2;
     btnCruise.classList.toggle('active', mode === 1);
-    btnBuggy.classList.toggle('active', mode === 2);
+    btnBuggy.classList.toggle('active', isBuggy);
     btnVoyage.classList.toggle('active', mode === 3);
     btnClouds.classList.toggle('active', engine.clouds_enabled());
     btnLevel.classList.toggle('active', engine.auto_level_active());
     btnMap.classList.toggle('active', navMap.isVisible());
     btnDetails.classList.toggle('active', showDetails);
     reticleEl.classList.toggle('show', mode === 1);
+    helpBarEl.textContent = isBuggy ? BUGGY_HELP_TEXT : FLIGHT_HELP_TEXT;
+    actUpEl.textContent = isBuggy ? '🔥 ドリフト' : '↑ 上昇';
+    actDownEl.textContent = isBuggy ? '🛑 ブレーキ' : '↓ 下降';
+    actBoostEl.textContent = isBuggy ? '⚡ ターボ' : '⚡ 加速';
   };
   syncButtons();
 
@@ -329,12 +345,16 @@ async function boot() {
     lastTs = now;
     const tFrame0 = performance.now();
 
-    const kf = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+    const mode = engine.mode_id();
+    const isBuggy = mode === 2;
+    let kf = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+    if (isBuggy && touchDown) kf = -1;
     const ks = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    const kv = (keys.has('KeyE') || keys.has('Space') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
-             + (touchUp ? 1 : 0) - (touchDown ? 1 : 0);
+    const kv = (keys.has('KeyE') || (!isBuggy && keys.has('Space')) ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
+             + (!isBuggy && touchUp ? 1 : 0) - (!isBuggy && touchDown ? 1 : 0);
     const kr = (keys.has('KeyZ') ? -1 : 0) + (keys.has('KeyX') ? 1 : 0);
     const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || touchBoost;
+    const handbrake = keys.has('Space') || (isBuggy && touchUp);
 
     engine.set_move_input(
       Math.max(-1, Math.min(1, kf + stickY)),
@@ -342,6 +362,7 @@ async function boot() {
       Math.max(-1, Math.min(1, kv)),
       kr,
       boost,
+      handbrake,
     );
 
     try {
