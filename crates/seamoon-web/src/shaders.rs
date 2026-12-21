@@ -2526,6 +2526,7 @@ pub fn prop_vs() -> String {
          layout(location = 1) in vec3 aNormal;\n\
          layout(location = 2) in vec4 aColEmis;\n\
          {FRAME_UBO_GLSL}\n\
+         uniform vec2 uFadeRange;\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColEmis;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vFarAlpha;\n\
@@ -2534,9 +2535,7 @@ pub fn prop_vs() -> String {
 void main() {
   vec3 wPos = aPos;
   float dist = distance(uCamPosAlt.xyz, wPos);
-  float farStart = (uOriginModMobile.w > 0.5) ? 210.0 : 340.0;
-  float farEnd   = (uOriginModMobile.w > 0.5) ? 280.0 : 440.0;
-  float farAlpha = 1.0 - smoothstep(farStart, farEnd, dist);
+  float farAlpha = 1.0 - smoothstep(uFadeRange.x, uFadeRange.y, dist);
 
   vec3 up = uPlanetUpTime.xyz;
   vec3 sunDir = uSunDirInt.xyz;
@@ -2591,7 +2590,17 @@ void main() {
   float specStr = 0.22;
   float specPow = 28.0;
 
-  if (emisFlag > 1.5) {
+  if (emisFlag > 8.5) {
+    // Iconic Landmark Illumination: Eiffel Tower champagne-gold sparkle, Ferris wheel neon, lighthouse beacon, flare!
+    float shimmer = 0.78 + 0.32 * sin(uPlanetUpTime.w * 2.4 + vWorld.x * 0.09 + vWorld.y * 0.14);
+    albedo = baseCol;
+    emissive = baseCol * (0.45 + 7.5 * shimmer * night);
+  } else if (emisFlag > 7.5) {
+    // Blinking Red Aviation Obstruction Beacon (smokestacks, Eiffel/Tokyo towers, gantry cranes, ATC, wind turbines!)
+    float blink = smoothstep(0.22, 0.78, 0.5 + 0.5 * sin(uPlanetUpTime.w * 3.6 + vWorld.x * 0.03));
+    albedo = baseCol * 0.55;
+    emissive = baseCol * (0.45 + 11.5 * blink * (0.28 + 0.72 * night));
+  } else if (emisFlag > 1.5) {
     // Live 16-second orthogonal Traffic Light cycle (`2/3/4` = Phase-0 R/Y/G, `5/6/7` = Phase-1 R/Y/G)!
     int sigId = int(floor(emisFlag + 0.5));
     float cyc = fract(uPlanetUpTime.w / 16.0);
@@ -2624,10 +2633,11 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
-  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
+  float camDist = distance(uCamPosAlt.xyz, vWorld);
+  float sunVis = (ndl > 0.001 && camDist < 1200.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
-  vec3 cityDirect = (night > 0.005) ? evalCityLights(vWorld, N, V, 0.55, albedo) : vec3(0.0);
+  vec3 cityDirect = (night > 0.005 && camDist < 320.0) ? evalCityLights(vWorld, N, V, 0.55, albedo) : vec3(0.0);
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + cityDirect + emissive;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }

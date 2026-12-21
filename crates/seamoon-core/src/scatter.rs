@@ -3,6 +3,7 @@
 
 use crate::city_map::{CellCityMap, MapZone};
 use crate::hero_building::{compute_entry_ramp, EnterableSpec};
+use crate::landmarks::build_cell_landmarks;
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_net::{
@@ -33,6 +34,10 @@ pub struct TileScatter {
     /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
     pub prop_verts: Vec<f32>,
     pub prop_indices: Vec<u32>,
+    /// Long-range 3D procedural landmarks, coastal ports, ships, smokestacks, stadiums, towers & Ferris wheels
+    /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
+    pub landmark_verts: Vec<f32>,
+    pub landmark_indices: Vec<u32>,
     /// 3D dynamic night light emitters (`[rel_x, rel_y, rel_z, kind_pack]`) relative to `cell_center`!
     pub prop_lights: Vec<[f32; 4]>,
     /// Compact 3D road deck, viaduct guardrail & building collider for Buggy physics!
@@ -50,6 +55,8 @@ impl Default for TileScatter {
             road_indices: Vec::new(),
             prop_verts: Vec::new(),
             prop_indices: Vec::new(),
+            landmark_verts: Vec::new(),
+            landmark_indices: Vec::new(),
             prop_lights: Vec::new(),
             collider: CellRoadCollider::default(),
             tree_count: 0,
@@ -100,7 +107,28 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     //   2. Query `city_map.sample(px0, pz0)` to drive every 3D building, greenbelt & park tree 1:1!
     // =========================================================================
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
-    let city_hubs = if has_roads { collect_nearby_city_hubs(key) } else { Vec::new() };
+    let city_hubs = if has_roads || ch < 200.0 { collect_nearby_city_hubs(key) } else { Vec::new() };
+
+    // =========================================================================
+    // PHASE 1.5: ICONIC URBAN LANDMARKS, COASTAL PORTS, SHIPS, SMOKESTACKS,
+    //            REFINERIES, STADIUMS, LATTICE TOWERS & FERRIS WHEELS!
+    //   Generated BEFORE Phase-2 buildings so footprints are 100% reserved!
+    // =========================================================================
+    let lm = build_cell_landmarks(
+        key,
+        &road_net,
+        &terrain_cache,
+        &city_hubs,
+        cd,
+        cell_center,
+        seed_base,
+        mobile,
+    );
+    out.landmark_verts = lm.verts;
+    out.landmark_indices = lm.indices;
+    out.prop_lights.extend(lm.lights);
+    let lm_footprints = lm.footprints;
+
     if has_roads {
         let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;
         let city_map = CellCityMap::build(
@@ -112,7 +140,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             &city_hubs,
             &road_net,
         );
-        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(380);
+        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(380 + lm_footprints.len());
+        placed_footprints.extend_from_slice(&lm_footprints);
         let max_cell_bldgs: usize = if mobile { 130 } else { 360 };
         bldg_colliders.reserve(max_cell_bldgs);
 
@@ -404,12 +433,15 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     if th < 18.0 || th > 2800.0 {
                         continue;
                     }
-                    // Keep inter-city expressways & arterial roads 100% clear of forest trees!
-                    if has_roads {
+                    // Keep inter-city expressways, arterial roads & landmark plazas 100% clear of forest trees!
+                    if has_roads || !lm_footprints.is_empty() {
                         let trel_tmp = td.scale(R_EARTH).sub(cell_center);
                         let tx_r = trel_tmp.dot(r_east);
                         let tz_r = trel_tmp.dot(r_north);
-                        if !road_net.is_clear_of_roads(tx_r, tz_r, 3.8, 3.5) {
+                        if has_roads && !road_net.is_clear_of_roads(tx_r, tz_r, 3.8, 3.5) {
+                            continue;
+                        }
+                        if lm_footprints.iter().any(|&(lx, lz, lr)| (tx_r - lx).hypot(tz_r - lz) < lr + 4.0) {
                             continue;
                         }
                     }
@@ -467,7 +499,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         );
         out.prop_verts = pv;
         out.prop_indices = pi;
-        out.prop_lights = pl;
+        out.prop_lights.extend(pl);
     }
 
     out.road_verts = road_net.verts;

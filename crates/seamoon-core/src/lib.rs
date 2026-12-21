@@ -11,5 +11,6 @@ pub mod hero_building;
 pub mod road_net;
 pub mod city_map;
 pub mod street_props;
+pub mod landmarks;
 pub mod scatter;
 pub mod vehicle;

@@ -209,6 +209,7 @@ pub struct WebGlRenderer {
     u_hero_bldg_far: Option<WebGlUniformLocation>,
     u_hero_bldg_fade: Option<WebGlUniformLocation>,
     u_hero_glass_fade: Option<WebGlUniformLocation>,
+    u_prop_fade: Option<WebGlUniformLocation>,
     u_grass_max_dist: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
@@ -365,6 +366,7 @@ impl WebGlRenderer {
         let u_hero_bldg_far = gl.get_uniform_location(&hero_bldg_prog, "uFarMode");
         let u_hero_bldg_fade = gl.get_uniform_location(&hero_bldg_prog, "uHeroFade");
         let u_hero_glass_fade = gl.get_uniform_location(&hero_glass_prog, "uHeroFade");
+        let u_prop_fade = gl.get_uniform_location(&prop_prog, "uFadeRange");
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
@@ -510,6 +512,7 @@ impl WebGlRenderer {
             u_hero_bldg_far,
             u_hero_bldg_fade,
             u_hero_glass_fade,
+            u_prop_fade,
             u_grass_max_dist,
             u_bloom_mode,
             u_taa_prev_vp,
@@ -992,17 +995,33 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 4d0b. Single-Draw-Call Batched 3D Streetscape Props (Traffic Lights, Streetlamps, Neon Signs, Guardrails, Benches)!
-        if self.scatter.props.index_count > 0 {
+        // 4d0b. Single-Draw-Call Batched 3D Streetscape Props + Long-Range Iconic Landmarks, Ports, Ships & Smokestacks!
+        if self.scatter.props.index_count > 0 || self.scatter.landmarks.index_count > 0 {
             gl.use_program(Some(&self.prop_prog));
-            gl.bind_vertex_array(Some(&self.scatter.props.vao));
-            gl.draw_elements_with_i32(
-                GL::TRIANGLES,
-                self.scatter.props.index_count,
-                GL::UNSIGNED_INT,
-                0,
-            );
-            draw_calls += 1;
+            if self.scatter.props.index_count > 0 {
+                let (p0, p1) = if self.mobile { (210.0, 280.0) } else { (340.0, 440.0) };
+                gl.uniform2f(self.u_prop_fade.as_ref(), p0, p1);
+                gl.bind_vertex_array(Some(&self.scatter.props.vao));
+                gl.draw_elements_with_i32(
+                    GL::TRIANGLES,
+                    self.scatter.props.index_count,
+                    GL::UNSIGNED_INT,
+                    0,
+                );
+                draw_calls += 1;
+            }
+            if self.scatter.landmarks.index_count > 0 {
+                let (l0, l1) = if self.mobile { (6800.0, 9200.0) } else { (10500.0, 13800.0) };
+                gl.uniform2f(self.u_prop_fade.as_ref(), l0, l1);
+                gl.bind_vertex_array(Some(&self.scatter.landmarks.vao));
+                gl.draw_elements_with_i32(
+                    GL::TRIANGLES,
+                    self.scatter.landmarks.index_count,
+                    GL::UNSIGNED_INT,
+                    0,
+                );
+                draw_calls += 1;
+            }
         }
 
         // 4d. 3-Tier Procedural Cities with Silky Complementary IGN Dithered Crossfades:

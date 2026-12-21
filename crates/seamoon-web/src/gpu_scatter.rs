@@ -441,6 +441,8 @@ pub struct GpuScatterSystem {
     pub roads: BatchedRoadMesh,
     /// Single-draw-call batched 3D streetscape props (traffic lights, streetlamps, signs, guardrails, benches)!
     pub props: BatchedPropMesh,
+    /// Single-draw-call batched long-range 3D Landmarks, Coastal Ports, Ships, Smokestacks, Stadiums & Towers!
+    pub landmarks: BatchedPropMesh,
     cache: HashMap<TileKey, CachedCell>,
     hero_cache: HashMap<(TileKey, u8, u32), CachedHero>,
     mobile: bool,
@@ -468,6 +470,7 @@ impl GpuScatterSystem {
         let hero_buildings = BatchedHeroMesh::new(gl)?;
         let roads = BatchedRoadMesh::new(gl)?;
         let props = BatchedPropMesh::new(gl)?;
+        let landmarks = BatchedPropMesh::new(gl)?;
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
@@ -477,6 +480,7 @@ impl GpuScatterSystem {
             far_buildings,
             roads,
             props,
+            landmarks,
             cache: HashMap::with_capacity(320),
             hero_cache: HashMap::with_capacity(48),
             mobile,
@@ -546,6 +550,7 @@ impl GpuScatterSystem {
         self.far_buildings.begin_frame();
         self.roads.begin_frame();
         self.props.begin_frame();
+        self.landmarks.begin_frame();
         self.has_packed = false;
     }
 
@@ -936,9 +941,12 @@ impl GpuScatterSystem {
             self.far_buildings.begin_frame();
             self.roads.begin_frame();
             self.props.begin_frame();
+            self.landmarks.begin_frame();
             let max_road_verts: usize = if self.mobile { 65_000 } else { 150_000 };
             let max_prop_verts: usize = if self.mobile { 18_000 } else { 52_000 };
+            let max_lm_verts: usize = if self.mobile { 45_000 } else { 140_000 };
             let prop_cell_max_d: f64 = if self.mobile { 1150.0 } else { 1350.0 };
+            let lm_cell_max_d: f64 = if self.mobile { 9_500.0 } else { 14_200.0 };
             let mut near_bldg_total = 0usize;
 
             let cam_rel = cam_abs.sub(origin);
@@ -1128,6 +1136,9 @@ impl GpuScatterSystem {
                     if !cell.data.prop_indices.is_empty() && cell_dist < prop_cell_max_d {
                         self.props.push_cell(&cell.data.prop_verts, &cell.data.prop_indices, rel, max_prop_verts);
                     }
+                    if !cell.data.landmark_indices.is_empty() && cell_dist < lm_cell_max_d {
+                        self.landmarks.push_cell(&cell.data.landmark_verts, &cell.data.landmark_indices, rel, max_lm_verts);
+                    }
                 }
             }
 
@@ -1141,6 +1152,7 @@ impl GpuScatterSystem {
             self.far_buildings.upload(gl);
             self.roads.upload(gl);
             self.props.upload(gl);
+            self.landmarks.upload(gl);
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;

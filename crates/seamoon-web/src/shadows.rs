@@ -339,18 +339,32 @@ impl ShadowCascades {
                         }
                     }
 
-                    // 2. Cast shadows from Tier-0 Hero Buildings (C0) + Near Voxel Buildings & Near 3D Trees!
-                    if c == 0 && scatter.hero_buildings.opaque_index_count > 0 {
+                    // 2. Cast shadows from Tier-0 Hero Buildings (C0) + Long-Range Iconic Landmarks (C0 & C1)!
+                    if (c == 0 && scatter.hero_buildings.opaque_index_count > 0)
+                        || (c <= 1 && scatter.landmarks.index_count > 0)
+                    {
                         gl.use_program(Some(&self.hero_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
-                        gl.bind_vertex_array(Some(&scatter.hero_buildings.opaque_vao));
-                        gl.draw_elements_with_i32(
-                            GL::TRIANGLES,
-                            scatter.hero_buildings.opaque_index_count,
-                            GL::UNSIGNED_INT,
-                            0,
-                        );
-                        draw_calls += 1;
+                        if c == 0 && scatter.hero_buildings.opaque_index_count > 0 {
+                            gl.bind_vertex_array(Some(&scatter.hero_buildings.opaque_vao));
+                            gl.draw_elements_with_i32(
+                                GL::TRIANGLES,
+                                scatter.hero_buildings.opaque_index_count,
+                                GL::UNSIGNED_INT,
+                                0,
+                            );
+                            draw_calls += 1;
+                        }
+                        if c <= 1 && scatter.landmarks.index_count > 0 {
+                            gl.bind_vertex_array(Some(&scatter.landmarks.vao));
+                            gl.draw_elements_with_i32(
+                                GL::TRIANGLES,
+                                scatter.landmarks.index_count,
+                                GL::UNSIGNED_INT,
+                                0,
+                            );
+                            draw_calls += 1;
+                        }
                     }
                     let near_trees = scatter.conifers.inst_count > 0 || scatter.broadleafs.inst_count > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;
