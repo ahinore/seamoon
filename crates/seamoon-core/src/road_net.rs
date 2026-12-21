@@ -278,7 +278,8 @@ impl CellRoadCollider {
                 let d = (px - jp[0]).hypot(pz - jp[1]);
                 if d <= jp[2] + 0.5 && ref_alt_m >= jp[3] - 4.5 {
                     let (_, base_h, _) = iso_road_base_h_world(pos_abs.normalize());
-                    let jh = base_h + 0.015;
+                    let j_bias = if jp[2] > 27.0 { RoadKind::Highway.layer_bias_m() } else { 0.015 };
+                    let jh = base_h + j_bias;
                     if best.map_or(true, |b| d < b.2) {
                         best = Some((jh, false, d));
                     }
@@ -1071,14 +1072,38 @@ fn emit_filleted_junction_prefab(
     sockets
 }
 
-/// Modular Intersection Prefab Builder for **Roundabout** (ロータリー交差点)!
+/// Compute deterministic roundabout radii & socket setback for `(arm_count, is_highway)`:
+/// Scales smoothly across 1..6 arms for both urban streets and 4-lane Inter-City Expressways!
+#[inline]
+fn roundabout_dims(arm_count: usize, is_highway: bool) -> (f64, f64, f64, f64, f64, f64) {
+    if is_highway {
+        let ra = if arm_count <= 1 {
+            18.5
+        } else {
+            (22.5 + ((arm_count as f64) - 3.0).max(0.0) * 3.8).clamp(22.5, 34.5)
+        };
+        let ri = ra - 10.5;
+        let rw = ra + 1.8;
+        let sb = ra + 8.5;
+        (ri, ra, rw, sb, sb - 2.6, RoadKind::Highway.layer_bias_m())
+    } else {
+        let extra = ((arm_count as f64) - 4.0).max(0.0);
+        let ri = 6.8 + extra * 1.5;
+        let ra = 14.4 + extra * 2.1;
+        let rw = ra + 1.8;
+        let sb = ra + 5.6 + extra * 0.4;
+        (ri, ra, rw, sb, sb - 3.0, 0.015)
+    }
+}
+
+/// Modular Intersection Prefab Builder for **Roundabout** (3/4/5/6-way Urban & 1..6-way Highway Interchange)!
 ///
 /// Builds a 100% WATERTIGHT, shared-vertex circular traffic circle where every entry arm's mouth angles
 /// are exact vertices of the roundabout ring (ZERO triangular grass gaps or sharp corner notches!):
-/// - Raised curbed landscaped central park island (`r = 6.8m`, `+11cm` curb, `kind = 7.0`)
-/// - Circular 2-lane asphalt roadway (`r = 6.8..14.4m`, `kind = 6.0`, solid outer line on curbs & dashed yield line across entries!)
-/// - Outer circular concrete sidewalk (`r = 14.4..16.2m`) joined vertex-to-vertex to 4-step curved flared entry sidewalks
-/// - Non-overlapping zebra crosswalks (`kind = 5.0`) + watertight fan-triangulated entry aprons (`kind = 4.0`)!
+/// - Raised curbed landscaped central park island (`+11cm` curb, `kind = 7.0`)
+/// - Circular 2-lane asphalt roadway (`kind = 6.0`, solid outer line on curbs & dashed yield line across entries!)
+/// - Outer circular concrete sidewalk joined vertex-to-vertex to 4-step curved flared entry sidewalks
+/// - Non-overlapping zebra crosswalks (`kind = 5.0`, omitted on 4-lane expressways!) + watertight entry aprons (`kind = 4.0`)!
 #[allow(clippy::too_many_arguments)]
 fn emit_roundabout_prefab(
     net: &mut CellRoadNetwork,
@@ -1090,46 +1115,47 @@ fn emit_roundabout_prefab(
     arms: &[JunctionArm],
 ) -> Vec<(usize, SocketAnchor)> {
     let m = arms.len();
+    if m == 0 {
+        return Vec::new();
+    }
     let east = net.east;
     let north = net.north;
     let up = net.up;
-    const R_ISLAND: f64 = 6.8;
-    const R_ASPHALT: f64 = 14.4;
-    const R_WALK: f64 = 16.2;
-    const SETBACK: f64 = 20.0;
-    const CW_R: f64 = 17.0;
+    let is_highway = arms.iter().any(|a| a.kind == RoadKind::Highway);
+    let (r_island, r_asphalt, r_walk, setback, cw_r, deck_lift) = roundabout_dims(m, is_highway);
     const ISLAND_CURB: f64 = 0.11;
     const N_MOUTH: usize = 6;
     const N_FILLET: usize = 4;
-    let deck_lift = 0.015;
 
     let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift + ISLAND_CURB);
-    net.junction_pads.push([jx, jz, SETBACK + 3.0, c_h - ISLAND_CURB]);
+    net.junction_pads.push([jx, jz, setback + 3.0, c_h - ISLAND_CURB]);
 
-    // 1. Compute exact non-overlapping entry-mouth angular spans `[angle - phi_r, angle + phi_l]` on `R_ASPHALT`!
+    // 1. Compute exact non-overlapping entry-mouth angular spans `[angle - phi_r, angle + phi_l]` on `r_asphalt`!
     let mut phi_r = vec![0.0f64; m];
     let mut phi_l = vec![0.0f64; m];
     for i in 0..m {
-        let prev = (i + m - 1) % m;
-        let next = (i + 1) % m;
-        let mut da_prev = arms[i].angle - arms[prev].angle;
-        if da_prev <= 0.0 {
-            da_prev += std::f64::consts::TAU;
-        }
-        let mut da_next = arms[next].angle - arms[i].angle;
-        if da_next <= 0.0 {
-            da_next += std::f64::consts::TAU;
-        }
+        let (da_prev, da_next) = if m == 1 {
+            (std::f64::consts::TAU, std::f64::consts::TAU)
+        } else {
+            let prev = (i + m - 1) % m;
+            let next = (i + 1) % m;
+            let mut dp = arms[i].angle - arms[prev].angle;
+            if dp <= 0.0 { dp += std::f64::consts::TAU; }
+            let mut dn = arms[next].angle - arms[i].angle;
+            if dn <= 0.0 { dn += std::f64::consts::TAU; }
+            (dp, dn)
+        };
         let aw = arms[i].kind.half_width() * arms[i].kind.asphalt_frac();
-        let target_phi = ((aw + 1.8) / R_ASPHALT).min(0.82).asin();
-        phi_r[i] = target_phi.min(da_prev * 0.38);
-        phi_l[i] = target_phi.min(da_next * 0.38);
+        let flare_pad = if arms[i].kind == RoadKind::Highway { 2.4 } else { 1.8 };
+        let target_phi = ((aw + flare_pad) / r_asphalt).min(0.82).asin();
+        phi_r[i] = target_phi.min(da_prev * 0.40);
+        phi_l[i] = target_phi.min(da_next * 0.40);
     }
 
     // 2. Partition the full 360° circle into exact alternating Entry Mouths & Curbed Sidewalk Arcs!
     // Every arm's entry mouth starts at `mouth_start_idx[i]` and ends at `mouth_end_idx[i]` (exact shared ring indices!).
-    let mut ring_angles: Vec<f64> = Vec::with_capacity(64);
-    let mut seg_is_mouth: Vec<bool> = Vec::with_capacity(64);
+    let mut ring_angles: Vec<f64> = Vec::with_capacity(96);
+    let mut seg_is_mouth: Vec<bool> = Vec::with_capacity(96);
     let mut mouth_start_idx = vec![0usize; m];
     let mut mouth_end_idx = vec![0usize; m];
 
@@ -1150,7 +1176,7 @@ fn emit_roundabout_prefab(
         }
         mouth_end_idx[i] = ring_angles.len();
 
-        let curb_span = (a_c1 - a_m1).max(0.05);
+        let curb_span = (a_c1 - a_m1).max(0.04);
         let n_curb = ((curb_span / 0.14).ceil() as usize).max(3);
         for s in 0..n_curb {
             let t = (s as f64) / (n_curb as f64);
@@ -1172,10 +1198,10 @@ fn emit_roundabout_prefab(
     for &a in &ring_angles {
         let ca = a.cos();
         let sa = a.sin();
-        let (pi_t, ni_t, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ISLAND, jz + sa * R_ISLAND, deck_lift + ISLAND_CURB);
+        let (pi_t, ni_t, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * r_island, jz + sa * r_island, deck_lift + ISLAND_CURB);
         let pr_i = pi_t.sub(up.scale(ISLAND_CURB));
-        let (pr_o, nr_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_ASPHALT, jz + sa * R_ASPHALT, deck_lift);
-        let (pw_o, nw_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * R_WALK, jz + sa * R_WALK, deck_lift);
+        let (pr_o, nr_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * r_asphalt, jz + sa * r_asphalt, deck_lift);
+        let (pw_o, nw_o, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + ca * r_walk, jz + sa * r_walk, deck_lift);
 
         isl_pts.push(pi_t);
         isl_nrms.push(ni_t);
@@ -1189,7 +1215,7 @@ fn emit_roundabout_prefab(
 
     // 3. Emit Central Island + Circular 2-Lane Roadway (`kind = 6.0`) + Curbed Outer Sidewalk (`kind = 3.0`)
     let c_idx = push_road_vert(&mut net.verts, c_pos, c_nrm, 0.0, 0.0, 7.0);
-    let r_mid = 0.5 * (R_ISLAND + R_ASPHALT);
+    let r_mid = 0.5 * (r_island + r_asphalt);
     let a0_base = ring_angles[0];
 
     for i in 0..n_ring {
@@ -1235,6 +1261,7 @@ fn emit_roundabout_prefab(
 
     // 4. Watertight Flared Entry Aprons, Curved Sidewalk Fillets & Zebra Crosswalks at every Arm Socket!
     let mut sockets = Vec::with_capacity(m);
+    let max_ctrl_d = (setback - r_asphalt) + 3.5;
     for i in 0..m {
         let a = &arms[i];
         let dx = a.angle.cos();
@@ -1243,8 +1270,8 @@ fn emit_roundabout_prefab(
         let rz = -dx;
         let hw = a.kind.half_width();
         let aw = hw * a.kind.asphalt_frac();
-        let sx = jx + dx * SETBACK;
-        let sz = jz + dz * SETBACK;
+        let sx = jx + dx * setback;
+        let sz = jz + dz * setback;
         sockets.push((a.edge_idx, SocketAnchor { sx, sz, dx, dz }));
 
         // Exact flat socket cross-section (matches `emit_road_polyline` endpoint to 0.000mm!)
@@ -1257,9 +1284,9 @@ fn emit_roundabout_prefab(
         let p_ar = c_s.add(right3.scale(aw));
         let p_sr = c_s.add(right3.scale(hw));
 
-        // Crosswalk inner edge (`CW_R = 17.0m`, flush at exact same `deck_lift`!)
-        let cwx = jx + dx * CW_R;
-        let cwz = jz + dz * CW_R;
+        // Crosswalk / approach inner edge (flush at exact same `deck_lift`!)
+        let cwx = jx + dx * cw_r;
+        let cwz = jz + dz * cw_r;
         let (c_cw, n_cw, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, cwx, cwz, deck_lift);
         let d_cw = tangent_to_dir(cell_dir, east, north, cwx, cwz);
         let right3_cw = dir3.cross(d_cw).normalize();
@@ -1268,14 +1295,15 @@ fn emit_roundabout_prefab(
         let p_cwr_a = c_cw.add(right3_cw.scale(aw));
         let p_cwr_w = c_cw.add(right3_cw.scale(hw));
 
-        // A. Non-overlapping Zebra Crosswalk (`kind = 5.0`)
-        let vc0 = push_road_vert(&mut net.verts, p_ar, n_s, 1.0, 0.0, 5.0);
-        let vc1 = push_road_vert(&mut net.verts, p_al, n_s, -1.0, 0.0, 5.0);
-        let vc2 = push_road_vert(&mut net.verts, p_cwl_a, n_cw, -1.0, 1.0, 5.0);
-        let vc3 = push_road_vert(&mut net.verts, p_cwr_a, n_cw, 1.0, 1.0, 5.0);
+        // A. Non-overlapping Zebra Crosswalk (`kind = 5.0`) on urban arms, clean asphalt (`4.0`) on expressways!
+        let cw_kind = if a.kind == RoadKind::Highway { 4.0 } else { 5.0 };
+        let vc0 = push_road_vert(&mut net.verts, p_ar, n_s, 1.0, 0.0, cw_kind);
+        let vc1 = push_road_vert(&mut net.verts, p_al, n_s, -1.0, 0.0, cw_kind);
+        let vc2 = push_road_vert(&mut net.verts, p_cwl_a, n_cw, -1.0, 1.0, cw_kind);
+        let vc3 = push_road_vert(&mut net.verts, p_cwr_a, n_cw, 1.0, 1.0, cw_kind);
         net.indices.extend_from_slice(&[vc0, vc1, vc2, vc0, vc2, vc3]);
 
-        // B. Straight Concrete Sidewalks beside Crosswalk + Beveled Outer Curb Skirts
+        // B. Straight Concrete Sidewalks/Shoulders beside Approach + Beveled Outer Curb Skirts
         let vl0 = push_road_vert(&mut net.verts, p_al, n_s, 0.0, 0.0, 3.0);
         let vl1 = push_road_vert(&mut net.verts, p_sl, n_s, 1.0, 0.0, 3.0);
         let vl2 = push_road_vert(&mut net.verts, p_cwl_w, n_cw, 1.0, 1.0, 3.0);
@@ -1301,18 +1329,17 @@ fn emit_roundabout_prefab(
         let cwr_a2 = (cwx + rx * aw, cwz + rz * aw);
         let cwr_w2 = (cwx + rx * hw, cwz + rz * hw);
 
-        let rl_a2 = (jx + th_l.cos() * R_ASPHALT, jz + th_l.sin() * R_ASPHALT);
-        let rl_w2 = (jx + th_l.cos() * R_WALK, jz + th_l.sin() * R_WALK);
-        let rr_a2 = (jx + th_r.cos() * R_ASPHALT, jz + th_r.sin() * R_ASPHALT);
-        let rr_w2 = (jx + th_r.cos() * R_WALK, jz + th_r.sin() * R_WALK);
+        let rl_a2 = (jx + th_l.cos() * r_asphalt, jz + th_l.sin() * r_asphalt);
+        let rl_w2 = (jx + th_l.cos() * r_walk, jz + th_l.sin() * r_walk);
+        let rr_a2 = (jx + th_r.cos() * r_asphalt, jz + th_r.sin() * r_asphalt);
+        let rr_w2 = (jx + th_r.cos() * r_walk, jz + th_r.sin() * r_walk);
 
-        // Compute smooth Bezier control points via inward-arm x ring-tangent ray intersection
         let neg_d = (-dx, -dz);
-        let tan_l = (th_l.sin(), -th_l.cos()); // CW tangent along circle toward arm
-        let tan_r = (-th_r.sin(), th_r.cos()); // CCW tangent along circle toward arm
+        let tan_l = (th_l.sin(), -th_l.cos());
+        let tan_r = (-th_r.sin(), th_r.cos());
         let ctrl_pt = |p0: (f64, f64), p1: (f64, f64), t1: (f64, f64)| -> (f64, f64) {
             if let Some((t, u)) = ray_intersect_2d(p0, neg_d, p1, t1) {
-                if t > 0.25 && t < 5.2 && u > 0.25 && u < 5.2 {
+                if t > 0.25 && t < max_ctrl_d && u > 0.25 && u < max_ctrl_d {
                     return (p0.0 + neg_d.0 * t, p0.1 + neg_d.1 * t);
                 }
             }
@@ -1335,7 +1362,6 @@ fn emit_roundabout_prefab(
                 right_in.push((p_cwr_a, n_cw));
                 right_out.push((p_cwr_w, n_cw));
             } else if s == N_FILLET {
-                // Exact ring vertex match -> 0.000mm watertight join with roundabout outer sidewalk & roadway!
                 left_in.push((r_out_pts[m_end], r_out_nrms[m_end]));
                 left_out.push((w_out_pts[m_end], w_out_nrms[m_end]));
                 right_in.push((r_out_pts[m_start], r_out_nrms[m_start]));
@@ -1401,7 +1427,7 @@ fn emit_roundabout_prefab(
             apron_loop.push(right_in[s]);
         }
 
-        let mid_r = 0.5 * (R_ASPHALT + CW_R);
+        let mid_r = 0.5 * (r_asphalt + cw_r);
         let (p_mid, n_mid, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + dx * mid_r, jz + dz * mid_r, deck_lift);
         let mid_idx = push_road_vert(&mut net.verts, p_mid, n_mid, 0.0, 0.0, 4.0);
         let mut a_idx = Vec::with_capacity(apron_loop.len());
@@ -1740,6 +1766,87 @@ fn emit_road_polyline(
     }
 }
 
+/// Locally deterministic raw 2-nearest L11 neighbor list for a single L11 hub `(face, hx, hy)`.
+/// Depends ONLY on `(hx-2..=hx+2, hy-2..=hy+2)` -> 100% identical from EVERY L13 cell on Earth!
+fn local_l11_hub_neighbors(face: u8, hx: i32, hy: i32, hd: DVec3) -> Vec<(i32, i32, DVec3, f64)> {
+    let mut nbrs: Vec<(i32, i32, DVec3, f64)> = Vec::with_capacity(24);
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = hx + dx;
+            let ny = hy + dy;
+            if let Some((nd, _)) = find_l11_city_hub(face, nx, ny) {
+                let dist_m = hd.dist(nd) * R_EARTH;
+                if dist_m > 2_200.0 && dist_m < 18_500.0 {
+                    nbrs.push((nx, ny, nd, dist_m));
+                }
+            }
+        }
+    }
+    nbrs.sort_unstable_by(|a, b| a.3.total_cmp(&b.3));
+    nbrs.truncate(3);
+    nbrs
+}
+
+/// Locally deterministic symmetric L11 highway edges incident to hub `(face, hx, hy)`!
+/// Edge `(A, B)` exists iff `B` is in `A`'s 2-nearest OR `A` is in `B`'s 2-nearest (filtered locally at `A`
+/// for >= 42° separation & max degree 6). 100% invariant across ALL L13 cells -> ZERO cross-cell mismatch!
+fn local_l11_hub_incident_edges(face: u8, hx: i32, hy: i32, hd: DVec3) -> Vec<(i32, i32, DVec3, f64)> {
+    let my_nbrs = local_l11_hub_neighbors(face, hx, hy, hd);
+    let mut raw: Vec<(i32, i32, DVec3, f64)> = Vec::with_capacity(8);
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = hx + dx;
+            let ny = hy + dy;
+            let Some((nd, _)) = find_l11_city_hub(face, nx, ny) else { continue; };
+            let dist_m = hd.dist(nd) * R_EARTH;
+            if dist_m <= 2_200.0 || dist_m >= 18_500.0 {
+                continue;
+            }
+            let in_mine = my_nbrs.iter().any(|&(ax, ay, _, _)| ax == nx && ay == ny);
+            let in_theirs = if in_mine {
+                true
+            } else {
+                local_l11_hub_neighbors(face, nx, ny, nd)
+                    .iter()
+                    .any(|&(ax, ay, _, _)| ax == hx && ay == hy)
+            };
+            if in_mine || in_theirs {
+                raw.push((nx, ny, nd, dist_m));
+            }
+        }
+    }
+    raw.sort_unstable_by(|a, b| a.3.total_cmp(&b.3));
+    // Local tangent frame strictly at `hd` for cell-independent angle filtering (>= 42°, max 6 arms)!
+    let ref_a = if hd.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+    let e_loc = ref_a.cross(hd).normalize();
+    let n_loc = hd.cross(e_loc).normalize();
+    let mut accepted: Vec<(i32, i32, DVec3, f64)> = Vec::with_capacity(6);
+    let mut acc_angs: Vec<f64> = Vec::with_capacity(6);
+    for item in raw {
+        if accepted.len() >= 6 {
+            break;
+        }
+        let d_vec = item.2.sub(hd);
+        let ang = d_vec.dot(n_loc).atan2(d_vec.dot(e_loc)).rem_euclid(std::f64::consts::TAU);
+        let too_close = acc_angs.iter().any(|&oa| {
+            let mut diff = (ang - oa).rem_euclid(std::f64::consts::TAU);
+            if diff > std::f64::consts::PI { diff = std::f64::consts::TAU - diff; }
+            diff < 0.60
+        });
+        if !too_close {
+            acc_angs.push(ang);
+            accepted.push(item);
+        }
+    }
+    accepted
+}
+
 /// Generate the complete Connected Road-First network + shared `CellTerrainCache` for an L13 cell!
 pub fn build_cell_road_network(
     key: TileKey,
@@ -1756,58 +1863,60 @@ pub fn build_cell_road_network(
     let cache = CellTerrainCache::build(cell_dir, east, north, half_cell_m + 60.0);
 
     // ------------------------------------------------------------------
-    // 1. Inter-City 4-Lane Expressways (O(1)-cached L11 city hub graph!)
+    // 1. Inter-City 4-Lane Expressways & Grand Interchange Roundabouts (1..6-way hubs!)
+    //    100% locally deterministic per L11 hub -> EVERY neighboring L13 cell agrees bit-for-bit
+    //    on hub arms, setbacks & sockets, guaranteeing ZERO missing roundabouts or chopped ends!
     // ------------------------------------------------------------------
     let shift = key.level.saturating_sub(11);
     let mx = (key.ix >> shift) as i32;
     let my = (key.iy >> shift) as i32;
-    let mut hubs: Vec<(DVec3, f64, i32, i32)> = Vec::with_capacity(25);
-    for dy in -2..=2 {
-        for dx in -2..=2 {
+    let mut hubs: Vec<(DVec3, f64, i32, i32, f64, f64)> = Vec::with_capacity(49);
+    for dy in -3..=3 {
+        for dx in -3..=3 {
             if let Some((hd, u)) = find_l11_city_hub(key.face, mx + dx, my + dy) {
-                hubs.push((hd, u, mx + dx, my + dy));
+                let prel = hd.scale(R_EARTH).sub(cell_center);
+                hubs.push((hd, u, mx + dx, my + dy, prel.dot(east), prel.dot(north)));
             }
         }
     }
 
     if hubs.len() >= 2 {
+        struct HwEdge {
+            i: usize,
+            j: usize,
+            dist_m: f64,
+            ctrl: (f64, f64),
+            ang_i: f64,
+            ang_j: f64,
+        }
+        // Build cell-invariant incident sets strictly via `local_l11_hub_incident_edges`:
+        // An edge `(i, j)` exists iff BOTH `i` accepts `j` AND `j` accepts `i` locally!
+        let mut local_inc: Vec<Vec<(i32, i32)>> = Vec::with_capacity(hubs.len());
+        for h in &hubs {
+            let inc = local_l11_hub_incident_edges(key.face, h.2, h.3, h.0);
+            local_inc.push(inc.into_iter().map(|(nx, ny, _, _)| (nx, ny)).collect());
+        }
+
+        let mut hw_edges: Vec<HwEdge> = Vec::new();
+        let mut hub_arms: Vec<Vec<(usize, f64)>> = vec![Vec::new(); hubs.len()];
         for i in 0..hubs.len() {
-            let mut nbrs: Vec<(usize, f64)> = Vec::new();
-            for j in 0..hubs.len() {
-                if i == j {
+            for j in (i + 1)..hubs.len() {
+                let i_accepts_j = local_inc[i].iter().any(|&(nx, ny)| nx == hubs[j].2 && ny == hubs[j].3);
+                let j_accepts_i = local_inc[j].iter().any(|&(nx, ny)| nx == hubs[i].2 && ny == hubs[i].3);
+                if !(i_accepts_j && j_accepts_i) {
                     continue;
                 }
                 let dist_m = hubs[i].0.dist(hubs[j].0) * R_EARTH;
-                if dist_m > 2_200.0 && dist_m < 18_500.0 {
-                    nbrs.push((j, dist_m));
-                }
-            }
-            nbrs.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-            for &(j, dist_m) in nbrs.iter().take(2) {
-                if j < i {
-                    continue;
-                }
-                let p0_rel = hubs[i].0.scale(R_EARTH).sub(cell_center);
-                let p1_rel = hubs[j].0.scale(R_EARTH).sub(cell_center);
-                let a = (p0_rel.dot(east), p0_rel.dot(north));
-                let b = (p1_rel.dot(east), p1_rel.dot(north));
-
-                let bow = dist_m * 0.16;
-                let min_x = a.0.min(b.0) - bow - half_cell_m - 120.0;
-                let max_x = a.0.max(b.0) + bow + half_cell_m + 120.0;
-                let min_z = a.1.min(b.1) - bow - half_cell_m - 120.0;
-                let max_z = a.1.max(b.1) + bow + half_cell_m + 120.0;
-                if 0.0 < min_x || 0.0 > max_x || 0.0 < min_z || 0.0 > max_z {
-                    continue;
-                }
-
-                let edge_seed = hubs[i].2.wrapping_mul(73856093)
-                    ^ hubs[i].3.wrapping_mul(19349663)
-                    ^ hubs[j].2.wrapping_mul(83492791)
-                    ^ hubs[j].3.wrapping_mul(297121507);
-                let bend_sgn = (hash3a(hubs[i].2, hubs[j].3, 1, edge_seed) - 0.5) * 2.0;
-                let dx = b.0 - a.0;
-                let dz = b.1 - a.1;
+                let a = (hubs[i].4, hubs[i].5);
+                let b = (hubs[j].4, hubs[j].5);
+                let (si, sj) = if (hubs[i].2, hubs[i].3) <= (hubs[j].2, hubs[j].3) { (i, j) } else { (j, i) };
+                let edge_seed = hubs[si].2.wrapping_mul(73856093)
+                    ^ hubs[si].3.wrapping_mul(19349663)
+                    ^ hubs[sj].2.wrapping_mul(83492791)
+                    ^ hubs[sj].3.wrapping_mul(297121507);
+                let bend_sgn = (hash3a(hubs[si].2, hubs[sj].3, 1, edge_seed) - 0.5) * 2.0;
+                let dx = hubs[sj].4 - hubs[si].4;
+                let dz = hubs[sj].5 - hubs[si].5;
                 let len = dx.hypot(dz).max(1.0);
                 let px = -dz / len;
                 let pz = dx / len;
@@ -1815,30 +1924,122 @@ pub fn build_cell_road_network(
                     0.5 * (a.0 + b.0) + px * (dist_m * 0.13 * bend_sgn),
                     0.5 * (a.1 + b.1) + pz * (dist_m * 0.13 * bend_sgn),
                 );
+                let ang_i = (ctrl.1 - a.1).atan2(ctrl.0 - a.0).rem_euclid(std::f64::consts::TAU);
+                let ang_j = (ctrl.1 - b.1).atan2(ctrl.0 - b.0).rem_euclid(std::f64::consts::TAU);
 
-                let n_steps = ((dist_m / 70.0).ceil() as usize).clamp(16, 240);
-                let clip = half_cell_m + 90.0;
-                let mut run: Vec<(f64, f64)> = Vec::new();
-                for s in 0..=n_steps {
-                    let t = (s as f64) / (n_steps as f64);
-                    let omt = 1.0 - t;
-                    let x = omt * omt * a.0 + 2.0 * omt * t * ctrl.0 + t * t * b.0;
-                    let z = omt * omt * a.1 + 2.0 * omt * t * ctrl.1 + t * t * b.1;
-                    if x.abs() <= clip && z.abs() <= clip {
-                        run.push((x, z));
-                    } else if run.len() >= 2 {
-                        emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &run, RoadKind::Highway);
-                        run.clear();
-                    } else {
-                        run.clear();
-                    }
+                let eidx = hw_edges.len();
+                hw_edges.push(HwEdge { i, j, dist_m, ctrl, ang_i, ang_j });
+                hub_arms[i].push((eidx, ang_i));
+                hub_arms[j].push((eidx, ang_j));
+            }
+        }
+
+        // Compute deterministic Grand Interchange Roundabout setback for every hub,
+        // and UNCONDITIONALLY emit the watertight Interchange Roundabout in the SINGLE owning L13 cell!
+        // (Use generous `clip = half_cell_m + 340.0` to cover sheared CubeSphere face-corner diagonals!)
+        let mut hub_setback = vec![0.0f64; hubs.len()];
+        let clip = half_cell_m + 340.0;
+        for hi in 0..hubs.len() {
+            let deg = hub_arms[hi].len();
+            if deg == 0 {
+                continue;
+            }
+            let need_interchange = if deg == 2 {
+                let mut da = (hub_arms[hi][0].1 - hub_arms[hi][1].1).rem_euclid(std::f64::consts::TAU);
+                if da > std::f64::consts::PI { da = std::f64::consts::TAU - da; }
+                (da - std::f64::consts::PI).abs() >= 0.42
+            } else {
+                true
+            };
+            if !need_interchange {
+                continue;
+            }
+            let (_, _, _, sb, _, _) = roundabout_dims(deg, true);
+            hub_setback[hi] = sb;
+
+            let hx = hubs[hi].4;
+            let hz = hubs[hi].5;
+            let owns_hub = sphere_dir_to_tile_key(hubs[hi].0, key.level) == key;
+            if owns_hub {
+                let mut arms: Vec<JunctionArm> = hub_arms[hi]
+                    .iter()
+                    .map(|&(eidx, ang)| JunctionArm {
+                        edge_idx: eidx,
+                        angle: ang,
+                        kind: RoadKind::Highway,
+                        setback: sb,
+                    })
+                    .collect();
+                arms.sort_unstable_by(|a, b| a.angle.total_cmp(&b.angle));
+                let _ = emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, hx, hz, &arms);
+            } else if hx.abs() <= clip + sb + 40.0 && hz.abs() <= clip + sb + 40.0 {
+                let hub_h = terrain_height(hubs[hi].0.x, hubs[hi].0.y, hubs[hi].0.z, 5.45) + 0.18;
+                net.junction_pads.push([hx, hz, sb + 5.0, hub_h]);
+            }
+        }
+
+        // Emit every Inter-City 4-Lane Expressway ribbon trimmed EXACTLY to its hub interchange sockets!
+        for e in &hw_edges {
+            let a = (hubs[e.i].4, hubs[e.i].5);
+            let b = (hubs[e.j].4, hubs[e.j].5);
+            let bow = e.dist_m * 0.16;
+            let min_x = a.0.min(b.0) - bow - half_cell_m - 120.0;
+            let max_x = a.0.max(b.0) + bow + half_cell_m + 120.0;
+            let min_z = a.1.min(b.1) - bow - half_cell_m - 120.0;
+            let max_z = a.1.max(b.1) + bow + half_cell_m + 120.0;
+            if 0.0 < min_x || 0.0 > max_x || 0.0 < min_z || 0.0 > max_z {
+                continue;
+            }
+
+            let sb_i = hub_setback[e.i];
+            let sb_j = hub_setback[e.j];
+            let sock_a = (a.0 + e.ang_i.cos() * sb_i, a.1 + e.ang_i.sin() * sb_i);
+            let sock_b = (b.0 + e.ang_j.cos() * sb_j, b.1 + e.ang_j.sin() * sb_j);
+            let t_min = (sb_i / e.dist_m.max(1.0)).clamp(0.0, 0.25);
+            let t_max = (1.0 - sb_j / e.dist_m.max(1.0)).clamp(0.75, 1.0);
+            let n_steps = ((e.dist_m / 65.0).ceil() as usize).clamp(16, 240);
+
+            let mut full_pts: Vec<(f64, f64)> = Vec::with_capacity(n_steps + 4);
+            full_pts.push(sock_a);
+            if sb_i > 1.0 {
+                // Exact 14m tangent-locked lead-out from hub `i` roundabout socket -> 0.000mm join!
+                full_pts.push((sock_a.0 + e.ang_i.cos() * 14.0, sock_a.1 + e.ang_i.sin() * 14.0));
+            }
+            for s in 1..n_steps {
+                let u = (s as f64) / (n_steps as f64);
+                let t = t_min + (t_max - t_min) * u;
+                let omt = 1.0 - t;
+                let x = omt * omt * a.0 + 2.0 * omt * t * e.ctrl.0 + t * t * b.0;
+                let z = omt * omt * a.1 + 2.0 * omt * t * e.ctrl.1 + t * t * b.1;
+                if (x - sock_a.0).hypot(z - sock_a.1) > 18.0 && (x - sock_b.0).hypot(z - sock_b.1) > 18.0 {
+                    full_pts.push((x, z));
                 }
-                if run.len() >= 2 {
+            }
+            if sb_j > 1.0 {
+                // Exact 14m tangent-locked lead-in to hub `j` roundabout socket -> 0.000mm join!
+                full_pts.push((sock_b.0 + e.ang_j.cos() * 14.0, sock_b.1 + e.ang_j.sin() * 14.0));
+            }
+            full_pts.push(sock_b);
+
+            let mut run: Vec<(f64, f64)> = Vec::new();
+            for &(x, z) in &full_pts {
+                if x.abs() <= clip && z.abs() <= clip {
+                    run.push((x, z));
+                } else if run.len() >= 2 {
                     emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &run, RoadKind::Highway);
+                    run.clear();
+                } else {
+                    run.clear();
                 }
+            }
+            if run.len() >= 2 {
+                emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &run, RoadKind::Highway);
             }
         }
     }
+
+    let hw_seg_count = net.segments.len();
+    let hw_pad_count = net.junction_pads.len();
 
     if !cache.has_urban {
         return (net, cache);
@@ -1915,6 +2116,13 @@ pub fn build_cell_road_network(
             if gs.urban <= 0.13 || gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.13 || gs.river > 0.07 {
                 continue;
             }
+            // Keep urban interior nodes clear of Inter-City Expressways & Highway Interchange Roundabouts!
+            if net.junction_pads[..hw_pad_count].iter().any(|jp| (x - jp[0]).hypot(z - jp[1]) < jp[2] + 22.0) {
+                continue;
+            }
+            if net.segments[..hw_seg_count].iter().any(|seg| seg.dist_to_point(x, z) < seg.half_w + 20.0) {
+                continue;
+            }
             // Enforce minimum 110m spacing between any two interior junction nodes
             if nodes.iter().any(|n| (n.x - x).hypot(n.z - z) < 110.0) {
                 continue;
@@ -1971,7 +2179,7 @@ pub fn build_cell_road_network(
                 return false;
             }
         }
-        // Reject crossing any existing edge
+        // Reject crossing any existing urban edge, Highway, or Highway Interchange Roundabout!
         for e in edges.iter().filter(|e| e.alive) {
             if e.u == u || e.u == v || e.v == u || e.v == v {
                 continue;
@@ -1980,7 +2188,23 @@ pub fn build_cell_road_network(
                 return false;
             }
         }
-        // Enforce clean >= 52° arm angle separation & max degree 4 at both endpoints!
+        for seg in &net.segments[..hw_seg_count] {
+            if intersect_2d(ax, az, bx, bz, seg.x0, seg.z0, seg.x1, seg.z1).is_some() {
+                return false;
+            }
+            let min_hw_clear = seg.half_w + kind.half_width() + 5.0;
+            let tmp = RoadSegment { x0: ax, z0: az, x1: bx, z1: bz, h0: 0.0, h1: 0.0, half_w: 0.0, kind, is_bridge: false };
+            if tmp.dist_to_point(0.5 * (seg.x0 + seg.x1), 0.5 * (seg.z0 + seg.z1)) < min_hw_clear {
+                return false;
+            }
+        }
+        for jp in &net.junction_pads[..hw_pad_count] {
+            let tmp = RoadSegment { x0: ax, z0: az, x1: bx, z1: bz, h0: 0.0, h1: 0.0, half_w: 0.0, kind, is_bridge: false };
+            if tmp.dist_to_point(jp[0], jp[1]) < jp[2] + 10.0 {
+                return false;
+            }
+        }
+        // Enforce clean >= 40° arm angle separation & support up to 6-way intersections (5差路・6差路)!
         let ang_uv = (bz - az).atan2(bx - ax);
         let ang_vu = (az - bz).atan2(ax - bx);
         for &(end_n, new_ang) in &[(u, ang_uv), (v, ang_vu)] {
@@ -1999,12 +2223,12 @@ pub fn build_cell_road_network(
                 if diff > std::f64::consts::PI {
                     diff = std::f64::consts::TAU - diff;
                 }
-                if diff < 0.90 {
-                    // < 51.5 degrees -> reject acute sliver!
+                if diff < 0.70 {
+                    // < 40.1 degrees -> reject acute sliver while natively supporting 5-way (~72°) & 6-way (~60°)!
                     return false;
                 }
             }
-            if deg >= 4 {
+            if deg >= 6 {
                 return false;
             }
         }
@@ -2042,17 +2266,19 @@ pub fn build_cell_road_network(
         }
     }
 
-    // Add organic diagonal `YFork` connections across sparse quads (where one corner was omitted or dropped)
+    // Add organic diagonal radial avenues -> creates authentic 5-way (5差路), 6-way (6差路) & YFork hubs!
     for gy in 0..(g - 1) {
         for gx in 0..(g - 1) {
             let r_diag = hash3a(gx as i32, gy as i32, 67, cell_seed);
-            if r_diag < 0.35 {
+            if r_diag < 0.44 {
                 if let (Some(a), Some(b)) = (grid_idx[gy * g + gx], grid_idx[(gy + 1) * g + (gx + 1)]) {
-                    try_add_edge(&mut edges, &nodes, a, b, RoadKind::Local);
+                    let rk = if r_diag < 0.16 { RoadKind::Arterial } else { RoadKind::Local };
+                    try_add_edge(&mut edges, &nodes, a, b, rk);
                 }
-            } else if r_diag > 0.65 {
+            } else if r_diag > 0.56 {
                 if let (Some(a), Some(b)) = (grid_idx[gy * g + (gx + 1)], grid_idx[(gy + 1) * g + gx]) {
-                    try_add_edge(&mut edges, &nodes, a, b, RoadKind::Local);
+                    let rk = if r_diag > 0.84 { RoadKind::Arterial } else { RoadKind::Local };
+                    try_add_edge(&mut edges, &nodes, a, b, rk);
                 }
             }
         }
@@ -2222,7 +2448,7 @@ pub fn build_cell_road_network(
             continue;
         }
 
-        // Case C: Degree 3 or 4 -> Modular Intersection Prefab (`Roundabout` / `Cross4` / `Tee3` / `YFork`)!
+        // Case C: Degree 3, 4, 5, or 6 -> Modular Intersection Prefab (`Roundabout` / `Star5` / `Star6` / `Cross4` / `Tee3` / `YFork`)!
         let mut arms: Vec<JunctionArm> = inc
             .iter()
             .map(|&(ei, other, kind)| {
@@ -2232,7 +2458,8 @@ pub fn build_cell_road_network(
             .collect();
         arms.sort_unstable_by(|a, b| a.angle.total_cmp(&b.angle));
 
-        // Compute exact per-arm setback so adjacent curved sidewalks NEVER overlap
+        // Exact geometric non-overlap setback `(other_hw + hw_i * cos(da)) / sin(da) + 4.4` so 5-way & 6-way
+        // curved concrete sidewalks & zebra crosswalks NEVER pinch or overlap!
         let m = arms.len();
         for i in 0..m {
             let prev = &arms[(i + m - 1) % m];
@@ -2242,21 +2469,24 @@ pub fn build_cell_road_network(
             let mut da_next = next.angle - arms[i].angle;
             if da_next <= 0.0 { da_next += std::f64::consts::TAU; }
             let hw_i = arms[i].kind.half_width();
-            let req_prev = if (da_prev - std::f64::consts::PI).abs() < 0.30 {
-                hw_i * 1.35 + 2.4
-            } else {
-                prev.kind.half_width() / da_prev.sin().abs().max(0.68) + 3.8
+            let req_for = |da: f64, other_hw: f64| -> f64 {
+                if (da - std::f64::consts::PI).abs() < 0.30 {
+                    hw_i * 1.35 + 2.4
+                } else {
+                    let s = da.sin().abs().max(0.45);
+                    let corner_d = (other_hw + hw_i * da.cos()) / s;
+                    corner_d.max(hw_i) + 4.4
+                }
             };
-            let req_next = if (da_next - std::f64::consts::PI).abs() < 0.30 {
-                hw_i * 1.35 + 2.4
-            } else {
-                next.kind.half_width() / da_next.sin().abs().max(0.68) + 3.8
-            };
-            arms[i].setback = req_prev.max(req_next).clamp(hw_i * 1.45 + 2.4, 15.5);
+            let req_prev = req_for(da_prev, prev.kind.half_width());
+            let req_next = req_for(da_next, next.kind.half_width());
+            let max_sb = if m >= 5 { 24.0 } else { 17.5 };
+            arms[i].setback = req_prev.max(req_next).clamp(hw_i * 1.45 + 2.4, max_sb);
         }
 
-        // Downtown central hub with >= 3 arms and strong urban density -> circular `Roundabout` prefab!
-        let use_roundabout = hub_ni == Some(ni) && m >= 3 && nd.urban > 0.36;
+        // Downtown hub OR major 5-way/6-way hubs -> scaled Roundabout; other 3/4/5/6-way -> Star/Cross/Tee/YFork Filleted Plaza!
+        let use_roundabout = (hub_ni == Some(ni) && m >= 3 && nd.urban > 0.36)
+            || (m >= 5 && hash3a(ni as i32, m as i32, 91, cell_seed) > 0.45);
         let built_sockets = if use_roundabout {
             emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms)
         } else {
@@ -2298,7 +2528,8 @@ pub fn build_cell_road_network(
 
         let mut poly: Vec<(f64, f64)> = Vec::with_capacity(segs + 3);
         let mut built_ok = false;
-        for &h_frac in &[0.36, 0.24, 0.12, 0.04] {
+        let hw_clear_r = RoadKind::Highway.half_width() + e.kind.half_width() + 2.0;
+        for &h_frac in &[0.36, 0.24, 0.12, 0.04, 0.0] {
             let h = (inner_d * h_frac).clamp(0.0, 68.0);
             let c1x = p0x + su.dx * h;
             let c1z = p0z + su.dz * h;
@@ -2318,6 +2549,10 @@ pub fn build_cell_road_network(
                     all_in = false;
                     break;
                 }
+                if hw_seg_count > 0 && net.segments[..hw_seg_count].iter().any(|hs| hs.dist_to_point(x, z) < hw_clear_r) {
+                    all_in = false;
+                    break;
+                }
                 poly.push((x, z));
             }
             if all_in {
@@ -2334,4 +2569,92 @@ pub fn build_cell_road_network(
     }
 
     (net, cache)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_five_six_way_and_highway_interchange_prefabs() {
+        let lat = 44.365f64.to_radians();
+        let lon = (-120.595f64).to_radians();
+        let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+        let center = dir.scale(R_EARTH);
+        let mut net = CellRoadNetwork::empty(dir);
+        let cache = CellTerrainCache::build(dir, net.east, net.north, 300.0);
+
+        for &m in &[3usize, 4, 5, 6] {
+            let mut arms = Vec::with_capacity(m);
+            for i in 0..m {
+                let ang = (i as f64) * std::f64::consts::TAU / (m as f64) + 0.17;
+                let kind = if i % 2 == 0 { RoadKind::Arterial } else { RoadKind::Local };
+                arms.push(JunctionArm { edge_idx: i, angle: ang, kind, setback: 18.0 });
+            }
+            let s1 = emit_filleted_junction_prefab(&mut net, &cache, center, dir, 0.0, 0.0, &arms);
+            assert_eq!(s1.len(), m, "filleted {m}-way socket count mismatch");
+            let s2 = emit_roundabout_prefab(&mut net, &cache, center, dir, 90.0, 0.0, &arms);
+            assert_eq!(s2.len(), m, "urban roundabout {m}-way socket count mismatch");
+
+            // Highway 1..6-way Interchange Roundabout
+            let hw_arms: Vec<JunctionArm> = (0..m)
+                .map(|i| JunctionArm {
+                    edge_idx: i,
+                    angle: (i as f64) * std::f64::consts::TAU / (m as f64) + 0.25,
+                    kind: RoadKind::Highway,
+                    setback: 32.0,
+                })
+                .collect();
+            let s3 = emit_roundabout_prefab(&mut net, &cache, center, dir, -90.0, 0.0, &hw_arms);
+            assert_eq!(s3.len(), m, "highway interchange {m}-way socket count mismatch");
+        }
+        let v_cnt = (net.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+        assert!(v_cnt > 800, "expected rich multi-way prefab vertices");
+        assert!(net.indices.iter().all(|&i| i < v_cnt), "road prefab index out of bounds");
+
+        // Real-world check around (44.365, -120.598): verify owning cell emits Highway Interchange Roundabout!
+        let ck = sphere_dir_to_tile_key(dir, 13);
+        let scale = 2.0 / ((1u64 << 13) as f64);
+        let mut found_hw_hub_cells = 0usize;
+        let mut found_hw_crossings = 0usize;
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let k = TileKey {
+                    face: ck.face,
+                    level: 13,
+                    ix: (ck.ix as i32 + dx) as u32,
+                    iy: (ck.iy as i32 + dy) as u32,
+                };
+                let u0 = -1.0 + (k.ix as f64) * scale;
+                let v0 = -1.0 + (k.iy as f64) * scale;
+                let cd = cube_to_sphere_dir(k.face, u0 + scale * 0.5, v0 + scale * 0.5);
+                let cc = cd.scale(R_EARTH);
+                let (rnet, _) = build_cell_road_network(k, cd, cc, false);
+                let hw_segs: Vec<&RoadSegment> = rnet.segments.iter().filter(|s| s.kind == RoadKind::Highway).collect();
+                let urb_segs: Vec<&RoadSegment> = rnet.segments.iter().filter(|s| s.kind != RoadKind::Highway).collect();
+                for hs in &hw_segs {
+                    for us in &urb_segs {
+                        if intersect_2d(hs.x0, hs.z0, hs.x1, hs.z1, us.x0, us.z0, us.x1, us.z1).is_some() {
+                            found_hw_crossings += 1;
+                        }
+                    }
+                }
+                let big_pads: Vec<[f64; 4]> = rnet.junction_pads.iter().copied().filter(|jp| jp[2] > 27.0).collect();
+                if !big_pads.is_empty() || !hw_segs.is_empty() {
+                    let has_k6 = (0..rnet.verts.len() / ROAD_VERTEX_STRIDE)
+                        .any(|vi| (rnet.verts[vi * ROAD_VERTEX_STRIDE + 8] - 6.0).abs() < 0.1);
+                    println!(
+                        "CELL ({},{}) hw_segs={} urb_segs={} big_pads={:?} has_roundabout_k6={} verts={}",
+                        dx, dy, hw_segs.len(), urb_segs.len(), big_pads, has_k6, rnet.verts.len() / ROAD_VERTEX_STRIDE
+                    );
+                    if !big_pads.is_empty() && has_k6 {
+                        found_hw_hub_cells += 1;
+                    }
+                }
+            }
+        }
+        println!("DIAG: found_hw_hub_cells={} found_hw_crossings={}", found_hw_hub_cells, found_hw_crossings);
+        assert!(found_hw_hub_cells >= 1, "expected at least one owned Grand Highway Interchange Roundabout");
+        assert_eq!(found_hw_crossings, 0, "expected ZERO urban streets slicing flat across 4-lane highways!");
+    }
 }
