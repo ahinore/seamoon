@@ -98,45 +98,50 @@ pub fn pick_voxel_building(
 ) -> (usize, f64, f64) {
     match zone {
         UrbanZone::CommercialCore => {
-            // Varied skyline: a handful of tall landmark spires framed by mid-rise glass towers, arcades & civic halls!
-            let u_norm = ((urban - 0.74) / 0.26).clamp(0.0, 1.0);
-            if r_type < 0.26 {
-                // 0: Stepped Setback Skyscraper (signature downtown peaks)
+            // Dense CBD skyline: stepped stone skyscrapers, sleek glass curtain-wall towers, department arcades & landmarks!
+            let u_norm = ((urban - 0.32) / 0.58).clamp(0.0, 1.0);
+            if r_type < 0.30 {
+                // 0: Stepped Setback Classic Skyscraper (signature downtown peaks)
                 let w = 20.0 + 11.0 * r_size;
-                let h = 46.0 + 92.0 * (0.20 + 0.80 * u_norm) * (0.45 + 0.55 * r_size * r_size);
+                let h = 44.0 + 88.0 * (0.28 + 0.72 * u_norm) * (0.48 + 0.52 * r_size * r_size);
                 (0, w, h)
-            } else if r_type < 0.56 {
-                // 1: Podium Glass Tower
-                let w = 22.0 + 11.0 * r_size;
-                let h = 38.0 + 76.0 * (0.20 + 0.80 * u_norm) * (0.45 + 0.55 * r_size);
+            } else if r_type < 0.64 {
+                // 1: Sleek Glass Curtain-Wall Office Tower
+                let w = 21.0 + 11.0 * r_size;
+                let h = 36.0 + 74.0 * (0.28 + 0.72 * u_norm) * (0.48 + 0.52 * r_size);
                 (1, w, h)
-            } else if r_type < 0.86 {
-                // 2: Mid-Rise Commercial Corner / Department Store
-                let w = 20.0 + 10.0 * r_size;
-                let h = 20.0 + 22.0 * r_size;
+            } else if r_type < 0.88 {
+                // 2: Mid-Rise Department Store / Commercial Office Block
+                let w = 20.0 + 9.0 * r_size;
+                let h = 22.0 + 22.0 * r_size;
                 (2, w, h)
             } else {
                 // 4: Civic / Market Hall Landmark
-                let w = 24.0 + 8.0 * r_size;
+                let w = 23.0 + 8.0 * r_size;
                 let h = 18.0 + 10.0 * r_size;
                 (4, w, h)
             }
         }
         UrbanZone::CommercialStrip => {
-            if r_type < 0.36 {
-                // 2: Mid-Rise Commercial Arcade
-                let w = 18.0 + 9.0 * r_size;
-                let h = 16.0 + 18.0 * r_size;
+            if r_type < 0.14 {
+                // 1: Boutique Mid-Rise Glass Office
+                let w = 17.0 + 7.0 * r_size;
+                let h = 20.0 + 16.0 * r_size;
+                (1, w, h)
+            } else if r_type < 0.44 {
+                // 2: Mid-Rise Department Store / Commercial Arcade
+                let w = 18.0 + 8.0 * r_size;
+                let h = 16.0 + 16.0 * r_size;
                 (2, w, h)
-            } else if r_type < 0.78 {
-                // 3: Shophouse / Machiya / Townhouse Row
-                let w = 14.0 + 7.0 * r_size;
-                let h = 11.0 + 9.0 * r_size;
+            } else if r_type < 0.82 {
+                // 3: High-Street Shophouse / Café / Retail Storefront
+                let w = 14.0 + 6.5 * r_size;
+                let h = 10.5 + 8.5 * r_size;
                 (3, w, h)
             } else {
                 // 4: Civic / Market Hall Pavilion
-                let w = 22.0 + 10.0 * r_size;
-                let h = 15.0 + 10.0 * r_size;
+                let w = 21.0 + 9.0 * r_size;
+                let h = 14.5 + 9.5 * r_size;
                 (4, w, h)
             }
         }

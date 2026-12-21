@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
+use seamoon_core::street_props::PROP_VERTEX_STRIDE;
 use seamoon_core::scatter::{
     build_broadleaf_unit_mesh, build_conifer_unit_mesh, build_tile_scatter,
     build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
@@ -205,6 +206,81 @@ impl BatchedRoadMesh {
     }
 }
 
+/// Single-Draw-Call Batched 3D Streetscape Props Mesh (Traffic Lights, Streetlamps, Neon Signs, Guardrails, Benches)!
+pub struct BatchedPropMesh {
+    pub vao: WebGlVertexArrayObject,
+    vbo: WebGlBuffer,
+    ibo: WebGlBuffer,
+    pub index_count: i32,
+    verts: Vec<f32>,
+    indices: Vec<u32>,
+}
+
+impl BatchedPropMesh {
+    fn new(gl: &GL) -> Result<Self, String> {
+        let vao = gl.create_vertex_array().ok_or("prop vao failed")?;
+        let vbo = gl.create_buffer().ok_or("prop vbo failed")?;
+        let ibo = gl.create_buffer().ok_or("prop ibo failed")?;
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
+        let stride = (PROP_VERTEX_STRIDE * 4) as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_with_i32(2, 4, GL::FLOAT, false, stride, 24);
+        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&ibo));
+        gl.bind_vertex_array(None);
+        Ok(Self {
+            vao,
+            vbo,
+            ibo,
+            index_count: 0,
+            verts: Vec::with_capacity(28_000 * PROP_VERTEX_STRIDE),
+            indices: Vec::with_capacity(42_000),
+        })
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.verts.clear();
+        self.indices.clear();
+        self.index_count = 0;
+    }
+
+    pub fn push_cell(&mut self, src_v: &[f32], src_i: &[u32], rel: [f32; 3], max_verts: usize) {
+        if src_i.is_empty() {
+            return;
+        }
+        let add_v = src_v.len() / PROP_VERTEX_STRIDE;
+        let base_v = self.verts.len() / PROP_VERTEX_STRIDE;
+        if base_v + add_v > max_verts {
+            return;
+        }
+        self.verts.reserve(src_v.len());
+        for i in 0..add_v {
+            let b = i * PROP_VERTEX_STRIDE;
+            self.verts.push(src_v[b] + rel[0]);
+            self.verts.push(src_v[b + 1] + rel[1]);
+            self.verts.push(src_v[b + 2] + rel[2]);
+            self.verts.extend_from_slice(&src_v[b + 3..b + PROP_VERTEX_STRIDE]);
+        }
+        let bv = base_v as u32;
+        self.indices.reserve(src_i.len());
+        for &ix in src_i {
+            self.indices.push(ix + bv);
+        }
+        self.index_count = self.indices.len() as i32;
+    }
+
+    pub fn upload(&self, gl: &GL) {
+        if self.index_count > 0 {
+            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.vbo, &self.verts, GL::DYNAMIC_DRAW);
+            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.ibo, &self.indices, GL::DYNAMIC_DRAW);
+        }
+    }
+}
+
 /// Single-Draw-Call Batched Tier-0 High-Detail Enterable Hero Buildings (Opaque + Translucent Glass)!
 pub struct BatchedHeroMesh {
     pub opaque_vao: WebGlVertexArrayObject,
@@ -363,6 +439,8 @@ pub struct GpuScatterSystem {
     pub far_buildings: BatchedInstMesh,
     /// Single-draw-call batched 3D organic streets, inter-city expressways, river bridges & concrete piers!
     pub roads: BatchedRoadMesh,
+    /// Single-draw-call batched 3D streetscape props (traffic lights, streetlamps, signs, guardrails, benches)!
+    pub props: BatchedPropMesh,
     cache: HashMap<TileKey, CachedCell>,
     hero_cache: HashMap<(TileKey, u8, u32), CachedHero>,
     mobile: bool,
@@ -389,6 +467,7 @@ impl GpuScatterSystem {
         let far_buildings = BatchedInstMesh::new(gl, &fbv, &fbi, false, 4096)?;
         let hero_buildings = BatchedHeroMesh::new(gl)?;
         let roads = BatchedRoadMesh::new(gl)?;
+        let props = BatchedPropMesh::new(gl)?;
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
@@ -397,6 +476,7 @@ impl GpuScatterSystem {
             buildings,
             far_buildings,
             roads,
+            props,
             cache: HashMap::with_capacity(320),
             hero_cache: HashMap::with_capacity(48),
             mobile,
@@ -465,6 +545,7 @@ impl GpuScatterSystem {
         }
         self.far_buildings.begin_frame();
         self.roads.begin_frame();
+        self.props.begin_frame();
         self.has_packed = false;
     }
 
@@ -768,7 +849,10 @@ impl GpuScatterSystem {
             }
             self.far_buildings.begin_frame();
             self.roads.begin_frame();
+            self.props.begin_frame();
             let max_road_verts: usize = if self.mobile { 65_000 } else { 150_000 };
+            let max_prop_verts: usize = if self.mobile { 18_000 } else { 52_000 };
+            let prop_cell_max_d: f64 = if self.mobile { 1150.0 } else { 1350.0 };
             let mut near_bldg_total = 0usize;
 
             let cam_rel = cam_abs.sub(origin);
@@ -955,6 +1039,9 @@ impl GpuScatterSystem {
                     if !cell.data.road_indices.is_empty() && cell_dist < 9500.0 {
                         self.roads.push_cell(&cell.data.road_verts, &cell.data.road_indices, rel, max_road_verts);
                     }
+                    if !cell.data.prop_indices.is_empty() && cell_dist < prop_cell_max_d {
+                        self.props.push_cell(&cell.data.prop_verts, &cell.data.prop_indices, rel, max_prop_verts);
+                    }
                 }
             }
 
@@ -967,6 +1054,7 @@ impl GpuScatterSystem {
             }
             self.far_buildings.upload(gl);
             self.roads.upload(gl);
+            self.props.upload(gl);
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;

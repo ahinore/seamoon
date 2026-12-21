@@ -357,8 +357,12 @@ impl MeshBuilder {
         self.add_box_faces(xb0, wy0, cur_z, xb1, wy1, z1, mats, 0.88, 0.96);
     }
 
-    /// Build a high-detail upper-story facade tier (`y0..y1`) with 3D recessed window bays,
-    /// vertical stone pilasters, horizontal floor cornices & recessed dark reflective glass (`matId = 3`)!
+    /// Build a unified high-detail upper-story facade tier (`y0..y1`) whose vertical piers, corner pilasters,
+    /// and 3D mullioned window bays align 1:1 with the enterable ground & 2nd floor below!
+    /// Supports 3 architectural facade modes:
+    /// - `mode = 0`: Classic Masonry / Stone with 3D extruded sills, lintels & vertical/transom mullions
+    /// - `mode = 1`: Modern CBD Glass Curtain Wall with continuous vertical metallic fins & recessed spandrels
+    /// - `mode = 2`: Residential Apartment Block with protruding 3D balconies & railings on EVERY story!
     #[allow(clippy::too_many_arguments)]
     fn add_upper_facade_block(
         &mut self,
@@ -367,16 +371,18 @@ impl MeshBuilder {
         y0: f64,
         y1: f64,
         story_h: f64,
+        n_bays: usize,
         wall_mat: f32,
         acc_mat: f32,
         trim_mat: f32,
+        facade_mode: u8,
     ) {
         let total_h = y1 - y0;
         if total_h < 1.2 {
             return;
         }
-        let recess = 0.22;
-        // Inner reflective glass core recessed 22cm behind outer facade piers -> true 3D window depth!
+        let recess = if facade_mode == 1 { 0.18 } else { 0.28 };
+        // Inner reflective glass core recessed behind outer facade piers -> true 3D window depth on EVERY floor!
         self.add_box_faces(
             -hw + recess, y0, -hd + recess,
             hw - recess, y1, hd - recess,
@@ -386,57 +392,100 @@ impl MeshBuilder {
 
         let n_stories = ((total_h / story_h).round() as usize).max(1);
         let sh = total_h / (n_stories as f64);
-        let n_bays = ((hw * 2.0 / 3.6).round() as usize).clamp(2, 7);
         let bay_w = (hw * 2.0) / (n_bays as f64);
-        let pil_w = (bay_w * 0.24).clamp(0.45, 0.95);
+        let pil_w = if facade_mode == 1 {
+            0.22 // sleek aluminum curtain-wall vertical fins!
+        } else {
+            (bay_w * 0.28).clamp(0.50, 1.05)
+        };
+        let pier_mat = if facade_mode == 1 { 6.0 } else { wall_mat };
 
-        // Corner pilasters running full height of tier
-        let cw = (pil_w * 1.35).clamp(0.65, 1.35);
+        // Continuous corner pilasters matching ground & 2nd floor alignment
+        let cw = if facade_mode == 1 { 0.42 } else { (pil_w * 1.15).clamp(0.58, 1.15) };
         for &(sx, sz) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let x0 = if sx < 0.0 { -hw - 0.05 } else { hw - cw };
-            let x1 = if sx < 0.0 { -hw + cw } else { hw + 0.05 };
-            let z0 = if sz < 0.0 { -hd - 0.05 } else { hd - cw };
-            let z1 = if sz < 0.0 { -hd + cw } else { hd + 0.05 };
-            self.add_box(x0, y0, z0, x1, y1, z1, acc_mat, 0.85, 0.98);
+            let x0 = if sx < 0.0 { -hw - 0.04 } else { hw - cw };
+            let x1 = if sx < 0.0 { -hw + cw } else { hw + 0.04 };
+            let z0 = if sz < 0.0 { -hd - 0.04 } else { hd - cw };
+            let z1 = if sz < 0.0 { -hd + cw } else { hd + 0.04 };
+            self.add_box(x0, y0, z0, x1, y1, z1, if facade_mode == 1 { 6.0 } else { acc_mat }, 0.85, 0.98);
         }
 
-        // Intermediate vertical facade piers on all 4 sides
-        for bi in 1..n_bays {
-            let cx = -hw + (bi as f64) * bay_w;
-            let p0 = cx - pil_w * 0.5;
-            let p1 = cx + pil_w * 0.5;
-            self.add_box(p0, y0, hd - recess - 0.02, p1, y1, hd + 0.02, wall_mat, 0.86, 0.96);
-            self.add_box(p0, y0, -hd - 0.02, p1, y1, -hd + recess + 0.02, wall_mat, 0.86, 0.96);
-            self.add_box(hw - recess - 0.02, y0, p0, hw + 0.02, y1, p1, wall_mat, 0.86, 0.96);
-            self.add_box(-hw - 0.02, y0, p0, -hw + recess + 0.02, y1, p1, wall_mat, 0.86, 0.96);
+        // Intermediate vertical facade piers + center 3D window mullions on ALL 4 sides (exact bay alignment!)
+        for bi in 0..n_bays {
+            if bi > 0 {
+                let cx = -hw + (bi as f64) * bay_w;
+                let p0 = cx - pil_w * 0.5;
+                let p1 = cx + pil_w * 0.5;
+                let fin_out = if facade_mode == 1 { 0.14 } else { 0.02 };
+                self.add_box(p0, y0, hd - recess - 0.02, p1, y1, hd + fin_out, pier_mat, 0.86, 0.96);
+                self.add_box(p0, y0, -hd - fin_out, p1, y1, -hd + recess + 0.02, pier_mat, 0.86, 0.96);
+                self.add_box(hw - recess - 0.02, y0, p0, hw + fin_out, y1, p1, pier_mat, 0.86, 0.96);
+                self.add_box(-hw - fin_out, y0, p0, -hw + recess + 0.02, y1, p1, pier_mat, 0.86, 0.96);
+            }
+            // Slim vertical center mullion inside EVERY upper window bay (matches 1F/2F 3D window mullions!)
+            let mid = -hw + ((bi as f64) + 0.5) * bay_w;
+            let mw = 0.055;
+            let mz = recess * 0.55;
+            self.add_box(mid - mw, y0, hd - recess - 0.01, mid + mw, y1, hd - mz, acc_mat, 0.88, 0.96);
+            self.add_box(mid - mw, y0, -hd + mz, mid + mw, y1, -hd + recess + 0.01, acc_mat, 0.88, 0.96);
+            self.add_box(hw - recess - 0.01, y0, mid - mw, hw - mz, y1, mid + mw, acc_mat, 0.88, 0.96);
+            self.add_box(-hw + mz, y0, mid - mw, -hw + recess + 0.01, y1, mid + mw, acc_mat, 0.88, 0.96);
         }
 
-        // Horizontal floor spandrel bands & projecting architectural cornices between every story!
+        // Horizontal floor spandrel bands, extruded sills/lintels & (mode 2) 3D apartment balconies!
         for s in 0..=n_stories {
             let fy = y0 + (s as f64) * sh;
-            let band_h = if s == 0 || s == n_stories { 0.45 } else { 0.72 };
+            let band_h = if facade_mode == 1 { 0.78 } else if s == 0 || s == n_stories { 0.62 } else { 0.96 };
             let by0 = (fy - band_h * 0.5).max(y0);
             let by1 = (fy + band_h * 0.5).min(y1);
-            let out = if s == n_stories { 0.24 } else { 0.12 };
-            let mat = if s == n_stories { acc_mat } else { wall_mat };
-            // 4 perimeter horizontal spandrel beams (no interior occlusion)
+            let out = if s == n_stories { 0.22 } else if facade_mode == 1 { 0.04 } else { 0.06 };
+            let mat = if s == n_stories { acc_mat } else if facade_mode == 1 { 6.0 } else { wall_mat };
             self.add_box(-hw - out, by0, hd - recess - 0.02, hw + out, by1, hd + out, mat, 0.82, 0.98);
             self.add_box(-hw - out, by0, -hd - out, hw + out, by1, -hd + recess + 0.02, mat, 0.82, 0.98);
             self.add_box(hw - recess - 0.02, by0, -hd - out, hw + out, by1, hd + out, mat, 0.82, 0.98);
             self.add_box(-hw - out, by0, -hd - out, -hw + recess + 0.02, by1, hd + out, mat, 0.82, 0.98);
 
-            // Subtle decorative cornice lip on alternating stories
-            if s > 0 && s < n_stories && (s % 2 == 0 || n_stories <= 4) {
-                let ly = by1;
-                self.add_box(-hw - 0.22, ly - 0.10, hd - 0.02, hw + 0.22, ly + 0.06, hd + 0.22, trim_mat, 0.84, 0.98);
-                self.add_box(-hw - 0.22, ly - 0.10, -hd - 0.22, hw + 0.22, ly + 0.06, -hd + 0.02, trim_mat, 0.84, 0.98);
+            // Extruded stone window sill ledge on top of every floor spandrel (matches 1F/2F window sills!)
+            if s < n_stories && facade_mode != 1 {
+                let sill_out = 0.16;
+                self.add_box(-hw - sill_out, by1 - 0.04, hd - 0.04, hw + sill_out, by1 + 0.09, hd + sill_out, trim_mat, 0.86, 0.98);
+                self.add_box(-hw - sill_out, by1 - 0.04, -hd - sill_out, hw + sill_out, by1 + 0.09, -hd + 0.04, trim_mat, 0.86, 0.98);
+                self.add_box(hw - 0.04, by1 - 0.04, -hd - sill_out, hw + sill_out, by1 + 0.09, hd + sill_out, trim_mat, 0.86, 0.98);
+                self.add_box(-hw - sill_out, by1 - 0.04, -hd - sill_out, -hw + 0.04, by1 + 0.09, hd + sill_out, trim_mat, 0.86, 0.98);
+            }
+
+            // Mode 2 (Residential Apartment): Protruding 3D Balconies & Railings on front & back of every story!
+            if facade_mode == 2 && s < n_stories {
+                let bal_y = fy + 0.12;
+                let bal_d = 1.25;
+                let rail_h = 0.95;
+                for &side_z in &[1.0, -1.0] {
+                    let (bz0, bz1) = if side_z > 0.0 { (hd, hd + bal_d) } else { (-hd - bal_d, -hd) };
+                    let (rz0, rz1) = if side_z > 0.0 { (bz1 - 0.10, bz1) } else { (bz0, bz0 + 0.10) };
+                    for bi in 0..n_bays {
+                        if n_bays >= 4 && (bi == 1 || bi == n_bays - 2) {
+                            continue; // Alternate balcony bays for rich architectural rhythm!
+                        }
+                        let bx0 = -hw + (bi as f64) * bay_w + pil_w * 0.45;
+                        let bx1 = -hw + ((bi + 1) as f64) * bay_w - pil_w * 0.45;
+                        if bx1 - bx0 < 1.4 { continue; }
+                        // Balcony concrete deck + solid/trim parapet rail
+                        self.add_box(bx0, bal_y, bz0, bx1, bal_y + 0.18, bz1, 2.0, 0.82, 0.96);
+                        self.add_box(bx0, bal_y + 0.18, rz0, bx1, bal_y + 0.18 + rail_h, rz1, trim_mat, 0.88, 0.98);
+                        self.add_box(bx0, bal_y + 0.18, bz0, bx0 + 0.10, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
+                        self.add_box(bx1 - 0.10, bal_y + 0.18, bz0, bx1, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
+                    }
+                }
             }
         }
     }
 }
 
 /// Build a complete Tier-0 High-Detail Enterable Hero Building mesh (exterior + multi-floor interior + glass!)
-/// matching its Tier-1 Voxel `arch` silhouette, roof profile & exact total `height` (`0..height`)!
+/// with **8 distinct architectural archetypes** (Glass Curtain Office, Stepped Stone Skyscraper, Commercial
+/// Shophouse with Awning & Glowing Sign, Department Arcade, Detached Family Home with Porch & Fence,
+/// Mid-Rise Apartment with 3D Balconies, Sawtooth Factory + Smokestack, Warehouse + Twin Silos) and
+/// **100% unified ground-to-roof window alignment** (ZERO separation between lower & upper floors)!
 #[allow(clippy::too_many_arguments)]
 pub fn build_hero_building_mesh(
     up: DVec3,
@@ -460,15 +509,28 @@ pub fn build_hero_building_mesh(
     let dh = spec.door_h;
     let gf_h = spec.gf_h;
 
+    let is_glass_office = zone == 0 && arch == 1;
+    let is_shop = zone == 1 && arch == 3;
+    let is_arcade = zone == 1 && (arch == 2 || arch == 4);
+    let is_house = zone == 2 && (arch == 5 || arch == 8);
+    let is_apartment = zone == 2 && (arch == 6 || arch == 7);
+    let is_factory = zone == 3 && arch == 9;
+    let is_silo_plant = zone == 3 && arch == 11;
+
     let floor_mat = match zone {
         0 | 1 => 8.0, // Polished marble / terrazzo tiles
         2 => 9.0,     // Warm oak hardwood planks
         _ => 0.0,     // Industrial concrete bay floor
     };
+    let ext_wall_mat = if is_glass_office { 6.0 } else { 1.0 };
     let int_wall_mat = if zone == 3 { 1.0 } else { 7.0 };
+    let trim_mat = if is_glass_office { 6.0 } else { 2.0 };
+
+    // Shared unified bay count from Ground Floor all the way to the Roof -> ZERO vertical misalignment!
+    let n_bays = ((hw * 2.0 / 3.9).round() as usize).clamp(3, 6);
 
     // =========================================================================
-    // 1. FOUNDATION PLINTH (-4.8m skirt), INTERIOR GROUND FLOOR & FRONT ENTRANCE STEPS/RAMP
+    // 1. FOUNDATION PLINTH (-4.8m skirt), INTERIOR GROUND FLOOR & ENTRANCE PORCH
     // =========================================================================
     b.add_box_faces(
         -hw - 0.14, -4.8, -hd - 0.14,
@@ -476,72 +538,114 @@ pub fn build_hero_building_mesh(
         [0.0, 0.0, floor_mat, -1.0, 0.0, 0.0],
         0.74, 0.98,
     );
-    // Welcoming stone entrance porch & stepped approach reaching cleanly down sloped ground (`+Z`)!
-    b.add_box(-dw - 0.85, -4.4, hd, dw + 0.85, fy, hd + 1.15, 0.0, 0.82, 0.98);
-    b.add_box(-dw - 1.05, -4.4, hd + 1.15, dw + 1.05, fy * 0.45, hd + 2.05, 0.0, 0.84, 0.96);
-    b.add_box(-dw - 1.20, -4.4, hd + 2.05, dw + 1.20, -0.15, hd + 2.95, 0.0, 0.82, 0.94);
+    let porch_mat = if is_house { 9.0 } else { 0.0 };
+    b.add_box(-dw - 0.95, -4.4, hd, dw + 0.95, fy, hd + 1.25, porch_mat, 0.82, 0.98);
+    b.add_box(-dw - 1.10, -4.4, hd + 1.25, dw + 1.10, fy * 0.45, hd + 2.15, 0.0, 0.84, 0.96);
+    b.add_box(-dw - 1.25, -4.4, hd + 2.15, dw + 1.25, -0.15, hd + 3.00, 0.0, 0.82, 0.94);
+
+    // Detached Family House: Cozy perimeter low wooden/stone front garden fence & corner posts!
+    if is_house {
+        let fz = hd + 1.45;
+        for &sx in &[-1.0, 1.0] {
+            let (fx0, fx1) = if sx < 0.0 { (-hw - 0.8, -dw - 1.15) } else { (dw + 1.15, hw + 0.8) };
+            if fx1 - fx0 > 0.8 {
+                b.add_box(fx0, -0.4, fz - 0.08, fx1, fy + 0.72, fz + 0.08, 9.0, 0.84, 0.98);
+                b.add_box(fx0 - 0.06, -0.4, fz - 0.14, fx0 + 0.14, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
+                b.add_box(fx1 - 0.14, -0.4, fz - 0.14, fx1 + 0.06, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
+            }
+        }
+    }
 
     // =========================================================================
-    // 2. GROUND FLOOR: GRAND ROAD-FACING OPEN ENTRANCE PORTAL + 3D WINDOWED WALLS
+    // 2. GROUND FLOOR: ARCHETYPE-TAILORED ENTRANCE PORTAL + UNIFIED 3D WINDOWS
     // =========================================================================
     let gf_top = fy + gf_h;
     let front_side_w = hw - dw;
-    let front_wins = if front_side_w >= 4.2 { 2 } else if front_side_w >= 2.1 { 1 } else { 0 };
-    let side_wins = ((hd * 2.0 / 4.2).round() as usize).clamp(2, 5);
+    let front_wins = if front_side_w >= 4.0 { 2 } else if front_side_w >= 1.9 { 1 } else { 0 };
+    let gf_sill = if is_shop || is_arcade || is_glass_office { 0.45 } else if zone == 3 { 1.85 } else { 0.92 };
 
-    // Front wall (`+Z`): Left & Right windowed storefront/living-room bays flanking the OPEN doorway!
-    b.add_windowed_wall_z(-hw, -dw, fy, gf_top, hd - wt, hd, front_wins, 0.95, 0.65, 1.0, int_wall_mat, 2.0);
-    b.add_windowed_wall_z(dw, hw, fy, gf_top, hd - wt, hd, front_wins, 0.95, 0.65, 1.0, int_wall_mat, 2.0);
-    // Header lintel & glazed transom window ABOVE the open doorway (`y = fy + dh .. gf_top`)
+    // Continuous corner pilasters starting right at the ground floor plinth (matches upper stories 1:1!)
+    let cw = if is_glass_office { 0.42 } else { 0.62 };
+    for &(sx, sz) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let x0 = if sx < 0.0 { -hw - 0.04 } else { hw - cw };
+        let x1 = if sx < 0.0 { -hw + cw } else { hw + 0.04 };
+        let z0 = if sz < 0.0 { -hd - 0.04 } else { hd - cw };
+        let z1 = if sz < 0.0 { -hd + cw } else { hd + 0.04 };
+        b.add_box(x0, fy, z0, x1, spec.interior_top, z1, trim_mat, 0.84, 0.98);
+    }
+
+    // Front wall (`+Z`): Left & Right bays flanking the OPEN doorway
+    b.add_windowed_wall_z(-hw, -dw, fy, gf_top, hd - wt, hd, front_wins, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    b.add_windowed_wall_z(dw, hw, fy, gf_top, hd - wt, hd, front_wins, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
     let trans_y0 = fy + dh;
     if gf_top > trans_y0 + 0.25 {
-        b.add_box_faces(-dw, trans_y0, hd - wt, dw, trans_y0 + 0.14, hd + 0.08, [2.0; 6], 0.88, 0.96);
-        b.add_box_faces(-dw, gf_top - 0.28, hd - wt, dw, gf_top, hd, [2.0, 2.0, 2.0, 7.0, 1.0, int_wall_mat], 0.88, 0.98);
+        b.add_box_faces(-dw, trans_y0, hd - wt, dw, trans_y0 + 0.14, hd + 0.08, [trim_mat; 6], 0.88, 0.96);
+        b.add_box_faces(-dw, gf_top - 0.28, hd - wt, dw, gf_top, hd, [trim_mat, trim_mat, trim_mat, 7.0, ext_wall_mat, int_wall_mat], 0.88, 0.98);
         b.add_glass_z(-dw + 0.04, trans_y0 + 0.14, dw - 0.04, gf_top - 0.28, hd - wt * 0.5);
     }
-    // Crisp stone/timber doorway jamb frames (left & right of open portal)
-    b.add_box(-dw - 0.14, fy, hd - wt - 0.04, -dw + 0.04, trans_y0 + 0.14, hd + 0.12, 2.0, 0.84, 0.96);
-    b.add_box(dw - 0.04, fy, hd - wt - 0.04, dw + 0.14, trans_y0 + 0.14, hd + 0.12, 2.0, 0.84, 0.96);
+    b.add_box(-dw - 0.14, fy, hd - wt - 0.04, -dw + 0.04, trans_y0 + 0.14, hd + 0.12, trim_mat, 0.84, 0.96);
+    b.add_box(dw - 0.04, fy, hd - wt - 0.04, dw + 0.14, trans_y0 + 0.14, hd + 0.12, trim_mat, 0.84, 0.96);
 
-    // Grand Projecting Entrance Portico Canopy (`z = hd .. hd + 2.35`), Twin Columns & Warm Soffit Light!
-    let canopy_y = (trans_y0 + 0.18).min(gf_top - 0.20);
-    let canopy_d = if zone == 2 { 1.85 } else { 2.35 };
-    let canopy_mat = if zone == 1 || zone == 2 { 5.0 } else { 2.0 };
-    b.add_box(-dw - 0.85, canopy_y, hd, dw + 0.85, canopy_y + 0.34, hd + canopy_d, canopy_mat, 0.84, 0.98);
-    // Warm recessed entrance porch light under canopy!
-    b.add_box(-dw * 0.45, canopy_y - 0.05, hd + 0.55, dw * 0.45, canopy_y, hd + canopy_d - 0.55, 10.0, 1.0, 1.0);
-    // Twin portico columns supporting canopy
-    let col_z = hd + canopy_d - 0.42;
-    for &sx in &[-1.0, 1.0] {
-        let cx = sx * (dw + 0.52);
-        b.add_box(cx - 0.20, fy, col_z - 0.20, cx + 0.20, canopy_y, col_z + 0.20, 2.0, 0.82, 0.96);
-        b.add_box(cx - 0.28, fy, col_z - 0.28, cx + 0.28, fy + 0.24, col_z + 0.28, 0.0, 0.80, 0.94);
+    // Archetype-specific Entrance Portico, Striped Shop Awning, Glowing Signboard, or Industrial Loading Canopy!
+    let canopy_y = (trans_y0 + 0.16).min(gf_top - 0.20);
+    if is_shop || is_arcade {
+        // Full-width colorful striped storefront awning (`matId = 5`) + glowing shop fascia signboard (`matId = 10`)!
+        let awn_w = hw + 0.30;
+        b.add_box(-awn_w, canopy_y - 0.10, hd, awn_w, canopy_y + 0.30, hd + 1.85, 5.0, 0.86, 0.98);
+        // Illuminated commercial storefront fascia signboard above awning!
+        let sign_w = (hw * 0.72).clamp(3.2, 8.5);
+        b.add_box(-sign_w, canopy_y + 0.38, hd, sign_w, (canopy_y + 1.25).min(gf_top + 0.35), hd + 0.26, 2.0, 0.88, 0.98);
+        b.add_box(-sign_w + 0.16, canopy_y + 0.48, hd + 0.22, sign_w - 0.16, (canopy_y + 1.15).min(gf_top + 0.28), hd + 0.32, 10.0, 1.0, 1.0);
+        // Arcade columns on Department Store / Market Hall
+        if is_arcade {
+            for &cx in &[-hw + 0.8, -dw - 0.5, dw + 0.5, hw - 0.8] {
+                b.add_box(cx - 0.22, fy, hd + 1.35, cx + 0.22, canopy_y - 0.10, hd + 1.78, 2.0, 0.84, 0.96);
+            }
+        }
+    } else if zone == 3 {
+        // Industrial freight bay overhead roller-door shutter box + steel loading canopy
+        b.add_box(-dw - 0.4, trans_y0, hd - 0.05, dw + 0.4, trans_y0 + 0.48, hd + 0.45, 6.0, 0.84, 0.96);
+        b.add_box(-dw - 1.2, canopy_y + 0.10, hd, dw + 1.2, canopy_y + 0.34, hd + 2.45, 5.0, 0.84, 0.98);
+    } else {
+        // Office / Residential Grand Portico Canopy + Twin Columns + Warm Soffit Light
+        let canopy_d = if is_house { 1.95 } else { 2.40 };
+        let canopy_mat = if is_house { 4.0 } else if is_glass_office { 6.0 } else { 2.0 };
+        b.add_box(-dw - 0.90, canopy_y, hd, dw + 0.90, canopy_y + 0.34, hd + canopy_d, canopy_mat, 0.84, 0.98);
+        b.add_box(-dw * 0.45, canopy_y - 0.05, hd + 0.55, dw * 0.45, canopy_y, hd + canopy_d - 0.55, 10.0, 1.0, 1.0);
+        let col_z = hd + canopy_d - 0.42;
+        for &sx in &[-1.0, 1.0] {
+            let cx = sx * (dw + 0.54);
+            let col_m = if is_house { 9.0 } else { trim_mat };
+            b.add_box(cx - 0.18, fy, col_z - 0.18, cx + 0.18, canopy_y, col_z + 0.18, col_m, 0.82, 0.96);
+            b.add_box(cx - 0.26, fy, col_z - 0.26, cx + 0.26, fy + 0.22, col_z + 0.26, 0.0, 0.80, 0.94);
+        }
     }
 
-    // Back (`-Z`), Left (`-X`), and Right (`+X`) ground-floor walls with real carved 3D panoramic windows!
-    b.add_windowed_wall_z(-hw, hw, fy, gf_top, -hd + wt, -hd, side_wins, 1.05, 0.65, 1.0, int_wall_mat, 2.0);
-    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, -hw + wt, -hw, side_wins, 1.05, 0.65, 1.0, int_wall_mat, 2.0);
-    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, hw - wt, hw, side_wins, 1.05, 0.65, 1.0, int_wall_mat, 2.0);
+    // Back (`-Z`), Left (`-X`), and Right (`+X`) ground-floor walls using the EXACT SAME `n_bays` as upper stories!
+    b.add_windowed_wall_z(-hw, hw, fy, gf_top, -hd + wt, -hd, n_bays, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, -hw + wt, -hw, n_bays, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, hw - wt, hw, n_bays, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
 
-    // Exterior Ground-Floor Cornice Belt dividing Ground Floor from 2nd Floor
-    b.add_box(-hw - 0.22, gf_top - 0.16, hd - 0.04, hw + 0.22, gf_top + 0.14, hd + 0.22, 2.0, 0.84, 0.98);
-    b.add_box(-hw - 0.22, gf_top - 0.16, -hd - 0.22, hw + 0.22, gf_top + 0.14, -hd + 0.04, 2.0, 0.84, 0.98);
-    b.add_box(hw - 0.04, gf_top - 0.16, -hd - 0.22, hw + 0.22, gf_top + 0.14, hd + 0.22, 2.0, 0.84, 0.98);
-    b.add_box(-hw - 0.22, gf_top - 0.16, -hd - 0.22, -hw + 0.04, gf_top + 0.14, hd + 0.22, 2.0, 0.84, 0.98);
+    // Subtle flush belt band between 1F and 2F (matches upper floor spandrel style seamlessly!)
+    let b_out = if is_glass_office { 0.05 } else { 0.12 };
+    b.add_box(-hw - b_out, gf_top - 0.14, hd - 0.04, hw + b_out, gf_top + 0.14, hd + b_out, trim_mat, 0.84, 0.98);
+    b.add_box(-hw - b_out, gf_top - 0.14, -hd - b_out, hw + b_out, gf_top + 0.14, -hd + 0.04, trim_mat, 0.84, 0.98);
+    b.add_box(hw - 0.04, gf_top - 0.14, -hd - b_out, hw + b_out, gf_top + 0.14, hd + b_out, trim_mat, 0.84, 0.98);
+    b.add_box(-hw - b_out, gf_top - 0.14, -hd - b_out, -hw + 0.04, gf_top + 0.14, hd + b_out, trim_mat, 0.84, 0.98);
 
     // =========================================================================
-    // 3. 2ND FLOOR OPEN-ATRIUM MEZZANINE, WALKABLE STAIRCASE & INTERIOR CEILING
+    // 3. 2ND FLOOR OPEN-ATRIUM MEZZANINE, WALKABLE STAIRCASE & SEALED CEILING
     // =========================================================================
     if spec.has_mezzanine && spec.interior_top > gf_top + 2.4 {
         let mz_y = spec.mezz_y;
         let mz_top = mz_y + 0.28;
         let mz_z = spec.mezz_z_max;
 
-        // 2nd-floor exterior walls with real carved 3D open panoramic windows!
-        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, hd - wt, hd, side_wins, 0.95, 0.55, 1.0, int_wall_mat, 2.0);
-        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, -hd + wt, -hd, side_wins, 0.95, 0.55, 1.0, int_wall_mat, 2.0);
-        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, -hw + wt, -hw, side_wins, 0.95, 0.55, 1.0, int_wall_mat, 2.0);
-        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, hw - wt, hw, side_wins, 0.95, 0.55, 1.0, int_wall_mat, 2.0);
+        // 2nd-floor exterior walls using the EXACT SAME `n_bays` as 1F and 3F+ -> 100% aligned facade grid!
+        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, hd - wt, hd, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        b.add_windowed_wall_z(-hw, hw, gf_top, spec.interior_top, -hd + wt, -hd, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, -hw + wt, -hw, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
+        b.add_windowed_wall_x(-hd + wt, hd - wt, gf_top, spec.interior_top, hw - wt, hw, n_bays, 0.90, 0.55, ext_wall_mat, int_wall_mat, trim_mat);
 
         // Mezzanine gallery floor slab spanning rear half `z in [-hd+wt .. mz_z]` (cut around staircase opening!)
         b.add_box_faces(
@@ -550,7 +654,6 @@ pub fn build_hero_building_mesh(
             [9.0, -1.0, floor_mat, 7.0, 9.0, -1.0],
             0.84, 0.98,
         );
-        // Rear landing behind staircase top (`z in [-hd+wt .. stair_z1]`)
         if spec.stair_z1 > -hd + wt + 0.3 {
             b.add_box_faces(
                 spec.stair_x0, mz_y, -hd + wt,
@@ -560,20 +663,19 @@ pub fn build_hero_building_mesh(
             );
         }
 
-        // Sleek Balcony Railings overlooking the front double-height lobby atrium!
+        // Sleek Balcony Railings overlooking the front double-height lobby atrium
         let rail_h = 1.02;
         b.add_box(-hw + wt, mz_top + rail_h - 0.08, mz_z - 0.10, spec.stair_x0, mz_top + rail_h, mz_z + 0.02, 9.0, 0.94, 1.0);
         b.add_glass_z(-hw + wt + 0.06, mz_top + 0.04, spec.stair_x0 - 0.06, mz_top + rail_h - 0.08, mz_z - 0.04);
-        // Balcony posts every ~2.2m
         let n_posts = (((spec.stair_x0 - (-hw + wt)) / 2.2).ceil() as usize).max(2);
         for pi in 0..=n_posts {
             let px = (-hw + wt) + ((spec.stair_x0 - (-hw + wt)) * (pi as f64) / (n_posts as f64));
             b.add_box(px - 0.05, mz_top, mz_z - 0.09, px + 0.05, mz_top + rail_h, mz_z + 0.01, 2.0, 0.90, 0.98);
         }
 
-        // Walkable 12-Step Architectural Oak Staircase from `stair_z0` (ground) -> `stair_z1` (mezzanine)!
+        // Walkable 12-Step Architectural Oak Staircase
         let n_steps = 12usize;
-        let dz = (spec.stair_z1 - spec.stair_z0) / (n_steps as f64); // negative (walking toward -Z)
+        let dz = (spec.stair_z1 - spec.stair_z0) / (n_steps as f64);
         let dy = (mz_top - fy) / (n_steps as f64);
         for si in 0..n_steps {
             let sy1 = fy + ((si + 1) as f64) * dy;
@@ -583,7 +685,6 @@ pub fn build_hero_building_mesh(
             let (za, zb) = if sz_a < sz_b { (sz_a, sz_b) } else { (sz_b, sz_a) };
             b.add_box(spec.stair_x0, sy0, za - 0.04, spec.stair_x1, sy1, zb + 0.04, 9.0, 0.84, 0.98);
         }
-        // Inner staircase stringer & safety guardrail posts
         for si in [0usize, 4, 8, 12] {
             let t = (si as f64) / 12.0;
             let py = fy + t * (mz_top - fy);
@@ -600,18 +701,17 @@ pub fn build_hero_building_mesh(
         }
         b.add_box(spec.stair_x0 - 0.22, fy, mz_z - 0.44, spec.stair_x0 + 0.22, mz_y, mz_z, 2.0, 0.80, 0.94);
 
-        // Warm Ceiling Light Panels under the Mezzanine (`z < mz_z`)!
         let under_z = 0.5 * (-hd + wt + mz_z);
         b.add_box(-hw * 0.48, mz_y - 0.06, under_z - 0.55, -hw * 0.12, mz_y, under_z + 0.55, 10.0, 1.0, 1.0);
         b.add_box(hw * 0.05, mz_y - 0.06, under_z - 0.55, (spec.stair_x0 - 0.8).max(hw * 0.15), mz_y, under_z + 0.55, 10.0, 1.0, 1.0);
     }
 
-    // Interior Main Ceiling Slab (`y = interior_top`) + Warm Recessed Ceiling Light Fixtures!
+    // FULL-WIDTH Sealed Interior Ceiling Slab (`-hw..hw, -hd..hd` -> ZERO horizontal gap between 2F & 3F!)
     b.add_box_faces(
-        -hw + wt, spec.interior_top, -hd + wt,
-        hw - wt, spec.interior_top + 0.25, hd - wt,
-        [-1.0, -1.0, 4.0, 7.0, -1.0, -1.0],
-        0.92, 0.98,
+        -hw - 0.02, spec.interior_top, -hd - 0.02,
+        hw + 0.02, spec.interior_top + 0.26, hd + 0.02,
+        [ext_wall_mat, ext_wall_mat, 4.0, 7.0, ext_wall_mat, ext_wall_mat],
+        0.90, 0.98,
     );
     let light_half_x = (hw * 0.26).clamp(0.75, 2.1);
     for &lz in &[hd * 0.42, -hd * 0.38] {
@@ -674,15 +774,17 @@ pub fn build_hero_building_mesh(
     }
 
     // =========================================================================
-    // 5. HIGH-DETAIL UPPER STORIES & ARCHETYPE-MATCHED ROOF (EXACT `0..height` SILHOUETTE!)
+    // 5. UNIFIED UPPER STORIES & 8-ARCHETYPE ROOF CROWNS (ZERO FLOOR-2/3 SEAM!)
     // =========================================================================
-    let upper_start = spec.interior_top + 0.25;
+    let upper_start = spec.interior_top + 0.26;
     let mut roof_hw = hw;
     let mut roof_hd = hd;
-    let pitched_roof = (arch == 5 || arch == 8 || (zone == 2 && arch != 6 && arch != 7)) && height < 24.0;
+    let pitched_roof = is_house && height < 24.0;
     let has_spire = arch == 0 && height > 44.0;
     let crown_reserve = if pitched_roof {
         (hw * 0.30).clamp(1.6, 3.2).min((height - upper_start).max(0.0) * 0.65)
+    } else if is_factory {
+        2.8f64.min((height - upper_start).max(0.0) * 0.55)
     } else if has_spire {
         (height * 0.14).clamp(4.5, 9.5)
     } else {
@@ -691,32 +793,35 @@ pub fn build_hero_building_mesh(
     let body_top = (height - crown_reserve).max(upper_start);
     let mut roof_y = upper_start;
 
-    // Commercial storefront awning trim (`arch 2, 3, 4`) matching Tier-1 voxel silhouette!
-    if matches!(arch, 2 | 3 | 4) && zone != 0 {
-        b.add_box(-hw - 0.35, fy + dh - 0.08, hd, hw + 0.35, fy + dh + 0.28, hd + 0.95, 5.0, 0.86, 0.98);
-    }
+    let facade_mode: u8 = if is_glass_office {
+        1 // Modern Glass Curtain Wall with sleek vertical aluminum fins
+    } else if is_apartment {
+        2 // Residential Apartment Block with protruding 3D balconies on EVERY floor!
+    } else {
+        0 // Classic Masonry / Brick / Stone with 3D sills, lintels & mullions
+    };
 
     if body_top > upper_start + 1.2 {
         if (arch == 0 || arch == 1) && height > 30.0 {
-            // Stepped setback / podium high-rise skyscraper matching `arch 0/1`!
             let mid_frac = if arch == 1 { 0.24 } else { 0.52 };
             let mid_y = upper_start + (body_top - upper_start) * mid_frac;
-            b.add_upper_facade_block(hw, hd, upper_start, mid_y, 3.6, 1.0, 2.0, 2.0);
+            b.add_upper_facade_block(hw, hd, upper_start, mid_y, 3.6, n_bays, ext_wall_mat, trim_mat, trim_mat, facade_mode);
             let s_scale = if arch == 1 { 0.72 } else { 0.68 };
             let s_hw = hw * s_scale;
             let s_hd = hd * s_scale;
-            b.add_box(-hw - 0.15, mid_y, -hd - 0.15, hw + 0.15, mid_y + 0.32, hd + 0.15, 4.0, 0.86, 0.98);
-            b.add_upper_facade_block(s_hw, s_hd, mid_y + 0.32, body_top, 3.6, 1.0, 2.0, 5.0);
+            let s_bays = ((s_hw * 2.0 / 3.9).round() as usize).clamp(2, n_bays);
+            b.add_box(-hw - 0.12, mid_y, -hd - 0.12, hw + 0.12, mid_y + 0.32, hd + 0.12, 4.0, 0.86, 0.98);
+            b.add_upper_facade_block(s_hw, s_hd, mid_y + 0.32, body_top, 3.6, s_bays, ext_wall_mat, trim_mat, 5.0, facade_mode);
             roof_hw = s_hw;
             roof_hd = s_hd;
             roof_y = body_top;
         } else {
-            b.add_upper_facade_block(hw, hd, upper_start, body_top, 3.5, 1.0, 2.0, 2.0);
+            b.add_upper_facade_block(hw, hd, upper_start, body_top, 3.5, n_bays, ext_wall_mat, trim_mat, if is_apartment { 5.0 } else { trim_mat }, facade_mode);
             roof_y = body_top;
         }
     }
 
-    // Archetype-matched Rooftop Crown strictly bounded to `<= height` (ZERO vertical height jump during crossfade!)
+    // Archetype-specific Rooftop Crown strictly bounded inside `0..height`!
     if pitched_roof {
         let tiers = 4usize;
         let roof_h = (height - roof_y).clamp(1.4, 3.4);
@@ -724,26 +829,65 @@ pub fn build_hero_building_mesh(
         for ti in 0..tiers {
             let f0 = (ti as f64) / (tiers as f64);
             let inset = f0 * roof_hw * 0.66;
-            let over = if ti == 0 { 0.65 } else { 0.0 };
+            let over = if ti == 0 { 0.68 } else { 0.0 };
             let rw = (roof_hw - inset + over).max(1.2);
             let rd = (roof_hd - inset * 0.75 + over).max(1.2);
             let ry0 = roof_y + (ti as f64) * th;
             b.add_box(-rw, ry0, -rd, rw, ry0 + th + 0.04, rd, 4.0, 0.84, 0.98);
         }
+        // Cozy brick chimney poking above pitched house roof!
+        let ch_x = roof_hw * 0.35;
+        let ch_z = -roof_hd * 0.25;
+        b.add_box(ch_x - 0.45, roof_y + roof_h * 0.4, ch_z - 0.45, ch_x + 0.45, roof_y + roof_h + 0.9, ch_z + 0.45, 2.0, 0.84, 0.98);
+    } else if is_factory {
+        // Iconic 3-Bay Sawtooth Skylight Factory Roof + Tall Warning-Striped Industrial Smokestack!
+        let bay_x = (roof_hw * 2.0) / 3.0;
+        let saw_h = (height - roof_y).clamp(1.8, 3.0);
+        for bi in 0..3usize {
+            let bx0 = -roof_hw + (bi as f64) * bay_x;
+            b.add_box(bx0, roof_y, -roof_hd, bx0 + bay_x * 0.95, roof_y + saw_h * 0.36, roof_hd, 4.0, 0.84, 0.96);
+            b.add_box(bx0, roof_y + saw_h * 0.36, -roof_hd, bx0 + bay_x * 0.65, roof_y + saw_h * 0.72, roof_hd, 4.0, 0.86, 0.98);
+            b.add_box(bx0, roof_y + saw_h * 0.72, -roof_hd, bx0 + bay_x * 0.35, roof_y + saw_h, roof_hd, 4.0, 0.88, 0.98);
+            // Clerestory glass skylight strip on steep side of sawtooth
+            b.add_box(bx0 - 0.04, roof_y + 0.1, -roof_hd + 0.5, bx0 + 0.16, roof_y + saw_h - 0.1, roof_hd - 0.5, 3.0, 0.92, 1.0);
+        }
+        // Tall corner steel smokestack with safety orange-red crown band
+        let sx = roof_hw - 1.5;
+        let sz = -roof_hd + 1.5;
+        let stk_top = roof_y + saw_h + 7.5;
+        b.add_box(sx - 0.85, roof_y, sz - 0.85, sx + 0.85, stk_top - 1.4, sz + 0.85, 6.0, 0.82, 0.98);
+        b.add_box(sx - 0.90, stk_top - 1.4, sz - 0.90, sx + 0.90, stk_top, sz + 0.90, 5.0, 0.88, 1.0);
     } else {
         let pw = 0.55;
         let ph = (height - roof_y).clamp(0.45, 0.95);
-        b.add_box(-roof_hw - 0.10, roof_y, roof_hd - pw, roof_hw + 0.10, roof_y + ph, roof_hd + 0.10, 2.0, 0.86, 0.98);
-        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd - 0.10, roof_hw + 0.10, roof_y + ph, -roof_hd + pw, 2.0, 0.86, 0.98);
-        b.add_box(roof_hw - pw, roof_y, -roof_hd, roof_hw + 0.10, roof_y + ph, roof_hd, 2.0, 0.86, 0.98);
-        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd, -roof_hw + pw, roof_y + ph, roof_hd, 2.0, 0.86, 0.98);
-        let ph_w = roof_hw * 0.42;
-        let rem_h = (height - roof_y).max(0.6);
-        let ph_h = if has_spire { rem_h * 0.36 } else { rem_h.min(1.8) };
-        b.add_box(-ph_w, roof_y, -ph_w, ph_w, roof_y + ph_h, ph_w, 6.0, 0.84, 0.98);
-        if has_spire {
-            let sp_h = (height - (roof_y + ph_h)).max(1.5);
-            b.add_box(-0.28, roof_y + ph_h, -0.28, 0.28, roof_y + ph_h + sp_h, 0.28, 6.0, 0.92, 1.0);
+        b.add_box(-roof_hw - 0.10, roof_y, roof_hd - pw, roof_hw + 0.10, roof_y + ph, roof_hd + 0.10, trim_mat, 0.86, 0.98);
+        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd - 0.10, roof_hw + 0.10, roof_y + ph, -roof_hd + pw, trim_mat, 0.86, 0.98);
+        b.add_box(roof_hw - pw, roof_y, -roof_hd, roof_hw + 0.10, roof_y + ph, roof_hd, trim_mat, 0.86, 0.98);
+        b.add_box(-roof_hw - 0.10, roof_y, -roof_hd, -roof_hw + pw, roof_y + ph, roof_hd, trim_mat, 0.86, 0.98);
+        if is_silo_plant {
+            // Twin tall industrial metal storage silos rising on the rear half of the plant roof!
+            let s_top = (roof_y + 7.5).min(height + 2.0);
+            for &sx in &[-roof_hw * 0.42, roof_hw * 0.42] {
+                let sz = -roof_hd * 0.35;
+                b.add_box(sx - 2.2, roof_y, sz - 2.2, sx + 2.2, s_top, sz + 2.2, 6.0, 0.82, 0.98);
+                b.add_box(sx - 2.35, s_top, sz - 2.35, sx + 2.35, s_top + 0.45, sz + 2.35, 4.0, 0.86, 0.98);
+            }
+            // Overhead connecting catwalk gantry
+            b.add_box(-roof_hw * 0.42, s_top - 1.2, -roof_hd * 0.35 - 0.55, roof_hw * 0.42, s_top - 0.4, -roof_hd * 0.35 + 0.55, 5.0, 0.88, 0.98);
+        } else if is_arcade {
+            // Glazed rooftop atrium skylight monitor on Department Store / Market Hall!
+            let sk_w = roof_hw * 0.55;
+            b.add_box(-sk_w, roof_y, -sk_w * 0.7, sk_w, roof_y + 1.8, sk_w * 0.7, 3.0, 0.90, 1.0);
+            b.add_box(-sk_w - 0.2, roof_y + 1.8, -sk_w * 0.7 - 0.2, sk_w + 0.2, roof_y + 2.1, sk_w * 0.7 + 0.2, 4.0, 0.88, 0.98);
+        } else {
+            let ph_w = roof_hw * 0.42;
+            let rem_h = (height - roof_y).max(0.6);
+            let ph_h = if has_spire { rem_h * 0.36 } else { rem_h.min(1.8) };
+            b.add_box(-ph_w, roof_y, -ph_w, ph_w, roof_y + ph_h, ph_w, 6.0, 0.84, 0.98);
+            if has_spire {
+                let sp_h = (height - (roof_y + ph_h)).max(1.5);
+                b.add_box(-0.28, roof_y + ph_h, -0.28, 0.28, roof_y + ph_h + sp_h, 0.28, 6.0, 0.92, 1.0);
+            }
         }
     }
 

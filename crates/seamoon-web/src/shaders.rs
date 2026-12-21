@@ -2406,6 +2406,122 @@ void main() {
     )
 }
 
+/// 1-Draw-Call Batched 3D Streetscape Props Vertex Shader (10-float stride: pos3 + norm3 + colEmis4).
+pub fn prop_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec4 aColEmis;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColEmis;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vFarAlpha;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 wPos = aPos;
+  float dist = distance(uCamPosAlt.xyz, wPos);
+  float farStart = (uOriginModMobile.w > 0.5) ? 210.0 : 340.0;
+  float farEnd   = (uOriginModMobile.w > 0.5) ? 280.0 : 440.0;
+  float farAlpha = 1.0 - smoothstep(farStart, farEnd, dist);
+
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 sunDir = uSunDirInt.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (wPos - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
+
+  vWorld = wPos;
+  vNormal = normalize(aNormal);
+  vColEmis = aColEmis;
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt);
+  vFarAlpha = farAlpha;
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// 1-Draw-Call Batched 3D Streetscape Props Fragment Shader:
+/// - PBR shading + sun shadows for galvanized masts, guardrails, blue/green guide signs, benches & hydrants
+/// - Live GPU-animated 16-second orthogonal Red/Yellow/Green traffic lights (`emis 2..7`)
+/// - Illuminated warm streetlamps & colorful neon commercial shop signs (`emis 1.0`) blooming at dusk/night!
+pub fn prop_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vColEmis;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
+         out vec4 fragColor;\n{}",
+        r#"
+void main() {
+  if (vFarAlpha < 0.01) discard;
+  if (vFarAlpha < 0.995) {
+    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (dither >= vFarAlpha) discard;
+  }
+
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 sunDir = uSunDirInt.xyz;
+  float sunH = dot(uPlanetUpTime.xyz, sunDir);
+  float night = smoothstep(0.16, -0.06, sunH);
+
+  vec3 baseCol = vColEmis.rgb;
+  float emisFlag = vColEmis.a;
+  vec3 albedo = baseCol;
+  vec3 emissive = vec3(0.0);
+  float specStr = 0.22;
+  float specPow = 28.0;
+
+  if (emisFlag > 1.5) {
+    // Live 16-second orthogonal Traffic Light cycle (`2/3/4` = Phase-0 R/Y/G, `5/6/7` = Phase-1 R/Y/G)!
+    int sigId = int(floor(emisFlag + 0.5));
+    float cyc = fract(uPlanetUpTime.w / 16.0);
+    bool isLit = false;
+    if (sigId == 4) {
+      isLit = cyc < 0.42;
+    } else if (sigId == 3) {
+      isLit = (cyc >= 0.42 && cyc < 0.50);
+    } else if (sigId == 2) {
+      isLit = cyc >= 0.50;
+    } else if (sigId == 5) {
+      isLit = cyc < 0.50;
+    } else if (sigId == 7) {
+      isLit = (cyc >= 0.50 && cyc < 0.92);
+    } else if (sigId == 6) {
+      isLit = cyc >= 0.92;
+    }
+    if (isLit) {
+      albedo = baseCol * 0.45;
+      emissive = baseCol * (2.6 + 2.4 * night);
+    } else {
+      albedo = baseCol * 0.14;
+      specStr = 0.40;
+      specPow = 64.0;
+    }
+  } else if (emisFlag > 0.5) {
+    // Illuminated warm streetlamps & vibrant commercial neon signs!
+    albedo = baseCol;
+    emissive = baseCol * (0.45 + 2.4 * night);
+  }
+
+  float ndl = max(dot(N, sunDir), 0.0);
+  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
+  vec3 H = normalize(sunDir + V);
+  float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + emissive;
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
 /// Physical Low-Res Volumetric Cumulus + High-Altitude Wind-Streaked Cirrus Pass
 /// (3-lobe Henyey-Greenstein silver linings + Monte-Carlo multi-scattering from `lightweightvk_ai`).
 pub fn clouds_fs() -> String {

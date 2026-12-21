@@ -3,7 +3,11 @@
 
 use crate::math::DVec3;
 use crate::noise::{grad_fbm3, hash3a};
-use crate::road_net::{build_cell_road_network, BuildingCollider, CellRoadCollider, RoadKind};
+use crate::road_net::{
+    build_cell_road_network, collect_nearby_city_hubs, query_nearest_city_hub,
+    BuildingCollider, CellRoadCollider, RoadKind,
+};
+use crate::street_props::build_cell_street_props;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH, SEED};
 use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use crate::voxel_city::{
@@ -23,6 +27,10 @@ pub struct TileScatter {
     /// positions stored relative to `cell_center`!
     pub road_verts: Vec<f32>,
     pub road_indices: Vec<u32>,
+    /// 3D batched streetscape props (traffic lights, streetlamps, neon signs, blue road signs, guardrails, benches)
+    /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
+    pub prop_verts: Vec<f32>,
+    pub prop_indices: Vec<u32>,
     /// Compact 3D road deck, viaduct guardrail & building collider for Buggy physics!
     pub collider: CellRoadCollider,
     pub tree_count: usize,
@@ -36,6 +44,8 @@ impl Default for TileScatter {
             voxel_buildings: std::array::from_fn(|_| Vec::new()),
             road_verts: Vec::new(),
             road_indices: Vec::new(),
+            prop_verts: Vec::new(),
+            prop_indices: Vec::new(),
             collider: CellRoadCollider::default(),
             tree_count: 0,
             building_count: 0,
@@ -79,20 +89,23 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let has_roads = !road_net.segments.is_empty();
 
     // =========================================================================
-    // PHASE 2: ROAD-FRONTING PARCEL SUBDIVISION & VOXEL BUILDING PLACEMENT!
-    // Uses O(1) `terrain_cache` for fast zoning/slope screening (~6x faster CPU!),
-    // exact `terrain_height` only for accepted building grounding!
+    // PHASE 2: CONCENTRIC CLUSTERED URBAN ZONING & ROAD-FRONTING PARCEL SUBDIVISION!
+    //   City Master Plan anchored to nearest L11 city center hub:
+    //   1. Commercial CBD Core (`< 330m * s`): dense skyscrapers & glass office towers
+    //   2. Commercial Shopping Ring (`330..700m * s` + arterial frontage): dense shops, cafés & arcades
+    //   3. Residential Neighborhoods (`> 700m * s` spreading around commercial): dense apartments & family homes
+    //   4. Greenbelt Buffer (`980..1280m * s` in downwind industrial sector): park trees cleanly separating housing & factories!
+    //   5. Clustered Industrial Park (`>= 1280m * s` in downwind industrial sector): dense factories, warehouses & silos!
     // =========================================================================
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
+    let city_hubs = if has_roads { collect_nearby_city_hubs(key) } else { Vec::new() };
     if has_roads {
-        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(320);
-        bldg_colliders.reserve(if mobile { 120 } else { 300 });
-        let max_cell_bldgs: usize = if mobile { 120 } else { 300 };
+        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(380);
+        let max_cell_bldgs: usize = if mobile { 130 } else { 360 };
+        bldg_colliders.reserve(max_cell_bldgs);
 
-        for row in 0..2usize {
-            if row == 1 && mobile {
-                break;
-            }
+        let max_rows: usize = if mobile { 1 } else { 3 };
+        for row in 0..max_rows {
             for (seg_idx, seg) in road_net.lot_edges.iter().enumerate() {
                 if out.building_count >= max_cell_bldgs {
                     break;
@@ -111,9 +124,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 let nz = dx;
 
                 for &side in &[-1.0f64, 1.0f64] {
-                    let mut dist_along = if row == 0 { 8.0 } else { 14.0 };
+                    let mut dist_along = match row {
+                        0 => 7.0,
+                        1 => 13.0,
+                        _ => 18.0,
+                    };
                     let mut lot_i = 0i32;
-                    while dist_along < seg_len - 6.0 && out.building_count < max_cell_bldgs {
+                    while dist_along < seg_len - 5.5 && out.building_count < max_cell_bldgs {
                         lot_i += 1;
                         let lot_seed = seed_base.wrapping_add(
                             (seg_idx as i32) * 1997 + lot_i * 313 + (row as i32) * 4099 + if side > 0.0 { 17 } else { 89 },
@@ -122,42 +139,80 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let r_size = hash3a(seg_idx as i32, lot_i, 2 + (row as i32) * 10, lot_seed);
                         let r_park = hash3a(seg_idx as i32, lot_i, 3 + (row as i32) * 10, lot_seed);
 
-                        let row_depth = if row == 0 { 0.0 } else { 26.0 + 8.0 * r_park };
-                        let probe_off = seg.half_w + 15.0 + row_depth;
+                        let row_depth = match row {
+                            0 => 0.0,
+                            1 => 23.0 + 7.0 * r_park,
+                            _ => 48.0 + 8.0 * r_park,
+                        };
+                        let probe_off = seg.half_w + 14.0 + row_depth;
                         let px0 = seg.x0 + dx * dist_along + nx * side * probe_off;
                         let pz0 = seg.z0 + dz * dist_along + nz * side * probe_off;
 
                         // Fast O(1) bilinear terrain/urban/river/slope screening!
                         let gs = terrain_cache.sample(px0, pz0);
-                        if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.13 || gs.river > 0.08 || gs.canyon > 0.12 {
-                            dist_along += 22.0;
+                        if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.12 || gs.river > 0.08 || gs.canyon > 0.12 {
+                            dist_along += 20.0;
                             continue;
                         }
                         let pd = cd.scale(R_EARTH).add(r_east.scale(px0)).add(r_north.scale(pz0)).normalize();
 
-                        // Urban planning zone determined by downtown hub, arterial frontage & industrial park field
-                        let ind_field = grad_fbm3(pd.x * 420.0, pd.y * 420.0, pd.z * 420.0, SEED + 1153, 2, 0.0, 0.0);
-                        let cbd_hub = grad_fbm3(pd.x * 680.0, pd.y * 680.0, pd.z * 680.0, SEED + 1277, 2, 0.0, 0.0);
+                        // Concentric Clustered City Master Plan anchored to nearest L11 city center hub!
+                        let edge_warp = grad_fbm3(pd.x * 320.0, pd.y * 320.0, pd.z * 320.0, SEED + 1277, 2, 0.0, 0.0) * 80.0;
                         let is_arterial = seg.kind == RoadKind::Arterial && row == 0;
-                        let zone = if gs.urban > 0.74 && cbd_hub > 0.02 {
-                            UrbanZone::CommercialCore
-                        } else if ind_field > 0.10 && gs.urban < 0.70 && !is_arterial {
-                            UrbanZone::Industrial
-                        } else if is_arterial || (gs.urban > 0.54 && cbd_hub > -0.18) {
+                        let mut in_greenbelt = false;
+                        let mut is_inner_res = false;
+                        let zone = if let Some((dist_m, sector_ang, ind_ang, hub_u)) = query_nearest_city_hub(&city_hubs, pd) {
+                            let city_scale = (0.68 + 0.58 * hub_u).clamp(0.76, 1.26);
+                            let d_eff = (dist_m + edge_warp).max(0.0);
+                            let mut ang_diff = (sector_ang - ind_ang).rem_euclid(std::f64::consts::TAU);
+                            if ang_diff > std::f64::consts::PI {
+                                ang_diff = std::f64::consts::TAU - ang_diff;
+                            }
+                            let in_ind_sector = ang_diff < 0.68;
+                            let r_cbd = 330.0 * city_scale;
+                            let r_comm = 700.0 * city_scale;
+                            let r_buf0 = 980.0 * city_scale;
+                            let r_buf1 = 1280.0 * city_scale;
+
+                            if d_eff < r_cbd {
+                                UrbanZone::CommercialCore
+                            } else if d_eff < r_comm {
+                                UrbanZone::CommercialStrip
+                            } else if in_ind_sector && d_eff >= r_buf1 {
+                                UrbanZone::Industrial
+                            } else if in_ind_sector && d_eff >= r_buf0 {
+                                in_greenbelt = true;
+                                UrbanZone::Residential
+                            } else if is_arterial && d_eff < r_comm + 190.0 * city_scale {
+                                UrbanZone::CommercialStrip
+                            } else {
+                                is_inner_res = d_eff < r_comm + 380.0 * city_scale;
+                                UrbanZone::Residential
+                            }
+                        } else if is_arterial || gs.urban > 0.68 {
                             UrbanZone::CommercialStrip
                         } else {
                             UrbanZone::Residential
                         };
 
-                        // Pocket park / street trees (~15% of residential lots & occasional downtown plazas!)
-                        if (zone == UrbanZone::Residential && r_park > 0.85)
-                            || (zone == UrbanZone::CommercialCore && r_park > 0.93)
-                        {
-                            if road_net.is_clear_of_roads(px0, pz0, 5.0, 2.5) {
-                                let pt_n = if mobile { 2 } else { 3 };
+                        // Greenbelt park belt separating Industrial Park from Residential + neighborhood pocket parks!
+                        let make_park = in_greenbelt
+                            || (zone == UrbanZone::Residential && r_park > 0.90)
+                            || (zone == UrbanZone::CommercialCore && r_park > 0.95)
+                            || (zone == UrbanZone::CommercialStrip && r_park > 0.96);
+                        if make_park {
+                            if road_net.is_clear_of_roads(px0, pz0, 4.5, 2.5) {
+                                let pt_n = if in_greenbelt {
+                                    if mobile { 3 } else { 5 }
+                                } else if mobile {
+                                    2
+                                } else {
+                                    3
+                                };
                                 for pi in 0..pt_n {
-                                    let t_ox = px0 + (hash3a(lot_i, pi, 11, lot_seed) - 0.5) * 14.0;
-                                    let t_oz = pz0 + (hash3a(lot_i, pi, 19, lot_seed) - 0.5) * 14.0;
+                                    let spread = if in_greenbelt { 20.0 } else { 14.0 };
+                                    let t_ox = px0 + (hash3a(lot_i, pi, 11, lot_seed) - 0.5) * spread;
+                                    let t_oz = pz0 + (hash3a(lot_i, pi, 19, lot_seed) - 0.5) * spread;
                                     if !road_net.is_clear_of_roads(t_ox, t_oz, 3.0, 2.5) {
                                         continue;
                                     }
@@ -171,33 +226,49 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                     }
                                     let sz_r = hash3a(lot_i, pi, 29, lot_seed);
                                     let t_rot = hash3a(lot_i, pi, 37, lot_seed) * std::f64::consts::TAU;
-                                    let trunk_h = 10.5 + 8.0 * sz_r;
-                                    let crown_w = trunk_h * 0.80;
+                                    let trunk_h = 11.5 + 9.0 * sz_r;
+                                    let crown_w = trunk_h * 0.82;
                                     let trel = td.scale(R_EARTH + th - 0.30).sub(cell_center);
                                     out.trees.extend_from_slice(&[
                                         trel.x as f32, trel.y as f32, trel.z as f32,
                                         crown_w as f32, trunk_h as f32, t_rot as f32,
-                                        sz_r as f32, if sz_r < 0.25 { 1.0 } else { 0.0 },
+                                        sz_r as f32, if sz_r < 0.30 { 1.0 } else { 0.0 },
                                     ]);
                                     out.tree_count += 1;
                                 }
                             }
-                            dist_along += 24.0;
+                            dist_along += if in_greenbelt { 28.0 } else { 22.0 };
                             continue;
                         }
 
                         let lat_deg = pd.y.clamp(-1.0, 1.0).asin().to_degrees();
                         let lon_deg = pd.z.atan2(pd.x).to_degrees();
                         let style = classify_region_style(lat_deg, lon_deg, gs.h, gs.moist);
-                        let (arch, width, height) = pick_voxel_building(zone, style, gs.urban, r_type, r_size);
+                        // In inner residential ring right outside Commercial, favor mid-rise balcony apartments (`arch 7`)!
+                        let (arch, width, height) = if zone == UrbanZone::Residential && is_inner_res && r_type > 0.45 {
+                            (7, 16.5 + 7.5 * r_size, 15.5 + 12.0 * r_size)
+                        } else {
+                            pick_voxel_building(zone, style, gs.urban, r_type, r_size)
+                        };
 
                         // True circumscribed radius for square footprint (`0.707 * width` + small margin -> 0.74 * width)
                         let bldg_rad = width * 0.74;
-                        let setback = seg.half_w + bldg_rad + 3.2 + row_depth;
+                        let curb_gap = match zone {
+                            UrbanZone::CommercialCore | UrbanZone::CommercialStrip => 2.4,
+                            UrbanZone::Residential => 3.0,
+                            UrbanZone::Industrial => 3.2,
+                        };
+                        let setback = seg.half_w + bldg_rad + curb_gap + row_depth;
                         let bx = seg.x0 + dx * dist_along + nx * side * setback;
                         let bz = seg.z0 + dz * dist_along + nz * side * setback;
 
-                        dist_along += width + 4.5 + 4.5 * r_park;
+                        let lot_gap = match zone {
+                            UrbanZone::CommercialCore => 1.8 + 2.0 * r_park,
+                            UrbanZone::CommercialStrip => 1.8 + 2.2 * r_park,
+                            UrbanZone::Residential => 2.4 + 2.8 * r_park,
+                            UrbanZone::Industrial => 3.0 + 3.4 * r_park,
+                        };
+                        dist_along += width + lot_gap;
 
                         // 0. STRICT CELL-BORDER OWNERSHIP & INSET CHECK:
                         // Guarantee NO building footprint (plus 16m cross-cell road buffer) EVER crosses into
@@ -393,6 +464,20 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             }
         }
     }
+    }
+
+    if has_roads {
+        let (pv, pi) = build_cell_street_props(
+            &road_net,
+            &terrain_cache,
+            &city_hubs,
+            cd,
+            cell_center,
+            seed_base,
+            mobile,
+        );
+        out.prop_verts = pv;
+        out.prop_indices = pi;
     }
 
     out.road_verts = road_net.verts;
