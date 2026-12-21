@@ -7,6 +7,7 @@ pub mod tiles;
 pub mod lod;
 pub mod flight;
 pub mod voxel_city;
+pub mod hero_building;
 pub mod road_net;
 pub mod scatter;
 pub mod vehicle;

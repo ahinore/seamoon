@@ -237,25 +237,32 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             continue;
                         }
 
-                        // 3. Exact 2-axis grounding & beach/slope exclusion (3 samples instead of 5!)
+                        // 3. Exact 4-corner grounding & beach/slope exclusion so interior floors sit 100% ABOVE terrain!
                         let bd = cd.scale(R_EARTH).add(r_east.scale(bx)).add(r_north.scale(bz)).normalize();
                         let bh = terrain_height(bd.x, bd.y, bd.z, 5.45);
                         if bh < 22.5 {
                             continue;
                         }
-                        let hw_ang = (width * 0.50) / R_EARTH;
+                        let hw_ang = (width * 0.52) / R_EARTH;
                         let c0 = bd.add(r_east.scale(hw_ang)).add(r_north.scale(hw_ang)).normalize();
                         let c1 = bd.add(r_east.scale(-hw_ang)).add(r_north.scale(-hw_ang)).normalize();
+                        let c2 = bd.add(r_east.scale(hw_ang)).add(r_north.scale(-hw_ang)).normalize();
+                        let c3 = bd.add(r_east.scale(-hw_ang)).add(r_north.scale(hw_ang)).normalize();
                         let h0 = terrain_height(c0.x, c0.y, c0.z, 5.45);
                         let h1 = terrain_height(c1.x, c1.y, c1.z, 5.45);
-                        let min_h = bh.min(h0).min(h1);
-                        let max_h = bh.max(h0).max(h1);
-                        if min_h < 22.0 || (max_h - min_h) > 4.2 {
+                        let h2 = terrain_height(c2.x, c2.y, c2.z, 5.45);
+                        let h3 = terrain_height(c3.x, c3.y, c3.z, 5.45);
+                        let min_h = bh.min(h0).min(h1).min(h2).min(h3);
+                        let max_h = bh.max(h0).max(h1).max(h2).max(h3);
+                        if min_h < 22.0 || (max_h - min_h) > 3.6 {
                             continue;
                         }
 
+                        // Anchor building base at `max_h + 0.06` (stone plinth drops `-4.8m` underground on downhill side!)
+                        // -> guarantees 100% of every enterable lobby/room floor is clean above sloped terrain!
+                        let anchor_h = max_h + 0.06;
                         let q_rot = -road_ang + if side > 0.0 { 0.0 } else { std::f64::consts::PI };
-                        let bwp = bd.scale(R_EARTH + min_h - 0.15);
+                        let bwp = bd.scale(R_EARTH + anchor_h);
                         let brel = bwp.sub(cell_center);
                         let packed_style_zone = (style as u8) as f32 + ((zone as u8) as f32) * 8.0;
                         out.voxel_buildings[arch].extend_from_slice(&[
@@ -268,9 +275,11 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         bldg_colliders.push(BuildingCollider {
                             x: bx as f32,
                             z: bz as f32,
-                            radius: (width * 0.54) as f32,
-                            base_h: min_h as f32,
-                            top_h: (min_h + height) as f32,
+                            width: width as f32,
+                            rot: q_rot as f32,
+                            base_h: anchor_h as f32,
+                            top_h: (anchor_h + height) as f32,
+                            zone: zone as u8,
                         });
                     }
                 }

@@ -1511,7 +1511,7 @@ pub fn voxel_bldg_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform vec4 uBldgLod;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -1560,6 +1560,7 @@ void main() {
   vWorld = wPos;
   vNormal = wNorm;
   vLocal = localScaled;
+  vLocalNorm = aNormal;
   vMatAo = aMatAo;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt);
@@ -1570,6 +1571,86 @@ void main() {
 }
 "#
     )
+}
+
+/// World-Space Batched Vertex Shader for Tier-0 High-Detail Enterable Hero Buildings (16-float stride):
+/// Shares the exact same PBR `building_fs` fragment shader as instanced buildings!
+pub fn hero_bldg_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec2 aMatAo;\n\
+         layout(location = 3) in vec3 aLocalPos;\n\
+         layout(location = 4) in vec3 aLocalNorm;\n\
+         layout(location = 5) in vec2 aSeedStyleZone;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 wPos = aPos;
+  vec3 up = uPlanetUpTime.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (wPos - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
+
+  vWorld = wPos;
+  vNormal = normalize(aNormal);
+  vLocal = aLocalPos;
+  vLocalNorm = aLocalNorm;
+  vMatAo = aMatAo;
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt);
+  vSeed = aSeedStyleZone.x;
+  vStyleZone = aSeedStyleZone.y;
+  vLodFar = vec2(1.0, 1.0);
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// Shadow-pass vertex shader for world-space batched Hero Buildings (casts crisp C0 shadows through open doorways & windows!).
+pub fn hero_shadow_vs() -> String {
+    "#version 300 es\nprecision highp float;\n\
+     layout(location = 0) in vec3 aPos;\n\
+     uniform mat4 uLightVP;\n\
+     void main() { gl_Position = uLightVP * vec4(aPos, 1.0); }\n"
+        .to_string()
+}
+
+/// Translucent Architectural Glass Window Shader for Tier-0 Enterable Hero Buildings (1-draw-call blended glass!).
+pub fn hero_glass_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
+         out vec4 fragColor;\n",
+    ) + r#"
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  if (dot(N, V) < 0.0) N = -N;
+  vec3 sunDir = uSunDirInt.xyz;
+  float ndv = max(dot(N, V), 0.0);
+  float fresnel = pow(1.0 - ndv, 3.5);
+  vec3 H = normalize(sunDir + V);
+  float spec = pow(max(dot(N, H), 0.0), 96.0) * max(dot(N, sunDir), 0.0) * 1.1;
+  vec3 glassTint = vec3(0.28, 0.44, 0.56) * vAmbSky * 0.85;
+  vec3 skyRefl = vAmbSky * (0.45 + 1.35 * fresnel);
+  vec3 col = glassTint + skyRefl + vSunLit * spec;
+  float alpha = clamp(0.14 + 0.34 * fresnel + min(spec * 0.25, 0.25), 0.14, 0.52);
+  fragColor = vec4(max(col, vec3(0.0)), alpha);
+}
+"#
 }
 
 /// Dedicated 2-Tier Forest Tree Vertex Shader (9-float vertex stride: `loc 2 = vec3(u, v, part)`):
@@ -1850,15 +1931,15 @@ void main() {
     )
 }
 
-/// Regional Voxel Architecture Fragment Shader:
-/// - 6 Geographic Regional Architectural Styles (Alpine, Nordic, Arid, East Asian, Mediterranean, Temperate)
-/// - 4 Urban Planning Zone palettes (CBD, Commercial Strip, Residential, Industrial)
-/// - 7 Voxel Material IDs + crisp baked corner voxel AO + daytime glass reflections + nighttime room lights!
+/// Regional PBR Architectural & Interior Fragment Shader:
+/// - ZERO wall flickering (face-tangent UV eliminates integer-plane hash Z-fighting!)
+/// - 6 Geographic Regional Architectural Styles + 4 Urban Zones
+/// - Procedural PBR brick/stone/concrete/timber courses, window mullions, marble/oak interior floors & ceiling lights (`matId 0..11`)!
 pub fn building_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform float uFarMode;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{}",
         r#"
@@ -1866,6 +1947,17 @@ float bHash(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
   p += dot(p, p + 45.32);
   return fract(p.x * p.y);
+}
+
+float bVal2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(bHash(i), bHash(i + vec2(1.0, 0.0)), u.x),
+    mix(bHash(i + vec2(0.0, 1.0)), bHash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
 }
 
 void main() {
@@ -1883,7 +1975,9 @@ void main() {
   }
 
   vec3 N = normalize(vNormal);
-  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 toCam = uCamPosAlt.xyz - vWorld;
+  float camDist = length(toCam);
+  vec3 V = toCam / max(camDist, 1e-4);
   vec3 sunDir = uSunDirInt.xyz;
   vec3 up = uPlanetUpTime.xyz;
   float sunH = dot(up, sunDir);
@@ -1894,6 +1988,15 @@ void main() {
   int zone  = int(floor((vStyleZone + 0.5) / 8.0));
   float s2 = fract(vSeed * 13.71 + 0.19);
 
+  // Face-tangent 2D coordinates (NEVER evaluates floor() along the face's normal axis -> 100% ZERO wall flicker!)
+  vec3 ln = normalize(vLocalNorm);
+  vec3 absLn = abs(ln);
+  vec2 surfUv = (absLn.x > 0.55) ? vec2(vLocal.z, vLocal.y)
+              : ((absLn.y > 0.55) ? vec2(vLocal.x, vLocal.z) : vec2(vLocal.x, vLocal.y));
+  // Smooth distance-filtered micro-detail fade (crisp up close, 0 Moire shimmer at mid/far range!)
+  float microFade = 1.0 - smoothstep(38.0, 195.0, camDist);
+  float fineGrain = (bVal2(surfUv * 3.8 + vec2(vSeed * 17.0, float(style) * 5.0)) - 0.5) * 0.10 * microFade;
+
   // Select authentic regional material palette (6 cultural/climate regions!)
   vec3 colFound = vec3(0.28, 0.27, 0.26);
   vec3 colWall  = vec3(0.54, 0.51, 0.47);
@@ -1903,14 +2006,12 @@ void main() {
   vec3 colMetal = vec3(0.42, 0.45, 0.48);
 
   if (style == 0) {
-    // Alpine / Highland Chalet: cream whitewash + dark timber beams + slate/snow-dusted gable roof
     colFound = vec3(0.32, 0.31, 0.30);
     colWall  = mix(vec3(0.74, 0.71, 0.65), vec3(0.48, 0.33, 0.21), step(0.55, s2));
     colAcc   = vec3(0.22, 0.14, 0.09);
     colRoof  = mix(vec3(0.22, 0.24, 0.27), vec3(0.58, 0.62, 0.66), smoothstep(0.60, 0.95, s2));
     colTrim  = mix(vec3(0.52, 0.16, 0.14), vec3(0.16, 0.34, 0.20), step(0.5, vSeed));
   } else if (style == 1) {
-    // Nordic / Sub-Arctic: Falu red, warm ochre & coastal slate-blue painted timber + white corner trim
     colFound = vec3(0.26, 0.27, 0.29);
     colWall  = (s2 < 0.42) ? vec3(0.54, 0.17, 0.14)
              : ((s2 < 0.74) ? vec3(0.68, 0.55, 0.26) : vec3(0.28, 0.38, 0.48));
@@ -1918,28 +2019,24 @@ void main() {
     colRoof  = vec3(0.16, 0.18, 0.21);
     colTrim  = vec3(0.78, 0.78, 0.76);
   } else if (style == 2) {
-    // Arid / Desert & Oasis: sun-baked ochre sandstone & adobe + flat parapet roofs + turquoise/terracotta trim
     colFound = vec3(0.48, 0.39, 0.29);
     colWall  = mix(vec3(0.76, 0.62, 0.45), vec3(0.66, 0.46, 0.32), s2);
     colAcc   = vec3(0.56, 0.42, 0.28);
     colRoof  = vec3(0.62, 0.50, 0.36);
     colTrim  = mix(vec3(0.16, 0.48, 0.54), vec3(0.66, 0.30, 0.18), step(0.45, vSeed));
   } else if (style == 3) {
-    // East Asian: crisp white shikkui plaster + dark yakisugi timber beams + blue-grey kawara tile roofs
     colFound = vec3(0.30, 0.31, 0.32);
     colWall  = mix(vec3(0.78, 0.77, 0.73), vec3(0.66, 0.62, 0.55), s2 * 0.65);
     colAcc   = vec3(0.16, 0.13, 0.11);
     colRoof  = mix(vec3(0.18, 0.22, 0.27), vec3(0.25, 0.28, 0.32), vSeed);
     colTrim  = mix(vec3(0.64, 0.16, 0.12), vec3(0.14, 0.24, 0.44), step(0.48, s2));
   } else if (style == 4) {
-    // Mediterranean / Tropical Coastal: sunlit cream/pastel stucco + vivid terracotta tile roofs + azure awnings
     colFound = vec3(0.42, 0.39, 0.34);
     colWall  = mix(vec3(0.84, 0.79, 0.69), vec3(0.82, 0.68, 0.56), s2);
     colAcc   = vec3(0.72, 0.66, 0.56);
     colRoof  = mix(vec3(0.64, 0.28, 0.16), vec3(0.54, 0.22, 0.13), vSeed);
     colTrim  = mix(vec3(0.16, 0.44, 0.64), vec3(0.24, 0.46, 0.28), step(0.5, s2));
   } else {
-    // Temperate Western / Metropolitan: classic red brick, warm limestone & architectural concrete
     colFound = vec3(0.27, 0.27, 0.28);
     colWall  = (s2 < 0.38) ? vec3(0.52, 0.26, 0.19)
              : ((s2 < 0.72) ? vec3(0.64, 0.60, 0.54) : vec3(0.46, 0.48, 0.50));
@@ -1948,14 +2045,11 @@ void main() {
     colTrim  = mix(vec3(0.18, 0.36, 0.26), vec3(0.56, 0.20, 0.16), step(0.5, vSeed));
   }
 
-  // Zone-specific architectural accents (keep regional character strong even in CBD!)
   if (zone == 0) {
-    // CBD high-rises: subtly sleeker stonework & darker mullions while preserving regional hue & roofs!
     colWall  = mix(colWall, mix(vec3(0.62, 0.64, 0.66), vec3(0.42, 0.45, 0.48), s2), 0.28);
     colAcc   = mix(colAcc, vec3(0.24, 0.26, 0.30), 0.35);
     colRoof  = mix(colRoof, vec3(0.24, 0.25, 0.28), 0.22);
   } else if (zone == 3) {
-    // Industrial district: weathered brick / corrugated steel halls + dark metal roofs + warning-stripe stacks
     colWall  = mix(vec3(0.42, 0.43, 0.44), vec3(0.48, 0.26, 0.20), step(0.62, s2));
     colAcc   = vec3(0.24, 0.26, 0.29);
     colRoof  = vec3(0.20, 0.23, 0.26);
@@ -1963,56 +2057,149 @@ void main() {
     colMetal = mix(vec3(0.50, 0.52, 0.54), vec3(0.38, 0.40, 0.42), vSeed);
   }
 
-  // Subtle voxel-block masonry/grain variation so adjacent voxels read with crisp tactile craftsmanship!
-  vec3 vCell = floor(vLocal * 0.55 + vec3(0.01));
-  float voxVar = 0.92 + 0.16 * bHash(vCell.xz + vec2(vCell.y * 7.3, vSeed * 19.0));
+  // Smooth continuous surface modulation (replaces unstable integer-plane floor(vLocal)!)
+  float smoothVar = 0.94 + 0.12 * bVal2(surfUv * 0.45 + vec2(vSeed * 19.0, 3.1));
 
-  vec3 albedo = colWall * voxVar;
+  vec3 albedo = colWall * smoothVar;
   vec3 emissive = vec3(0.0);
   float glassMask = 0.0;
   float metalMask = 0.0;
+  float glossMask = 0.0;
+  float indoorBounce = 0.0;
 
   if (matId == 0) {
-    albedo = colFound * voxVar;
+    // Cut ashlar foundation plinth stonework with subtle mortar seams!
+    vec2 stUv = surfUv * vec2(0.85, 1.55);
+    float rowId = floor(stUv.y);
+    vec2 stF = fract(vec2(stUv.x + mod(rowId, 2.0) * 0.5, stUv.y));
+    float mortar = (smoothstep(0.04, 0.08, stF.x) * smoothstep(0.04, 0.08, 1.0 - stF.x)
+                  * smoothstep(0.05, 0.10, stF.y) * smoothstep(0.05, 0.10, 1.0 - stF.y));
+    float stoneTint = 0.92 + 0.16 * bHash(vec2(floor(stUv.x + mod(rowId, 2.0) * 0.5), rowId + vSeed * 13.0));
+    albedo = colFound * mix(1.0, stoneTint * mix(0.74, 1.04, mortar), microFade) * (1.0 + fineGrain);
   } else if (matId == 1) {
-    albedo = colWall * voxVar;
-    // Procedural facade window grid on 10-tri Far Skyline LOD boxes so they match near voxel buildings seamlessly!
+    // High-definition regional facade texture (brick courses, precast panels, timber siding, or troweled stucco!)
+    albedo = colWall * smoothVar * (1.0 + fineGrain);
     if (uFarMode > 0.5) {
       float fy = fract(vLocal.y * 0.25);
       float fx = fract((vLocal.x + vLocal.z) * 0.30);
       float winBand = step(0.24, fy) * step(fy, 0.78) * step(0.22, fx) * step(fx, 0.78);
       if (winBand > 0.5) {
         glassMask = 0.75;
-        vec3 roomCell = floor(vLocal * vec3(0.28, 0.25, 0.28));
-        float roomRnd = bHash(roomCell.xz + vec2(roomCell.y * 17.3, vSeed * 41.0));
+        vec2 rId = floor(vec2(surfUv.x * 0.28, surfUv.y * 0.25));
+        float roomRnd = bHash(rId + vec2(vSeed * 41.0, float(style) * 7.0));
         albedo = mix(vec3(0.08, 0.14, 0.22), vec3(0.16, 0.26, 0.36), 0.35 + 0.35 * roomRnd);
         float night = smoothstep(0.14, -0.06, sunH);
         emissive = vec3(1.0, 0.78, 0.44) * step(0.45, roomRnd) * (0.02 + 2.0 * night);
       }
+    } else if (microFade > 0.01 && absLn.y < 0.55) {
+      if (zone == 0 || (style == 5 && s2 >= 0.38)) {
+        // Architectural stone/concrete facade cladding panels with crisp shadow joints!
+        vec2 pUv = surfUv * vec2(0.55, 0.85);
+        vec2 pF = fract(pUv);
+        float seam = smoothstep(0.025, 0.055, pF.x) * smoothstep(0.025, 0.055, 1.0 - pF.x)
+                   * smoothstep(0.030, 0.065, pF.y) * smoothstep(0.030, 0.065, 1.0 - pF.y);
+        float panelTint = 0.94 + 0.12 * bHash(floor(pUv) + vec2(vSeed * 23.0, 5.7));
+        albedo *= mix(1.0, panelTint * mix(0.78, 1.02, seam), microFade);
+      } else if (style == 1 || (style == 0 && s2 >= 0.55)) {
+        // Painted Nordic / Alpine vertical timber clapboard siding!
+        float plankF = fract(surfUv.x * 2.8);
+        float groove = smoothstep(0.05, 0.12, plankF) * smoothstep(0.05, 0.12, 1.0 - plankF);
+        float plankVar = 0.93 + 0.14 * bHash(vec2(floor(surfUv.x * 2.8), vSeed * 19.0));
+        albedo *= mix(1.0, plankVar * mix(0.76, 1.04, groove), microFade);
+      } else if (style == 5 || zone == 3) {
+        // Running-bond brickwork with warm mortar courses!
+        vec2 bUv = surfUv * vec2(1.8, 3.8);
+        float bRow = floor(bUv.y);
+        vec2 bF = fract(vec2(bUv.x + mod(bRow, 2.0) * 0.5, bUv.y));
+        float brick = smoothstep(0.05, 0.12, bF.x) * smoothstep(0.05, 0.12, 1.0 - bF.x)
+                    * smoothstep(0.08, 0.16, bF.y) * smoothstep(0.08, 0.16, 1.0 - bF.y);
+        float bTone = 0.88 + 0.24 * bHash(vec2(floor(bUv.x + mod(bRow, 2.0) * 0.5), bRow + vSeed * 29.0));
+        vec3 mortarCol = vec3(0.56, 0.54, 0.50);
+        albedo = mix(albedo, mix(mortarCol, albedo * bTone, brick), microFade * 0.85);
+      } else {
+        // Fine troweled Mediterranean / East Asian / Arid architectural plaster & stone courses!
+        float courseLine = smoothstep(0.02, 0.06, fract(surfUv.y * 0.55));
+        albedo *= mix(1.0, mix(0.86, 1.02, courseLine), microFade * 0.65);
+      }
     }
   } else if (matId == 2) {
-    albedo = colAcc * voxVar;
+    // Structural pilasters, cornices & stone trim with subtle chamfer shading
+    float trimBand = smoothstep(0.04, 0.10, fract(surfUv.y * 1.2));
+    albedo = colAcc * smoothVar * mix(1.0, mix(0.86, 1.04, trimBand), microFade) * (1.0 + fineGrain);
   } else if (matId == 3) {
-    // Reflective glass voxels by day + crisp horizontal floor-by-floor room glow at dusk & night!
-    glassMask = 1.0;
-    vec3 roomCell = floor(vLocal * vec3(0.28, 0.26, 0.28) + vec3(0.02));
-    float roomRnd = bHash(roomCell.xz + vec2(roomCell.y * 17.3, vSeed * 41.0 + float(style) * 13.0));
-    albedo = mix(vec3(0.08, 0.14, 0.22), vec3(0.16, 0.26, 0.36), (zone == 0 ? 0.60 : 0.28) + 0.36 * roomRnd);
+    // Flicker-free multi-pane reflective architectural glass with crisp mullions & warm interior room depth!
+    vec2 winUv = surfUv * vec2(0.55, 0.32);
+    vec2 wF = fract(winUv);
+    float mullion = 1.0 - (smoothstep(0.04, 0.08, wF.x) * smoothstep(0.04, 0.08, 1.0 - wF.x)
+                         * smoothstep(0.05, 0.10, wF.y) * smoothstep(0.05, 0.10, 1.0 - wF.y));
+    mullion *= microFade;
+    vec2 roomId = floor(surfUv * vec2(0.28, 0.26));
+    float roomRnd = bHash(roomId + vec2(vSeed * 41.0, float(style) * 13.0));
+    float blindGrad = mix(0.72, 1.18, smoothstep(0.15, 0.85, wF.y));
+    vec3 glassCol = mix(vec3(0.08, 0.14, 0.22), vec3(0.17, 0.27, 0.38), (zone == 0 ? 0.58 : 0.28) + 0.34 * roomRnd) * blindGrad;
+    vec3 frameCol = colAcc * 0.65;
+    albedo = mix(glassCol, frameCol, mullion);
+    glassMask = 1.0 - mullion;
     float night = smoothstep(0.14, -0.06, sunH);
-    float lit = step(zone == 0 ? 0.36 : 0.48, roomRnd);
+    float lit = step(zone == 0 ? 0.36 : 0.48, roomRnd) * (1.0 - mullion);
     vec3 warmLamp = (style == 3 || style == 0)
       ? vec3(1.0, 0.74, 0.36)
       : mix(vec3(1.0, 0.80, 0.46), vec3(0.80, 0.90, 1.0), step(0.78, roomRnd));
-    emissive = warmLamp * lit * (0.03 + 2.2 * night);
+    emissive = warmLamp * lit * (0.04 + 2.2 * night);
   } else if (matId == 4) {
-    // Subtle roof-tile coursing stripes
-    float tileCourse = 0.92 + 0.14 * sin((vLocal.x + vLocal.z) * 3.5);
-    albedo = colRoof * tileCourse * voxVar;
+    float tileCourse = 0.90 + 0.18 * sin(surfUv.y * 4.2 + surfUv.x * 0.4);
+    albedo = colRoof * mix(1.0, tileCourse, microFade) * smoothVar;
   } else if (matId == 5) {
-    albedo = colTrim * voxVar;
+    // Storefront awnings & architectural trim with subtle woven awning stripes!
+    float stripe = 0.90 + 0.16 * step(0.5, fract(surfUv.x * 1.4));
+    albedo = colTrim * mix(1.0, stripe, microFade * 0.65) * smoothVar;
+  } else if (matId == 6) {
+    albedo = colMetal * smoothVar * (1.0 + fineGrain);
+    metalMask = 0.68;
+  } else if (matId == 7) {
+    // Hero Interior: Warm matte plaster walls with 1.05m wood/stone wainscoting dado along bottom!
+    float wainscot = 1.0 - smoothstep(0.95, 1.08, vLocal.y);
+    vec3 wallInt = mix(vec3(0.84, 0.81, 0.75), vec3(0.76, 0.78, 0.80), float(zone == 0) * 0.65);
+    vec3 dadoCol = (zone == 0) ? vec3(0.46, 0.44, 0.41) : vec3(0.42, 0.28, 0.17);
+    albedo = mix(wallInt, dadoCol, wainscot * (1.0 - step(0.55, absLn.y))) * (1.0 + fineGrain * 0.5);
+    indoorBounce = 1.0;
+  } else if (matId == 8) {
+    // Hero Interior: Polished architectural marble / terrazzo floor tiles (0.85m tile grid!)
+    vec2 tUv = surfUv * 1.18;
+    vec2 tF = fract(tUv);
+    float grout = smoothstep(0.025, 0.055, tF.x) * smoothstep(0.025, 0.055, 1.0 - tF.x)
+                * smoothstep(0.025, 0.055, tF.y) * smoothstep(0.025, 0.055, 1.0 - tF.y);
+    float vein = bVal2(surfUv * 1.6 + vec2(vSeed * 9.0, 2.3));
+    float checker = mod(floor(tUv.x) + floor(tUv.y), 2.0);
+    vec3 marble = mix(vec3(0.76, 0.74, 0.70), vec3(0.64, 0.63, 0.61), checker * 0.35 + vein * 0.25);
+    albedo = mix(vec3(0.44, 0.43, 0.41), marble, grout);
+    glossMask = 0.52 * grout;
+    indoorBounce = 1.0;
+  } else if (matId == 9) {
+    // Hero Interior: Warm oak hardwood floor planks, staircases, reception desks & timber doors!
+    vec2 pUv = vec2(surfUv.x * 4.2, surfUv.y * 0.65);
+    float pId = floor(pUv.x);
+    vec2 pF = fract(vec2(pUv.x, pUv.y + bHash(vec2(pId, 3.1)) * 3.0));
+    float seam = smoothstep(0.04, 0.10, pF.x) * smoothstep(0.04, 0.10, 1.0 - pF.x)
+               * smoothstep(0.02, 0.05, pF.y) * smoothstep(0.02, 0.05, 1.0 - pF.y);
+    float grain = 0.88 + 0.22 * bVal2(vec2(surfUv.x * 16.0, surfUv.y * 2.2));
+    float plankTone = 0.86 + 0.26 * bHash(vec2(pId, floor(pUv.y + bHash(vec2(pId, 3.1)) * 3.0)));
+    vec3 oak = vec3(0.46, 0.30, 0.17) * grain * plankTone;
+    albedo = mix(vec3(0.20, 0.13, 0.07), oak, seam);
+    glossMask = 0.28 * seam;
+    indoorBounce = 1.0;
+  } else if (matId == 10) {
+    // Hero Interior: Warm recessed architectural LED ceiling light panels!
+    albedo = vec3(0.98, 0.94, 0.84);
+    emissive = vec3(2.4, 2.05, 1.48);
+    indoorBounce = 1.0;
   } else {
-    albedo = colMetal * voxVar;
-    metalMask = 0.65;
+    // Hero Interior (`matId == 11`): Dark walnut / upholstered lounge furniture & shop counters!
+    vec3 furnCol = (zone == 0) ? vec3(0.20, 0.24, 0.30)
+                 : ((zone == 1) ? vec3(0.44, 0.22, 0.16)
+                 : ((zone == 3) ? vec3(0.52, 0.38, 0.20) : vec3(0.24, 0.34, 0.26)));
+    albedo = furnCol * (0.94 + 0.12 * bVal2(surfUv * 5.0));
+    indoorBounce = 1.0;
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
@@ -2020,15 +2207,17 @@ void main() {
   float sunVis = (uFarMode < 0.5 && ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-  float specPow = mix(22.0, 88.0, max(glassMask, metalMask));
-  float specStr = 0.06 + 0.58 * glassMask + 0.32 * metalMask;
+  float specPow = mix(22.0, 92.0, max(max(glassMask, metalMask), glossMask));
+  float specStr = 0.06 + 0.58 * glassMask + 0.34 * metalMask + 0.28 * glossMask;
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
-  vec3 skyRefl = vAmbSky * (0.28 + 0.85 * fresnel) * (glassMask + 0.45 * metalMask);
+  vec3 skyRefl = vAmbSky * (0.28 + 0.85 * fresnel) * (glassMask + 0.45 * metalMask + 0.32 * glossMask);
 
-  // Combine baked corner voxel AO with gentle ground-contact height AO!
-  float groundAo = clamp(0.62 + 0.38 * clamp(vLocal.y / 10.0, 0.0, 1.0), 0.52, 1.0);
+  // Combine baked corner voxel AO with gentle ground-contact height AO (preserve indoor ceiling brightness!)
+  float groundAo = mix(clamp(0.64 + 0.36 * clamp(vLocal.y / 10.0, 0.0, 1.0), 0.54, 1.0), 1.0, indoorBounce);
   float ao = voxelAo * groundAo;
-  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky * ao) + vSunLit * spec + skyRefl + emissive;
+  // Warm interior architectural lighting fill so rooms glow invitingly even away from direct sunbeams!
+  vec3 warmIndoor = vec3(0.32, 0.275, 0.215) * indoorBounce * (0.55 + 0.45 * ao);
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky * ao + warmIndoor) + vSunLit * spec + skyRefl + emissive;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#

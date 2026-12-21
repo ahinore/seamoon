@@ -627,8 +627,13 @@ impl FlightSim {
             }
         }
 
-        // Altitude-adaptive flight speed (comfortable 20 m/s on beach -> 80,000 km/s in cislunar space!)
-        let alt_scale = (self.agl_m.abs().max(25.0) * 0.45).clamp(18.0, 2.8e7);
+        // Altitude-adaptive flight speed (gentle 5.5 m/s indoor/walk exploration pace -> 80,000 km/s in space!)
+        let alt_scale = if self.agl_m.abs() < 14.0 {
+            let t = (self.agl_m.abs() / 14.0).clamp(0.0, 1.0);
+            5.5 + t * t * 12.5
+        } else {
+            (self.agl_m.abs().max(25.0) * 0.45).clamp(18.0, 2.8e7)
+        };
         let boost_k = if inp.boost { 5.0 } else { 1.0 };
         let speed = alt_scale * self.speed_mult * boost_k;
 
@@ -640,11 +645,11 @@ impl FlightSim {
             .add(vert_axis.scale(inp.vertical));
         self.cam_abs = self.cam_abs.add(move_vec.scale(speed * dt));
 
-        // Gentle terrain floor collision (allow diving underwater down to seabed + 1.5 m!)
-        let min_clear = 1.6;
+        // Gentle terrain floor collision (allow walking indoors at ~1.4m eye level & diving underwater!)
+        let min_clear = 1.35;
         if !self.on_moon {
             let dir = self.cam_abs.normalize();
-            let gh = terrain_height(dir.x, dir.y, dir.z, 0.0);
+            let gh = terrain_height(dir.x, dir.y, dir.z, 5.45);
             let min_r = R_EARTH + gh + min_clear;
             if self.cam_abs.len() < min_r {
                 self.cam_abs = dir.scale(min_r);
@@ -974,7 +979,7 @@ impl FlightSim {
         } else {
             self.agl_m.abs()
         };
-        self.near_plane = (eff_agl * 0.08).clamp(0.18, 50_000.0);
+        self.near_plane = (eff_agl * 0.06).clamp(0.12, 50_000.0);
         self.far_plane = 6.0e8;
     }
 }

@@ -11,6 +11,7 @@
 //! 4. **Clean 52°–128° Organic Intersections & 100% Connected Graph**: Rejects acute spaghetti crossings,
 //!    connects shared L13 cell-border portals, and only emits streets whose endpoints connect cleanly!
 
+use crate::hero_building::EnterableSpec;
 use crate::math::DVec3;
 use crate::noise::{grad_fbm3, hash3a};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
@@ -134,9 +135,46 @@ pub struct SurfaceHit {
 pub struct BuildingCollider {
     pub x: f32,
     pub z: f32,
-    pub radius: f32,
+    pub width: f32,
+    pub rot: f32,
     pub base_h: f32,
     pub top_h: f32,
+    pub zone: u8,
+}
+
+#[inline]
+fn push_circle_aabb(
+    px: f64, pz: f64, r: f64,
+    x0: f64, z0: f64, x1: f64, z1: f64,
+) -> Option<(f64, f64)> {
+    let cx = px.clamp(x0, x1);
+    let cz = pz.clamp(z0, z1);
+    let dx = px - cx;
+    let dz = pz - cz;
+    let d2 = dx * dx + dz * dz;
+    if d2 >= r * r {
+        return None;
+    }
+    if d2 > 1e-9 {
+        let d = d2.sqrt();
+        let pen = r - d;
+        Some((dx / d * pen, dz / d * pen))
+    } else {
+        let dl = px - x0;
+        let dr = x1 - px;
+        let db = pz - z0;
+        let dt = z1 - pz;
+        let m = dl.min(dr).min(db).min(dt);
+        if m == dl {
+            Some((-(dl + r), 0.0))
+        } else if m == dr {
+            Some((dr + r, 0.0))
+        } else if m == db {
+            Some((0.0, -(db + r)))
+        } else {
+            Some((0.0, dt + r))
+        }
+    }
 }
 
 /// Compact per-L13-cell 3D road deck, viaduct guardrail & building collider kept in `TileScatter`.
@@ -248,6 +286,60 @@ impl CellRoadCollider {
             }
         }
 
+        // Enterable Building Interior Floor, Entrance Ramp, Walkable Staircase & 2nd-Floor Mezzanine!
+        for b in &self.buildings {
+            let max_r = (b.width as f64) * 0.78 + 2.4;
+            let dx = px - (b.x as f64);
+            let dz = pz - (b.z as f64);
+            if dx * dx + dz * dz > max_r * max_r {
+                continue;
+            }
+            let (sn, cs) = (b.rot as f64).sin_cos();
+            let lx = dx * cs - dz * sn;
+            let lz = -dx * sn - dz * cs;
+            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone);
+            let base_h = b.base_h as f64;
+            let floor_abs = base_h + spec.floor_y;
+            let ceil_abs = base_h + spec.interior_top;
+
+            // Front stone entrance ramp (`+Z` portal threshold)
+            if lx.abs() <= spec.door_half_w + 1.05 && lz > spec.half_d && lz <= spec.half_d + 2.15 {
+                let t = (1.0 - (lz - spec.half_d) / 2.15).clamp(0.0, 1.0);
+                let ramp_h = base_h + t * spec.floor_y;
+                if ref_alt_m >= ramp_h - 3.0 && ref_alt_m <= ceil_abs {
+                    best = Some((ramp_h, false, 0.0));
+                }
+            } else if lx.abs() <= spec.half_w + 0.15 && lz.abs() <= spec.half_d + 0.15 {
+                if ref_alt_m <= ceil_abs + 0.35 && ref_alt_m >= base_h - 3.0 {
+                    let mut surf_h = floor_abs;
+                    if spec.has_mezzanine {
+                        let mezz_top_abs = base_h + spec.mezz_y + 0.28;
+                        let on_stair = lx >= spec.stair_x0 - 0.35
+                            && lx <= spec.stair_x1 + 0.35
+                            && lz <= spec.stair_z0 + 0.35
+                            && lz >= spec.stair_z1 - 0.35;
+                        if on_stair {
+                            let st = ((spec.stair_z0 - lz) / (spec.stair_z0 - spec.stair_z1).max(0.1)).clamp(0.0, 1.0);
+                            let stair_h = floor_abs + st * (mezz_top_abs - floor_abs);
+                            if ref_alt_m >= stair_h - 2.2 {
+                                surf_h = surf_h.max(stair_h);
+                            }
+                        } else if lz <= spec.mezz_z_max + 0.15 {
+                            if ref_alt_m >= base_h + spec.mezz_y - 1.1 {
+                                surf_h = mezz_top_abs;
+                            } else {
+                                let under_m = base_h + spec.mezz_y - 0.15;
+                                ceiling = Some(ceiling.map_or(under_m, |c| c.min(under_m)));
+                            }
+                        }
+                    }
+                    let c_top = ceil_abs - 0.15;
+                    ceiling = Some(ceiling.map_or(c_top, |c| c.min(c_top)));
+                    best = Some((surf_h, false, 0.0));
+                }
+            }
+        }
+
         (best, ceiling)
     }
 
@@ -271,24 +363,71 @@ impl CellRoadCollider {
         let mut hit_nrm = DVec3::ZERO;
         let mut any_hit = false;
 
-        // 1. Solid building wall collisions (smooth slide-along-wall!)
+        // 1. Hollow-Wall Enterable Building Collisions (real open front doorway cutout on `+local_z`!)
         for b in &self.buildings {
             if car_alt_m < (b.base_h as f64) - 2.0 || car_alt_m > (b.top_h as f64) + 1.5 {
                 continue;
             }
             let dx = px - (b.x as f64);
             let dz = pz - (b.z as f64);
-            let min_d = (b.radius as f64) + car_radius;
-            let d2 = dx * dx + dz * dz;
-            if d2 < min_d * min_d {
-                let d = d2.sqrt().max(1e-4);
-                let nx = dx / d;
-                let nz = dz / d;
-                let pen = min_d - d;
-                let wn = self.east.scale(nx).add(self.north.scale(nz));
-                total_push = total_push.add(wn.scale(pen));
-                hit_nrm = hit_nrm.add(wn);
-                any_hit = true;
+            let bound_r = (b.width as f64) * 0.74 + car_radius + 0.5;
+            if dx * dx + dz * dz > bound_r * bound_r {
+                continue;
+            }
+            let (sn, cs) = (b.rot as f64).sin_cos();
+            let lx = dx * cs - dz * sn;
+            let lz = -dx * sn - dz * cs;
+            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone);
+            let hw = spec.half_w;
+            let hd = spec.half_d;
+            let wt = spec.wall_t;
+            let base_h = b.base_h as f64;
+
+            let mut loc_px = 0.0f64;
+            let mut loc_pz = 0.0f64;
+            let mut b_hit = false;
+
+            if car_alt_m < base_h + spec.interior_top {
+                // Hollow 4-wall architectural perimeter with OPEN front doorway (`x in (-door_half_w, +door_half_w)`)!
+                let door_open = car_alt_m < base_h + spec.floor_y + spec.door_h - 0.15;
+                let mut test_wall = |x0: f64, z0: f64, x1: f64, z1: f64| {
+                    if let Some((px_o, pz_o)) = push_circle_aabb(lx + loc_px, lz + loc_pz, car_radius, x0, z0, x1, z1) {
+                        loc_px += px_o;
+                        loc_pz += pz_o;
+                        b_hit = true;
+                    }
+                };
+                // Back (-Z), Left (-X), Right (+X) exterior walls
+                test_wall(-hw, -hd, hw, -hd + wt);
+                test_wall(-hw, -hd, -hw + wt, hd);
+                test_wall(hw - wt, -hd, hw, hd);
+                if door_open {
+                    // Front (+Z) wall split cleanly around the OPEN entrance portal!
+                    test_wall(-hw, hd - wt, -spec.door_half_w, hd);
+                    test_wall(spec.door_half_w, hd - wt, hw, hd);
+                } else {
+                    // 2nd floor front wall (above doorway lintel)
+                    test_wall(-hw, hd - wt, hw, hd);
+                }
+            } else {
+                // Solid upper-story tower mass above enterable interior
+                if let Some((px_o, pz_o)) = push_circle_aabb(lx, lz, car_radius, -hw, -hd, hw, hd) {
+                    loc_px += px_o;
+                    loc_pz += pz_o;
+                    b_hit = true;
+                }
+            }
+
+            if b_hit {
+                let wx = loc_px * cs - loc_pz * sn;
+                let wz = -loc_px * sn - loc_pz * cs;
+                let wlen = wx.hypot(wz);
+                if wlen > 1e-6 {
+                    let wp = self.east.scale(wx).add(self.north.scale(wz));
+                    total_push = total_push.add(wp);
+                    hit_nrm = hit_nrm.add(wp.scale(1.0 / wlen));
+                    any_hit = true;
+                }
             }
         }
 

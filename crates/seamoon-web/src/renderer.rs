@@ -32,8 +32,8 @@ use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
 use crate::shaders::{
     bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs, earth_vs,
-    grass_fs, grass_vs, moon_fs, present_sharpen_fs, road_fs, road_vs, sea_fs, sea_vs,
-    sky_stars_fs, taa_fs, tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
+    grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs, present_sharpen_fs, road_fs, road_vs,
+    sea_fs, sea_vs, sky_stars_fs, taa_fs, tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -179,6 +179,8 @@ pub struct WebGlRenderer {
     moon_prog: WebGlProgram,
     tree_prog: WebGlProgram,
     bldg_prog: WebGlProgram,
+    hero_bldg_prog: WebGlProgram,
+    hero_glass_prog: WebGlProgram,
     road_prog: WebGlProgram,
     grass_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
@@ -199,6 +201,7 @@ pub struct WebGlRenderer {
     u_tree_impostor: Option<WebGlUniformLocation>,
     u_bldg_lod: Option<WebGlUniformLocation>,
     u_bldg_far: Option<WebGlUniformLocation>,
+    u_hero_bldg_far: Option<WebGlUniformLocation>,
     u_grass_max_dist: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
@@ -278,7 +281,11 @@ impl WebGlRenderer {
         let sea_prog = link_program(&gl, &sea_vs(), &sea_fs(), "sea")?;
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
         let tree_prog = link_program(&gl, &tree_vs(), &tree_fs(), "trees")?;
-        let bldg_prog = link_program(&gl, &voxel_bldg_vs(), &building_fs(), "buildings")?;
+        let bldg_fs_src = building_fs();
+        let hero_vs_src = hero_bldg_vs();
+        let bldg_prog = link_program(&gl, &voxel_bldg_vs(), &bldg_fs_src, "buildings")?;
+        let hero_bldg_prog = link_program(&gl, &hero_vs_src, &bldg_fs_src, "hero_buildings")?;
+        let hero_glass_prog = link_program(&gl, &hero_vs_src, &hero_glass_fs(), "hero_glass")?;
         let road_prog = link_program(&gl, &road_vs(), &road_fs(), "roads")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
@@ -289,12 +296,13 @@ impl WebGlRenderer {
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
-            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &road_prog,
-            &grass_prog, &cloud_prog, &composite_prog, &taa_prog,
+            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &grass_prog, &cloud_prog,
+            &composite_prog, &taa_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &road_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
 
@@ -311,6 +319,8 @@ impl WebGlRenderer {
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&hero_bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&hero_glass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
         set_samplers(&road_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
@@ -339,6 +349,7 @@ impl WebGlRenderer {
         let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
         let u_bldg_lod = gl.get_uniform_location(&bldg_prog, "uBldgLod");
         let u_bldg_far = gl.get_uniform_location(&bldg_prog, "uFarMode");
+        let u_hero_bldg_far = gl.get_uniform_location(&hero_bldg_prog, "uFarMode");
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
@@ -451,6 +462,8 @@ impl WebGlRenderer {
             moon_prog,
             tree_prog,
             bldg_prog,
+            hero_bldg_prog,
+            hero_glass_prog,
             road_prog,
             grass_prog,
             cloud_prog,
@@ -470,6 +483,7 @@ impl WebGlRenderer {
             u_tree_impostor,
             u_bldg_lod,
             u_bldg_far,
+            u_hero_bldg_far,
             u_grass_max_dist,
             u_bloom_mode,
             u_taa_prev_vp,
@@ -931,9 +945,22 @@ impl WebGlRenderer {
             draw_calls += 1;
         }
 
-        // 4d. 2-Tier GPU Instanced Procedural Voxel Cities:
-        // Near/Mid (< 1.8 km): 12 greedy-meshed voxel archetypes | Far (1.5..9.5 km): 1-draw-call 10-tri skyline!
+        // 4d. 3-Tier Procedural Cities:
+        // Tier-0 (< 148m): High-detail Enterable Hero Buildings (1 opaque + 1 translucent glass draw call!)
+        // Tier-1 (< 1.8km): 12 greedy-meshed voxel archetypes | Tier-2 (1.5..9.5km): 1-draw-call skyline!
         if self.scatter.total_building_count() > 0 {
+            if self.scatter.hero_buildings.opaque_index_count > 0 {
+                gl.use_program(Some(&self.hero_bldg_prog));
+                gl.uniform1f(self.u_hero_bldg_far.as_ref(), 0.0);
+                gl.bind_vertex_array(Some(&self.scatter.hero_buildings.opaque_vao));
+                gl.draw_elements_with_i32(
+                    GL::TRIANGLES,
+                    self.scatter.hero_buildings.opaque_index_count,
+                    GL::UNSIGNED_INT,
+                    0,
+                );
+                draw_calls += 1;
+            }
             let (b_in, b_out) = GpuScatterSystem::near_bldg_lod_dist(self.mobile, self.quality);
             gl.use_program(Some(&self.bldg_prog));
             if self.scatter.near_building_count() > 0 {
@@ -965,6 +992,25 @@ impl WebGlRenderer {
                     self.scatter.far_buildings.inst_count,
                 );
                 draw_calls += 1;
+            }
+            // Translucent see-through architectural glass panes for Tier-0 Enterable Hero Buildings (1 draw call!)
+            if self.scatter.hero_buildings.glass_index_count > 0 {
+                gl.enable(GL::BLEND);
+                gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                gl.disable(GL::CULL_FACE);
+                gl.use_program(Some(&self.hero_glass_prog));
+                gl.bind_vertex_array(Some(&self.scatter.hero_buildings.glass_vao));
+                gl.draw_elements_with_i32(
+                    GL::TRIANGLES,
+                    self.scatter.hero_buildings.glass_index_count,
+                    GL::UNSIGNED_INT,
+                    0,
+                );
+                draw_calls += 1;
+                gl.enable(GL::CULL_FACE);
+                gl.depth_mask(true);
+                gl.disable(GL::BLEND);
             }
         }
 

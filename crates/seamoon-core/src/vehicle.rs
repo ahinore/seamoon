@@ -886,11 +886,12 @@ mod tests {
                     let pz = rel.dot(col_r.north);
                     for seg in &col_r.segments {
                         let d = seg.dist_to_point(px, pz);
-                        if d < seg.half_w + (b.radius as f64) * 0.85 {
+                        let b_rad = (b.width as f64) * 0.54;
+                        if d < seg.half_w + b_rad * 0.85 {
                             if overlaps < 10 {
                                 println!(
                                     "OVERLAP same_cell={} kind={} d={:.1} hw={:.1} brad={:.1} bx={:.0} bz={:.0} rx={:.0} rz={:.0}",
-                                    bi == ri, seg.kind as u8, d, seg.half_w, b.radius, b.x, b.z, px, pz
+                                    bi == ri, seg.kind as u8, d, seg.half_w, b_rad, b.x, b.z, px, pz
                                 );
                             }
                             overlaps += 1;

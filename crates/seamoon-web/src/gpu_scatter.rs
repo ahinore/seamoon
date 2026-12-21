@@ -4,6 +4,7 @@
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
 use std::collections::{HashMap, HashSet};
+use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
 use seamoon_core::scatter::{
@@ -186,6 +187,137 @@ impl BatchedRoadMesh {
     }
 }
 
+/// Single-Draw-Call Batched Tier-0 High-Detail Enterable Hero Buildings (Opaque + Translucent Glass)!
+pub struct BatchedHeroMesh {
+    pub opaque_vao: WebGlVertexArrayObject,
+    opaque_vbo: WebGlBuffer,
+    opaque_ibo: WebGlBuffer,
+    pub opaque_index_count: i32,
+    opaque_verts: Vec<f32>,
+    opaque_indices: Vec<u32>,
+
+    pub glass_vao: WebGlVertexArrayObject,
+    glass_vbo: WebGlBuffer,
+    glass_ibo: WebGlBuffer,
+    pub glass_index_count: i32,
+    glass_verts: Vec<f32>,
+    glass_indices: Vec<u32>,
+
+    pub hero_count: i32,
+}
+
+impl BatchedHeroMesh {
+    fn setup_vao(gl: &GL, vbo: &WebGlBuffer, ibo: &WebGlBuffer) -> Result<WebGlVertexArrayObject, String> {
+        let vao = gl.create_vertex_array().ok_or("hero vao failed")?;
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
+        let stride = (HERO_VERTEX_STRIDE * 4) as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_with_i32(2, 2, GL::FLOAT, false, stride, 24);
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_with_i32(3, 3, GL::FLOAT, false, stride, 32);
+        gl.enable_vertex_attrib_array(4);
+        gl.vertex_attrib_pointer_with_i32(4, 3, GL::FLOAT, false, stride, 44);
+        gl.enable_vertex_attrib_array(5);
+        gl.vertex_attrib_pointer_with_i32(5, 2, GL::FLOAT, false, stride, 56);
+        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
+        gl.bind_vertex_array(None);
+        Ok(vao)
+    }
+
+    fn new(gl: &GL) -> Result<Self, String> {
+        let opaque_vbo = gl.create_buffer().ok_or("hero opaque vbo failed")?;
+        let opaque_ibo = gl.create_buffer().ok_or("hero opaque ibo failed")?;
+        let opaque_vao = Self::setup_vao(gl, &opaque_vbo, &opaque_ibo)?;
+        let glass_vbo = gl.create_buffer().ok_or("hero glass vbo failed")?;
+        let glass_ibo = gl.create_buffer().ok_or("hero glass ibo failed")?;
+        let glass_vao = Self::setup_vao(gl, &glass_vbo, &glass_ibo)?;
+        Ok(Self {
+            opaque_vao,
+            opaque_vbo,
+            opaque_ibo,
+            opaque_index_count: 0,
+            opaque_verts: Vec::with_capacity(28_000 * HERO_VERTEX_STRIDE),
+            opaque_indices: Vec::with_capacity(42_000),
+            glass_vao,
+            glass_vbo,
+            glass_ibo,
+            glass_index_count: 0,
+            glass_verts: Vec::with_capacity(2_400 * HERO_VERTEX_STRIDE),
+            glass_indices: Vec::with_capacity(3_600),
+            hero_count: 0,
+        })
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.opaque_verts.clear();
+        self.opaque_indices.clear();
+        self.opaque_index_count = 0;
+        self.glass_verts.clear();
+        self.glass_indices.clear();
+        self.glass_index_count = 0;
+        self.hero_count = 0;
+    }
+
+    pub fn push_hero(&mut self, mesh: &HeroBuildingMesh, rel: [f32; 3]) {
+        if !mesh.opaque_indices.is_empty() {
+            let add_v = mesh.opaque_verts.len() / HERO_VERTEX_STRIDE;
+            let base_v = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
+            self.opaque_verts.reserve(mesh.opaque_verts.len());
+            for i in 0..add_v {
+                let b = i * HERO_VERTEX_STRIDE;
+                self.opaque_verts.push(mesh.opaque_verts[b] + rel[0]);
+                self.opaque_verts.push(mesh.opaque_verts[b + 1] + rel[1]);
+                self.opaque_verts.push(mesh.opaque_verts[b + 2] + rel[2]);
+                self.opaque_verts.extend_from_slice(&mesh.opaque_verts[b + 3..b + HERO_VERTEX_STRIDE]);
+            }
+            self.opaque_indices.reserve(mesh.opaque_indices.len());
+            for &ix in &mesh.opaque_indices {
+                self.opaque_indices.push(ix + base_v);
+            }
+            self.opaque_index_count = self.opaque_indices.len() as i32;
+        }
+        if !mesh.glass_indices.is_empty() {
+            let add_v = mesh.glass_verts.len() / HERO_VERTEX_STRIDE;
+            let base_v = (self.glass_verts.len() / HERO_VERTEX_STRIDE) as u32;
+            self.glass_verts.reserve(mesh.glass_verts.len());
+            for i in 0..add_v {
+                let b = i * HERO_VERTEX_STRIDE;
+                self.glass_verts.push(mesh.glass_verts[b] + rel[0]);
+                self.glass_verts.push(mesh.glass_verts[b + 1] + rel[1]);
+                self.glass_verts.push(mesh.glass_verts[b + 2] + rel[2]);
+                self.glass_verts.extend_from_slice(&mesh.glass_verts[b + 3..b + HERO_VERTEX_STRIDE]);
+            }
+            self.glass_indices.reserve(mesh.glass_indices.len());
+            for &ix in &mesh.glass_indices {
+                self.glass_indices.push(ix + base_v);
+            }
+            self.glass_index_count = self.glass_indices.len() as i32;
+        }
+        self.hero_count += 1;
+    }
+
+    pub fn upload(&self, gl: &GL) {
+        if self.opaque_index_count > 0 {
+            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.opaque_vbo, &self.opaque_verts, GL::DYNAMIC_DRAW);
+            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.opaque_ibo, &self.opaque_indices, GL::DYNAMIC_DRAW);
+        }
+        if self.glass_index_count > 0 {
+            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.glass_vbo, &self.glass_verts, GL::DYNAMIC_DRAW);
+            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.glass_ibo, &self.glass_indices, GL::DYNAMIC_DRAW);
+        }
+    }
+}
+
+struct CachedHero {
+    mesh: HeroBuildingMesh,
+    last_used: u64,
+}
+
 struct CachedCell {
     center: DVec3,
     data: TileScatter,
@@ -196,6 +328,8 @@ pub struct GpuScatterSystem {
     pub conifers: BatchedInstMesh,
     pub broadleafs: BatchedInstMesh,
     pub impostors: BatchedInstMesh,
+    /// Tier-0 High-Detail Enterable Hero Buildings (< 148m desktop / < 95m mobile, 1 opaque + 1 glass draw call!)
+    pub hero_buildings: BatchedHeroMesh,
     /// 12 distinct procedural voxel architecture archetype batches (Near/Mid < 1.8 km, greedy-meshed!)
     pub buildings: Vec<BatchedInstMesh>,
     /// Ultra-light 10-triangle Far City Skyline LOD batch (1 single draw call for 1.5..9.5 km!)
@@ -203,6 +337,7 @@ pub struct GpuScatterSystem {
     /// Single-draw-call batched 3D organic streets, inter-city expressways, river bridges & concrete piers!
     pub roads: BatchedRoadMesh,
     cache: HashMap<TileKey, CachedCell>,
+    hero_cache: HashMap<(TileKey, u8, u32), CachedHero>,
     mobile: bool,
     frame: u64,
     last_pack_cam: DVec3,
@@ -224,15 +359,18 @@ impl GpuScatterSystem {
         }
         let (fbv, fbi) = build_far_building_unit_mesh();
         let far_buildings = BatchedInstMesh::new(gl, &fbv, &fbi, false, 4096)?;
+        let hero_buildings = BatchedHeroMesh::new(gl)?;
         let roads = BatchedRoadMesh::new(gl)?;
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
             impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
+            hero_buildings,
             buildings,
             far_buildings,
             roads,
             cache: HashMap::with_capacity(320),
+            hero_cache: HashMap::with_capacity(48),
             mobile,
             frame: 0,
             last_pack_cam: DVec3::ZERO,
@@ -280,6 +418,7 @@ impl GpuScatterSystem {
         self.conifers.begin_frame();
         self.broadleafs.begin_frame();
         self.impostors.begin_frame();
+        self.hero_buildings.begin_frame();
         for b in &mut self.buildings {
             b.begin_frame();
         }
@@ -297,7 +436,7 @@ impl GpuScatterSystem {
     }
 
     pub fn total_building_count(&self) -> i32 {
-        self.near_building_count() + self.far_buildings.inst_count
+        self.hero_buildings.hero_count + self.near_building_count() + self.far_buildings.inst_count
     }
 
     /// Ensure the canonical L13 scatter/road cell under `pos_abs` (plus any adjacent cell within 140m)
@@ -566,7 +705,7 @@ impl GpuScatterSystem {
         }
 
         let origin_changed = origin.dist(self.last_pack_origin) > 1e-3;
-        let moved = cam_abs.dist(self.last_pack_cam) > 52.0;
+        let moved = cam_abs.dist(self.last_pack_cam) > 26.0;
         let turned = cam_fwd.dot(self.last_pack_fwd) < 0.945;
         let need_repack = !self.has_packed
             || built_this_frame > 0
@@ -580,6 +719,7 @@ impl GpuScatterSystem {
             self.conifers.begin_frame();
             self.broadleafs.begin_frame();
             self.impostors.begin_frame();
+            self.hero_buildings.begin_frame();
             for b in &mut self.buildings {
                 b.begin_frame();
             }
@@ -592,6 +732,61 @@ impl GpuScatterSystem {
             let cx = cam_rel.x as f32;
             let cy = cam_rel.y as f32;
             let cz = cam_rel.z as f32;
+
+            // Pre-select closest buildings within `hero_dist` for Tier-0 High-Detail Enterable Hero promotion!
+            let hero_dist = if self.mobile { 95.0f64 } else { 148.0f64 };
+            let hero_dist2 = hero_dist * hero_dist;
+            let max_heroes = if self.mobile { 6usize } else if quality == 0 { 8usize } else { 14usize };
+            // `(d2, ck, arch, inst_idx, rel_pos3, bldg_abs, width, height, rot_y, seed, style_zone)`
+            let mut hero_cands: Vec<(f64, TileKey, u8, u32, [f32; 3], DVec3, f64, f64, f64, f32, f32)> = Vec::new();
+            for &(ck, _) in &cells {
+                if let Some(cell) = self.cache.get(&ck) {
+                    if cell.data.building_count == 0 || cell.center.dist(cam_abs) > 1350.0 {
+                        continue;
+                    }
+                    let rel = cell.center.sub(origin).to_f32();
+                    for a in 0..NUM_VOXEL_ARCHETYPES {
+                        let src = &cell.data.voxel_buildings[a];
+                        let cnt = src.len() / INSTANCE_STRIDE_FLOATS;
+                        for i in 0..cnt {
+                            let b = i * INSTANCE_STRIDE_FLOATS;
+                            let rx = src[b] + rel[0];
+                            let ry = src[b + 1] + rel[1];
+                            let rz = src[b + 2] + rel[2];
+                            let dx = (rx - cx) as f64;
+                            let dy = (ry - cy) as f64;
+                            let dz = (rz - cz) as f64;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 <= hero_dist2 {
+                                let bldg_abs = cell.center.add(DVec3::new(src[b] as f64, src[b + 1] as f64, src[b + 2] as f64));
+                                hero_cands.push((
+                                    d2, ck, a as u8, i as u32, [rx, ry, rz], bldg_abs,
+                                    src[b + 3] as f64, src[b + 4] as f64, src[b + 5] as f64,
+                                    src[b + 6], src[b + 7],
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            hero_cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            hero_cands.truncate(max_heroes);
+            let mut promoted_heroes: HashSet<(TileKey, u8, u32)> = HashSet::with_capacity(hero_cands.len());
+            for &(_, ck, a, i, rpos, bldg_abs, bw, bh, rot_y, seed, sz) in &hero_cands {
+                let hkey = (ck, a, i);
+                promoted_heroes.insert(hkey);
+                let entry = self.hero_cache.entry(hkey).or_insert_with(|| CachedHero {
+                    mesh: build_hero_building_mesh(bldg_abs.normalize(), bw, bh, rot_y, seed, sz),
+                    last_used: f,
+                });
+                entry.last_used = f;
+                self.hero_buildings.push_hero(&entry.mesh, rpos);
+            }
+            if self.hero_cache.len() > 64 {
+                let cutoff = f.saturating_sub(45);
+                self.hero_cache.retain(|_, v| v.last_used >= cutoff);
+            }
+
             // Exact per-tree 4-tier distance thinning (100% -> 50% -> 25% -> 12%, matches `tree_vs` 1:1!)
             // Never wastes budget on shader-culled trees or off-screen flanks -> reaches 15.5-19 km BELOW cap!
             let tier1_cut2 = (max_dist * 0.23 + 120.0).powi(2);
@@ -670,6 +865,9 @@ impl GpuScatterSystem {
                                 let src = &cell.data.voxel_buildings[a];
                                 let cnt = src.len() / INSTANCE_STRIDE_FLOATS;
                                 for i in 0..cnt {
+                                    if !promoted_heroes.is_empty() && promoted_heroes.contains(&(ck, a as u8, i as u32)) {
+                                        continue; // Promoted to Tier-0 Enterable Hero Building -> ZERO overlap!
+                                    }
                                     let b = i * INSTANCE_STRIDE_FLOATS;
                                     let bx = src[b] + rel[0] - cx;
                                     let by = src[b + 1] + rel[1] - cy;
@@ -696,6 +894,7 @@ impl GpuScatterSystem {
             self.conifers.upload(gl);
             self.broadleafs.upload(gl);
             self.impostors.upload(gl);
+            self.hero_buildings.upload(gl);
             for b in &self.buildings {
                 b.upload(gl);
             }

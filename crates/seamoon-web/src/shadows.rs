@@ -18,7 +18,7 @@ use web_sys::{
 use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
 use crate::gpu_scatter::GpuScatterSystem;
 use crate::gpu_tiles::GpuTileLayer;
-use crate::shaders::{shadow_fs, shadow_inst_vs, shadow_terrain_vs};
+use crate::shaders::{hero_shadow_vs, shadow_fs, shadow_inst_vs, shadow_terrain_vs};
 
 pub const CASCADE_COUNT: usize = 3;
 pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
@@ -37,6 +37,8 @@ pub struct ShadowCascades {
     u_terrain_morph: Option<WebGlUniformLocation>,
     inst_prog: WebGlProgram,
     u_inst_vp: Option<WebGlUniformLocation>,
+    hero_prog: WebGlProgram,
+    u_hero_vp: Option<WebGlUniformLocation>,
 
     saved_snap_abs: [DVec3; CASCADE_COUNT],
     saved_sun: [DVec3; CASCADE_COUNT],
@@ -108,11 +110,13 @@ impl ShadowCascades {
         let terrain_prog = link_program(gl, &shadow_terrain_vs(), &fs, "shadow_terrain")?;
         let inst_prog = link_program(gl, &shadow_inst_vs(), &fs, "shadow_inst")?;
         bind_ubo_block(gl, &inst_prog, "FrameUBO", 0);
+        let hero_prog = link_program(gl, &hero_shadow_vs(), &fs, "shadow_hero")?;
 
         let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
         let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
         let u_terrain_morph = gl.get_uniform_location(&terrain_prog, "uTileMorph");
         let u_inst_vp = gl.get_uniform_location(&inst_prog, "uLightVP");
+        let u_hero_vp = gl.get_uniform_location(&hero_prog, "uLightVP");
 
         Ok(Self {
             size,
@@ -126,6 +130,8 @@ impl ShadowCascades {
             u_terrain_morph,
             inst_prog,
             u_inst_vp,
+            hero_prog,
+            u_hero_vp,
             saved_snap_abs: [DVec3::ZERO; CASCADE_COUNT],
             saved_sun: [DVec3::Y; CASCADE_COUNT],
             saved_l_right: [DVec3::X; CASCADE_COUNT],
@@ -314,7 +320,19 @@ impl ShadowCascades {
                         }
                     }
 
-                    // 2. Cast shadows ONLY from Near Detailed Voxel Buildings & Near 3D Trees (skips all far skyline LODs -> ~12x fewer shadow tris!)
+                    // 2. Cast shadows from Tier-0 Hero Buildings (C0) + Near Voxel Buildings & Near 3D Trees!
+                    if c == 0 && scatter.hero_buildings.opaque_index_count > 0 {
+                        gl.use_program(Some(&self.hero_prog));
+                        gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
+                        gl.bind_vertex_array(Some(&scatter.hero_buildings.opaque_vao));
+                        gl.draw_elements_with_i32(
+                            GL::TRIANGLES,
+                            scatter.hero_buildings.opaque_index_count,
+                            GL::UNSIGNED_INT,
+                            0,
+                        );
+                        draw_calls += 1;
+                    }
                     let near_trees = scatter.conifers.inst_count > 0 || scatter.broadleafs.inst_count > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;
                     if c <= 1 && (has_near_bldgs || (near_trees && (c == 0 || quality >= 1))) {
