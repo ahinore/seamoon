@@ -1,7 +1,7 @@
 //! Raw WebGL2 utilities: shader compilation, EXT_clip_control Reversed-Z probe,
 //! R11F_G11F_B10F lightweight HDR FBOs, and std140 Uniform Buffer Objects.
 
-use js_sys::{Float32Array, Reflect, Uint16Array};
+use js_sys::{Float32Array, Reflect, Uint16Array, Uint32Array};
 use wasm_bindgen::JsValue;
 use web_sys::{
     WebGl2RenderingContext as GL, WebGlBuffer, WebGlFramebuffer, WebGlProgram, WebGlShader,
@@ -310,6 +310,14 @@ pub fn upload_u16_buffer(gl: &GL, target: u32, buf: &WebGlBuffer, data: &[u16], 
     gl.bind_buffer(target, Some(buf));
     unsafe {
         let view = Uint16Array::view(data);
+        gl.buffer_data_with_array_buffer_view(target, &view, usage);
+    }
+}
+
+pub fn upload_u32_buffer(gl: &GL, target: u32, buf: &WebGlBuffer, data: &[u32], usage: u32) {
+    gl.bind_buffer(target, Some(buf));
+    unsafe {
+        let view = Uint32Array::view(data);
         gl.buffer_data_with_array_buffer_view(target, &view, usage);
     }
 }

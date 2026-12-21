@@ -896,44 +896,19 @@ void main() {
       normalGain = mix(normalGain, 0.78, snowW);
     }
 
-    // 9. Urban ground: hierarchical 4-lane arterial boulevards, local collector streets, crosswalks & zoned lots!
+    // 9. Urban ground: clean neighborhood lawns, warm courtyard lots & CBD stone plazas!
+    // (Real 3D organic streets, avenues, expressways & river viaducts render crisply via `road_prog`!)
     if (urbanW > 0.05) {
-      // artF / colF = 0.5 right on the road centerline, 0.0 at block center!
-      vec2 artF = abs(fract(surfXY * (1.0 / 288.0)) - 0.5);
-      float artD = max(artF.x, artF.y);
-      float artRoad = smoothstep(0.456, 0.468, artD);
-      float artSidewalk = smoothstep(0.438, 0.452, artD) * (1.0 - artRoad);
-
-      vec2 colF = abs(fract(surfXY * (1.0 / 96.0)) - 0.5);
-      float colD = max(colF.x, colF.y);
-      float colRoad = smoothstep(0.442, 0.458, colD);
-      float road = max(artRoad, colRoad);
-      float curb = max(artSidewalk, smoothstep(0.422, 0.438, colD) * (1.0 - colRoad));
-
-      // Razor-thin dashed yellow arterial center divider + white intersection crosswalk zebra bars
-      float centerLine = smoothstep(0.494, 0.498, artD)
-                       * step(0.42, fract((artF.x > artF.y ? surfXY.y : surfXY.x) * 0.10)) * w4;
-      float interMin = min(colF.x, colF.y);
-      float nearInter = smoothstep(0.39, 0.41, interMin) * (1.0 - smoothstep(0.435, 0.450, interMin));
-      float zebra = nearInter * colRoad
-                  * step(0.48, fract((colF.x > colF.y ? surfXY.x : surfXY.y) * 0.55)) * w1;
-
-      // Zone-aware lot ground: paved concrete plazas in dense CBD/commercial vs green residential lawns & walkways!
       vec2 lotUv = abs(fract(surfXY * (1.0 / 16.0)) - 0.5);
-      float pave = 1.0 - smoothstep(0.45, 0.49, max(lotUv.x, lotUv.y)) * 0.18 * w4;
-      vec3 concrete = vec3(0.30, 0.30, 0.29) * pave * (1.0 + (n16.x - 0.5) * 0.18 * w16 + (n1.x - 0.5) * 0.16 * w1);
+      float pave = 1.0 - smoothstep(0.45, 0.49, max(lotUv.x, lotUv.y)) * 0.14 * w4;
+      vec3 concrete = vec3(0.32, 0.32, 0.31) * pave * (1.0 + (n16.x - 0.5) * 0.16 * w16 + (n1.x - 0.5) * 0.14 * w1);
       vec3 yardLawn = mix(vec3(0.15, 0.26, 0.082), vec3(0.25, 0.28, 0.13), smoothstep(-0.25, 0.05, -moist))
-                    * (1.0 + (n4.x - 0.5) * 0.18 * w4);
-      float corePave = smoothstep(0.38, 0.72, urbanW);
-      vec3 lotCol = mix(mix(yardLawn, concrete, 0.32), concrete, corePave);
-      vec3 asphalt = vec3(0.105, 0.112, 0.122) * (1.0 + (n1.x - 0.5) * 0.20 * w1 + (n025.x - 0.5) * 0.18 * w025);
-      vec3 uCol = mix(lotCol, asphalt, road);
-      uCol = mix(uCol, vec3(0.46, 0.46, 0.44), curb * 0.70 * w4);
-      uCol = mix(uCol, vec3(0.84, 0.68, 0.18), centerLine * 0.85);
-      uCol = mix(uCol, vec3(0.84, 0.85, 0.82), zebra * 0.72);
-      albedo = mix(albedo, uCol, urbanW * 0.90);
-      rough = mix(rough, mix(0.78, 0.54, road), urbanW);
-      normalGain = mix(normalGain, mix(0.68, 0.42, road), urbanW);
+                    * (1.0 + (n4.x - 0.5) * 0.16 * w4);
+      float corePave = smoothstep(0.45, 0.80, urbanW);
+      vec3 uCol = mix(mix(yardLawn, concrete, 0.24), concrete, corePave);
+      albedo = mix(albedo, uCol, urbanW * 0.82);
+      rough = mix(rough, 0.82, urbanW);
+      normalGain = mix(normalGain, 0.62, urbanW);
     }
 
     // Global multi-scale albedo crispness for remaining blended terrain
@@ -2025,6 +2000,129 @@ void main() {
   float groundAo = clamp(0.62 + 0.38 * clamp(vLocal.y / 10.0, 0.0, 1.0), 0.52, 1.0);
   float ao = voxelAo * groundAo;
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky * ao) + vSunLit * spec + skyRefl + emissive;
+  fragColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+/// 3D Organic Road, Inter-City Expressway & Elevated River Viaduct Vertex Shader (9-float stride).
+pub fn road_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 1) in vec3 aNormal;\n\
+         layout(location = 2) in vec3 aUvKind;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vUvKind;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vFarAlpha;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 wPos = aPos;
+  float dist = distance(uCamPosAlt.xyz, wPos);
+  float farAlpha = 1.0 - smoothstep(8200.0, 11200.0, dist);
+
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 sunDir = uSunDirInt.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (wPos - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
+
+  vWorld = wPos;
+  vNormal = normalize(aNormal);
+  vUvKind = aUvKind;
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt);
+  vFarAlpha = farAlpha;
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// 3D Organic Road, 4-Lane Inter-City Expressway & Concrete Viaduct Bridge Fragment Shader:
+/// - `kind 0`: Local neighborhood street (asphalt + concrete curbs/sidewalks)
+/// - `kind 1`: Major urban arterial (dark asphalt + dashed yellow center + white shoulders + sidewalks)
+/// - `kind 2`: Inter-city 4-lane Expressway (double-yellow median + dashed white lanes + concrete barriers)
+/// - `kind 3`: Architectural concrete viaduct bridge girders, safety parapets, piers & road skirts
+pub fn road_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vUvKind;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
+         out vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+        r#"
+void main() {
+  if (vFarAlpha < 0.01) discard;
+  if (vFarAlpha < 0.995) {
+    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (dither >= vFarAlpha) discard;
+  }
+
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 sunDir = uSunDirInt.xyz;
+  float u = vUvKind.x;
+  float vM = vUvKind.y;
+  int kind = int(floor(vUvKind.z + 0.5));
+  float au = abs(u);
+
+  vec3 dp = vWorld + uOriginModMobile.xyz;
+  float grit = (pNoise3Grad(dp * 0.65, 4096.0).x - 0.5) * 0.16;
+  vec3 asphalt = vec3(0.105, 0.112, 0.122) * (1.0 + grit);
+  vec3 concrete = vec3(0.46, 0.45, 0.43) * (1.0 + grit * 0.8);
+  vec3 paintY = vec3(0.86, 0.68, 0.16);
+  vec3 paintW = vec3(0.86, 0.87, 0.85);
+
+  vec3 albedo = asphalt;
+  float rough = 0.58;
+
+  if (kind == 3) {
+    // Concrete bridge piers, box girders, parapets & curb skirts with subtle formwork joint seams
+    float joint = 1.0 - 0.10 * smoothstep(0.92, 1.0, abs(sin(vM * 0.25)));
+    albedo = vec3(0.44, 0.43, 0.41) * (1.0 + grit * 0.9) * joint;
+    rough = 0.82;
+  } else if (kind == 2) {
+    // Inter-City 4-Lane Expressway: crisp double-yellow median + dashed white lane lines + white shoulders + barrier strip
+    float barrier = smoothstep(0.86, 0.90, au);
+    float shoulder = smoothstep(0.76, 0.79, au) * (1.0 - smoothstep(0.83, 0.85, au));
+    float laneDash = smoothstep(0.39, 0.42, au) * (1.0 - smoothstep(0.47, 0.50, au))
+                   * step(0.45, fract(vM * 0.085));
+    float dblYellow = smoothstep(0.015, 0.030, au) * (1.0 - smoothstep(0.065, 0.085, au));
+    albedo = mix(asphalt * 0.88, concrete * 1.10, barrier);
+    albedo = mix(albedo, paintW, clamp(shoulder + laneDash, 0.0, 1.0) * 0.90);
+    albedo = mix(albedo, paintY, dblYellow * 0.95);
+    rough = mix(0.48, 0.80, barrier);
+  } else if (kind == 1) {
+    // Major Urban Arterial Boulevard: dark asphalt + concrete sidewalks + crisp dashed yellow divider + white edge lines
+    float walk = smoothstep(0.73, 0.78, au);
+    float edgeW = smoothstep(0.66, 0.69, au) * (1.0 - smoothstep(0.72, 0.74, au));
+    float dashY = (1.0 - smoothstep(0.035, 0.065, au)) * step(0.38, fract(vM * 0.11));
+    albedo = mix(asphalt, concrete * 1.08, walk);
+    albedo = mix(albedo, paintW, edgeW * 0.84);
+    albedo = mix(albedo, paintY, dashY * 0.92);
+    rough = mix(0.54, 0.82, walk);
+  } else {
+    // Local Neighborhood Street: lighter weathered asphalt + crisp raised concrete sidewalks
+    float walk = smoothstep(0.68, 0.74, au);
+    float dashW = (1.0 - smoothstep(0.03, 0.055, au)) * step(0.52, fract(vM * 0.14));
+    albedo = mix(asphalt * 1.15, concrete * 1.08, walk);
+    albedo = mix(albedo, paintW, dashW * 0.58);
+    rough = mix(0.62, 0.84, walk);
+  }
+
+  float ndl = max(dot(N, sunDir), 0.0);
+  float sunVis = (ndl > 0.001) ? sampleSunShadow(vWorld, N, sunDir) : 0.0;
+  vec3 H = normalize(sunDir + V);
+  float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#

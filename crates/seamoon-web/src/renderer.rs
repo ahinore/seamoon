@@ -31,8 +31,8 @@ use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
 use crate::shaders::{
     bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs, earth_vs,
-    grass_fs, grass_vs, moon_fs, present_sharpen_fs, sea_fs, sea_vs, sky_stars_fs,
-    taa_fs, tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
+    grass_fs, grass_vs, moon_fs, present_sharpen_fs, road_fs, road_vs, sea_fs, sea_vs,
+    sky_stars_fs, taa_fs, tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -178,6 +178,7 @@ pub struct WebGlRenderer {
     moon_prog: WebGlProgram,
     tree_prog: WebGlProgram,
     bldg_prog: WebGlProgram,
+    road_prog: WebGlProgram,
     grass_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
     bloom_down_prog: WebGlProgram,
@@ -275,6 +276,7 @@ impl WebGlRenderer {
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
         let tree_prog = link_program(&gl, &tree_vs(), &tree_fs(), "trees")?;
         let bldg_prog = link_program(&gl, &voxel_bldg_vs(), &building_fs(), "buildings")?;
+        let road_prog = link_program(&gl, &road_vs(), &road_fs(), "roads")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
         let bloom_down_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_down_fs(), "bloom_down")?;
@@ -284,12 +286,12 @@ impl WebGlRenderer {
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
-            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &grass_prog,
-            &cloud_prog, &composite_prog, &taa_prog,
+            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &road_prog,
+            &grass_prog, &cloud_prog, &composite_prog, &taa_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &road_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
 
@@ -306,6 +308,7 @@ impl WebGlRenderer {
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&road_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
         set_samplers(&bloom_down_prog, &[("uSrcTex", 8)]);
@@ -443,6 +446,7 @@ impl WebGlRenderer {
             moon_prog,
             tree_prog,
             bldg_prog,
+            road_prog,
             grass_prog,
             cloud_prog,
             bloom_down_prog,
@@ -905,6 +909,19 @@ impl WebGlRenderer {
             );
             draw_calls += 1;
             gl.enable(GL::CULL_FACE);
+        }
+
+        // 4d0. Single-Draw-Call Batched 3D Organic Streets, Inter-City Expressways & River Viaduct Bridges!
+        if self.scatter.roads.index_count > 0 {
+            gl.use_program(Some(&self.road_prog));
+            gl.bind_vertex_array(Some(&self.scatter.roads.vao));
+            gl.draw_elements_with_i32(
+                GL::TRIANGLES,
+                self.scatter.roads.index_count,
+                GL::UNSIGNED_INT,
+                0,
+            );
+            draw_calls += 1;
         }
 
         // 4d. Batched GPU Instanced Procedural Voxel Cities (up to 12 diverse architectural archetype draw calls!)

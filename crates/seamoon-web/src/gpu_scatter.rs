@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use seamoon_core::math::DVec3;
+use seamoon_core::road_net::ROAD_VERTEX_STRIDE;
 use seamoon_core::scatter::{
     build_broadleaf_unit_mesh, build_conifer_unit_mesh, build_tile_scatter,
     build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
@@ -16,7 +17,7 @@ use seamoon_core::voxel_city::{
     build_all_voxel_archetypes, NUM_VOXEL_ARCHETYPES, VOXEL_VERTEX_STRIDE,
 };
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
-use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
+use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer, upload_u32_buffer};
 
 pub struct BatchedInstMesh {
     pub vao: WebGlVertexArrayObject,
@@ -109,6 +110,81 @@ impl BatchedInstMesh {
     }
 }
 
+/// Single-Draw-Call Batched 3D Road, Expressway, Arched River Bridge & Concrete Pier Mesh!
+pub struct BatchedRoadMesh {
+    pub vao: WebGlVertexArrayObject,
+    vbo: WebGlBuffer,
+    ibo: WebGlBuffer,
+    pub index_count: i32,
+    verts: Vec<f32>,
+    indices: Vec<u32>,
+}
+
+impl BatchedRoadMesh {
+    fn new(gl: &GL) -> Result<Self, String> {
+        let vao = gl.create_vertex_array().ok_or("road vao failed")?;
+        let vbo = gl.create_buffer().ok_or("road vbo failed")?;
+        let ibo = gl.create_buffer().ok_or("road ibo failed")?;
+        gl.bind_vertex_array(Some(&vao));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
+        let stride = (ROAD_VERTEX_STRIDE * 4) as i32;
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_with_i32(2, 3, GL::FLOAT, false, stride, 24);
+        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&ibo));
+        gl.bind_vertex_array(None);
+        Ok(Self {
+            vao,
+            vbo,
+            ibo,
+            index_count: 0,
+            verts: Vec::with_capacity(64_000 * ROAD_VERTEX_STRIDE),
+            indices: Vec::with_capacity(96_000),
+        })
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.verts.clear();
+        self.indices.clear();
+        self.index_count = 0;
+    }
+
+    pub fn push_cell(&mut self, src_v: &[f32], src_i: &[u32], rel: [f32; 3], max_verts: usize) {
+        if src_i.is_empty() {
+            return;
+        }
+        let add_v = src_v.len() / ROAD_VERTEX_STRIDE;
+        let base_v = self.verts.len() / ROAD_VERTEX_STRIDE;
+        if base_v + add_v > max_verts {
+            return;
+        }
+        self.verts.reserve(src_v.len());
+        for i in 0..add_v {
+            let b = i * ROAD_VERTEX_STRIDE;
+            self.verts.push(src_v[b] + rel[0]);
+            self.verts.push(src_v[b + 1] + rel[1]);
+            self.verts.push(src_v[b + 2] + rel[2]);
+            self.verts.extend_from_slice(&src_v[b + 3..b + ROAD_VERTEX_STRIDE]);
+        }
+        let bv = base_v as u32;
+        self.indices.reserve(src_i.len());
+        for &ix in src_i {
+            self.indices.push(ix + bv);
+        }
+        self.index_count = self.indices.len() as i32;
+    }
+
+    pub fn upload(&self, gl: &GL) {
+        if self.index_count > 0 {
+            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.vbo, &self.verts, GL::DYNAMIC_DRAW);
+            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.ibo, &self.indices, GL::DYNAMIC_DRAW);
+        }
+    }
+}
+
 struct CachedCell {
     center: DVec3,
     data: TileScatter,
@@ -121,6 +197,8 @@ pub struct GpuScatterSystem {
     pub impostors: BatchedInstMesh,
     /// 12 distinct procedural voxel architecture archetype batches (CBD, Shops, Residential, Industrial!)
     pub buildings: Vec<BatchedInstMesh>,
+    /// Single-draw-call batched 3D organic streets, inter-city expressways, river bridges & concrete piers!
+    pub roads: BatchedRoadMesh,
     cache: HashMap<TileKey, CachedCell>,
     mobile: bool,
     frame: u64,
@@ -141,11 +219,13 @@ impl GpuScatterSystem {
         for (bv, bi) in &voxel_meshes {
             buildings.push(BatchedInstMesh::new(gl, bv, bi, false, 512)?);
         }
+        let roads = BatchedRoadMesh::new(gl)?;
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
             impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
             buildings,
+            roads,
             cache: HashMap::with_capacity(320),
             mobile,
             frame: 0,
@@ -186,6 +266,7 @@ impl GpuScatterSystem {
         for b in &mut self.buildings {
             b.begin_frame();
         }
+        self.roads.begin_frame();
         self.has_packed = false;
     }
 
@@ -345,6 +426,8 @@ impl GpuScatterSystem {
             for b in &mut self.buildings {
                 b.begin_frame();
             }
+            self.roads.begin_frame();
+            let max_road_verts: usize = if self.mobile { 85_000 } else { 220_000 };
 
             let cam_rel = cam_abs.sub(origin);
             let cx = cam_rel.x as f32;
@@ -423,6 +506,10 @@ impl GpuScatterSystem {
                             }
                         }
                     }
+
+                    if !cell.data.road_indices.is_empty() && cell_dist < 11_500.0 {
+                        self.roads.push_cell(&cell.data.road_verts, &cell.data.road_indices, rel, max_road_verts);
+                    }
                 }
             }
 
@@ -432,6 +519,7 @@ impl GpuScatterSystem {
             for b in &self.buildings {
                 b.upload(gl);
             }
+            self.roads.upload(gl);
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;

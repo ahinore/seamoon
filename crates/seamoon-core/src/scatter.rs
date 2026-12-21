@@ -3,6 +3,7 @@
 
 use crate::math::DVec3;
 use crate::noise::{grad_fbm3, hash3a};
+use crate::road_net::{build_cell_road_network, RoadKind};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
 use crate::tiles::{cube_to_sphere_dir, TileKey};
 use crate::voxel_city::{
@@ -18,6 +19,10 @@ pub struct TileScatter {
     /// Per-archetype procedural voxel building instances (12 distinct architectural forms!).
     /// `kind` packs `region_style (0..5) + zone (0..3) * 8`.
     pub voxel_buildings: [Vec<f32>; NUM_VOXEL_ARCHETYPES],
+    /// 3D road, expressway, river bridge & concrete pier geometry (`ROAD_VERTEX_STRIDE = 9` floats/vert),
+    /// positions stored relative to `cell_center`!
+    pub road_verts: Vec<f32>,
+    pub road_indices: Vec<u32>,
     pub tree_count: usize,
     pub building_count: usize,
 }
@@ -27,6 +32,8 @@ impl Default for TileScatter {
         Self {
             trees: Vec::new(),
             voxel_buildings: std::array::from_fn(|_| Vec::new()),
+            road_verts: Vec::new(),
+            road_indices: Vec::new(),
             tree_count: 0,
             building_count: 0,
         }
@@ -60,6 +67,203 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let seed_base = ((key.face as i32) * 73856093) ^ ((key.level as i32) * 19349663)
         ^ ((key.ix as i32).wrapping_mul(83492791)) ^ ((key.iy as i32).wrapping_mul(297121507));
 
+    // =========================================================================
+    // PHASE 1: GENERATE ORGANIC ROAD NETWORK, INTER-CITY EXPRESSWAYS & BRIDGES FIRST!
+    // =========================================================================
+    let road_net = build_cell_road_network(key, cd, cell_center, mobile);
+    let r_east = road_net.east;
+    let r_north = road_net.north;
+    let has_roads = !road_net.segments.is_empty();
+
+    // =========================================================================
+    // PHASE 2: ROAD-FRONTING PARCEL SUBDIVISION & VOXEL BUILDING PLACEMENT!
+    // Every building is aligned to its bordering curved street and strictly tested
+    // against ALL road/highway segments + previously placed buildings (ZERO overlap!).
+    // =========================================================================
+    if has_roads {
+        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(384);
+        let max_cell_bldgs: usize = if mobile { 150 } else { 380 };
+
+        // Walk macro street block edges (`lot_edges`, 45..95m) placing Row 1 (street-fronting)
+        // + Row 2 (deeper interior block lots) strictly clear of ALL road/highway segments!
+        for row in 0..2usize {
+            if row == 1 && mobile {
+                break;
+            }
+            for (seg_idx, seg) in road_net.lot_edges.iter().enumerate() {
+                if out.building_count >= max_cell_bldgs {
+                    break;
+                }
+                if seg.is_bridge || seg.kind == RoadKind::Highway {
+                    continue;
+                }
+                let seg_len = seg.len();
+                if seg_len < 16.0 {
+                    continue;
+                }
+                let dx = (seg.x1 - seg.x0) / seg_len;
+                let dz = (seg.z1 - seg.z0) / seg_len;
+                let road_ang = dz.atan2(dx);
+                let nx = -dz;
+                let nz = dx;
+
+                for &side in &[-1.0f64, 1.0f64] {
+                    let mut dist_along = if row == 0 { 8.0 } else { 14.0 };
+                    let mut lot_i = 0i32;
+                    while dist_along < seg_len - 6.0 && out.building_count < max_cell_bldgs {
+                        lot_i += 1;
+                        let lot_seed = seed_base.wrapping_add(
+                            (seg_idx as i32) * 1997 + lot_i * 313 + (row as i32) * 4099 + if side > 0.0 { 17 } else { 89 },
+                        );
+                        let r_type = hash3a(seg_idx as i32, lot_i, 1 + (row as i32) * 10, lot_seed);
+                        let r_size = hash3a(seg_idx as i32, lot_i, 2 + (row as i32) * 10, lot_seed);
+                        let r_park = hash3a(seg_idx as i32, lot_i, 3 + (row as i32) * 10, lot_seed);
+
+                        let row_depth = if row == 0 { 0.0 } else { 26.0 + 8.0 * r_park };
+                        let probe_off = seg.half_w + 15.0 + row_depth;
+                        let px0 = seg.x0 + dx * dist_along + nx * side * probe_off;
+                        let pz0 = seg.z0 + dz * dist_along + nz * side * probe_off;
+                        let pd = cd.scale(R_EARTH).add(r_east.scale(px0)).add(r_north.scale(pz0)).normalize();
+                        let ph = terrain_height(pd.x, pd.y, pd.z, 5.45);
+                        if ph < 24.0 || ph > 900.0 {
+                            dist_along += 22.0;
+                            continue;
+                        }
+                        let eps = 22.0 / R_EARTH;
+                        let p_e = pd.add(r_east.scale(eps)).normalize();
+                        let p_n = pd.add(r_north.scale(eps)).normalize();
+                        let p_slope = (terrain_height(p_e.x, p_e.y, p_e.z, 5.45) - ph)
+                            .abs()
+                            .max((terrain_height(p_n.x, p_n.y, p_n.z, 5.45) - ph).abs())
+                            / 22.0;
+                        if p_slope > 0.125 {
+                            dist_along += 22.0;
+                            continue;
+                        }
+                        let m = terrain_moisture(pd.x, pd.y, pd.z);
+                        let feat = terrain_features(pd.x, pd.y, pd.z, ph, p_slope, m);
+                        if feat.urban < 0.13 || feat.river > 0.08 || feat.canyon > 0.12 {
+                            dist_along += 22.0;
+                            continue;
+                        }
+
+                        // Urban planning zone determined by downtown hub, arterial frontage & industrial park field
+                        let ind_field = grad_fbm3(pd.x * 420.0, pd.y * 420.0, pd.z * 420.0, SEED + 1153, 2, 0.0, 0.0);
+                        let cbd_hub = grad_fbm3(pd.x * 680.0, pd.y * 680.0, pd.z * 680.0, SEED + 1277, 2, 0.0, 0.0);
+                        let is_arterial = seg.kind == RoadKind::Arterial && row == 0;
+                        let zone = if feat.urban > 0.74 && cbd_hub > 0.02 {
+                            UrbanZone::CommercialCore
+                        } else if ind_field > 0.10 && feat.urban < 0.70 && !is_arterial {
+                            UrbanZone::Industrial
+                        } else if is_arterial || (feat.urban > 0.54 && cbd_hub > -0.18) {
+                            UrbanZone::CommercialStrip
+                        } else {
+                            UrbanZone::Residential
+                        };
+
+                        // Pocket park / street trees (~15% of residential lots & occasional downtown plazas!)
+                        if (zone == UrbanZone::Residential && r_park > 0.85)
+                            || (zone == UrbanZone::CommercialCore && r_park > 0.93)
+                        {
+                            if road_net.is_clear_of_roads(px0, pz0, 5.0, 2.5) {
+                                let pt_n = if mobile { 2 } else { 3 };
+                                for pi in 0..pt_n {
+                                    let t_ox = px0 + (hash3a(lot_i, pi, 11, lot_seed) - 0.5) * 14.0;
+                                    let t_oz = pz0 + (hash3a(lot_i, pi, 19, lot_seed) - 0.5) * 14.0;
+                                    if !road_net.is_clear_of_roads(t_ox, t_oz, 3.0, 2.5) {
+                                        continue;
+                                    }
+                                    let td = cd.scale(R_EARTH).add(r_east.scale(t_ox)).add(r_north.scale(t_oz)).normalize();
+                                    let th = terrain_height(td.x, td.y, td.z, 5.45);
+                                    if th < 22.0 || th > 900.0 {
+                                        continue;
+                                    }
+                                    let sz_r = hash3a(lot_i, pi, 29, lot_seed);
+                                    let t_rot = hash3a(lot_i, pi, 37, lot_seed) * std::f64::consts::TAU;
+                                    let trunk_h = 10.5 + 8.0 * sz_r;
+                                    let crown_w = trunk_h * 0.80;
+                                    let trel = td.scale(R_EARTH + th - 0.30).sub(cell_center);
+                                    out.trees.extend_from_slice(&[
+                                        trel.x as f32, trel.y as f32, trel.z as f32,
+                                        crown_w as f32, trunk_h as f32, t_rot as f32,
+                                        sz_r as f32, if sz_r < 0.25 { 1.0 } else { 0.0 },
+                                    ]);
+                                    out.tree_count += 1;
+                                }
+                            }
+                            dist_along += 24.0;
+                            continue;
+                        }
+
+                        let lat_deg = pd.y.clamp(-1.0, 1.0).asin().to_degrees();
+                        let lon_deg = pd.z.atan2(pd.x).to_degrees();
+                        let style = classify_region_style(lat_deg, lon_deg, ph, m);
+                        let (arch, width, height) = pick_voxel_building(zone, style, feat.urban, r_type, r_size);
+
+                        let bldg_rad = width * 0.60;
+                        let setback = seg.half_w + width * 0.52 + 3.4 + row_depth;
+                        let bx = seg.x0 + dx * dist_along + nx * side * setback;
+                        let bz = seg.z0 + dz * dist_along + nz * side * setback;
+
+                        dist_along += width + 4.0 + 4.5 * r_park;
+
+                        // 1. STRICT ZERO-ROAD-OVERLAP TEST against EVERY road, arterial, highway & bridge!
+                        if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 2.4) {
+                            continue;
+                        }
+                        // 2. STRICT ZERO-BUILDING-OVERLAP TEST against previously placed buildings!
+                        let mut overlaps_bldg = false;
+                        for &(ox, oz, orad) in &placed_footprints {
+                            let min_d = orad + bldg_rad + 1.6;
+                            let ddx = bx - ox;
+                            let ddz = bz - oz;
+                            if ddx * ddx + ddz * ddz < min_d * min_d {
+                                overlaps_bldg = true;
+                                break;
+                            }
+                        }
+                        if overlaps_bldg {
+                            continue;
+                        }
+
+                        // 3. STRICT 4-CORNER GROUNDING & BEACH/SLOPE EXCLUSION!
+                        let bd = cd.scale(R_EARTH).add(r_east.scale(bx)).add(r_north.scale(bz)).normalize();
+                        let bh = terrain_height(bd.x, bd.y, bd.z, 5.45);
+                        let hw_ang = (width * 0.50) / R_EARTH;
+                        let c0 = bd.add(r_east.scale(hw_ang)).add(r_north.scale(hw_ang)).normalize();
+                        let c1 = bd.add(r_east.scale(-hw_ang)).add(r_north.scale(hw_ang)).normalize();
+                        let c2 = bd.add(r_east.scale(hw_ang)).add(r_north.scale(-hw_ang)).normalize();
+                        let c3 = bd.add(r_east.scale(-hw_ang)).add(r_north.scale(-hw_ang)).normalize();
+                        let h0 = terrain_height(c0.x, c0.y, c0.z, 5.45);
+                        let h1 = terrain_height(c1.x, c1.y, c1.z, 5.45);
+                        let h2 = terrain_height(c2.x, c2.y, c2.z, 5.45);
+                        let h3 = terrain_height(c3.x, c3.y, c3.z, 5.45);
+                        let min_h = bh.min(h0).min(h1).min(h2).min(h3);
+                        let max_h = bh.max(h0).max(h1).max(h2).max(h3);
+                        if min_h < 22.0 || (max_h - min_h) > 4.2 {
+                            continue;
+                        }
+
+                        let q_rot = -road_ang + if side > 0.0 { 0.0 } else { std::f64::consts::PI };
+                        let bwp = bd.scale(R_EARTH + min_h - 0.15);
+                        let brel = bwp.sub(cell_center);
+                        let packed_style_zone = (style as u8) as f32 + ((zone as u8) as f32) * 8.0;
+                        out.voxel_buildings[arch].extend_from_slice(&[
+                            brel.x as f32, brel.y as f32, brel.z as f32,
+                            width as f32, height as f32, q_rot as f32,
+                            r_size as f32, packed_style_zone,
+                        ]);
+                        out.building_count += 1;
+                        placed_footprints.push((bx, bz, bldg_rad));
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // PHASE 3: DENSE MULTI-AGE FOREST GROVES (strictly clearing ALL roads & expressways!)
+    // =========================================================================
     for gy in 0..grid_n {
         for gx in 0..grid_n {
             let jx = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 11);
@@ -68,7 +272,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let v = v0 + (gy as f64 + 0.15 + 0.70 * jy) * cell_u;
             let d = cube_to_sphere_dir(key.face, u, v);
             let h = terrain_height(d.x, d.y, d.z, 0.0);
-            if h < 3.0 || h > 2900.0 {
+            if h < 18.0 || h > 2900.0 {
                 continue;
             }
 
@@ -84,148 +288,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
             let m = terrain_moisture(d.x, d.y, d.z);
             let feat = terrain_features(d.x, d.y, d.z, h, slope, m);
-
             let h_pick = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 37);
 
-            // 1. Zoned Procedural Voxel City Blocks (CBD, Commercial Strip, Residential + Pocket Parks, Industrial!)
-            // Strictly inland (h >= 24m, ZERO sandy beaches!), buildable flat terraces (slope < 0.125), clear of rivers!
-            if feat.urban > 0.14 && h >= 24.0 && h < 920.0 && slope < 0.125 && feat.river < 0.08 && feat.canyon < 0.12 {
-                // Smooth district-scale zoning fields:
-                // - Tight downtown CBD core peaks (only at highest urban core + local CBD hub)
-                // - Arterial shopping corridors & civic squares
-                // - Contiguous outer Industrial parks (sawtooth factories, warehouses, silos)
-                // - Sprawling Residential neighborhoods + green pocket parks!
-                let ind_field = grad_fbm3(d.x * 420.0, d.y * 420.0, d.z * 420.0, SEED + 1153, 2, 0.0, 0.0);
-                let cbd_hub = grad_fbm3(d.x * 680.0, d.y * 680.0, d.z * 680.0, SEED + 1277, 2, 0.0, 0.0);
-                let on_arterial = (gx % 3 == 0) || (gy % 3 == 0);
-                let block_zone = if feat.urban > 0.76 && cbd_hub > 0.04 {
-                    UrbanZone::CommercialCore
-                } else if ind_field > 0.10 && feat.urban < 0.72 && !on_arterial {
-                    UrbanZone::Industrial
-                } else if (feat.urban > 0.56 && cbd_hub > -0.18) || (on_arterial && feat.urban > 0.30) {
-                    UrbanZone::CommercialStrip
-                } else {
-                    UrbanZone::Residential
-                };
-
-                // Urban Pocket Park: ~1 in 7 residential blocks (or rare downtown plaza park) gets planned trees!
-                let park_rnd = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 503);
-                if (block_zone == UrbanZone::Residential && park_rnd > 0.84)
-                    || (block_zone == UrbanZone::CommercialCore && park_rnd > 0.91)
-                {
-                    let park_trees = if mobile { 3 } else { 5 };
-                    for pi in 0..park_trees {
-                        let p_seed = seed_base.wrapping_add((pi as i32) * 2971 + 41);
-                        let px = (hash3a(gx as i32, gy as i32, pi as i32, p_seed + 7) - 0.5) * 46.0;
-                        let pz = (hash3a(gx as i32, gy as i32, pi as i32, p_seed + 13) - 0.5) * 46.0;
-                        let pd = d.add(t1.scale(px / R_EARTH)).add(t2.scale(pz / R_EARTH)).normalize();
-                        let ph = terrain_height(pd.x, pd.y, pd.z, 5.45);
-                        if ph < 22.0 || ph > 900.0 {
-                            continue;
-                        }
-                        let sz_rnd = hash3a(gx as i32, gy as i32, pi as i32, p_seed + 53);
-                        let t_rot = hash3a(gx as i32, gy as i32, pi as i32, p_seed + 71) * std::f64::consts::TAU;
-                        let is_conifer = sz_rnd < 0.25;
-                        let trunk_h = 11.0 + 9.0 * sz_rnd;
-                        let crown_w = trunk_h * if is_conifer { 0.52 } else { 0.82 };
-                        let pwp = pd.scale(R_EARTH + ph - 0.30);
-                        let prel = pwp.sub(cell_center);
-                        out.trees.extend_from_slice(&[
-                            prel.x as f32, prel.y as f32, prel.z as f32,
-                            crown_w as f32, trunk_h as f32, t_rot as f32,
-                            sz_rnd as f32, if is_conifer { 1.0 } else { 0.0 },
-                        ]);
-                        out.tree_count += 1;
-                    }
-                    continue;
-                }
-
-                // Industrial factories/warehouses occupy larger lots (1x1 per block or 2x1), residential/commercial 2x2!
-                let sub_n: usize = if mobile || block_zone == UrbanZone::Industrial { 1 } else { 2 };
-                for sy in 0..sub_n {
-                    for sx in 0..sub_n {
-                        // Carve clean orthogonal Major Arterial Boulevards every 3rd block so sunlit avenues stay open!
-                        if sub_n == 2 && ((gx % 3 == 0 && sx == 0) || (gy % 3 == 0 && sy == 0)) {
-                            continue;
-                        }
-                        let sub_seed = seed_base + 101 * (sx as i32) + 211 * (sy as i32);
-                        let hp = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 37);
-                        let density_gate = match block_zone {
-                            UrbanZone::CommercialCore => 0.90,
-                            UrbanZone::CommercialStrip => (0.58 + feat.urban * 0.35).min(0.88),
-                            UrbanZone::Industrial => 0.72,
-                            UrbanZone::Residential => (0.48 + feat.urban * 0.42).min(0.84),
-                        };
-                        if hp > density_gate {
-                            continue;
-                        }
-                        // Crisp street-setback lot centers (tight alignment along roads, small natural yard offset)
-                        let sjx = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 13);
-                        let sjy = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 29);
-                        let jitter = if block_zone == UrbanZone::Residential { 0.34 } else { 0.20 };
-                        let pad = 0.5 * (1.0 - jitter);
-                        let su = u0 + (gx as f64 + (sx as f64 + pad + jitter * sjx) / (sub_n as f64)) * cell_u;
-                        let sv = v0 + (gy as f64 + (sy as f64 + pad + jitter * sjy) / (sub_n as f64)) * cell_u;
-                        let sd = cube_to_sphere_dir(key.face, su, sv);
-                        let sh = terrain_height(sd.x, sd.y, sd.z, 5.45);
-                        if sh < 23.0 || sh > 900.0 {
-                            continue;
-                        }
-
-                        // Classify Regional Architectural Style from latitude, longitude, elevation & climate moisture!
-                        let lat_deg = sd.y.clamp(-1.0, 1.0).asin().to_degrees();
-                        let lon_deg = sd.z.atan2(sd.x).to_degrees();
-                        let style = classify_region_style(lat_deg, lon_deg, sh, m);
-
-                        let s_type = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 79);
-                        let s_sz = hash3a(gx as i32, gy as i32, key.level as i32, sub_seed + 53);
-                        let (arch, width, height) = pick_voxel_building(block_zone, style, feat.urban, s_type, s_sz);
-
-                        // Strict 4-corner footprint verification: guarantees ZERO buildings on beaches, rivers, or steep slopes!
-                        let half_w = (width * 0.52) / R_EARTH;
-                        let lt1 = if sd.y.abs() < 0.9 { DVec3::Y.cross(sd).normalize() } else { DVec3::X.cross(sd).normalize() };
-                        let lt2 = sd.cross(lt1).normalize();
-                        let c0 = sd.add(lt1.scale(half_w)).add(lt2.scale(half_w)).normalize();
-                        let c1 = sd.add(lt1.scale(-half_w)).add(lt2.scale(half_w)).normalize();
-                        let c2 = sd.add(lt1.scale(half_w)).add(lt2.scale(-half_w)).normalize();
-                        let c3 = sd.add(lt1.scale(-half_w)).add(lt2.scale(-half_w)).normalize();
-                        let h0 = terrain_height(c0.x, c0.y, c0.z, 5.45);
-                        let h1 = terrain_height(c1.x, c1.y, c1.z, 5.45);
-                        let h2 = terrain_height(c2.x, c2.y, c2.z, 5.45);
-                        let h3 = terrain_height(c3.x, c3.y, c3.z, 5.45);
-                        let min_h = sh.min(h0).min(h1).min(h2).min(h3);
-                        let max_h = sh.max(h0).max(h1).max(h2).max(h3);
-                        if min_h < 22.0 || (max_h - min_h) > 4.2 {
-                            continue;
-                        }
-
-                        // Street-facing orthogonal orientation (faces nearest block edge!)
-                        let face_dir = if sx == 0 && sy == 0 {
-                            2.0
-                        } else if sx == 1 && sy == 0 {
-                            1.0
-                        } else if sx == 0 && sy == 1 {
-                            3.0
-                        } else {
-                            0.0
-                        };
-                        let q_rot = face_dir * std::f64::consts::FRAC_PI_2;
-                        // Anchor at lowest corner (-0.15m) so the voxel stone plinth extends seamlessly into ground!
-                        let swp = sd.scale(R_EARTH + min_h - 0.15);
-                        let srel = swp.sub(cell_center);
-                        let packed_style_zone = (style as u8) as f32 + ((block_zone as u8) as f32) * 8.0;
-                        out.voxel_buildings[arch].extend_from_slice(&[
-                            srel.x as f32, srel.y as f32, srel.z as f32,
-                            width as f32, height as f32, q_rot as f32,
-                            s_sz as f32, packed_style_zone,
-                        ]);
-                        out.building_count += 1;
-                    }
-                }
-                continue;
-            }
-
-            // 2. Dense Multi-Age Forest Groves (3-6 clustered trees per forest grove -> real woodland canopy!)
+            // Dense Multi-Age Forest Groves (3-6 clustered trees per forest grove -> real woodland canopy!)
             if feat.forest > 0.16 && feat.urban < 0.14 && h_pick < (0.32 + feat.forest * 0.68) {
                 let lat = d.y.abs();
                 let grove_n: usize = if mobile {
@@ -255,6 +320,15 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     let th = terrain_height(td.x, td.y, td.z, 5.45);
                     if th < 18.0 || th > 2800.0 {
                         continue;
+                    }
+                    // Keep inter-city expressways & arterial roads 100% clear of forest trees!
+                    if has_roads {
+                        let trel_tmp = td.scale(R_EARTH).sub(cell_center);
+                        let tx_r = trel_tmp.dot(r_east);
+                        let tz_r = trel_tmp.dot(r_north);
+                        if !road_net.is_clear_of_roads(tx_r, tz_r, 3.8, 3.5) {
+                            continue;
+                        }
                     }
                     let sz_rnd = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 53);
                     let sp_rnd = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 79);
@@ -296,6 +370,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             }
         }
     }
+
+    out.road_verts = road_net.verts;
+    out.road_indices = road_net.indices;
 
     (cell_center, out)
 }
