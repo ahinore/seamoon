@@ -2113,7 +2113,33 @@ void main() {
   vec3 albedo = asphalt;
   float rough = 0.58;
 
-  if (kind == 4) {
+  if (kind == 7) {
+    // Roundabout Landscaped Central Island: curbed stone rim + manicured park grass + center plaza medallion!
+    float rim = smoothstep(0.78, 0.86, au);
+    float centerStone = 1.0 - smoothstep(0.22, 0.34, au);
+    vec3 lawn = mix(vec3(0.14, 0.28, 0.085), vec3(0.19, 0.34, 0.105), 0.5 + 0.5 * grit * 4.0);
+    vec3 plaza = vec3(0.42, 0.41, 0.38) * (1.0 + grit * 0.7);
+    albedo = mix(lawn, plaza, clamp(centerStone + rim, 0.0, 1.0));
+    rough = mix(0.88, 0.76, clamp(centerStone + rim, 0.0, 1.0));
+  } else if (kind == 6) {
+    // Roundabout Circular Roadway (`u` in 0..1 radially from inner island curb to outer asphalt edge):
+    float inCurb = 1.0 - smoothstep(0.04, 0.09, au);
+    float edgeIn = smoothstep(0.10, 0.13, au) * (1.0 - smoothstep(0.15, 0.18, au));
+    float edgeOut = smoothstep(0.86, 0.89, au) * (1.0 - smoothstep(0.92, 0.95, au));
+    float laneDash = smoothstep(0.47, 0.50, au) * (1.0 - smoothstep(0.54, 0.57, au))
+                   * step(0.45, fract(vM * 0.14));
+    albedo = mix(asphalt, concrete * 1.08, inCurb);
+    albedo = mix(albedo, paintW, clamp(edgeIn + edgeOut + laneDash, 0.0, 1.0) * 0.88);
+    rough = mix(0.54, 0.82, inCurb);
+  } else if (kind == 5) {
+    // Modular Junction Zebra Crosswalk + White Stop Line (`u` in -1..1 across asphalt, `v` in 0..1 from socket inward):
+    float stopLine = smoothstep(0.04, 0.07, vM) * (1.0 - smoothstep(0.14, 0.17, vM)) * (1.0 - smoothstep(0.92, 0.98, au));
+    float zebraBand = smoothstep(0.26, 0.30, vM) * (1.0 - smoothstep(0.84, 0.88, vM));
+    float zebraBars = step(0.44, fract(u * 4.0 + 0.22)) * (1.0 - smoothstep(0.86, 0.92, au));
+    float paintMask = clamp(stopLine + zebraBand * zebraBars, 0.0, 1.0);
+    albedo = mix(asphalt, paintW, paintMask * 0.88);
+    rough = mix(0.54, 0.66, paintMask);
+  } else if (kind == 4) {
     // Slope-conforming Asphalt Intersection Plaza: 100% seamless albedo & roughness match with arterial asphalt!
     albedo = asphalt;
     rough = 0.54;
