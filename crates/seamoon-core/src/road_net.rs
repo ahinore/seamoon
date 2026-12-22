@@ -180,7 +180,46 @@ fn push_circle_aabb(
     }
 }
 
-/// Compact per-L13-cell 3D road deck, viaduct guardrail & building collider kept in `TileScatter`.
+/// Compact cylinder obstacle collider (tree trunks, landmarks, bridge piers, catenary poles, streetlamps, signs).
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderCollider {
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+    pub base_h: f32,
+    pub top_h: f32,
+}
+
+/// Compact oriented-box obstacle collider (train station platforms & headhouse buildings).
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedBoxCollider {
+    pub x: f32,
+    pub z: f32,
+    pub half_w: f32,
+    pub half_d: f32,
+    pub cos_r: f32,
+    pub sin_r: f32,
+    pub base_h: f32,
+    pub top_h: f32,
+}
+
+/// Compact railway track segment obstacle collider:
+/// - Surface track (`!is_elevated`, outside `踏切`): solid ballast & steel-rail barrier (`half_w = 2.1m`).
+/// - Elevated railway viaduct (`is_elevated`): vehicles pass freely UNDERNEATH (`car_alt + 2.2 < h - 1.35`),
+///   while colliding solidly with bridge deck/parapets if airborne at bridge height!
+#[derive(Clone, Copy, Debug)]
+pub struct RailBarrierCollider {
+    pub x0: f32,
+    pub z0: f32,
+    pub x1: f32,
+    pub z1: f32,
+    pub h0: f32,
+    pub h1: f32,
+    pub half_w: f32,
+    pub is_elevated: bool,
+}
+
+/// Compact per-L13-cell 3D road deck, viaduct guardrail, building, rail, station, landmark, tree & prop collider.
 #[derive(Default)]
 pub struct CellRoadCollider {
     pub center: DVec3,
@@ -191,12 +230,20 @@ pub struct CellRoadCollider {
     /// `[jx, jz, radius, pad_h]`
     pub junction_pads: Vec<[f64; 4]>,
     pub buildings: Vec<BuildingCollider>,
+    pub cylinders: Vec<CylinderCollider>,
+    pub oriented_boxes: Vec<OrientedBoxCollider>,
+    pub rail_barriers: Vec<RailBarrierCollider>,
 }
 
 impl CellRoadCollider {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.segments.is_empty() && self.junction_pads.is_empty() && self.buildings.is_empty()
+        self.segments.is_empty()
+            && self.junction_pads.is_empty()
+            && self.buildings.is_empty()
+            && self.cylinders.is_empty()
+            && self.oriented_boxes.is_empty()
+            && self.rail_barriers.is_empty()
     }
 
     /// Query road/viaduct deck elevation at `pos_abs` given vehicle's current altitude `ref_alt_m` (meters above `R_EARTH`).
@@ -352,10 +399,39 @@ impl CellRoadCollider {
             }
         }
 
+        // Report underside ceiling underneath elevated railway concrete viaducts!
+        for rb in &self.rail_barriers {
+            if !rb.is_elevated {
+                continue;
+            }
+            let pad = (rb.half_w as f64) + 1.0;
+            if px < (rb.x0.min(rb.x1) as f64) - pad || px > (rb.x0.max(rb.x1) as f64) + pad
+                || pz < (rb.z0.min(rb.z1) as f64) - pad || pz > (rb.z0.max(rb.z1) as f64) + pad
+            {
+                continue;
+            }
+            let vx = (rb.x1 - rb.x0) as f64;
+            let vz = (rb.z1 - rb.z0) as f64;
+            let l2 = vx * vx + vz * vz;
+            let t = if l2 > 1e-6 {
+                (((px - rb.x0 as f64) * vx + (pz - rb.z0 as f64) * vz) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let d = (px - (rb.x0 as f64 + vx * t)).hypot(pz - (rb.z0 as f64 + vz * t));
+            if d <= rb.half_w as f64 {
+                let under = (rb.h0 as f64 + (rb.h1 - rb.h0) as f64 * t) - 1.35;
+                if under > ref_alt_m {
+                    ceiling = Some(ceiling.map_or(under, |c| c.min(under)));
+                }
+            }
+        }
+
         (best, ceiling)
     }
 
-    /// Resolve horizontal obstacle collisions against buildings and elevated viaduct parapets/guardrails!
+    /// Resolve horizontal obstacle collisions against buildings, viaduct guardrails, railway tracks,
+    /// train stations, trees, landmarks, bridge piers, catenary poles & street props!
     /// Returns `(push_world_vec, hit_normal_opt)` in absolute tangent meters.
     pub fn resolve_obstacles(
         &self,
@@ -364,7 +440,12 @@ impl CellRoadCollider {
         car_radius: f64,
         on_bridge: bool,
     ) -> Option<(DVec3, DVec3)> {
-        if self.buildings.is_empty() && (!on_bridge || self.segments.is_empty()) {
+        if self.buildings.is_empty()
+            && self.cylinders.is_empty()
+            && self.oriented_boxes.is_empty()
+            && self.rail_barriers.is_empty()
+            && (!on_bridge || self.segments.is_empty())
+        {
             return None;
         }
         let rel = pos_abs.sub(self.center);
@@ -479,6 +560,111 @@ impl CellRoadCollider {
                     any_hit = true;
                 }
             }
+        }
+
+        // 3. Solid Cylinder Obstacles (Forest & Park Tree Trunks, Landmarks, Railway Piers, Catenary Poles, Street Props!)
+        for cyl in &self.cylinders {
+            if car_alt_m + 2.0 < (cyl.base_h as f64) || car_alt_m > (cyl.top_h as f64) + 0.5 {
+                continue;
+            }
+            let min_d = (cyl.radius as f64) + car_radius;
+            let dx = px - (cyl.x as f64);
+            let dz = pz - (cyl.z as f64);
+            let d2 = dx * dx + dz * dz;
+            if d2 < min_d * min_d {
+                let d = d2.sqrt();
+                let (nx, nz) = if d > 1e-5 { (dx / d, dz / d) } else { (1.0, 0.0) };
+                let pen = min_d - d;
+                let wn = self.east.scale(nx).add(self.north.scale(nz));
+                total_push = total_push.add(wn.scale(pen));
+                hit_nrm = hit_nrm.add(wn);
+                any_hit = true;
+            }
+        }
+
+        // 4. Solid Oriented-Box Obstacles (Train Station Platforms & Headhouse Buildings!)
+        for ob in &self.oriented_boxes {
+            if car_alt_m + 2.0 < (ob.base_h as f64) || car_alt_m > (ob.top_h as f64) + 0.5 {
+                continue;
+            }
+            let dx = px - (ob.x as f64);
+            let dz = pz - (ob.z as f64);
+            let max_r = (ob.half_w as f64).hypot(ob.half_d as f64) + car_radius + 0.5;
+            if dx * dx + dz * dz > max_r * max_r {
+                continue;
+            }
+            let cs = ob.cos_r as f64;
+            let sn = ob.sin_r as f64;
+            let lx = dx * cs + dz * sn;
+            let lz = -dx * sn + dz * cs;
+            if let Some((px_o, pz_o)) = push_circle_aabb(
+                lx,
+                lz,
+                car_radius,
+                -(ob.half_w as f64),
+                -(ob.half_d as f64),
+                ob.half_w as f64,
+                ob.half_d as f64,
+            ) {
+                let wx = px_o * cs - pz_o * sn;
+                let wz = px_o * sn + pz_o * cs;
+                let wlen = wx.hypot(wz);
+                if wlen > 1e-6 {
+                    let wp = self.east.scale(wx).add(self.north.scale(wz));
+                    total_push = total_push.add(wp);
+                    hit_nrm = hit_nrm.add(wp.scale(1.0 / wlen));
+                    any_hit = true;
+                }
+            }
+        }
+
+        // 5. Railway Track Ballast & Elevated Viaduct Barriers (open at `踏切` crossings & passable under viaducts!)
+        for rb in &self.rail_barriers {
+            let min_d = (rb.half_w as f64) + car_radius;
+            if px < (rb.x0.min(rb.x1) as f64) - min_d || px > (rb.x0.max(rb.x1) as f64) + min_d
+                || pz < (rb.z0.min(rb.z1) as f64) - min_d || pz > (rb.z0.max(rb.z1) as f64) + min_d
+            {
+                continue;
+            }
+            let vx = (rb.x1 - rb.x0) as f64;
+            let vz = (rb.z1 - rb.z0) as f64;
+            let l2 = vx * vx + vz * vz;
+            let t = if l2 > 1e-6 {
+                (((px - rb.x0 as f64) * vx + (pz - rb.z0 as f64) * vz) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = rb.x0 as f64 + vx * t;
+            let cz = rb.z0 as f64 + vz * t;
+            let dx = px - cx;
+            let dz = pz - cz;
+            let d2 = dx * dx + dz * dz;
+            if d2 >= min_d * min_d {
+                continue;
+            }
+            let rail_h = rb.h0 as f64 + (rb.h1 - rb.h0) as f64 * t;
+            let vertical_hit = if rb.is_elevated {
+                // Pass freely underneath elevated bridge girder (`car_alt + 2.2 < rail_h - 1.35`)!
+                car_alt_m + 2.2 >= rail_h - 1.35 && car_alt_m <= rail_h + 2.2
+            } else {
+                // Ground track ballast/rails: blocks cars on ground, jumpable if airborne > rail_h + 1.1m!
+                car_alt_m + 1.8 >= rail_h - 1.5 && car_alt_m <= rail_h + 1.05
+            };
+            if !vertical_hit {
+                continue;
+            }
+            let d = d2.sqrt();
+            let (nx, nz) = if d > 1e-5 {
+                (dx / d, dz / d)
+            } else {
+                let l = l2.sqrt().max(1.0);
+                (-vz / l, vx / l)
+            };
+            let pen = min_d - d;
+            let wn = self.east.scale(nx).add(self.north.scale(nz));
+            total_push = total_push.add(wn.scale(pen));
+            hit_nrm = hit_nrm.add(wn);
+            any_hit = true;
         }
 
         if any_hit {

@@ -844,6 +844,7 @@ mod tests {
             }],
             junction_pads: Vec::new(),
             buildings: Vec::new(),
+            ..Default::default()
         };
 
         let surf = |pos_abs: DVec3, ref_alt: f64| -> SurfaceHit {
@@ -985,6 +986,7 @@ mod tests {
         let col = CellRoadCollider {
             center, east, north, up, segments: segs,
             junction_pads: Vec::new(), buildings: Vec::new(),
+            ..Default::default()
         };
         let mut prev_h = 100.0f64;
         let mut max_step_err = 0.0f64;
@@ -1101,5 +1103,113 @@ mod tests {
         assert!(peaked_higher, "expected upward ballistic arc from +4 m/s initial climb");
         assert!(landed, "expected buggy to fall under gravity and touch down on road");
         assert!(v.speed_mps > 40.0, "expected inertial horizontal roll preserved on landing, got {}", v.speed_mps);
+    }
+
+    #[test]
+    fn test_buggy_collides_with_trees_rails_stations_and_passes_under_rail_overpass() {
+        use crate::road_net::{CylinderCollider, OrientedBoxCollider, RailBarrierCollider};
+        use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
+        use crate::tiles::sphere_dir_to_tile_key;
+
+        let up = DVec3::new(0.0, 1.0, 0.0);
+        let east = DVec3::new(1.0, 0.0, 0.0);
+        let north = DVec3::new(0.0, 0.0, -1.0);
+        let center = up.scale(R_EARTH);
+
+        let col = CellRoadCollider {
+            center,
+            east,
+            north,
+            up,
+            cylinders: vec![CylinderCollider {
+                x: 0.0,
+                z: 18.0,
+                radius: 0.9,
+                base_h: 98.0,
+                top_h: 120.0,
+            }],
+            oriented_boxes: vec![OrientedBoxCollider {
+                x: 20.0,
+                z: 0.0,
+                half_w: 4.5,
+                half_d: 12.0,
+                cos_r: 1.0,
+                sin_r: 0.0,
+                base_h: 98.0,
+                top_h: 112.0,
+            }],
+            rail_barriers: vec![
+                // Surface railway track along East-West at z = 35m (height 100.35m)
+                RailBarrierCollider {
+                    x0: -40.0, z0: 35.0, x1: 40.0, z1: 35.0,
+                    h0: 100.35, h1: 100.35, half_w: 2.05, is_elevated: false,
+                },
+                // Elevated railway viaduct at z = -20m (height 106.5m -> 6.5m headroom above ground 100m!)
+                RailBarrierCollider {
+                    x0: -40.0, z0: -20.0, x1: 40.0, z1: -20.0,
+                    h0: 106.5, h1: 106.5, half_w: 2.45, is_elevated: true,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Driving straight into a Tree at (0, 18) MUST push the Buggy back!
+        let p_tree = center.add(north.scale(16.5));
+        assert!(
+            col.resolve_obstacles(p_tree, 100.0, VehicleState::CAR_RADIUS_M, false).is_some(),
+            "expected solid collision with tree trunk"
+        );
+
+        // 2. Driving straight into a Surface Railway Track at z = 35m MUST block the Buggy!
+        let p_rail = center.add(north.scale(32.5));
+        assert!(
+            col.resolve_obstacles(p_rail, 100.0, VehicleState::CAR_RADIUS_M, false).is_some(),
+            "expected solid collision with ground railway track"
+        );
+
+        // 3. Driving UNDERNEATH the Elevated Railway Overpass at z = -20m (alt 100m vs rail 106.5m) MUST pass freely!
+        let p_under = center.add(north.scale(-20.0));
+        assert!(
+            col.resolve_obstacles(p_under, 100.0, VehicleState::CAR_RADIUS_M, false).is_none(),
+            "buggy must pass cleanly underneath elevated railway overpass!"
+        );
+        // ...while hitting the viaduct deck if airborne at bridge height (alt 105.5m)!
+        assert!(
+            col.resolve_obstacles(p_under, 105.5, VehicleState::CAR_RADIUS_M, false).is_some(),
+            "airborne buggy at bridge height must collide with railway viaduct deck!"
+        );
+
+        // 4. Driving into Train Station box at (20, 0) MUST block the Buggy!
+        let p_station = center.add(east.scale(15.0));
+        assert!(
+            col.resolve_obstacles(p_station, 100.0, VehicleState::CAR_RADIUS_M, false).is_some(),
+            "expected solid collision with train station"
+        );
+
+        // 5. Real procedural 3x3 city + forest patch MUST populate tree/landmark/prop cylinders, station boxes & rail barriers!
+        let lat0 = 44.365f64.to_radians();
+        let lon0 = (-120.595f64).to_radians();
+        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
+        let ck0 = sphere_dir_to_tile_key(d0, SCATTER_LEVEL);
+        let mut cyl_cnt = 0usize;
+        let mut rail_cnt = 0usize;
+        let mut station_cnt = 0usize;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let k = crate::tiles::TileKey {
+                    face: ck0.face,
+                    level: SCATTER_LEVEL,
+                    ix: (ck0.ix as i32 + dx) as u32,
+                    iy: (ck0.iy as i32 + dy) as u32,
+                };
+                let (_, sc) = build_tile_scatter(k, false);
+                cyl_cnt += sc.collider.cylinders.len();
+                rail_cnt += sc.collider.rail_barriers.len();
+                station_cnt += sc.collider.oriented_boxes.len();
+            }
+        }
+        assert!(cyl_cnt > 20, "expected tree/landmark/prop cylinder colliders in 3x3 city patch, got {cyl_cnt}");
+        assert!(rail_cnt > 5, "expected railway track barrier colliders in 3x3 city patch, got {rail_cnt}");
+        assert!(station_cnt >= 3, "expected train station oriented-box colliders in 3x3 city patch, got {station_cnt}");
     }
 }

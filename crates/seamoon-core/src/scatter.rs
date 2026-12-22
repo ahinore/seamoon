@@ -9,7 +9,7 @@ use crate::noise::hash3a;
 use crate::rail_net::{build_cell_rail_network, RailTrackPath};
 use crate::road_net::{
     build_cell_road_network, collect_nearby_city_hubs,
-    BuildingCollider, CellRoadCollider, RoadKind,
+    BuildingCollider, CellRoadCollider, CylinderCollider, RoadKind,
 };
 use crate::street_props::build_cell_street_props;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
@@ -110,6 +110,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     //   Generated BEFORE Phase-2 buildings so footprints are 100% reserved!
     // =========================================================================
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
+    let mut cyl_colliders: Vec<CylinderCollider> = Vec::with_capacity(128);
     let city_hubs = if has_roads || ch < 200.0 { collect_nearby_city_hubs(key) } else { Vec::new() };
 
     let lm = build_cell_landmarks(
@@ -125,6 +126,17 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     out.landmark_verts = lm.verts;
     out.landmark_indices = lm.indices;
     out.prop_lights.extend(lm.lights);
+    // Register solid cylinder colliders for ALL 14 landmark types (ports, towers, factories, stadiums, etc.)!
+    for &(lx, lz, lr) in &lm.footprints {
+        let lh = terrain_cache.sample(lx, lz).h.max(0.0);
+        cyl_colliders.push(CylinderCollider {
+            x: lx as f32,
+            z: lz as f32,
+            radius: ((lr * 0.68).max(2.6)) as f32,
+            base_h: (lh - 3.0) as f32,
+            top_h: (lh + 120.0) as f32,
+        });
+    }
     let mut lm_footprints = lm.footprints;
 
     // Connect drivable asphalt access roads directly to coastal ports, industrial plants & stadiums FIRST
@@ -298,6 +310,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                         sz_r as f32, if sz_r < 0.30 { 1.0 } else { 0.0 },
                                     ]);
                                     out.tree_count += 1;
+                                    cyl_colliders.push(CylinderCollider {
+                                        x: t_ox as f32,
+                                        z: t_oz as f32,
+                                        radius: (crown_w * 0.10).clamp(0.45, 1.05) as f32,
+                                        base_h: (th - 1.5) as f32,
+                                        top_h: (th + trunk_h) as f32,
+                                    });
                                 }
                             }
                             dist_along += if in_greenbelt { 28.0 } else { 22.0 };
@@ -538,6 +557,15 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         sz_rnd as f32, if is_conifer { 1.0 } else { 0.0 },
                     ]);
                     out.tree_count += 1;
+                    let tx_c = trel.dot(r_east);
+                    let tz_c = trel.dot(r_north);
+                    cyl_colliders.push(CylinderCollider {
+                        x: tx_c as f32,
+                        z: tz_c as f32,
+                        radius: (crown_w * 0.10).clamp(0.48, 1.15) as f32,
+                        base_h: (th - 1.5) as f32,
+                        top_h: (th + trunk_h) as f32,
+                    });
                 }
             }
         }
@@ -545,7 +573,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     }
 
     if has_roads {
-        let (pv, pi, pl) = build_cell_street_props(
+        let (pv, pi, pl, p_cols) = build_cell_street_props(
             &road_net,
             &terrain_cache,
             &city_hubs,
@@ -557,7 +585,11 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         out.prop_verts = pv;
         out.prop_indices = pi;
         out.prop_lights.extend(pl);
+        cyl_colliders.extend(p_cols);
     }
+
+    // Merge railway pier / catenary / crossing-mast cylinders, station boxes & track barriers!
+    cyl_colliders.extend(rail.cylinders);
 
     out.road_verts = road_net.verts;
     out.road_indices = road_net.indices;
@@ -569,6 +601,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         segments: road_net.segments,
         junction_pads: road_net.junction_pads,
         buildings: bldg_colliders,
+        cylinders: cyl_colliders,
+        oriented_boxes: rail.oriented_boxes,
+        rail_barriers: rail.rail_barriers,
     };
 
     (cell_center, out)

@@ -17,7 +17,10 @@
 
 use crate::math::DVec3;
 use crate::noise::hash3a;
-use crate::road_net::{tangent_to_dir, CellTerrainCache, CityHubInfo, RoadKind, RoadSegment};
+use crate::road_net::{
+    tangent_to_dir, CellTerrainCache, CityHubInfo, CylinderCollider, OrientedBoxCollider,
+    RailBarrierCollider, RoadKind, RoadSegment,
+};
 use crate::street_props::PROP_VERTEX_STRIDE;
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
@@ -51,6 +54,11 @@ pub struct CellRailNetwork {
     pub rail_segments: Vec<[f64; 4]>,
     /// Exact level crossing (`踏切`) coordinates `(x, z)` placed in this cell.
     pub crossing_points: Vec<(f64, f64)>,
+    /// Solid 3D collision primitives for tracks (outside crossings), viaduct piers, catenary poles,
+    /// crossing signal masts, and station platforms/headhouses!
+    pub rail_barriers: Vec<RailBarrierCollider>,
+    pub cylinders: Vec<CylinderCollider>,
+    pub oriented_boxes: Vec<OrientedBoxCollider>,
     /// Continuous 3D track polylines for running articulated multi-car voxel trains!
     pub tracks: Vec<RailTrackPath>,
 }
@@ -65,6 +73,9 @@ impl Default for CellRailNetwork {
             station_points: Vec::new(),
             rail_segments: Vec::new(),
             crossing_points: Vec::new(),
+            rail_barriers: Vec::new(),
+            cylinders: Vec::new(),
+            oriented_boxes: Vec::new(),
             tracks: Vec::new(),
         }
     }
@@ -653,8 +664,30 @@ fn emit_rail_geometry(
                 let pier_on_road = road_segments.iter().any(|s| s.dist_to_point(mx, mz) < s.half_w + 2.8);
                 if !pier_on_road {
                     rb.add_box(-1.1, 1.1, -18.0, bed_drop, len3 * 0.5 - 0.85, len3 * 0.5 + 0.85, concrete_col, 0.0);
+                    let hm = 0.5 * (h_rail[i] + h_rail[i + 1]);
+                    out.cylinders.push(CylinderCollider {
+                        x: mx as f32,
+                        z: mz as f32,
+                        radius: 1.30,
+                        base_h: (hm - 18.0) as f32,
+                        top_h: (hm + 0.5) as f32,
+                    });
                 }
             }
+        }
+
+        // Register solid track barrier collider OUTSIDE `踏切` level crossings (open for cars at crossings!)
+        if !in_crossing {
+            out.rail_barriers.push(RailBarrierCollider {
+                x0: x0 as f32,
+                z0: z0 as f32,
+                x1: x1 as f32,
+                z1: z1 as f32,
+                h0: h_rail[i] as f32,
+                h1: h_rail[i + 1] as f32,
+                half_w: hw as f32,
+                is_elevated: bridge,
+            });
         }
 
         // Skip catenary pole if it would fall inside any crossing asphalt roadway!
@@ -667,6 +700,16 @@ fn emit_rail_geometry(
             if !on_road {
                 rb.add_box(2.15, 2.42, -0.8, 6.6, local_z - 0.14, local_z + 0.14, pole_col, 0.0);
                 rb.add_box(-1.4, 2.35, 5.85, 6.05, local_z - 0.10, local_z + 0.10, pole_col, 0.0);
+                let rx_2d = right.dot(east);
+                let rz_2d = right.dot(north);
+                let pole_h = h_rail[i] + (h_rail[i + 1] - h_rail[i]) * frac;
+                out.cylinders.push(CylinderCollider {
+                    x: (px + rx_2d * 2.28) as f32,
+                    z: (pz + rz_2d * 2.28) as f32,
+                    radius: 0.35,
+                    base_h: (pole_h - 1.5) as f32,
+                    top_h: (pole_h + 6.6) as f32,
+                });
             }
             next_pole += 46.0;
         }
@@ -706,6 +749,22 @@ fn emit_rail_geometry(
                         fwd: rfwd,
                     };
                     emit_railroad_crossing(&mut cb, rseg.half_w);
+                    // Register flanking crossing signal mast colliders (leaving the asphalt road lanes 100% open!)
+                    let rrx = rright.dot(east);
+                    let rrz = rright.dot(north);
+                    let rfx = rfwd.dot(east);
+                    let rfz = rfwd.dot(north);
+                    for &side in &[-1.0f64, 1.0f64] {
+                        let mx_l = side * (rseg.half_w - 0.15).max(3.6);
+                        let mz_l = side * 4.15;
+                        out.cylinders.push(CylinderCollider {
+                            x: (ix + rrx * mx_l + rfx * mz_l) as f32,
+                            z: (iz + rrz * mx_l + rfz * mz_l) as f32,
+                            radius: 0.48,
+                            base_h: (deck_h - 1.0) as f32,
+                            top_h: (deck_h + 4.0) as f32,
+                        });
+                    }
                     placed_crossings.push((ix, iz));
                     out.crossing_points.push((ix, iz));
                     out.footprints.push((ix, iz, rseg.half_w + 6.5));
@@ -889,9 +948,36 @@ pub fn build_cell_rail_network(
             };
             emit_train_station(&mut rb, is_central, is_freight);
             out.footprints.push((sx, sz, if is_central { 30.0 } else { 24.0 }));
-            // Place station forecourt access strictly perpendicular to track on the headhouse side (`-19 * right`)!
+            // Register exact oriented-box colliders for both platforms + station headhouse building!
             let rx_2d = right.dot(east);
             let rz_2d = right.dot(north);
+            let half_l = if is_central { 24.0 } else { 18.0 };
+            let (hh_x0, hh_half_l, hh_top) = if is_central {
+                (-11.4, 14.2, 12.6)
+            } else if is_freight {
+                (-10.9, 12.2, 8.4)
+            } else {
+                (-9.9, 9.2, 7.8)
+            };
+            let hh_half_w = if is_central { 5.1 } else if is_freight { 4.6 } else { 3.6 };
+            let st_h = sh + 0.35;
+            for &(ox, hw_b, hd_b, top_b) in &[
+                (-4.38f64, 2.05f64, half_l, 5.6f64),
+                (4.38f64, 2.05f64, half_l, 5.6f64),
+                (hh_x0, hh_half_w, hh_half_l, hh_top),
+            ] {
+                out.oriented_boxes.push(OrientedBoxCollider {
+                    x: (sx + rx_2d * ox) as f32,
+                    z: (sz + rz_2d * ox) as f32,
+                    half_w: hw_b as f32,
+                    half_d: hd_b as f32,
+                    cos_r: rx_2d as f32,
+                    sin_r: rz_2d as f32,
+                    base_h: (st_h - 3.5) as f32,
+                    top_h: (st_h + top_b) as f32,
+                });
+            }
+            // Place station forecourt access strictly perpendicular to track on the headhouse side (`-19 * right`)!
             out.station_points.push((sx - rx_2d * 19.0, sz - rz_2d * 19.0));
         }
 
@@ -1014,6 +1100,23 @@ pub fn build_cell_rail_network(
             out.footprints.push((px, pz, 24.0));
             let rx_2d = right.dot(east);
             let rz_2d = right.dot(north);
+            let st_h = sh + 0.35;
+            for &(ox, hw_b, hd_b, top_b) in &[
+                (-4.38f64, 2.05f64, 18.0f64, 5.6f64),
+                (4.38f64, 2.05f64, 18.0f64, 5.6f64),
+                (-10.9f64, 4.6f64, 12.2f64, 8.4f64),
+            ] {
+                out.oriented_boxes.push(OrientedBoxCollider {
+                    x: (px + rx_2d * ox) as f32,
+                    z: (pz + rz_2d * ox) as f32,
+                    half_w: hw_b as f32,
+                    half_d: hd_b as f32,
+                    cos_r: rx_2d as f32,
+                    sin_r: rz_2d as f32,
+                    base_h: (st_h - 3.5) as f32,
+                    top_h: (st_h + top_b) as f32,
+                });
+            }
             out.station_points.push((px - rx_2d * 19.0, pz - rz_2d * 19.0));
         }
     }

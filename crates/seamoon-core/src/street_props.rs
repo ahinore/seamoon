@@ -14,7 +14,7 @@ use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_net::{
     query_nearest_city_hub, tangent_to_dir, CellRoadNetwork, CellTerrainCache, CityHubInfo,
-    RoadKind,
+    CylinderCollider, RoadKind,
 };
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::voxel_city::UrbanZone;
@@ -371,10 +371,11 @@ pub fn build_cell_street_props(
     cell_center: DVec3,
     seed_base: i32,
     mobile: bool,
-) -> (Vec<f32>, Vec<u32>, Vec<[f32; 4]>) {
+) -> (Vec<f32>, Vec<u32>, Vec<[f32; 4]>, Vec<CylinderCollider>) {
     let mut verts = Vec::with_capacity(if mobile { 12_000 } else { 36_000 });
     let mut indices = Vec::with_capacity(if mobile { 18_000 } else { 54_000 });
     let mut lights: Vec<[f32; 4]> = Vec::with_capacity(if mobile { 64 } else { 192 });
+    let mut colliders: Vec<CylinderCollider> = Vec::with_capacity(if mobile { 64 } else { 192 });
     let east = road_net.east;
     let north = road_net.north;
     let max_verts: usize = if mobile { 2_200 } else { 6_500 };
@@ -409,6 +410,14 @@ pub fn build_cell_street_props(
             up,
             fwd,
         };
+        let ph0 = cache.sample(px, pz).h;
+        colliders.push(CylinderCollider {
+            x: px as f32,
+            z: pz as f32,
+            radius: 0.42,
+            base_h: (ph0 - 1.5) as f32,
+            top_h: (ph0 + 7.5) as f32,
+        });
 
         if arm.is_roundabout {
             // Roundabouts get tall boulevard/highway streetlamps + blue/green directional guide signs!
@@ -566,6 +575,13 @@ pub fn build_cell_street_props(
                         let lp = pb.pt(-arm_len + 0.15, lamp_h - 0.35, 0.0);
                         lights.push([lp.x as f32, lp.y as f32, lp.z as f32, kind_pack]);
                         emit_streetlamp(&mut pb, lamp_h, warm);
+                        colliders.push(CylinderCollider {
+                            x: px as f32,
+                            z: pz as f32,
+                            radius: 0.36,
+                            base_h: (gs.h - 1.5) as f32,
+                            top_h: (gs.h + lamp_h) as f32,
+                        });
                     }
 
                     // Commercial districts: colorful vertical neon blade signs & café stand signs on the OPPOSITE sidewalk!
@@ -600,6 +616,13 @@ pub fn build_cell_street_props(
                                 };
                                 lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 3.0 + (c_idx % 6) as f32]);
                                 emit_commercial_sign(&mut spb, var_i, c_idx);
+                                colliders.push(CylinderCollider {
+                                    x: sx as f32,
+                                    z: sz as f32,
+                                    radius: 0.45,
+                                    base_h: (gs.h - 1.5) as f32,
+                                    top_h: (gs.h + 4.5) as f32,
+                                });
                             }
                         }
                     } else if !mobile && zone == UrbanZone::Residential {
@@ -631,6 +654,13 @@ pub fn build_cell_street_props(
                                     } else {
                                         emit_hydrant_or_postbox(&mut fpb, r_furn < 0.42);
                                     }
+                                    colliders.push(CylinderCollider {
+                                        x: fx_p as f32,
+                                        z: fz_p as f32,
+                                        radius: 0.48,
+                                        base_h: (gs.h - 1.5) as f32,
+                                        top_h: (gs.h + 1.5) as f32,
+                                    });
                                 }
                             }
                         }
@@ -641,7 +671,7 @@ pub fn build_cell_street_props(
         }
     }
 
-    (verts, indices, lights)
+    (verts, indices, lights, colliders)
 }
 
 #[cfg(test)]
@@ -664,10 +694,11 @@ mod tests {
 
         let (rnet, cache) = build_cell_road_network(ck, cd, cc, false);
         let hubs = collect_nearby_city_hubs(ck);
-        let (verts, indices, lights) = build_cell_street_props(&rnet, &cache, &hubs, cd, cc, 42, false);
+        let (verts, indices, lights, colliders) = build_cell_street_props(&rnet, &cache, &hubs, cd, cc, 42, false);
         let v_cnt = (verts.len() / PROP_VERTEX_STRIDE) as u32;
         assert!(v_cnt > 200, "expected rich street props in urban cell, got {v_cnt} verts");
         assert!(!lights.is_empty(), "expected 3D streetlamp/neon light emitters in urban cell");
+        assert!(!colliders.is_empty(), "expected street prop colliders in urban cell");
         assert_eq!(verts.len() % PROP_VERTEX_STRIDE, 0);
         assert_eq!(indices.len() % 3, 0);
         assert!(indices.iter().all(|&i| i < v_cnt), "prop index out of bounds");

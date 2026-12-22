@@ -509,6 +509,8 @@ pub struct GpuScatterSystem {
     /// 8 instanced living-city & 3rd-person player voxel actor meshes (Sedan, Bus, Truck, Train, Freight, Pedestrian, Buggy, Airplane)!
     pub actors: Vec<BatchedActorMesh>,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
+    actors_origin: DVec3,
+    has_actors_origin: bool,
     cache: HashMap<TileKey, CachedCell>,
     hero_cache: HashMap<(TileKey, u8, u32), CachedHero>,
     mobile: bool,
@@ -554,6 +556,8 @@ impl GpuScatterSystem {
             landmarks,
             actors,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(128 * ACTOR_INSTANCE_STRIDE)),
+            actors_origin: DVec3::ZERO,
+            has_actors_origin: false,
             cache: HashMap::with_capacity(320),
             hero_cache: HashMap::with_capacity(48),
             mobile,
@@ -748,6 +752,8 @@ impl GpuScatterSystem {
         for b in &mut self.actor_scratch {
             b.clear();
         }
+        self.actors_origin = sim.origin;
+        self.has_actors_origin = true;
         if !sim.on_moon && earth_alt_km < 2.4 {
             let mut seen_routes: HashSet<u64> = HashSet::with_capacity(16);
             for cell in self.cache.values() {
@@ -921,7 +927,9 @@ impl GpuScatterSystem {
         out_ubo[131] = 0.0;
     }
 
-    /// Resolve horizontal collisions against city buildings & elevated bridge guardrails!
+    /// Resolve horizontal collisions against ALL static world objects (buildings, viaduct guardrails,
+    /// railway tracks, train stations, forest/park trees, landmarks, piers, catenary poles & street props)
+    /// PLUS live moving traffic (sedans, buses, cargo trucks & multi-car trains)!
     pub fn resolve_earth_obstacles(
         &self,
         pos_abs: DVec3,
@@ -945,6 +953,62 @@ impl GpuScatterSystem {
                 hit = true;
             }
         }
+
+        // Dynamic live traffic & moving multi-car train collisions (Sedan, Bus, Truck, TrainCar, FreightCar)!
+        if self.has_actors_origin {
+            let up = pos_abs.normalize();
+            let car_rel = pos_abs.sub(self.actors_origin);
+            let kind_half_dims: [(usize, f64, f64); 5] = [
+                (ActorKind::Sedan as usize, 1.05, 2.25),
+                (ActorKind::Bus as usize, 1.30, 4.70),
+                (ActorKind::Truck as usize, 1.30, 4.15),
+                (ActorKind::TrainCar as usize, 1.55, 5.45),
+                (ActorKind::FreightCar as usize, 1.55, 5.45),
+            ];
+            for &(k_idx, hw, hd) in &kind_half_dims {
+                let buf = &self.actor_scratch[k_idx];
+                let n = buf.len() / ACTOR_INSTANCE_STRIDE;
+                for i in 0..n {
+                    let o = i * ACTOR_INSTANCE_STRIDE;
+                    let a_rel = DVec3::new(buf[o] as f64, buf[o + 1] as f64, buf[o + 2] as f64);
+                    let diff = car_rel.sub(a_rel);
+                    let max_r = hd + car_radius + 1.0;
+                    if diff.len_sq() > max_r * max_r {
+                        continue;
+                    }
+                    let dy = diff.dot(up);
+                    if dy < -2.4 || dy > 3.8 {
+                        continue;
+                    }
+                    let a_fwd = DVec3::new(buf[o + 4] as f64, buf[o + 5] as f64, buf[o + 6] as f64).normalize();
+                    let a_right = a_fwd.cross(up).normalize();
+                    let lx = diff.dot(a_right);
+                    let lz = diff.dot(a_fwd);
+                    let cx = lx.clamp(-hw, hw);
+                    let cz = lz.clamp(-hd, hd);
+                    let rx = lx - cx;
+                    let rz = lz - cz;
+                    let d2 = rx * rx + rz * rz;
+                    if d2 < car_radius * car_radius {
+                        let (px_l, pz_l) = if d2 > 1e-6 {
+                            let d = d2.sqrt();
+                            let pen = car_radius - d;
+                            (rx / d * pen, rz / d * pen)
+                        } else {
+                            (if lx >= 0.0 { hw - lx + car_radius } else { -(lx + hw + car_radius) }, 0.0)
+                        };
+                        let wp = a_right.scale(px_l).add(a_fwd.scale(pz_l));
+                        let wlen = wp.len();
+                        if wlen > 1e-6 {
+                            total_push = total_push.add(wp);
+                            total_nrm = total_nrm.add(wp.scale(1.0 / wlen));
+                            hit = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if hit {
             let nl = total_nrm.len();
             let nrm = if nl > 1e-6 { total_nrm.scale(1.0 / nl) } else { DVec3::ZERO };
