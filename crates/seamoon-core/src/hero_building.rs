@@ -703,6 +703,16 @@ pub fn build_hero_building_mesh(
         let sign_w = (hw * 0.72).clamp(3.2, 8.5);
         b.add_box(-sign_w, canopy_y + 0.38, hd, sign_w, (canopy_y + 1.25).min(gf_top + 0.35), hd + 0.26, 2.0, 0.88, 0.98);
         b.add_box(-sign_w + 0.16, canopy_y + 0.48, hd + 0.22, sign_w - 0.16, (canopy_y + 1.15).min(gf_top + 0.28), hd + 0.32, 10.0, 1.0, 1.0);
+        // Protruding vertical illuminated Neon/Shop Signboard (`袖看板`) mounted on iron brackets!
+        if spec.body_top > fy + 5.0 {
+            let s_top = (spec.body_top - 0.6).min(fy + 10.5);
+            let s_bot = (fy + 3.6).min(s_top - 1.4);
+            if s_top > s_bot + 1.0 {
+                let sx = if seed > 0.5 { hw - 0.45 } else { -hw + 0.45 };
+                b.add_box(sx - 0.12, s_bot, hd + 0.02, sx + 0.12, s_top, hd + 0.68, 6.0, 0.84, 0.96);
+                b.add_box(sx - 0.16, s_bot + 0.14, hd + 0.12, sx + 0.16, s_top - 0.14, hd + 0.62, 10.0, 1.0, 1.0);
+            }
+        }
         // Arcade columns on Department Store / Market Hall
         if is_arcade {
             for &cx in &[-hw + 0.8, -dw - 0.5, dw + 0.5, hw - 0.8] {
@@ -953,6 +963,28 @@ pub fn build_hero_building_mesh(
         roof_y = body_top;
     }
 
+    // High-Detail Exterior Architectural Micro-Elements (drainpipes, bolted AC compressors & side signage!)
+    if !is_glass_office && body_top > fy + 3.2 {
+        // Vertical metallic rainwater downspouts at rear corners (`±hw`)
+        for &sx in &[-1.0f64, 1.0f64] {
+            let px = sx * (hw + 0.05);
+            b.add_box(px - 0.08, fy, -hd + 0.45, px + 0.08, body_top - 0.15, -hd + 0.62, 6.0, 0.84, 0.96);
+        }
+        // Bolted exterior AC compressor units (`室外機`) staggered cleanly along side facades!
+        let ac_floors = (((body_top - fy) / 3.6).floor() as usize).clamp(1, 5);
+        for fi in 0..ac_floors {
+            let ay = fy + 0.85 + (fi as f64) * 3.55;
+            if ay + 0.85 > body_top {
+                break;
+            }
+            let side = if (fi + if seed > 0.5 { 1 } else { 0 }) % 2 == 0 { 1.0 } else { -1.0 };
+            let az = -hd * 0.45 + ((fi % 3) as f64) * (hd * 0.42);
+            let x0 = if side > 0.0 { hw - 0.02 } else { -hw - 0.36 };
+            let x1 = if side > 0.0 { hw + 0.36 } else { -hw + 0.02 };
+            b.add_box(x0, ay, az - 0.42, x1, ay + 0.64, az + 0.42, 6.0, 0.84, 0.96);
+        }
+    }
+
     // Archetype-specific Rooftop Crown strictly bounded inside `roof_y .. height` (matches Voxel top 1:1!)
     let rem_h = (height - roof_y).max(0.4);
     if pitched_roof {
@@ -1033,6 +1065,18 @@ pub fn build_hero_building_mesh(
             let ph_w = roof_hw * 0.36;
             let ph_d = roof_hd * 0.36;
             let ph_h = if has_spire { rem_h * 0.55 } else { rem_h };
+            // Rooftop mechanical penthouse + elevated cylindrical-style water tank & twin AC chillers!
+            if rem_h > 1.0 && roof_hw > 4.2 {
+                let wt_x = -roof_hw * 0.52;
+                let wt_z = -roof_hd * 0.42;
+                let wt_top = (roof_y + rem_h * 0.72).min(height - 0.1);
+                b.add_box(wt_x - 0.85, roof_y + 0.65, wt_z - 0.85, wt_x + 0.85, wt_top, wt_z + 0.85, 6.0, 0.84, 0.98);
+                b.add_box(wt_x - 0.72, roof_y, wt_z - 0.72, wt_x - 0.52, roof_y + 0.68, wt_z - 0.52, 2.0, 0.80, 0.94);
+                b.add_box(wt_x + 0.52, roof_y, wt_z + 0.52, wt_x + 0.72, roof_y + 0.68, wt_z + 0.72, 2.0, 0.80, 0.94);
+                let hv_x = roof_hw * 0.48;
+                let hv_top = (roof_y + 1.35).min(height - 0.1);
+                b.add_box(hv_x - 1.1, roof_y, -roof_hd * 0.35, hv_x + 1.1, hv_top, roof_hd * 0.25, 6.0, 0.86, 0.98);
+            }
             b.add_box(-ph_w, roof_y, -ph_d, ph_w, roof_y + ph_h, ph_d, if is_apartment { 2.0 } else { 6.0 }, 0.84, 0.98);
             if has_spire {
                 let sp_h = (height - (roof_y + ph_h)).max(1.2);

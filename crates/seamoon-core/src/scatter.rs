@@ -3,14 +3,14 @@
 
 use crate::city_map::{CellCityMap, MapZone};
 use crate::hero_building::{compute_entry_ramp, EnterableSpec};
-use crate::landmarks::{build_cell_landmarks, emit_shopping_mall_at};
+use crate::landmarks::{build_cell_landmarks, emit_kowloon_yokocho_quarter, emit_shopping_mall_at};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::rail_net::{build_cell_rail_network, RailTrackPath};
 use crate::road_net::{
-    build_cell_road_network, collect_nearby_city_hubs,
-    BuildingCollider, CellRoadCollider, CylinderCollider, OrientedBoxCollider, PoiKind, RoadKind,
-    WorldPoi,
+    build_cell_road_network, classify_settlement_tier, collect_nearby_city_hubs,
+    query_nearest_city_hub, BuildingCollider, CellRoadCollider, CylinderCollider,
+    OrientedBoxCollider, PoiKind, RoadKind, SettlementTier, WorldPoi,
 };
 use crate::street_props::build_cell_street_props;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
@@ -203,14 +203,176 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             &city_hubs,
             &road_net,
         );
-        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(380 + lm_footprints.len());
+        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(480 + lm_footprints.len());
         placed_footprints.extend_from_slice(&lm_footprints);
-        let max_cell_bldgs: usize = if mobile { 130 } else { 360 };
+        // Classify this cell's dominant Settlement Tier (Village / Town / City / Metropolis)
+        let cell_tier = query_nearest_city_hub(&city_hubs, cd)
+            .map(|(_, _, _, hu)| classify_settlement_tier(hu))
+            .unwrap_or(SettlementTier::Town);
+        let max_cell_bldgs: usize = match (mobile, cell_tier) {
+            (true, SettlementTier::Metropolis) => 175,
+            (true, _) => 130,
+            (false, SettlementTier::Metropolis) => 520,
+            (false, SettlementTier::City) => 380,
+            (false, SettlementTier::Town) => 260,
+            (false, SettlementTier::Village) => 120,
+        };
         bldg_colliders.reserve(max_cell_bldgs);
         let mut pending_alleys: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(128);
         let max_alleys: usize = if mobile { 48 } else { 140 };
         let mut bldg_lots_placed: usize = 0;
         let max_bldg_lots: usize = if mobile { 14 } else { 36 };
+
+        // ---------------------------------------------------------------------
+        // PHASE 2.0a: KOWLOON-STYLE NEON YOKOCHO / IZAKAYA / YATAI DOWNTOWN QUARTER!
+        // Placed right in the downtown heart of Metropolises, Cities & Towns (NOT Villages!)
+        // with walkable back-alleys wired straight into the city street & citizen graph!
+        // ---------------------------------------------------------------------
+        if cell_tier != SettlementTier::Village {
+            let mut yokocho_placed = false;
+            for seg_idx in 0..road_net.lot_edges.len() {
+                if yokocho_placed {
+                    break;
+                }
+                let seg = road_net.lot_edges[seg_idx];
+                if seg.is_bridge || seg.kind == RoadKind::Highway {
+                    continue;
+                }
+                let seg_len = seg.len();
+                if seg_len < 34.0 {
+                    continue;
+                }
+                let dx = (seg.x1 - seg.x0) / seg_len;
+                let dz = (seg.z1 - seg.z0) / seg_len;
+                let nx = -dz;
+                let nz = dx;
+                let mid_s = seg_len * 0.5;
+                for &side in &[1.0f64, -1.0f64] {
+                    if yokocho_placed {
+                        break;
+                    }
+                    let out_x = nx * side;
+                    let out_z = nz * side;
+                    let yk_cx = seg.x0 + dx * mid_s + out_x * (seg.half_w + 15.5);
+                    let yk_cz = seg.z0 + dz * mid_s + out_z * (seg.half_w + 15.5);
+                    let y_gs = terrain_cache.sample(yk_cx, yk_cz);
+                    let y_mp = city_map.sample(yk_cx, yk_cz);
+                    let in_downtown = matches!(y_mp.zone, MapZone::CommercialCore | MapZone::CommercialStrip);
+                    if !in_downtown || y_gs.h < 18.0 || y_gs.river > 0.05 || y_gs.slope > 0.15 {
+                        continue;
+                    }
+                    let clear = road_net.is_clear_of_roads(yk_cx, yk_cz, 16.5, 1.0)
+                        && rail.is_clear_of_rails(yk_cx, yk_cz, 18.0, 3.0)
+                        && placed_footprints.iter().all(|&(ox, oz, orad)| (yk_cx - ox).hypot(yk_cz - oz) >= 19.5 + orad);
+                    if !clear {
+                        continue;
+                    }
+                    // Find exact adjacent street elevation for flush yokocho back-alley mouth!
+                    let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
+                    for rseg in &road_net.segments {
+                        if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
+                            continue;
+                        }
+                        let rdx = rseg.x1 - rseg.x0;
+                        let rdz = rseg.z1 - rseg.z0;
+                        let rl2 = rdx * rdx + rdz * rdz;
+                        if rl2 < 0.25 {
+                            continue;
+                        }
+                        let u = (((yk_cx - rseg.x0) * rdx + (yk_cz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
+                        let cx = rseg.x0 + rdx * u;
+                        let cz = rseg.z0 + rdz * u;
+                        let d = (yk_cx - cx).hypot(yk_cz - cz);
+                        if d < 32.0 && best_st.map_or(true, |b| d < b.6) {
+                            let rl = rl2.sqrt();
+                            let st_tx = rdx / rl;
+                            let st_tz = rdz / rl;
+                            let st_sl = (rseg.h1 - rseg.h0) / rl;
+                            let mut snx = st_tz;
+                            let mut snz = -st_tx;
+                            if (yk_cx - cx) * snx + (yk_cz - cz) * snz < 0.0 {
+                                snx = -snx;
+                                snz = -snz;
+                            }
+                            let sx = cx + snx * (rseg.half_w * (rseg.kind.asphalt_frac() + 0.14));
+                            let sz = cz + snz * (rseg.half_w * (rseg.kind.asphalt_frac() + 0.14));
+                            let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
+                            best_st = Some((sx, sz, sh, st_tx, st_tz, st_sl, d));
+                        }
+                    }
+                    if let Some((sx, sz, sh, st_tx, st_tz, st_sl, _)) = best_st {
+                        let yd = crate::road_net::tangent_to_dir(cd, r_east, r_north, yk_cx, yk_cz);
+                        let yh = terrain_height(yd.x, yd.y, yd.z, 5.45);
+                        let fwd_x = -out_x;
+                        let fwd_z = -out_z;
+                        emit_kowloon_yokocho_quarter(
+                            cell_center,
+                            cd,
+                            r_east,
+                            r_north,
+                            yk_cx,
+                            yk_cz,
+                            yh,
+                            fwd_x,
+                            fwd_z,
+                            cell_tier == SettlementTier::Metropolis,
+                            &mut out.landmark_verts,
+                            &mut out.landmark_indices,
+                            &mut out.prop_lights,
+                        );
+                        // Wire the central lantern-lit back-alley directly into the city sidewalk
+                        // so autonomous citizens stroll right through the izakaya & yatai quarter!
+                        let back_x = yk_cx - fwd_x * 9.5;
+                        let back_z = yk_cz - fwd_z * 9.5;
+                        road_net.add_building_alley(
+                            &terrain_cache,
+                            cell_center,
+                            cd,
+                            back_x,
+                            back_z,
+                            sx,
+                            sz,
+                            sh,
+                            st_tx,
+                            st_tz,
+                            st_sl,
+                        );
+                        cell_pois.push(WorldPoi {
+                            x: yk_cx as f32,
+                            z: yk_cz as f32,
+                            h: (yh + 0.15) as f32,
+                            kind: PoiKind::Commercial,
+                        });
+                        cell_pois.push(WorldPoi {
+                            x: back_x as f32,
+                            z: back_z as f32,
+                            h: (yh + 0.15) as f32,
+                            kind: PoiKind::Commercial,
+                        });
+                        // Solid OBB colliders for the 4 flanking micro-tenements (leaving the central 3m alley OPEN & WALKABLE!)
+                        let cos_r = fwd_z;
+                        let sin_r = fwd_x;
+                        let rx = fwd_z;
+                        let rz = -fwd_x;
+                        for &(lx, lz) in &[(-8.2f64, 6.4f64), (8.2, 6.4), (-8.2, -6.4), (8.2, -6.4)] {
+                            extra_oboxes.push(OrientedBoxCollider {
+                                x: (yk_cx + rx * lx + fwd_x * lz) as f32,
+                                z: (yk_cz + rz * lx + fwd_z * lz) as f32,
+                                half_w: 6.4,
+                                half_d: 4.8,
+                                cos_r: cos_r as f32,
+                                sin_r: sin_r as f32,
+                                base_h: (yh - 3.0) as f32,
+                                top_h: (yh + 24.0) as f32,
+                            });
+                        }
+                        placed_footprints.push((yk_cx, yk_cz, 19.5));
+                        lm_footprints.push((yk_cx, yk_cz, 19.5));
+                        yokocho_placed = true;
+                    }
+                }
+            }
+        }
 
         // ---------------------------------------------------------------------
         // PHASE 2.0: REGIONAL SHOPPING MALL (`ショッピングモール`) + 8-BAY STRIPED PARKING LOT!
@@ -446,7 +608,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             }
         }
 
-        let max_rows: usize = if mobile { 1 } else { 3 };
+        let max_rows: usize = match (mobile, cell_tier) {
+            (true, SettlementTier::Metropolis) => 2,
+            (true, _) => 1,
+            (false, SettlementTier::Metropolis) => 4,
+            (false, SettlementTier::Village) => 2,
+            (false, _) => 3,
+        };
         for row in 0..max_rows {
             for seg_idx in 0..road_net.lot_edges.len() {
                 let seg = road_net.lot_edges[seg_idx];
@@ -482,9 +650,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let r_size = hash3a(seg_idx as i32, lot_i, 2 + (row as i32) * 10, lot_seed);
                         let r_park = hash3a(seg_idx as i32, lot_i, 3 + (row as i32) * 10, lot_seed);
 
-                        let row_depth = match row {
-                            0 => 0.0,
-                            1 => 23.0 + 7.0 * r_park,
+                        let row_depth = match (row, cell_tier) {
+                            (0, _) => 0.0,
+                            (1, SettlementTier::Metropolis) => 17.5 + 4.5 * r_park,
+                            (2, SettlementTier::Metropolis) => 36.0 + 5.5 * r_park,
+                            (_, SettlementTier::Metropolis) => 55.0 + 6.0 * r_park,
+                            (1, _) => 23.0 + 7.0 * r_park,
                             _ => 48.0 + 8.0 * r_park,
                         };
                         let probe_off = seg.half_w + 14.0 + row_depth;
@@ -568,29 +739,45 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let lat_deg = pd.y.clamp(-1.0, 1.0).asin().to_degrees();
                         let lon_deg = pd.z.atan2(pd.x).to_degrees();
                         let style = classify_region_style(lat_deg, lon_deg, gs.h, gs.moist);
-                        // In inner residential ring right outside Commercial, favor mid-rise balcony apartments (`arch 7`)!
-                        let (arch, width, height) = if zone == UrbanZone::Residential && is_inner_res && r_type > 0.45 {
+                        // Tier-aware architecture sizing:
+                        // - Metropolis: taller, denser Kowloon-style vertical towers!
+                        // - Village: cozy 1–2 story family homes only (zero skyscrapers)!
+                        let (arch, width, mut height) = if cell_tier == SettlementTier::Village {
+                            let v_arch = if r_type < 0.45 { 5 } else if r_type < 0.78 { 8 } else { 6 };
+                            (v_arch, 11.0 + 4.5 * r_size, 7.8 + 4.2 * r_size)
+                        } else if zone == UrbanZone::Residential && is_inner_res && r_type > 0.45 {
                             (7, 16.5 + 7.5 * r_size, 15.5 + 12.0 * r_size)
                         } else {
                             pick_voxel_building(zone, style, gs.urban, r_type, r_size)
                         };
+                        if cell_tier == SettlementTier::Metropolis
+                            && matches!(zone, UrbanZone::CommercialCore | UrbanZone::CommercialStrip)
+                        {
+                            height *= 1.26;
+                        }
 
-                        // True circumscribed radius for square footprint (`0.707 * width` + small margin -> 0.74 * width)
-                        let bldg_rad = width * 0.74;
-                        let curb_gap = match zone {
-                            UrbanZone::CommercialCore | UrbanZone::CommercialStrip => 2.4,
-                            UrbanZone::Residential => 3.0,
-                            UrbanZone::Industrial => 3.2,
+                        // True circumscribed radius for square footprint (`0.707 * width` + small margin)
+                        let bldg_rad = width * if cell_tier == SettlementTier::Metropolis { 0.69 } else { 0.74 };
+                        let curb_gap = match (zone, cell_tier) {
+                            (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, SettlementTier::Metropolis) => 1.5,
+                            (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, _) => 2.4,
+                            (UrbanZone::Residential, SettlementTier::Village) => 5.5,
+                            (UrbanZone::Residential, _) => 3.0,
+                            (UrbanZone::Industrial, _) => 3.2,
                         };
                         let setback = seg.half_w + bldg_rad + curb_gap + row_depth;
                         let bx = seg.x0 + dx * dist_along + nx * side * setback;
                         let bz = seg.z0 + dz * dist_along + nz * side * setback;
 
-                        let lot_gap = match zone {
-                            UrbanZone::CommercialCore => 1.8 + 2.0 * r_park,
-                            UrbanZone::CommercialStrip => 1.8 + 2.2 * r_park,
-                            UrbanZone::Residential => 2.4 + 2.8 * r_park,
-                            UrbanZone::Industrial => 3.0 + 3.4 * r_park,
+                        let lot_gap = match (zone, cell_tier) {
+                            (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, SettlementTier::Metropolis) => {
+                                0.55 + 0.85 * r_park // ultra-dense wall-to-wall Metropolis packing!
+                            }
+                            (_, SettlementTier::Village) => 7.5 + 8.0 * r_park,
+                            (UrbanZone::CommercialCore, _) => 1.8 + 2.0 * r_park,
+                            (UrbanZone::CommercialStrip, _) => 1.8 + 2.2 * r_park,
+                            (UrbanZone::Residential, _) => 2.4 + 2.8 * r_park,
+                            (UrbanZone::Industrial, _) => 3.0 + 3.4 * r_park,
                         };
                         dist_along += width + lot_gap;
 
@@ -622,9 +809,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             continue;
                         }
                         // 2. STRICT ZERO-BUILDING-OVERLAP TEST against previously placed buildings!
+                        let bldg_pad = if cell_tier == SettlementTier::Metropolis { 0.45 } else { 1.6 };
                         let mut overlaps_bldg = false;
                         for &(ox, oz, orad) in &placed_footprints {
-                            let min_d = orad + bldg_rad + 1.6;
+                            let min_d = orad + bldg_rad + bldg_pad;
                             let ddx = bx - ox;
                             let ddz = bz - oz;
                             if ddx * ddx + ddz * ddz < min_d * min_d {

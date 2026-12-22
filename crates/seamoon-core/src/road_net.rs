@@ -854,11 +854,36 @@ pub struct PropJunctionArm {
     pub arm_count: u8,
 }
 
+/// 4-Tier Settlement Classification (`村 / 小都市 / 中都市 / 大都市`) governing skyline height,
+/// building packing density, Kowloon-style downtown yokocho quarters, malls & inter-city links!
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum SettlementTier {
+    Village = 0,    // 村: sparse 1–2 story countryside homes, narrow streets, yards
+    Town = 1,       // 小都市: cozy shophouse center, small yokocho & local station
+    City = 2,       // 中都市: mid/high-rise core, shopping mall, neon yokocho & rail hub
+    Metropolis = 3, // 大都市: hyper-dense Kowloon-inspired towering downtown, malls & rail trunks
+}
+
+#[inline]
+pub fn classify_settlement_tier(hub_urban: f64) -> SettlementTier {
+    if hub_urban >= 0.62 {
+        SettlementTier::Metropolis
+    } else if hub_urban >= 0.44 {
+        SettlementTier::City
+    } else if hub_urban >= 0.27 {
+        SettlementTier::Town
+    } else {
+        SettlementTier::Village
+    }
+}
+
 /// Precomputed nearby L11 city hub metadata for O(1) concentric urban zoning!
 #[derive(Clone, Copy, Debug)]
 pub struct CityHubInfo {
     pub dir: DVec3,
     pub urban: f64,
+    pub tier: SettlementTier,
     pub east: DVec3,
     pub north: DVec3,
     /// Deterministic downwind industrial corridor bearing angle `[-PI, PI]` in hub's `(east, north)` frame.
@@ -1730,7 +1755,8 @@ pub fn collect_nearby_city_hubs(key: TileKey) -> Vec<CityHubInfo> {
                     ^ hx.wrapping_mul(19349663)
                     ^ hy.wrapping_mul(83492791);
                 let industrial_angle = (hash3a(hx, hy, 53, hseed) * 2.0 - 1.0) * std::f64::consts::PI;
-                out.push(CityHubInfo { dir, urban, east, north, industrial_angle });
+                let tier = classify_settlement_tier(urban);
+                out.push(CityHubInfo { dir, urban, tier, east, north, industrial_angle });
             }
         }
     }

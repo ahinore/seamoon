@@ -23,7 +23,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::living_city::{
-    eval_station_to_station_schedule, push_actor_instance, push_actor_instance_full, ActorKind,
+    eval_station_to_station_schedule, eval_train_door_open, push_actor_instance_full, ActorKind,
     ACTOR_INSTANCE_STRIDE, NUM_ACTOR_KINDS,
 };
 use crate::math::DVec3;
@@ -347,6 +347,8 @@ pub struct SimCar {
     pub speed: f64,
     pub max_speed: f64,
     pub braking: bool,
+    /// Smooth animated door opening `[0.0 = closed .. 1.0 = wide open]` (swings 68° on Sedan, slides on Bus)!
+    pub door_open: f32,
     pub kind: ActorKind,
     pub tint: [f32; 3],
     pub state: CarState,
@@ -385,6 +387,8 @@ pub struct Citizen {
     pub state: CitizenState,
     pub waypoints: Vec<[f64; 3]>,
     pub standing_still: bool,
+    /// Smooth seated / ducking-into-car pose `[0.0 = standing .. 1.0 = seated at steering wheel]`!
+    pub sit_pose: f32,
 }
 
 /// Persistent stateful multi-agent simulator for Earth cities!
@@ -829,6 +833,7 @@ impl CitizenWorldSim {
                 speed: 0.0,
                 max_speed: max_spd,
                 braking: false,
+                door_open: 0.0,
                 kind,
                 tint,
                 state: CarState::Parked { bay_idx: bi },
@@ -869,6 +874,7 @@ impl CitizenWorldSim {
                     },
                     waypoints: Vec::new(),
                     standing_still: true,
+                    sit_pose: 0.0,
                 });
                 continue;
             }
@@ -902,6 +908,7 @@ impl CitizenWorldSim {
                 },
                 waypoints: Vec::new(),
                 standing_still: true,
+                sit_pose: 0.0,
             });
 
             // Immediately dispatch ~80% of citizens onto purposeful trips (walking, boarding/driving cars,
@@ -1194,29 +1201,59 @@ impl CitizenWorldSim {
                     }
                 }
                 CitizenState::BoardingCar { car_idx, dest_bay, dest_poi, timer_ms } => {
+                    // Detailed 3-stage 1.8s boarding sequence:
+                    // Stage 1 (0..450ms):  Car door smoothly swings wide open (`0° -> 68°`) while driver waits beside door
+                    // Stage 2 (450..1250ms): Driver steps through open doorway onto driver's seat, ducks & bends legs (`sit_pose: 0 -> 1`)
+                    // Stage 3 (1250..1800ms): Seated driver pivots facing steering wheel while door smoothly swings shut (`68° -> 0°`)!
                     let next_t = timer_ms + dt_ms;
                     if car_idx < self.cars.len() {
-                        let c = &self.cars[car_idx];
-                        let rx = c.fz;
-                        let rz = -c.fx;
-                        let u = ((next_t as f64) / 1000.0).clamp(0.0, 1.0);
-                        // Smoothly step from outside the door (`1.25m`) into the driver's seat (`0.2m`)!
-                        let lat = 1.25 * (1.0 - u) + 0.15 * u;
-                        self.citizens[cid].x = c.x + rx * lat;
-                        self.citizens[cid].z = c.z + rz * lat;
-                        self.citizens[cid].h = c.h + 0.04;
+                        let (cx, cz, ch, cfx, cfz) = {
+                            let c = &self.cars[car_idx];
+                            (c.x, c.z, c.h, c.fx, c.fz)
+                        };
+                        let rx = cfz;
+                        let rz = -cfx;
+                        let smooth = |v: f64| {
+                            let c = v.clamp(0.0, 1.0);
+                            c * c * (3.0 - 2.0 * c)
+                        };
+                        let (door_o, step_u, sit_u) = if next_t < 450 {
+                            (smooth((next_t as f64) / 450.0), 0.0, 0.0)
+                        } else if next_t < 1250 {
+                            let u = smooth(((next_t - 450) as f64) / 800.0);
+                            (1.0, u, u)
+                        } else {
+                            let u = smooth(((next_t - 1250) as f64) / 550.0);
+                            (1.0 - u, 1.0, 1.0)
+                        };
+                        self.cars[car_idx].door_open = door_o as f32;
+                        let lat = 1.32 * (1.0 - step_u) + 0.36 * step_u;
+                        let fwd_off = -0.02 * step_u;
+                        self.citizens[cid].x = cx + rx * lat + cfx * fwd_off;
+                        self.citizens[cid].z = cz + rz * lat + cfz * fwd_off;
+                        self.citizens[cid].h = ch + 0.04 - 0.34 * sit_u;
+                        // Smoothly pivot from facing inward (`-rx, -rz`) to facing forward along windshield (`cfx, cfz`)!
+                        let fx = (-rx) * (1.0 - step_u) + cfx * step_u;
+                        let fz = (-rz) * (1.0 - step_u) + cfz * step_u;
+                        let fl = fx.hypot(fz).max(1e-4);
+                        self.citizens[cid].fx = fx / fl;
+                        self.citizens[cid].fz = fz / fl;
+                        self.citizens[cid].sit_pose = sit_u as f32;
+                        self.citizens[cid].standing_still = step_u < 0.05 || step_u > 0.95;
                     }
-                    if next_t >= 1000 {
-                        // Driver is NOW seated inside -> release origin bay & start driving!
+                    if next_t >= 1800 {
+                        // Door is now 100% closed & driver is seated inside -> release origin bay & start driving!
                         if car_idx < self.cars.len() {
                             if let CarState::BoardingWait { bay_idx } = self.cars[car_idx].state {
                                 if bay_idx < self.graph.bays.len() {
                                     self.graph.bays[bay_idx].occupant_car = None;
                                 }
                             }
+                            self.cars[car_idx].door_open = 0.0;
                             self.cars[car_idx].state = CarState::Driving { dest_bay, wp_idx: 0 };
                             self.cars[car_idx].braking = false;
                         }
+                        self.citizens[cid].sit_pose = 1.0;
                         self.citizens[cid].state = CitizenState::DrivingCar {
                             car_idx,
                             dest_bay,
@@ -1234,9 +1271,16 @@ impl CitizenWorldSim {
                 CitizenState::DrivingCar { car_idx, dest_bay: _, dest_poi } => {
                     if car_idx < self.cars.len() {
                         let car = &self.cars[car_idx];
-                        self.citizens[cid].x = car.x;
-                        self.citizens[cid].z = car.z;
-                        self.citizens[cid].h = car.h;
+                        let rx = car.fz;
+                        let rz = -car.fx;
+                        // Keep seated driver accurately positioned in the right-hand driver's seat!
+                        self.citizens[cid].x = car.x + rx * 0.36;
+                        self.citizens[cid].z = car.z + rz * 0.36;
+                        self.citizens[cid].h = car.h - 0.30;
+                        self.citizens[cid].fx = car.fx;
+                        self.citizens[cid].fz = car.fz;
+                        self.citizens[cid].sit_pose = 1.0;
+                        self.citizens[cid].standing_still = true;
                         // Once the car has come to a complete stop inside its destination bay -> Alight!
                         if let CarState::AlightingWait { .. } = car.state {
                             self.citizens[cid].state = CitizenState::AlightingCar {
@@ -1248,23 +1292,48 @@ impl CitizenWorldSim {
                     }
                 }
                 CitizenState::AlightingCar { car_idx, dest_poi, timer_ms } => {
+                    // Detailed 3-stage 1.8s alighting sequence:
+                    // Stage 1 (0..450ms):  Door swings wide open (`0° -> 68°`)
+                    // Stage 2 (450..1250ms): Driver pivots outward, rises from seat (`sit_pose: 1 -> 0`) & steps onto pavement
+                    // Stage 3 (1250..1800ms): Door smoothly swings shut (`68° -> 0°`) before driver walks away!
                     let next_t = timer_ms + dt_ms;
                     if car_idx < self.cars.len() {
-                        let c = &self.cars[car_idx];
-                        let rx = c.fz;
-                        let rz = -c.fx;
-                        let u = ((next_t as f64) / 1000.0).clamp(0.0, 1.0);
-                        // Step out of the driver's door onto the parking lot pavement!
-                        let lat = 0.20 * (1.0 - u) + 1.35 * u;
-                        self.citizens[cid].x = c.x + rx * lat;
-                        self.citizens[cid].z = c.z + rz * lat;
-                        self.citizens[cid].h = c.h + 0.04;
-                        self.citizens[cid].fx = rx;
-                        self.citizens[cid].fz = rz;
+                        let (cx, cz, ch, cfx, cfz) = {
+                            let c = &self.cars[car_idx];
+                            (c.x, c.z, c.h, c.fx, c.fz)
+                        };
+                        let rx = cfz;
+                        let rz = -cfx;
+                        let smooth = |v: f64| {
+                            let c = v.clamp(0.0, 1.0);
+                            c * c * (3.0 - 2.0 * c)
+                        };
+                        let (door_o, step_u, sit_u) = if next_t < 450 {
+                            (smooth((next_t as f64) / 450.0), 0.0, 1.0)
+                        } else if next_t < 1250 {
+                            let u = smooth(((next_t - 450) as f64) / 800.0);
+                            (1.0, u, 1.0 - u)
+                        } else {
+                            let u = smooth(((next_t - 1250) as f64) / 550.0);
+                            (1.0 - u, 1.0, 0.0)
+                        };
+                        self.cars[car_idx].door_open = door_o as f32;
+                        let lat = 0.36 * (1.0 - step_u) + 1.38 * step_u;
+                        self.citizens[cid].x = cx + rx * lat;
+                        self.citizens[cid].z = cz + rz * lat;
+                        self.citizens[cid].h = ch + 0.04 - 0.34 * sit_u;
+                        let fx = cfx * (1.0 - step_u) + rx * step_u;
+                        let fz = cfz * (1.0 - step_u) + rz * step_u;
+                        let fl = fx.hypot(fz).max(1e-4);
+                        self.citizens[cid].fx = fx / fl;
+                        self.citizens[cid].fz = fz / fl;
+                        self.citizens[cid].sit_pose = sit_u as f32;
+                        self.citizens[cid].standing_still = step_u < 0.05 || step_u > 0.95;
                     }
-                    if next_t >= 1000 {
-                        // Car returns cleanly to motionless Parked state with engine OFF!
+                    if next_t >= 1800 {
+                        // Door closed -> car returns cleanly to motionless Parked state with engine OFF!
                         if car_idx < self.cars.len() {
+                            self.cars[car_idx].door_open = 0.0;
                             if let CarState::AlightingWait { bay_idx } = self.cars[car_idx].state {
                                 self.cars[car_idx].state = CarState::Parked { bay_idx };
                                 self.cars[car_idx].driver_id = None;
@@ -1275,7 +1344,8 @@ impl CitizenWorldSim {
                                 }
                             }
                         }
-                        // Now walk from the parking bay straight into the Mall / Building / Station entrance!
+                        self.citizens[cid].sit_pose = 0.0;
+                        // Now walk from the parking bay straight into the Mall / Izakaya / Building / Station!
                         if dest_poi < self.graph.pois.len() {
                             let dp = self.graph.pois[dest_poi];
                             self.citizens[cid].waypoints = vec![[dp.x, dp.z, dp.h + 0.04]];
@@ -1326,8 +1396,12 @@ impl CitizenWorldSim {
                         let (center_s, _, is_stopped) = eval_station_to_station_schedule(
                             sim_time, s.phase_s, s.start_s, s.end_s, s.speed, s.accel, s.dwell_s,
                         );
+                        let door_open = eval_train_door_open(
+                            sim_time, s.phase_s, s.start_s, s.end_s, s.speed, s.accel, s.dwell_s,
+                        );
                         let target_s = if s.is_end_b { s.end_s } else { s.start_s };
-                        if is_stopped && (center_s - target_s).abs() < 1.0 {
+                        // Board ONLY once the train has stopped AND its bi-parting sliding doors have slid open!
+                        if is_stopped && door_open >= 0.72 && (center_s - target_s).abs() < 1.0 {
                             if let Some(dest_station) = s.partner_idx {
                                 self.citizens[cid].state = CitizenState::BoardingTrain {
                                     station_idx,
@@ -1377,8 +1451,11 @@ impl CitizenWorldSim {
                         let (center_s, _, is_stopped) = eval_station_to_station_schedule(
                             sim_time, ds.phase_s, ds.start_s, ds.end_s, ds.speed, ds.accel, ds.dwell_s,
                         );
+                        let door_open = eval_train_door_open(
+                            sim_time, ds.phase_s, ds.start_s, ds.end_s, ds.speed, ds.accel, ds.dwell_s,
+                        );
                         let target_s = if ds.is_end_b { ds.end_s } else { ds.start_s };
-                        if is_stopped && (center_s - target_s).abs() < 1.0 {
+                        if is_stopped && door_open >= 0.72 && (center_s - target_s).abs() < 1.0 {
                             self.citizens[cid].x = ds.door_x;
                             self.citizens[cid].z = ds.door_z;
                             self.citizens[cid].h = ds.door_h;
@@ -1737,7 +1814,7 @@ impl CitizenWorldSim {
         let car_max_d = if mobile { 290.0 } else { 540.0 };
         let ped_max_d = if mobile { 145.0 } else { 250.0 };
 
-        // 1. Render persistent Cars (parked in Mall/House/Office/Station lots + driven by seated citizens!)
+        // 1. Render persistent Cars with live animated hinged/sliding doors (`car.door_open`)!
         for car in &self.cars {
             let (pos_abs, up) = self.graph.to_abs(car.x, car.z, car.h);
             if pos_abs.dist(cam_abs) > car_max_d {
@@ -1746,48 +1823,35 @@ impl CitizenWorldSim {
             let fwd_raw = self.graph.east.scale(car.fx).add(self.graph.north.scale(car.fz));
             let fwd = fwd_raw.sub(up.scale(fwd_raw.dot(up))).normalize();
             let brake_glow = if car.braking { 1.0 } else { 0.0 };
-            push_actor_instance(
+            push_actor_instance_full(
                 &mut out_buckets[car.kind as usize],
                 pos_abs.sub(origin),
                 1.0,
                 fwd,
                 brake_glow,
                 up,
+                0.0,
                 car.tint,
+                car.door_open,
             );
         }
 
-        // 2. Render visible Citizens (walking, boarding/alighting cars, waiting on platforms, boarding/alighting trains!)
-        //    Hidden naturally while inside a closed building (`AtDestination`), inside a car cabin (`DrivingCar`),
-        //    or riding inside a train (`RidingTrain`)!
+        // 2. Render visible Citizens (walking, boarding/alighting cars, visibly SEATED inside driving cars,
+        //    waiting calmly on platforms, and boarding/alighting through open sliding train doors!)
         for cit in &self.citizens {
             let scale = match cit.state {
-                CitizenState::AtDestination { .. }
-                | CitizenState::DrivingCar { .. }
-                | CitizenState::RidingTrain { .. } => continue,
-                CitizenState::BoardingCar { timer_ms, .. } => {
-                    let u = ((timer_ms as f32) / 1000.0).clamp(0.0, 1.0);
-                    if u > 0.65 {
-                        1.0 - ((u - 0.65) / 0.35) * 0.55
-                    } else {
-                        1.0
-                    }
-                }
-                CitizenState::AlightingCar { timer_ms, .. } => {
-                    let u = ((timer_ms as f32) / 1000.0).clamp(0.0, 1.0);
-                    if u < 0.35 {
-                        0.45 + (u / 0.35) * 0.55
-                    } else {
-                        1.0
-                    }
+                CitizenState::AtDestination { .. } | CitizenState::RidingTrain { .. } => continue,
+                CitizenState::DrivingCar { .. } => 0.86, // visibly seated inside the hollow car cabin!
+                CitizenState::BoardingCar { .. } | CitizenState::AlightingCar { .. } => {
+                    1.0 - 0.14 * cit.sit_pose
                 }
                 CitizenState::BoardingTrain { timer_ms, .. } => {
                     let u = ((timer_ms as f32) / 800.0).clamp(0.0, 1.0);
-                    1.0 - (u * 0.45)
+                    1.0 - (u * 0.25)
                 }
                 CitizenState::AlightingTrain { timer_ms, .. } => {
                     let u = ((timer_ms as f32) / 800.0).clamp(0.0, 1.0);
-                    0.55 + (u * 0.45)
+                    0.75 + (u * 0.25)
                 }
                 _ => 1.0,
             };
@@ -1802,9 +1866,14 @@ impl CitizenWorldSim {
             } else {
                 self.graph.east
             };
-            // Pack `-1.0` in `wheel_pack` (`iTintPad.w`) when standing still so waiting commuters
-            // stand calmly on station platforms instead of marching in place!
-            let stand_pack = if cit.standing_still { -1.0 } else { 0.0 };
+            // Pack pose in `iTintPad.w`: `> 0.0` = seated/boarding crouch, `-1.0` = calm idle stand, `0.0` = walking!
+            let pose_pack = if cit.sit_pose > 0.02 {
+                cit.sit_pose
+            } else if cit.standing_still {
+                -1.0
+            } else {
+                0.0
+            };
             push_actor_instance_full(
                 &mut out_buckets[ActorKind::Pedestrian as usize],
                 pos_abs.sub(origin),
@@ -1814,7 +1883,7 @@ impl CitizenWorldSim {
                 up,
                 0.0,
                 cit.tint,
-                stand_pack,
+                pose_pack,
             );
         }
     }
@@ -1880,6 +1949,7 @@ mod tests {
             state: CitizenState::WalkingToPoi { dest_poi: 1, wp_idx: 0 },
             waypoints: vec![[10.0, 0.0, 100.0]],
             standing_still: false,
+            sit_pose: 0.0,
         });
         sim.citizens.push(Citizen {
             x: 8.0,
@@ -1896,6 +1966,7 @@ mod tests {
             state: CitizenState::WalkingToPoi { dest_poi: 0, wp_idx: 0 },
             waypoints: vec![[-10.0, 0.0, 100.0]],
             standing_still: false,
+            sit_pose: 0.0,
         });
 
         let far_craft = up.scale(R_EARTH + 100.0).add(DVec3::Z.scale(500.0));
@@ -1972,7 +2043,7 @@ mod tests {
         sim.graph = g;
         sim.cars.push(SimCar {
             x: 0.0, z: -10.0, h: 100.0, fx: 0.0, fz: 1.0,
-            speed: 0.0, max_speed: 12.0, braking: false,
+            speed: 0.0, max_speed: 12.0, braking: false, door_open: 0.0,
             kind: ActorKind::Sedan, tint: [0.9, 0.2, 0.2],
             state: CarState::Parked { bay_idx: 0 },
             driver_id: Some(0),
@@ -1985,18 +2056,23 @@ mod tests {
             state: CitizenState::WalkingToCar { car_idx: 0, dest_bay: 1, dest_poi: 1, wp_idx: 0 },
             waypoints: vec![[1.25, -10.0, 100.0]],
             standing_still: false,
+            sit_pose: 0.0,
         });
 
         let far_craft = up.scale(R_EARTH + 100.0).add(DVec3::Z.scale(500.0));
+        let mut saw_door_open = false;
         let mut saw_boarding = false;
         let mut saw_driving = false;
         let mut saw_alighting = false;
         let mut reached_mall = false;
         let mut car_moved_before_seated = false;
 
-        for step in 0..1800 {
+        for step in 0..2200 {
             let t = (step as f64) * (1.0 / 60.0);
             sim.step(t, far_craft);
+            if sim.cars[0].door_open > 0.85 {
+                saw_door_open = true;
+            }
             match sim.citizens[0].state {
                 CitizenState::WalkingToCar { .. } | CitizenState::BoardingCar { .. } => {
                     if matches!(sim.citizens[0].state, CitizenState::BoardingCar { .. }) {
@@ -2006,7 +2082,10 @@ mod tests {
                         car_moved_before_seated = true;
                     }
                 }
-                CitizenState::DrivingCar { .. } => saw_driving = true,
+                CitizenState::DrivingCar { .. } => {
+                    assert!(sim.cars[0].door_open < 0.01, "door must be closed before driving!");
+                    saw_driving = true;
+                }
                 CitizenState::AlightingCar { .. } => saw_alighting = true,
                 CitizenState::WalkingToPoi { dest_poi: 1, .. }
                 | CitizenState::AtDestination { poi_idx: 1, .. } if saw_alighting => {
@@ -2017,8 +2096,9 @@ mod tests {
             }
         }
         assert!(!car_moved_before_seated, "car MUST NOT move before driver finishes boarding!");
+        assert!(saw_door_open, "car door must swing wide open during boarding/alighting!");
         assert!(saw_boarding, "driver must visibly board the parked car");
-        assert!(saw_driving, "car must drive along road once driver is seated");
+        assert!(saw_driving, "car must drive along road once driver is seated and door closed");
         assert!(saw_alighting, "driver must visibly alight once car parks at Shopping Mall");
         assert!(reached_mall, "driver must walk from Mall parking bay into Shopping Mall");
         assert!(
@@ -2120,6 +2200,7 @@ mod tests {
             state: CitizenState::WaitingForTrain { station_idx: 0, wait_ms: 0 },
             waypoints: Vec::new(),
             standing_still: true,
+            sit_pose: 0.0,
         });
 
         let far_craft = up.scale(R_EARTH + 100.0).add(DVec3::Z.scale(500.0));

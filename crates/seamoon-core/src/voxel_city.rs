@@ -514,14 +514,18 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
                 g.fill(x, 2, 0, x + 1, 5, 1, VoxelMat::WallAccent);
                 g.fill(x, 2, 11, x + 1, 5, 12, VoxelMat::WallAccent);
             }
-            // Lower shaft (y=5..13)
+            // Lower shaft (y=5..13) with recessed corner setbacks, decorative cornice & exterior utility stacks
             g.fill_story_box(1, 5, 1, 11, 13, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            g.fill(1, 12, 1, 11, 13, 11, VoxelMat::Trim);
             g.fill(1, 13, 1, 11, 14, 11, VoxelMat::Roof);
-            // Mid setback tier (y=13..19)
+            // Mid setback tier (y=13..19) + vertical mechanical spine
             g.fill_story_box(2, 13, 2, 10, 19, 10, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            g.fill(2, 18, 2, 10, 19, 10, VoxelMat::Trim);
             g.fill(2, 19, 2, 10, 20, 10, VoxelMat::Roof);
-            // Upper crown & mechanical penthouse + steel spire (y=19..24)
+            // Upper crown & mechanical penthouse + twin HVAC + steel spire (y=19..24)
             g.fill_story_box(4, 19, 4, 8, 22, 8, VoxelMat::WallAccent, VoxelMat::Trim, 2, 2, 1);
+            g.set(3, 20, 3, VoxelMat::MetalStack);
+            g.set(8, 20, 8, VoxelMat::MetalStack);
             g.fill(5, 22, 5, 7, 24, 7, VoxelMat::MetalStack);
             g.to_mesh(2)
         }
@@ -555,9 +559,13 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill(0, 4, 0, 12, 5, 1, VoxelMat::Trim);
             g.fill(0, 4, 11, 12, 5, 12, VoxelMat::Trim);
             g.fill(0, 4, 0, 1, 5, 12, VoxelMat::Trim);
-            // Upper commercial floors with recessed corner notch
+            // Upper commercial floors + projecting Kowloon/Hong-Kong vertical neon signboards (`Trim`) & AC units!
             g.fill_story_box(1, 5, 1, 11, 11, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
-            // Parapet cornice + rooftop HVAC & signage billboard
+            g.fill(0, 6, 9, 1, 10, 10, VoxelMat::Trim); // vertical hanging side signboard
+            g.fill(11, 7, 2, 12, 10, 3, VoxelMat::Trim);
+            g.set(11, 6, 7, VoxelMat::MetalStack); // exterior AC box
+            g.set(11, 8, 7, VoxelMat::MetalStack);
+            // Parapet cornice + rooftop HVAC, water tank & signage billboard
             g.fill(1, 11, 1, 11, 12, 11, VoxelMat::Roof);
             for x in 1..11 {
                 g.set(x, 11, 1, VoxelMat::WallAccent);
@@ -565,6 +573,7 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             }
             g.fill(3, 12, 2, 9, 13, 3, VoxelMat::Trim);
             g.fill(7, 12, 7, 10, 13, 10, VoxelMat::MetalStack);
+            g.fill(2, 12, 7, 4, 13, 9, VoxelMat::MetalStack);
             g.to_mesh(2)
         }
 
@@ -572,11 +581,13 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
         3 => {
             let mut g = VoxelGrid::new(10, 10, 10);
             g.fill(0, 0, 0, 10, 2, 10, VoxelMat::Foundation);
-            // Ground-floor storefront with glazed display + projecting awning on +Z front!
+            // Ground-floor storefront with glazed display + projecting awning + vertical shop sign on +Z front!
             g.fill_story_box(1, 2, 1, 9, 5, 9, VoxelMat::WallAccent, VoxelMat::WallPrimary, 2, 2, 1);
             g.fill(1, 4, 9, 9, 5, 10, VoxelMat::Trim);
-            // Upper residential floor
+            // Upper residential floor + overhanging balcony cage & vertical sign + side AC unit
             g.fill_story_box(1, 5, 1, 9, 7, 9, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 0);
+            g.fill(8, 5, 9, 9, 7, 10, VoxelMat::Trim);
+            g.set(9, 5, 4, VoxelMat::MetalStack);
             // Stepped pitched roof with generous overhanging eaves
             g.fill(0, 7, 0, 10, 8, 10, VoxelMat::Roof);
             g.fill(1, 8, 1, 9, 9, 9, VoxelMat::Roof);

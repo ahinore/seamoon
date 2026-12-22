@@ -16,8 +16,8 @@
 use crate::math::{clamp01, smoothstep, DVec3};
 use crate::noise::grad_fbm3;
 use crate::road_net::{
-    query_nearest_city_hub, tangent_to_dir, CellRoadNetwork, CellTerrainCache, CityHubInfo,
-    RoadKind,
+    classify_settlement_tier, query_nearest_city_hub, tangent_to_dir, CellRoadNetwork,
+    CellTerrainCache, CityHubInfo, RoadKind, SettlementTier,
 };
 use crate::terrain::SEED;
 use crate::voxel_city::UrbanZone;
@@ -112,30 +112,52 @@ impl CellCityMap {
                 let (zone, dens_f, light_f) = if let Some((dist_m, sector_ang, ind_ang, hub_u)) =
                     query_nearest_city_hub(city_hubs, pd)
                 {
-                    let city_scale = (0.68 + 0.58 * hub_u).clamp(0.76, 1.26);
+                    let tier = classify_settlement_tier(hub_u);
+                    let city_scale = match tier {
+                        SettlementTier::Metropolis => 1.38,
+                        SettlementTier::City => 1.04,
+                        SettlementTier::Town => 0.78,
+                        SettlementTier::Village => 0.56,
+                    };
                     let d_eff = (dist_m + edge_warp).max(0.0);
                     let mut ang_diff = (sector_ang - ind_ang).rem_euclid(std::f64::consts::TAU);
                     if ang_diff > std::f64::consts::PI {
                         ang_diff = std::f64::consts::TAU - ang_diff;
                     }
                     let in_ind_sector = ang_diff < 0.68;
-                    let r_cbd = 330.0 * city_scale;
-                    let r_comm = 700.0 * city_scale;
-                    let r_buf0 = 980.0 * city_scale;
+                    let r_cbd = 340.0 * city_scale;
+                    let r_comm = 720.0 * city_scale;
+                    let r_buf0 = 1000.0 * city_scale;
                     let r_buf1 = 1280.0 * city_scale;
 
-                    if d_eff < r_cbd {
-                        (MapZone::CommercialCore, 1.0, 1.0)
-                    } else if d_eff < r_comm {
-                        (MapZone::CommercialStrip, 0.92, 0.88)
-                    } else if in_ind_sector && d_eff >= r_buf1 {
-                        (MapZone::Industrial, 0.82, 0.52)
-                    } else if in_ind_sector && d_eff >= r_buf0 {
-                        (MapZone::GreenbeltPark, 0.0, 0.05)
-                    } else if d_eff < r_comm + 380.0 * city_scale {
-                        (MapZone::InnerResidential, 0.80, 0.62)
-                    } else {
-                        (MapZone::OuterResidential, 0.68, 0.44)
+                    match tier {
+                        SettlementTier::Village => {
+                            // Cozy rural village: low-density residential houses, no CBD skyscrapers or heavy factories
+                            (MapZone::OuterResidential, 0.48, 0.32)
+                        }
+                        SettlementTier::Town => {
+                            if d_eff < r_comm * 0.55 {
+                                (MapZone::CommercialStrip, 0.82, 0.78)
+                            } else {
+                                (MapZone::OuterResidential, 0.64, 0.42)
+                            }
+                        }
+                        SettlementTier::City | SettlementTier::Metropolis => {
+                            let metro_boost = if tier == SettlementTier::Metropolis { 1.0 } else { 0.90 };
+                            if d_eff < r_cbd {
+                                (MapZone::CommercialCore, 1.0, 1.0)
+                            } else if d_eff < r_comm {
+                                (MapZone::CommercialStrip, 0.94 * metro_boost, 0.90)
+                            } else if in_ind_sector && d_eff >= r_buf1 {
+                                (MapZone::Industrial, 0.84, 0.54)
+                            } else if in_ind_sector && d_eff >= r_buf0 {
+                                (MapZone::GreenbeltPark, 0.0, 0.05)
+                            } else if d_eff < r_comm + 420.0 * city_scale {
+                                (MapZone::InnerResidential, 0.86 * metro_boost, 0.66)
+                            } else {
+                                (MapZone::OuterResidential, 0.70, 0.46)
+                            }
+                        }
                     }
                 } else if gs.urban > 0.68 {
                     (MapZone::CommercialStrip, 0.85, 0.82)

@@ -1004,19 +1004,20 @@ pub fn build_cell_rail_network(
         }
     }
 
-    // 2. Inter-City Trunk Railway (`都市間幹線鉄道`) connecting closest neighboring city central stations!
+    // 2. Inter-City Trunk Railway (`都市間幹線鉄道`) connecting up to 2 closest neighboring cities/towns!
     if hub_centrals.len() >= 2 {
         for i in 0..hub_centrals.len() {
             let (ax, az, _, adir) = hub_centrals[i];
-            let mut best_j: Option<(usize, f64)> = None;
+            let mut neighbors: Vec<(usize, f64)> = Vec::new();
             for j in (i + 1)..hub_centrals.len() {
                 let (bx, bz, _, _) = hub_centrals[j];
                 let d = (bx - ax).hypot(bz - az);
-                if d > 1200.0 && d < 28_000.0 && best_j.map_or(true, |b| d < b.1) {
-                    best_j = Some((j, d));
+                if d > 1200.0 && d < 28_000.0 {
+                    neighbors.push((j, d));
                 }
             }
-            if let Some((j, dist)) = best_j {
+            neighbors.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+            for &(j, dist) in neighbors.iter().take(2) {
                 let (bx, bz, _, bdir) = hub_centrals[j];
                 // Canonical endpoint order so every cell touching this inter-city route shares the exact same direction!
                 let qa = ((adir.x * 1e4).round() as i64, (adir.y * 1e4).round() as i64, (adir.z * 1e4).round() as i64);

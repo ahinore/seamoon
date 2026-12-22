@@ -1518,6 +1518,324 @@ pub fn emit_shopping_mall_at(
     b.push_light(10.0, 8.5, 12.0, 3.0);
 }
 
+/// 16. Kowloon Walled City (`九龍城`) & Shinjuku Omoide Yokocho (`思い出横丁`) Inspired
+/// Dense Neon Back-Alley Quarter (`32m × 24m`):
+/// - 4 stacked, cantilevered micro-tenements & wooden Izakaya (`居酒屋`) shophouses flanking a narrow
+///   3.0m lantern-lit central alley (`路地裏`) + 2.6m cross-alley!
+/// - Split fabric Noren curtains (`暖簾`), glowing red/gold Akachochin paper lanterns (`赤提灯`),
+///   open-air Yatai food stalls (`屋台`) with steaming pots & red stools, protruding Hong Kong / Japanese
+///   neon signs (`ネオン看板`), rusty iron balcony cages (`鉄格子`), exterior AC compressors,
+///   exposed pipes, rooftop tin shacks & overhead tangled electrical cables!
+#[allow(clippy::too_many_arguments)]
+pub fn emit_kowloon_yokocho_quarter(
+    cell_center: DVec3,
+    cell_dir: DVec3,
+    east: DVec3,
+    north: DVec3,
+    x: f64,
+    z: f64,
+    base_h: f64,
+    fwd_x: f64,
+    fwd_z: f64,
+    tall_metropolis: bool,
+    out_verts: &mut Vec<f32>,
+    out_indices: &mut Vec<u32>,
+    out_lights: &mut Vec<[f32; 4]>,
+) {
+    let d = tangent_to_dir(cell_dir, east, north, x, z);
+    let origin = d.scale(R_EARTH + base_h).sub(cell_center);
+    let mut fwd = east.scale(fwd_x).add(north.scale(fwd_z));
+    if fwd.len_sq() < 1e-6 {
+        fwd = north;
+    }
+    fwd = fwd.sub(d.scale(fwd.dot(d))).normalize();
+    let right = fwd.cross(d).normalize();
+
+    let mut b = LmBuilder {
+        verts: out_verts,
+        indices: out_indices,
+        lights: out_lights,
+        origin,
+        right,
+        up: d,
+        fwd,
+    };
+
+    let stone_alley = [0.24, 0.24, 0.25];
+    let conc_aged = [0.46, 0.44, 0.40];
+    let conc_grime = [0.36, 0.37, 0.34];
+    let wood_dark = [0.24, 0.16, 0.11];
+    let brick_old = [0.54, 0.30, 0.22];
+    let rust_cage = [0.28, 0.23, 0.20];
+    let tin_roof = [0.42, 0.44, 0.47];
+    let ac_grey = [0.76, 0.76, 0.72];
+    let cable_blk = [0.09, 0.09, 0.10];
+    let warm_glow = [1.00, 0.80, 0.44];
+    let red_lantern = [1.00, 0.22, 0.12];
+    let gold_lantern = [1.00, 0.78, 0.22];
+    let noren_red = [0.76, 0.14, 0.12];
+    let noren_indigo = [0.14, 0.24, 0.52];
+    let neon_palette: [[f32; 3]; 5] = [
+        [1.00, 0.16, 0.58], // hot HK magenta
+        [0.10, 0.88, 1.00], // electric cyan
+        [1.00, 0.26, 0.14], // crimson izakaya neon
+        [0.16, 0.96, 0.48], // jade emerald neon
+        [1.00, 0.80, 0.16], // warm gold neon
+    ];
+
+    // Wet dark-stone back-alley floor slab (`32m × 24m`, sunk `-3.2m` into slopes!)
+    b.add_box(-16.0, 16.0, -3.2, 0.10, -12.0, 12.0, stone_alley, 0.0);
+
+    // 4 Corner Micro-Tenement & Izakaya Blocks flanking the `3.0m` Central Alley (`x in -1.5..1.5`)
+    // and `2.6m` Cross Alley (`z in -1.3..1.3`)!
+    let blocks: [(f64, f64, f64, f64, f64, [f32; 3], bool); 4] = [
+        (-14.8, -1.7,  1.5, 11.2, if tall_metropolis { 19.5 } else { 11.8 }, conc_aged, true),
+        (  1.7, 14.8,  1.5, 11.2, if tall_metropolis { 22.0 } else { 13.4 }, brick_old, false),
+        (-14.8, -1.7, -11.2, -1.5, if tall_metropolis { 24.5 } else { 14.2 }, conc_grime, false),
+        (  1.7, 14.8, -11.2, -1.5, if tall_metropolis { 18.0 } else { 10.6 }, conc_aged, true),
+    ];
+
+    for (bi, &(x0, x1, z0, z1, top_h, wall_col, red_n)) in blocks.iter().enumerate() {
+        let inward_x = if x1 < 0.0 { x1 } else { x0 };
+        let inward_sgn = if x1 < 0.0 { 1.0 } else { -1.0 }; // points INTO the narrow central alley!
+        let cross_z = if z0 > 0.0 { z0 } else { z1 };
+        let cross_sgn = if z0 > 0.0 { -1.0 } else { 1.0 }; // points INTO the cross-alley!
+
+        // Ground-floor wooden Izakaya (`居酒屋`) shophouse base (`y: 0.1..3.8`)
+        b.add_box(x0, x1, 0.10, 3.8, z0, z1, wood_dark, 0.0);
+        // Warm glowing izakaya paper-shoji / sliding glass storefront facing the alley
+        let gw_x0 = (inward_x - 0.08).min(inward_x + inward_sgn * 0.12);
+        let gw_x1 = (inward_x - 0.08).max(inward_x + inward_sgn * 0.12);
+        b.add_box(gw_x0, gw_x1, 0.45, 3.1, z0 + 1.1, z1 - 1.1, warm_glow, 0.55);
+        // Split Noren fabric curtains (`暖簾`) hanging over the izakaya entrance!
+        let n_col = if red_n { noren_red } else { noren_indigo };
+        for ni in 0..3 {
+            let nz0 = z0 + 1.6 + (ni as f64) * 2.1;
+            let nz1 = (nz0 + 1.6).min(z1 - 1.2);
+            if nz1 > nz0 + 0.3 {
+                let nx0 = (inward_x + inward_sgn * 0.14).min(inward_x + inward_sgn * 0.28);
+                let nx1 = (inward_x + inward_sgn * 0.14).max(inward_x + inward_sgn * 0.28);
+                b.add_box(nx0, nx1, 2.05, 3.15, nz0, nz1, n_col, 0.0);
+            }
+        }
+        // Timber shopfront eave overhang (`y: 3.4..3.85`)
+        let ev0 = inward_x.min(inward_x + inward_sgn * 0.85);
+        let ev1 = inward_x.max(inward_x + inward_sgn * 0.85);
+        b.add_box(ev0, ev1, 3.45, 3.85, z0 - 0.1, z1 + 0.1, tin_roof, 0.0);
+
+        // Stacked Kowloon-style multi-story upper tenement floors (cantilevered slightly inward over the alley!)
+        let cant_x0 = if inward_sgn > 0.0 { x0 } else { x0 - 0.45 };
+        let cant_x1 = if inward_sgn > 0.0 { x1 + 0.45 } else { x1 };
+        b.add_box(cant_x0, cant_x1, 3.8, top_h, z0, z1, wall_col, 0.0);
+
+        // Protruding rusty iron balcony cages (`鉄格子バルコニー`), warm apartment windows & bolted AC boxes!
+        let stories = ((top_h - 3.8) / 3.3).floor() as usize;
+        for st in 0..stories.min(6) {
+            let fy = 4.2 + (st as f64) * 3.3;
+            let win_lit = if (bi + st) % 2 == 0 { 0.45 } else { 0.12 };
+            let win_c = if win_lit > 0.2 { warm_glow } else { [0.16, 0.24, 0.32] };
+            let bx_in = if inward_sgn > 0.0 { cant_x1 } else { cant_x0 };
+            let bx_out = bx_in + inward_sgn * 0.72;
+            let (cx0, cx1) = (bx_in.min(bx_out), bx_in.max(bx_out));
+            // Glowing window pane behind cage
+            b.add_box(
+                (bx_in - 0.08).min(bx_in + 0.08),
+                (bx_in - 0.08).max(bx_in + 0.08),
+                fy + 0.4,
+                fy + 2.2,
+                z0 + 1.4,
+                z1 - 1.4,
+                win_c,
+                win_lit,
+            );
+            // Iron balcony cage floor, roof & corner bars!
+            b.add_box(cx0, cx1, fy, fy + 0.14, z0 + 1.2, z1 - 1.2, rust_cage, 0.0);
+            b.add_box(cx0, cx1, fy + 2.25, fy + 2.38, z0 + 1.2, z1 - 1.2, rust_cage, 0.0);
+            for bar_i in 0..4 {
+                let bz = z0 + 1.4 + (bar_i as f64) * ((z1 - z0 - 2.8) / 3.0);
+                b.add_box(bx_out - 0.05, bx_out + 0.05, fy, fy + 2.3, bz - 0.05, bz + 0.05, rust_cage, 0.0);
+            }
+            // Bolted exterior AC compressor box (`室外機`)!
+            let ac_z = z0 + 2.0 + ((bi + st) % 3) as f64 * 2.2;
+            b.add_box(cx0, cx1, fy + 0.25, fy + 0.95, ac_z, ac_z + 0.95, ac_grey, 0.0);
+        }
+
+        // Exposed vertical Kowloon water/drainage pipes along cross-alley corner!
+        let px0 = inward_x - 0.14;
+        let px1 = inward_x + 0.14;
+        b.add_box(px0, px1, 0.1, top_h + 0.6, cross_z - 0.14, cross_z + 0.14, rust_cage, 0.0);
+
+        // Rooftop makeshift corrugated tin annex shack + water tank!
+        let mid_x = 0.5 * (x0 + x1);
+        let mid_z = 0.5 * (z0 + z1);
+        b.add_box(mid_x - 3.2, mid_x + 3.2, top_h, top_h + 2.7, mid_z - 2.6, mid_z + 2.6, tin_roof, 0.0);
+        b.add_box(mid_x + 3.6, mid_x + 5.0, top_h, top_h + 2.2, mid_z - 1.0, mid_z + 1.0, ac_grey, 0.0);
+
+        // Protruding Hong Kong / Shinjuku Neon Signboards (`ネオン看板`) jutting out over BOTH alleys!
+        let n_signs = if tall_metropolis { 3 } else { 2 };
+        for si in 0..n_signs {
+            let sy = 4.5 + (si as f64) * 4.2;
+            if sy + 2.2 > top_h {
+                break;
+            }
+            let sz = z0 + 2.2 + (si as f64) * 3.1;
+            let s_col = neon_palette[(bi * 2 + si) % neon_palette.len()];
+            let s_in = inward_x;
+            let s_out = inward_x + inward_sgn * (1.25 + 0.35 * ((bi + si) % 2) as f64);
+            let (sx0, sx1) = (s_in.min(s_out), s_in.max(s_out));
+            // Iron mounting bracket + glowing double-sided vertical/horizontal neon sign!
+            b.add_box(sx0, sx1, sy + 1.8, sy + 1.92, sz - 0.08, sz + 0.08, cable_blk, 0.0);
+            b.add_box(sx0, sx1, sy, sy + 1.85, sz - 0.14, sz + 0.14, s_col, 0.98);
+        }
+        // Cross-alley horizontal neon bar above izakaya entrance
+        let cz_s = cross_z + cross_sgn * 0.45;
+        let nc = neon_palette[(bi + 3) % neon_palette.len()];
+        b.add_box(mid_x - 3.0, mid_x + 3.0, 4.1, 5.2, cz_s - 0.14, cz_s + 0.14, nc, 0.95);
+
+        // ---------------------------------------------------------------------
+        // OUTER STREET-FACING & SIDE-WALL KOWLOON ARCHITECTURE (360° DETAIL!):
+        // Windows, protruding iron balcony cages, AC units, vertical pipes & HK neon signs
+        // on ALL exterior faces (`±X` outer sides & `±Z` street-facing facades)!
+        // ---------------------------------------------------------------------
+        let outer_x = if x1 < 0.0 { x0 } else { x1 };
+        let outer_x_sgn = if x1 < 0.0 { -1.0 } else { 1.0 };
+        let outer_z = if z0 > 0.0 { z1 } else { z0 };
+        let outer_z_sgn = if z0 > 0.0 { 1.0 } else { -1.0 };
+
+        // Ground-floor street-facing izakaya display window & noren/awning on outer ±Z face
+        let oz0 = outer_z.min(outer_z + outer_z_sgn * 0.12);
+        let oz1 = outer_z.max(outer_z + outer_z_sgn * 0.12);
+        b.add_box(x0 + 1.4, x1 - 1.4, 0.55, 3.0, oz0, oz1, warm_glow, 0.48);
+        let oev0 = outer_z.min(outer_z + outer_z_sgn * 0.95);
+        let oev1 = outer_z.max(outer_z + outer_z_sgn * 0.95);
+        b.add_box(x0 + 0.4, x1 - 0.4, 3.35, 3.78, oev0, oev1, n_col, 0.0);
+        // Street-facing red & gold akachochin lanterns under eave!
+        for lk in 0..3 {
+            let lkx = x0 + 2.5 + (lk as f64) * 3.8;
+            let lkz = outer_z + outer_z_sgn * 0.58;
+            let lc = if (bi + lk) % 2 == 0 { red_lantern } else { gold_lantern };
+            b.add_box(lkx - 0.20, lkx + 0.20, 2.75, 3.32, lkz - 0.20, lkz + 0.20, lc, 0.95);
+        }
+
+        // Upper-story windows, protruding balcony cages, bolted AC units & vertical drainpipes on outer ±Z and ±X walls!
+        for st in 0..stories.min(6) {
+            let fy = 4.2 + (st as f64) * 3.3;
+            let is_lit = (bi + st * 3) % 2 == 0;
+            let wc = if is_lit { warm_glow } else { [0.15, 0.22, 0.30] };
+            let we = if is_lit { 0.42 } else { 0.08 };
+            // 3 window bays across outer ±Z face + iron cage ledges & AC compressors
+            for wi in 0..3 {
+                let wx0 = x0 + 1.2 + (wi as f64) * 3.8;
+                let wx1 = wx0 + 2.4;
+                let wz0 = outer_z.min(outer_z + outer_z_sgn * 0.12);
+                let wz1 = outer_z.max(outer_z + outer_z_sgn * 0.12);
+                b.add_box(wx0, wx1, fy + 0.45, fy + 2.15, wz0, wz1, wc, we);
+                // Protruding Kowloon iron security cage (`鉄格子`) on alternate bays
+                if (bi + st + wi) % 2 == 0 {
+                    let cz0 = outer_z.min(outer_z + outer_z_sgn * 0.65);
+                    let cz1 = outer_z.max(outer_z + outer_z_sgn * 0.65);
+                    b.add_box(wx0 - 0.15, wx1 + 0.15, fy + 0.15, fy + 0.30, cz0, cz1, rust_cage, 0.0);
+                    b.add_box(wx0 - 0.15, wx1 + 0.15, fy + 2.20, fy + 2.34, cz0, cz1, rust_cage, 0.0);
+                    let front_z = outer_z + outer_z_sgn * 0.62;
+                    for &bx in &[wx0 - 0.10, 0.5 * (wx0 + wx1), wx1 + 0.10] {
+                        b.add_box(bx - 0.05, bx + 0.05, fy + 0.20, fy + 2.28, front_z - 0.05, front_z + 0.05, rust_cage, 0.0);
+                    }
+                } else {
+                    // Bolted exterior AC compressor (`室外機`)
+                    let az0 = outer_z.min(outer_z + outer_z_sgn * 0.55);
+                    let az1 = outer_z.max(outer_z + outer_z_sgn * 0.55);
+                    b.add_box(wx0 + 0.2, wx0 + 1.15, fy + 0.15, fy + 0.85, az0, az1, ac_grey, 0.0);
+                }
+            }
+            // 2 window bays + AC unit along outer ±X side wall!
+            let ox0 = outer_x.min(outer_x + outer_x_sgn * 0.12);
+            let ox1 = outer_x.max(outer_x + outer_x_sgn * 0.12);
+            for wi in 0..2 {
+                let wz0 = z0 + 1.4 + (wi as f64) * 4.2;
+                let wz1 = wz0 + 2.6;
+                b.add_box(ox0, ox1, fy + 0.45, fy + 2.15, wz0, wz1, wc, we);
+                if (bi + st + wi) % 2 == 1 {
+                    let cx0 = outer_x.min(outer_x + outer_x_sgn * 0.58);
+                    let cx1 = outer_x.max(outer_x + outer_x_sgn * 0.58);
+                    b.add_box(cx0, cx1, fy + 0.15, fy + 0.30, wz0 - 0.1, wz1 + 0.1, rust_cage, 0.0);
+                    b.add_box(cx0, cx1, fy + 0.30, fy + 0.98, wz0 + 0.2, wz0 + 1.15, ac_grey, 0.0);
+                }
+            }
+        }
+        // Exposed vertical drainage/water pipes on outer corners + bold street-facing vertical HK Neon Sign!
+        b.add_box(outer_x - 0.14, outer_x + 0.14, 0.1, top_h + 0.5, outer_z - 0.14, outer_z + 0.14, rust_cage, 0.0);
+        let vn_col = neon_palette[(bi + 1) % neon_palette.len()];
+        let vn_z0 = outer_z.min(outer_z + outer_z_sgn * 1.45);
+        let vn_z1 = outer_z.max(outer_z + outer_z_sgn * 1.45);
+        let vn_x = if inward_sgn > 0.0 { x1 - 1.2 } else { x0 + 1.2 };
+        let vn_top = (top_h - 1.2).min(14.5);
+        if vn_top > 5.5 {
+            b.add_box(vn_x - 0.14, vn_x + 0.14, 4.6, vn_top, vn_z0, vn_z1, vn_col, 0.98);
+        }
+    }
+
+    // Glowing Illuminated Yokocho Entrance Archway Gates (`横丁ゲート・赤提灯アーチ`) spanning BOTH street mouths!
+    for &gz in &[-11.35f64, 11.35f64] {
+        // Steel gate pillars + glowing neon marquee header beam (`y: 4.2..5.5`) + hanging red lanterns!
+        b.add_box(-2.05, -1.70, 0.10, 5.6, gz - 0.18, gz + 0.18, rust_cage, 0.0);
+        b.add_box(1.70, 2.05, 0.10, 5.6, gz - 0.18, gz + 0.18, rust_cage, 0.0);
+        let gate_col = if gz > 0.0 { neon_palette[0] } else { neon_palette[1] };
+        b.add_box(-2.15, 2.15, 4.35, 5.55, gz - 0.22, gz + 0.22, gate_col, 0.98);
+        for k in -1..=1 {
+            let lx = (k as f64) * 1.05;
+            b.add_box(lx - 0.22, lx + 0.22, 3.55, 4.28, gz - 0.22, gz + 0.22, red_lantern, 0.98);
+        }
+    }
+
+    // Open-Air Yatai Street Food Stalls (`屋台`) nestled inside the cross-alley bays!
+    for &(yx, yz, canopy_col) in &[
+        (-6.5, 0.0, noren_red),
+        ( 6.8, 0.0, noren_indigo),
+    ] {
+        // Wooden counter + warm lit interior grill + pitched canvas awning + red stools
+        b.add_box(yx - 1.7, yx + 1.7, 0.12, 1.05, yz - 0.75, yz + 0.75, wood_dark, 0.0);
+        b.add_box(yx - 1.4, yx + 1.4, 1.05, 1.35, yz - 0.45, yz + 0.45, warm_glow, 0.65);
+        b.add_box(yx - 1.9, yx + 1.9, 2.35, 2.75, yz - 1.05, yz + 1.05, canopy_col, 0.0);
+        for &px in &[yx - 1.75, yx + 1.75] {
+            for &pz in &[yz - 0.85, yz + 0.85] {
+                b.add_box(px - 0.06, px + 0.06, 0.12, 2.40, pz - 0.06, pz + 0.06, wood_dark, 0.0);
+            }
+        }
+        // 3 Red vinyl counter stools
+        for si in 0..3 {
+            let sx = yx - 1.0 + (si as f64) * 1.0;
+            b.add_box(sx - 0.22, sx + 0.22, 0.12, 0.62, yz + 0.95, yz + 1.35, red_lantern, 0.0);
+        }
+    }
+
+    // Overhead Strings of Glowing Akachochin Paper Lanterns (`赤提灯`) & Tangled Black Cables spanning the Alley!
+    for li in 0..6 {
+        let lz = -9.5 + (li as f64) * 3.8;
+        // Dark power cable spanning left-to-right across the narrow alley
+        b.add_box(-2.0, 2.0, 3.95, 4.03, lz - 0.04, lz + 0.04, cable_blk, 0.0);
+        b.add_box(-2.0, 2.0, 8.6, 8.69, lz - 0.06, lz + 0.06, cable_blk, 0.0);
+        // 3 hanging glowing lanterns per wire (alternating crimson & warm amber!)
+        for k in -1..=1 {
+            let lx = (k as f64) * 0.95;
+            let l_col = if (li + (k + 1) as usize) % 2 == 0 { red_lantern } else { gold_lantern };
+            b.add_box(lx - 0.18, lx + 0.18, 3.35, 3.90, lz - 0.18, lz + 0.18, l_col, 0.95);
+        }
+    }
+    // Overhead Kowloon concrete/steel skybridge linking opposing upper tenements in Metropolises!
+    if tall_metropolis {
+        b.add_box(-2.2, 2.2, 11.4, 14.2, -6.2, -3.6, conc_grime, 0.0);
+        b.add_box(-2.2, 2.2, 12.1, 13.4, -6.32, -3.48, warm_glow, 0.45);
+    }
+
+    // Rich dynamic night lights (`CityLightUBO`) bathing the yokocho alley in warm amber & HK neon!
+    b.push_light(0.0, 4.2, 7.5, 3.0);  // crimson lantern wash
+    b.push_light(0.0, 4.2, 0.0, 5.0);  // warm gold intersection glow
+    b.push_light(0.0, 4.2, -7.5, 4.0); // cyan neon wash
+    b.push_light(-6.5, 3.2, 0.0, 3.0); // yatai stall glow
+    b.push_light(6.8, 3.2, 0.0, 5.0);  // yatai stall glow
+    b.push_light(0.0, 9.5, 3.0, 7.0);  // upper magenta neon glow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

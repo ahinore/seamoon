@@ -2591,10 +2591,23 @@ void main() {
   vec3 ln = aNormal;
   float flag = aColFlag.a;
 
-  // Smooth GPU-animated wing-flapping for 3D Boids migratory birds (`flag = -8/-9`),
-  // wheel spin & front-wheel steering for PlayerBuggy (`flag = -4..-7`),
-  // and walking stride for voxel pedestrians & wild quadrupeds (`flag = -2 / -3`)!
-  if (flag < -7.5) {
+  // Smooth GPU-animated bi-parting train/bus sliding doors (`flag = -11 / -12`),
+  // hinged swinging car doors (`flag = -10`), Boids bird wings (`flag = -8 / -9`),
+  // PlayerBuggy spinning/steering wheels (`flag = -4..-7`), and walking/sitting citizens (`flag = -2 / -3`)!
+  if (flag < -10.5) {
+    float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
+    float slideDir = (flag < -11.5) ? 1.0 : -1.0;
+    lp.z += slideDir * doorOpen * 0.68;
+  } else if (flag < -9.5) {
+    float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
+    vec3 hinge = vec3(0.90, 0.72, 0.62);
+    vec3 rel = lp - hinge;
+    float ang = doorOpen * 1.18;
+    float ca = cos(ang), sa = sin(ang);
+    rel = vec3(rel.x * ca - rel.z * sa, rel.y, rel.x * sa + rel.z * ca);
+    ln = vec3(ln.x * ca - ln.z * sa, ln.y, ln.x * sa + ln.z * ca);
+    lp = hinge + rel;
+  } else if (flag < -7.5) {
     float side = (flag < -8.5) ? 1.0 : -1.0;
     vec3 pivot = vec3(side * 0.16, 0.10, 0.05);
     vec3 rel = lp - pivot;
@@ -2625,9 +2638,13 @@ void main() {
     lp = vec3(wx, wy, wz) + rel;
   } else if (flag < -1.5) {
     float sgn = (flag < -2.5) ? -1.0 : 1.0;
-    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : 0.48;
-    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
+    float sitAmt = clamp(iTintPad.w, 0.0, 1.0);
+    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : (0.48 * (1.0 - sitAmt));
+    float walkAng = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
     float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
+    // Seated / boarding pose bends legs forward onto car floor & arms toward steering wheel!
+    float sitAng = (lp.y > 0.79) ? (-0.75 * sitAmt) : (-1.38 * sitAmt);
+    float ang = walkAng + sitAng;
     float dy = lp.y - pivotY;
     float ca = cos(ang), sa = sin(ang);
     lp.y = pivotY + dy * ca - lp.z * sa;
@@ -2689,8 +2706,12 @@ void main() {
     col *= iTintPad.rgb; // painted car/bus/truck/train/jacket/animal/hull body!
   } else if (flag < -1.5 && flag > -3.5 && aPos.y > 0.79) {
     col *= iTintPad.rgb; // painted pedestrian sleeves!
-  } else if (flag < -7.5 && abs(aPos.x) < 0.85) {
+  } else if (flag < -7.5 && flag > -9.5 && abs(aPos.x) < 0.85) {
     col *= iTintPad.rgb; // bird inner-wing plumage tint (dark wingtips stay crisp)!
+  } else if (flag < -9.5 && flag > -10.5 && aPos.y < 0.96) {
+    col *= iTintPad.rgb; // hinged car door lower painted panel!
+  } else if (flag < -10.5 && aPos.y >= 1.24 && aPos.y <= 1.74) {
+    col *= iTintPad.rgb; // sliding train/bus door livery stripe!
   }
 
   vec3 up = uPlanetUpTime.xyz;
@@ -3778,7 +3799,19 @@ void main() {
 
   vec3 lp = aPos;
   float flag = aColFlag.a;
-  if (flag < -7.5) {
+  if (flag < -10.5) {
+    float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
+    float slideDir = (flag < -11.5) ? 1.0 : -1.0;
+    lp.z += slideDir * doorOpen * 0.68;
+  } else if (flag < -9.5) {
+    float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
+    vec3 hinge = vec3(0.90, 0.72, 0.62);
+    vec3 rel = lp - hinge;
+    float ang = doorOpen * 1.18;
+    float ca = cos(ang), sa = sin(ang);
+    rel = vec3(rel.x * ca - rel.z * sa, rel.y, rel.x * sa + rel.z * ca);
+    lp = hinge + rel;
+  } else if (flag < -7.5) {
     float side = (flag < -8.5) ? 1.0 : -1.0;
     vec3 pivot = vec3(side * 0.16, 0.10, 0.05);
     vec3 rel = lp - pivot;
@@ -3804,9 +3837,12 @@ void main() {
     lp = vec3(wx, wy, wz) + rel;
   } else if (flag < -1.5) {
     float sgn = (flag < -2.5) ? -1.0 : 1.0;
-    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : 0.48;
-    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
+    float sitAmt = clamp(iTintPad.w, 0.0, 1.0);
+    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : (0.48 * (1.0 - sitAmt));
+    float walkAng = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
     float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
+    float sitAng = (lp.y > 0.79) ? (-0.75 * sitAmt) : (-1.38 * sitAmt);
+    float ang = walkAng + sitAng;
     float dy = lp.y - pivotY;
     float ca = cos(ang), sa = sin(ang);
     lp.y = pivotY + dy * ca - lp.z * sa;

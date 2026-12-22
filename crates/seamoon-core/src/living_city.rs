@@ -245,32 +245,81 @@ impl VoxelActorBuilder {
     }
 }
 
-/// 0. Voxel Passenger Sedan (`4.4 m` long × `1.85 m` wide × `1.5 m` tall).
+/// 0. Voxel Passenger Sedan (`4.4 m` long × `1.85 m` wide × `1.54 m` tall) with
+///    TRUE HOLLOW CABIN INTERIOR (seats, dashboard, steering wheel), round 12-sided wheels,
+///    and an animated HINGED RIGHT-SIDE DOOR (`flag = -10.0`) that swings open 68° for boarding!
 fn build_voxel_sedan() -> (Vec<f32>, Vec<u16>) {
     let mut b = VoxelActorBuilder::new();
     let paint = [1.0, 1.0, 1.0];
     let glass = [0.16, 0.24, 0.34];
-    let tire = [0.10, 0.11, 0.12];
+    let interior = [0.15, 0.16, 0.19];
+    let seat_col = [0.28, 0.24, 0.22];
     let rim = [0.76, 0.78, 0.80];
     let bumper = [0.22, 0.24, 0.27];
+    let handle = [0.78, 0.80, 0.84];
     let head = [1.0, 0.96, 0.82];
     let tail = [1.0, 0.14, 0.10];
 
-    // Lower body chassis + front/rear bumpers
-    b.add_box(-0.92, 0.92, 0.34, 0.94, -2.15, 2.15, paint, -1.0);
+    // Solid front engine bay (`z: 0.62..2.15`), rear trunk (`z: -2.15..-1.02`), floorpan (`y: 0.32..0.46`) & bumpers
+    b.add_box(-0.92, 0.92, 0.34, 0.94, 0.62, 2.15, paint, -1.0);
+    b.add_box(-0.92, 0.92, 0.34, 0.94, -2.15, -1.02, paint, -1.0);
+    b.add_box(-0.92, 0.92, 0.32, 0.46, -1.02, 0.62, interior, 0.0);
     b.add_box(-0.94, 0.94, 0.28, 0.46, 2.05, 2.24, bumper, 0.0);
     b.add_box(-0.94, 0.94, 0.28, 0.46, -2.24, -2.05, bumper, 0.0);
-    // Upper passenger cabin greenhouse
-    b.add_box(-0.78, 0.78, 0.94, 1.48, -1.15, 0.75, paint, -1.0);
-    b.add_box(-0.80, 0.80, 0.98, 1.40, -1.02, 0.62, glass, 0.0);
-    b.add_box(-0.70, 0.70, 0.98, 1.40, -1.18, 0.78, glass, 0.0);
+
+    // Left body flank (`-X`, closed solid side) + Right rear panel (`z: -1.02..-0.30`) leaving
+    // RIGHT DRIVER DOORWAY (`x: +0.76..+0.92, y: 0.46..1.44, z: -0.30..+0.62`) COMPLETELY OPEN!
+    b.add_box(-0.92, -0.78, 0.46, 0.94, -1.02, 0.62, paint, -1.0);
+    b.add_box(0.78, 0.92, 0.46, 0.94, -1.02, -0.30, paint, -1.0);
+    // Right rocker sill under open doorway
+    b.add_box(0.78, 0.92, 0.34, 0.48, -0.30, 0.62, paint, -1.0);
+
+    // Interior Cabin Details visible through the open door & windshield:
+    // Dashboard, steering wheel (right-hand drive Japan!), twin front bucket seats & rear bench!
+    b.add_box(-0.78, 0.78, 0.56, 0.92, 0.42, 0.64, interior, 0.0);
+    b.add_box(0.24, 0.52, 0.78, 1.02, 0.28, 0.40, bumper, 0.0); // steering wheel
+    // Driver (+X) & Passenger (-X) bucket seats
+    for &sx in &[-0.38f32, 0.38f32] {
+        b.add_box(sx - 0.24, sx + 0.24, 0.46, 0.64, -0.20, 0.24, seat_col, 0.0);
+        b.add_box(sx - 0.24, sx + 0.24, 0.62, 1.08, -0.26, -0.10, seat_col, 0.0);
+    }
+    // Rear passenger bench
+    b.add_box(-0.74, 0.74, 0.46, 0.64, -0.96, -0.46, seat_col, 0.0);
+    b.add_box(-0.74, 0.74, 0.64, 1.08, -1.02, -0.84, seat_col, 0.0);
+
+    // Greenhouse Roof Panel (`y: 1.42..1.52`), A/B/C Pillars, Windshield, Rear Window & Left Side Glass!
+    b.add_box(-0.82, 0.82, 1.42, 1.52, -1.06, 0.64, paint, -1.0);
+    // Corner A-pillars & C-pillars + Left B-pillar
+    for &(px0, px1, pz0, pz1) in &[
+        (-0.84f32, -0.74f32, 0.54f32, 0.66f32),
+        (0.74, 0.84, 0.54, 0.66),
+        (-0.84, -0.74, -1.06, -0.92),
+        (0.74, 0.84, -1.06, -0.92),
+        (-0.84, -0.74, -0.34, -0.24),
+        (0.74, 0.84, -0.34, -0.24),
+    ] {
+        b.add_box(px0, px1, 0.94, 1.44, pz0, pz1, paint, -1.0);
+    }
+    // Front windshield, rear glass, left window & right-rear fixed window
+    b.add_box(-0.74, 0.74, 0.96, 1.40, 0.58, 0.66, glass, 0.0);
+    b.add_box(-0.74, 0.74, 0.96, 1.40, -1.06, -0.98, glass, 0.0);
+    b.add_box(-0.85, -0.78, 0.96, 1.40, -0.94, 0.54, glass, 0.0);
+    b.add_box(0.78, 0.85, 0.96, 1.40, -0.94, -0.34, glass, 0.0);
+
+    // Animated HINGED RIGHT-SIDE DOOR (`flag = -10.0`, front hinge at `(0.90, 0.72, 0.62)`)!
+    // Swings smoothly outward 0°..68° in `actor_vs` when `iTintPad.w > 0`!
+    b.add_box(0.81, 0.93, 0.46, 0.95, -0.28, 0.62, paint, -10.0);  // painted lower door body
+    b.add_box(0.80, 0.88, 0.95, 1.40, -0.26, 0.56, glass, -10.0);  // door window glass
+    b.add_box(0.80, 0.89, 1.38, 1.44, -0.28, 0.60, bumper, -10.0); // upper door frame
+    b.add_box(0.92, 0.98, 0.80, 0.87, -0.18, 0.04, handle, -10.0); // chrome door handle
+    b.add_box(0.92, 1.06, 0.94, 1.06, 0.42, 0.56, bumper, -10.0);  // side mirror
+
     // Twin HDR Headlights (+Z) & Red Taillights (-Z)
     b.add_box(-0.78, -0.44, 0.56, 0.78, 2.12, 2.21, head, 1.0);
     b.add_box(0.44, 0.78, 0.56, 0.78, 2.12, 2.21, head, 1.0);
     b.add_box(-0.78, -0.44, 0.58, 0.78, -2.21, -2.12, tail, 2.0);
     b.add_box(0.44, 0.78, 0.58, 0.78, -2.21, -2.12, tail, 2.0);
     // 4 Round 12-Sided Voxel Wheels with Silver Alloy Rims
-    let _ = tire;
     for &(wx, wz, out_sgn) in &[
         (-0.92f32, 1.32f32, -1.0f32),
         (0.92f32, 1.32f32, 1.0f32),
@@ -282,20 +331,33 @@ fn build_voxel_sedan() -> (Vec<f32>, Vec<u16>) {
     b.finish()
 }
 
-/// 1. Voxel City Transit Bus (`9.4 m` long × `2.4 m` wide × `3.1 m` tall) with glowing cabin windows!
+/// 1. Voxel City Transit Bus (`9.4 m` long × `2.4 m` wide × `3.1 m` tall) with hollow boarding vestibule,
+///    glowing cabin windows, and animated sliding boarding door (`flag = -11.0`)!
 fn build_voxel_bus() -> (Vec<f32>, Vec<u16>) {
     let mut b = VoxelActorBuilder::new();
     let paint = [1.0, 1.0, 1.0];
     let cream = [0.92, 0.93, 0.90];
     let win_lit = [1.0, 0.90, 0.66];
-    let tire = [0.10, 0.11, 0.12];
+    let interior = [0.24, 0.26, 0.30];
+    let rim = [0.76, 0.78, 0.80];
 
-    // Lower painted skirt + upper cream body + roof AC pod
-    b.add_box(-1.20, 1.20, 0.42, 1.42, -4.65, 4.65, paint, -1.0);
-    b.add_box(-1.20, 1.20, 1.42, 2.95, -4.65, 4.65, cream, 0.0);
+    // Main bus body behind front entry vestibule (`z: -4.65..2.35`) + floor & roof across full length
+    b.add_box(-1.20, 1.20, 0.42, 1.42, -4.65, 2.35, paint, -1.0);
+    b.add_box(-1.20, 1.20, 1.42, 2.95, -4.65, 2.35, cream, 0.0);
+    // Hollow front boarding vestibule (`z: 2.35..4.65`, OPEN on +X right side `z: 2.45..3.85`!)
+    b.add_box(-1.20, 1.20, 0.42, 0.62, 2.35, 4.65, interior, 0.0);
+    b.add_box(-1.20, -0.95, 0.62, 2.95, 2.35, 4.65, cream, 0.0);
+    b.add_box(-1.20, 1.20, 0.42, 1.42, 3.85, 4.65, paint, -1.0);
+    b.add_box(-1.20, 1.20, 2.55, 2.95, 2.35, 4.65, cream, 0.0);
     b.add_box(-0.78, 0.78, 2.95, 3.22, -1.8, 1.8, [0.74, 0.76, 0.78], 0.0);
+    // Illuminated vestibule interior ceiling & driver seat
+    b.add_box(-0.85, 0.85, 2.46, 2.56, 2.50, 3.80, win_lit, 1.0);
+    b.add_box(-0.85, -0.25, 0.62, 1.48, 3.15, 3.85, [0.22, 0.30, 0.44], 0.0);
+    // Animated Sliding Passenger Boarding Door (`flag = -11.0`, slides `-Z` when opening!)
+    b.add_box(1.10, 1.22, 0.56, 1.42, 2.45, 3.85, paint, -11.0);
+    b.add_box(1.10, 1.22, 1.42, 2.52, 2.45, 3.85, [0.22, 0.34, 0.46], -11.0);
     // Panoramic illuminated side windows & front windshield + amber destination LED
-    b.add_box(-1.23, 1.23, 1.54, 2.48, -4.15, 4.15, win_lit, 1.0);
+    b.add_box(-1.23, 1.23, 1.54, 2.48, -4.15, 2.20, win_lit, 1.0);
     b.add_box(-1.05, 1.05, 1.40, 2.52, 4.62, 4.70, [0.22, 0.34, 0.46], 0.0);
     b.add_box(-0.75, 0.75, 2.56, 2.86, 4.64, 4.72, [1.0, 0.72, 0.18], 1.0);
     // Headlights & Taillights
@@ -303,9 +365,9 @@ fn build_voxel_bus() -> (Vec<f32>, Vec<u16>) {
     b.add_box(0.62, 1.02, 0.62, 0.92, 4.64, 4.72, [1.0, 0.96, 0.82], 1.0);
     b.add_box(-1.02, -0.66, 0.68, 1.05, -4.72, -4.64, [1.0, 0.14, 0.10], 2.0);
     b.add_box(0.66, 1.02, 0.68, 1.05, -4.72, -4.64, [1.0, 0.14, 0.10], 2.0);
-    // 4 Heavy Bus Wheels
-    for &(wx, wz) in &[(-1.18, 2.95), (1.18, 2.95), (-1.18, -2.85), (1.18, -2.85)] {
-        b.add_box(wx - 0.18, wx + 0.18, 0.0, 0.88, wz - 0.44, wz + 0.44, tire, 0.0);
+    // 4 Round Heavy Bus Wheels
+    for &(wx, wz, os) in &[(-1.16, 2.95, -1.0), (1.16, 2.95, 1.0), (-1.16, -2.85, -1.0), (1.16, -2.85, 1.0)] {
+        b.add_round_wheel(wx, 0.44, wz, 0.44, 0.25, 0.18, os, rim, 0.0);
     }
     b.finish()
 }
@@ -339,27 +401,87 @@ fn build_voxel_truck() -> (Vec<f32>, Vec<u16>) {
     b.finish()
 }
 
-/// 3. Voxel Commuter / Express Passenger Train Car (`11.0 m` long × `2.8 m` wide × `3.6 m` tall).
+/// 3. Voxel Commuter / Express Passenger Train Car (`11.0 m` long × `2.8 m` wide × `3.68 m` tall)
+///    with TRUE HOLLOW ILLUMINATED CABIN, longitudinal blue commuter benches, silver handrails,
+///    and 4 pairs of animated BI-PARTING SLIDING DOORS (`flag = -11.0 / -12.0`) that slide wide open at stations!
 fn build_voxel_train_car() -> (Vec<f32>, Vec<u16>) {
     let mut b = VoxelActorBuilder::new();
     let body = [0.92, 0.94, 0.96];
     let paint = [1.0, 1.0, 1.0];
     let roof = [0.64, 0.68, 0.72];
     let bogie = [0.18, 0.20, 0.23];
+    let floor_col = [0.74, 0.75, 0.78];
+    let seat_blue = [0.18, 0.36, 0.68];
+    let pole_col = [0.80, 0.82, 0.85];
     let win_lit = [1.0, 0.91, 0.68];
+    let door_glass = [0.22, 0.34, 0.46];
 
-    // Underframe & twin rail bogies
-    b.add_box(-1.18, 1.18, 0.18, 0.88, -5.1, 5.1, bogie, 0.0);
-    // Sleek stainless/white carbody + vivid regional stripe + rooftop HVAC pods
-    b.add_box(-1.38, 1.38, 0.88, 3.42, -5.35, 5.35, body, 0.0);
-    b.add_box(-1.41, 1.41, 1.25, 1.72, -5.36, 5.36, paint, -1.0);
+    // Underframe, twin rail bogies & continuous interior cabin floor (`y: 0.82..1.02`)
+    b.add_box(-1.18, 1.18, 0.18, 0.86, -5.1, 5.1, bogie, 0.0);
+    b.add_box(-1.38, 1.38, 0.86, 1.04, -5.35, 5.35, floor_col, 0.0);
+    // Front & rear driver cabs (`z: -5.35..-3.95` and `3.95..5.35`)
+    b.add_box(-1.38, 1.38, 1.04, 3.42, -5.35, -3.95, body, 0.0);
+    b.add_box(-1.38, 1.38, 1.04, 3.42, 3.95, 5.35, body, 0.0);
+    b.add_box(-1.41, 1.41, 1.25, 1.72, -5.36, -3.95, paint, -1.0);
+    b.add_box(-1.41, 1.41, 1.25, 1.72, 3.95, 5.36, paint, -1.0);
+
+    // Roof ceiling, illuminated interior LED strip & rooftop HVAC pods
+    b.add_box(-1.38, 1.38, 3.16, 3.44, -3.95, 3.95, body, 0.0);
+    b.add_box(-0.62, 0.62, 3.06, 3.16, -3.80, 3.80, win_lit, 1.0); // warm lit cabin ceiling!
     b.add_box(-1.26, 1.26, 3.42, 3.68, -5.25, 5.25, roof, 0.0);
     b.add_box(-0.78, 0.78, 3.68, 3.92, -2.4, 2.4, [0.76, 0.78, 0.80], 0.0);
-    // Warm glowing passenger windows along both flanks + front cab headlights!
-    for wi in 0..4 {
-        let wz = -3.9 + (wi as f32) * 2.6;
-        b.add_box(-1.42, 1.42, 1.92, 2.86, wz - 0.92, wz + 0.92, win_lit, 1.0);
+
+    // Side Wall Panels BETWEEN the 2 wide open bi-parting doorway bays (`z: -3.15..-1.65` and `1.65..3.15`)!
+    // Solid panels at: `[-3.95..-3.15]`, `[-1.65..+1.65]` (center window bay!), and `[+3.15..+3.95]`
+    for &(z0, z1, has_win) in &[(-3.95f32, -3.15f32, false), (-1.65, 1.65, true), (3.15, 3.95, false)] {
+        for &sx in &[-1.0f32, 1.0f32] {
+            let x0 = if sx < 0.0 { -1.38 } else { 1.22 };
+            let x1 = if sx < 0.0 { -1.22 } else { 1.38 };
+            b.add_box(x0, x1, 1.04, 3.16, z0, z1, body, 0.0);
+            let st0 = if sx < 0.0 { -1.41 } else { 1.36 };
+            let st1 = if sx < 0.0 { -1.36 } else { 1.41 };
+            b.add_box(st0, st1, 1.25, 1.72, z0, z1, paint, -1.0);
+            if has_win {
+                let wx0 = if sx < 0.0 { -1.42 } else { 1.20 };
+                let wx1 = if sx < 0.0 { -1.20 } else { 1.42 };
+                b.add_box(wx0, wx1, 1.92, 2.86, z0 + 0.25, z1 - 0.25, win_lit, 1.0);
+            }
+        }
     }
+    // Interior Longitudinal Commuter Bench Seats & Vertical Grab Poles visible right inside open doors!
+    for &sx in &[-1.0f32, 1.0f32] {
+        let bx0 = if sx < 0.0 { -1.20 } else { 0.72 };
+        let bx1 = if sx < 0.0 { -0.72 } else { 1.20 };
+        b.add_box(bx0, bx1, 1.04, 1.48, -1.55, 1.55, seat_blue, 0.0);
+        let back0 = if sx < 0.0 { -1.20 } else { 1.08 };
+        let back1 = if sx < 0.0 { -1.08 } else { 1.20 };
+        b.add_box(back0, back1, 1.48, 2.02, -1.55, 1.55, seat_blue, 0.0);
+    }
+    for &pz in &[-1.55f32, 0.0, 1.55] {
+        b.add_box(-0.04, 0.04, 1.04, 3.12, pz - 0.04, pz + 0.04, pole_col, 0.0);
+    }
+
+    // 4 Pairs of Animated BI-PARTING SLIDING DOORS (`flag = -11.0` rear leaf, `-12.0` front leaf)
+    // across BOTH doorway cutouts (`z: -3.15..-1.65` and `1.65..3.15`) on BOTH sides (`±X`)!
+    for &dz_center in &[-2.40f32, 2.40f32] {
+        for &sx in &[-1.0f32, 1.0f32] {
+            let x0 = if sx < 0.0 { -1.36 } else { 1.24 };
+            let x1 = if sx < 0.0 { -1.24 } else { 1.36 };
+            // Rear door leaf (`flag = -11.0` slides `-Z`)
+            b.add_box(x0, x1, 1.04, 1.25, dz_center - 0.74, dz_center - 0.02, body, -11.0);
+            b.add_box(x0, x1, 1.25, 1.72, dz_center - 0.74, dz_center - 0.02, paint, -11.0);
+            b.add_box(x0, x1, 1.72, 1.94, dz_center - 0.74, dz_center - 0.02, body, -11.0);
+            b.add_box(x0, x1, 1.94, 2.84, dz_center - 0.68, dz_center - 0.06, door_glass, -11.0);
+            b.add_box(x0, x1, 2.84, 3.14, dz_center - 0.74, dz_center - 0.02, body, -11.0);
+            // Front door leaf (`flag = -12.0` slides `+Z`)
+            b.add_box(x0, x1, 1.04, 1.25, dz_center + 0.02, dz_center + 0.74, body, -12.0);
+            b.add_box(x0, x1, 1.25, 1.72, dz_center + 0.02, dz_center + 0.74, paint, -12.0);
+            b.add_box(x0, x1, 1.72, 1.94, dz_center + 0.02, dz_center + 0.74, body, -12.0);
+            b.add_box(x0, x1, 1.94, 2.84, dz_center + 0.06, dz_center + 0.68, door_glass, -12.0);
+            b.add_box(x0, x1, 2.84, 3.14, dz_center + 0.02, dz_center + 0.74, body, -12.0);
+        }
+    }
+
     // Front cab window + twin warm headlights & red marker lights
     b.add_box(-1.05, 1.05, 1.92, 2.95, 5.32, 5.42, [0.16, 0.26, 0.36], 0.0);
     b.add_box(-1.05, -0.68, 1.22, 1.54, 5.34, 5.44, [1.0, 0.96, 0.82], 1.0);
@@ -795,6 +917,56 @@ pub fn eval_station_to_station_schedule(
         let prog = eval_leg_progress(t - (t_half_cycle + dwell_s));
         (end_s - prog, -1.0, false)
     }
+}
+
+/// Evaluate exact smooth bi-parting train sliding-door opening `[0.0 .. 1.0]` during station dwells!
+/// Doors smoothly glide open over `0.65 s` upon stopping, stay wide open for boarding/alighting,
+/// and smoothly glide shut `0.65 s` BEFORE the train departs!
+pub fn eval_train_door_open(
+    sim_time: f64,
+    phase_offset_s: f64,
+    start_s: f64,
+    end_s: f64,
+    cruise_speed: f64,
+    accel: f64,
+    dwell_s: f64,
+) -> f32 {
+    let run_dist = (end_s - start_s).max(1.0);
+    let t_acc_full = cruise_speed / accel;
+    let d_acc_full = 0.5 * accel * t_acc_full * t_acc_full;
+    let (t_acc, t_cruise) = if 2.0 * d_acc_full <= run_dist {
+        (t_acc_full, (run_dist - 2.0 * d_acc_full) / cruise_speed)
+    } else {
+        ((run_dist / accel).sqrt(), 0.0)
+    };
+    let t_leg = 2.0 * t_acc + t_cruise;
+    let t_half_cycle = dwell_s + t_leg;
+    let t_cycle = 2.0 * t_half_cycle;
+    let t = (sim_time + phase_offset_s).rem_euclid(t_cycle);
+
+    let dwell_u = if t < dwell_s {
+        Some(t)
+    } else if t >= t_half_cycle && t < t_half_cycle + dwell_s {
+        Some(t - t_half_cycle)
+    } else {
+        None
+    };
+    let Some(u) = dwell_u else {
+        return 0.0;
+    };
+    let ramp = 0.65;
+    let close_start = (dwell_s - ramp - 0.15).max(ramp);
+    let raw = if u < ramp {
+        u / ramp
+    } else if u < close_start {
+        1.0
+    } else if u < close_start + ramp {
+        1.0 - (u - close_start) / ramp
+    } else {
+        0.0
+    };
+    let c = raw.clamp(0.0, 1.0);
+    (c * c * (3.0 - 2.0 * c)) as f32
 }
 
 /// Reusable per-frame collector for dense city-wide simulated traffic & pedestrians.
@@ -1249,6 +1421,11 @@ pub fn populate_cell_trains(
             [0.18, 0.72, 0.34] // Commuter Emerald stripe
         };
         let brake_light = if is_stopped { 1.0 } else { 0.0 };
+        let door_open = if track.is_freight {
+            0.0
+        } else {
+            eval_train_door_open(sim_time, phase_s, start_s, end_s, speed, accel, dwell_s)
+        };
 
         for ci in 0..car_count {
             // Center the 3-car consist symmetrically around `center_s` so when stopped at a station,
@@ -1262,14 +1439,16 @@ pub fn populate_cell_trains(
             } else {
                 ActorKind::TrainCar
             };
-            push_actor_instance(
+            push_actor_instance_full(
                 &mut out_buckets[kind as usize],
                 pos.sub(origin),
                 1.0,
                 fwd,
                 brake_light,
                 up,
+                0.0,
                 train_tint,
+                door_open,
             );
         }
     }
