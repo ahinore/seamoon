@@ -127,11 +127,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     out.prop_lights.extend(lm.lights);
     let mut lm_footprints = lm.footprints;
 
-    // Build Train Stations, Intra-City / Inter-City Railways & Port Freight Rail Spurs!
+    // Build Train Stations, Intra-City / Inter-City Railways, Level Crossings (`踏切`) & Port Freight Rail Spurs!
     if has_roads || !lm.access_points.is_empty() {
         let rail = build_cell_rail_network(
             key,
             &terrain_cache,
+            &road_net.segments,
             &city_hubs,
             &lm.access_points,
             cd,

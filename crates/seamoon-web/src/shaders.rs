@@ -2708,7 +2708,13 @@ void main() {
   float specStr = 0.22;
   float specPow = 28.0;
 
-  if (emisFlag > 8.5) {
+  if (emisFlag > 9.5) {
+    // Alternating Flashing Red Railroad Crossing Warning Lamps (`踏切警報灯`: 10.0 = Left, 11.0 = Right!)
+    float phase = (emisFlag > 10.5) ? 3.14159265 : 0.0;
+    float on = step(0.0, sin(uPlanetUpTime.w * 7.2 + phase));
+    albedo = baseCol * mix(0.18, 0.65, on);
+    emissive = baseCol * on * (3.6 + 6.5 * night);
+  } else if (emisFlag > 8.5) {
     // Iconic Landmark Illumination: Eiffel Tower champagne-gold sparkle, Ferris wheel neon, lighthouse beacon, flare!
     float shimmer = 0.78 + 0.32 * sin(uPlanetUpTime.w * 2.4 + vWorld.x * 0.09 + vWorld.y * 0.14);
     albedo = baseCol;

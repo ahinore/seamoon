@@ -17,7 +17,7 @@
 
 use crate::math::DVec3;
 use crate::noise::hash3a;
-use crate::road_net::{tangent_to_dir, CellTerrainCache, CityHubInfo};
+use crate::road_net::{tangent_to_dir, CellTerrainCache, CityHubInfo, RoadSegment};
 use crate::street_props::PROP_VERTEX_STRIDE;
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
@@ -148,6 +148,139 @@ impl<'a> RailBuilder<'a> {
         self.push_quad(p011, p111, p110, p010, u, col, emis);
         self.push_quad(p000, p100, p101, p001, u.scale(-1.0), col, emis);
     }
+
+    /// Emit a thick 3D beam strut connecting local points `a` and `b` with half-width `hw`.
+    fn add_strut(&mut self, a: [f64; 3], b: [f64; 3], hw: f64, col: [f32; 3], emis: f32) {
+        let pa = self.pt(a[0], a[1], a[2]);
+        let pb = self.pt(b[0], b[1], b[2]);
+        let dv = pb.sub(pa);
+        let len = dv.len();
+        if len < 1e-3 {
+            return;
+        }
+        let dir = dv.scale(1.0 / len);
+        let ref_v = if dir.dot(self.up).abs() < 0.92 { self.up } else { self.right };
+        let u = ref_v.cross(dir).normalize().scale(hw);
+        let v = dir.cross(u).normalize().scale(hw);
+
+        let a0 = pa.sub(u).sub(v);
+        let a1 = pa.add(u).sub(v);
+        let a2 = pa.add(u).add(v);
+        let a3 = pa.sub(u).add(v);
+        let b0 = pb.sub(u).sub(v);
+        let b1 = pb.add(u).sub(v);
+        let b2 = pb.add(u).add(v);
+        let b3 = pb.sub(u).add(v);
+
+        let nu = u.normalize();
+        let nv = v.normalize();
+        self.push_quad(a0, a1, b1, b0, nv.scale(-1.0), col, emis);
+        self.push_quad(a1, a2, b2, b1, nu, col, emis);
+        self.push_quad(a2, a3, b3, b2, nv, col, emis);
+        self.push_quad(a3, a0, b0, b3, nu.scale(-1.0), col, emis);
+    }
+}
+
+/// Exact 2D segment-segment intersection test returning `(ix, iz, t_a, t_b)` when two segments properly intersect.
+#[inline]
+fn intersect_seg_2d(
+    ax0: f64, az0: f64, ax1: f64, az1: f64,
+    bx0: f64, bz0: f64, bx1: f64, bz1: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dax = ax1 - ax0;
+    let daz = az1 - az0;
+    let dbx = bx1 - bx0;
+    let dbz = bz1 - bz0;
+    let denom = dax * dbz - daz * dbx;
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let rx = bx0 - ax0;
+    let rz = bz0 - az0;
+    let ta = (rx * dbz - rz * dbx) / denom;
+    let tb = (rx * daz - rz * dax) / denom;
+    if (0.0..=1.0).contains(&ta) && (0.0..=1.0).contains(&tb) {
+        Some((ax0 + dax * ta, az0 + daz * ta, ta, tb))
+    } else {
+        None
+    }
+}
+
+/// Emit one complete Japanese-style Railroad Level Crossing (`踏切`):
+/// - Flush steel/concrete crossing deck (`踏切板`) + yellow/black hazard edges + gentle asphalt approach ramps
+/// - Twin yellow-and-black striped warning signal masts on BOTH road approaches (`+fwd` & `-fwd`)
+/// - Iconic X-shaped yellow/black Crossbuck signs (`踏切警標 ×`)
+/// - Twin alternating flashing red warning lamps (`警報灯`, `emis = 10.0 / 11.0`)
+/// - Yellow/black striped crossing gate mechanism box & raised barrier boom arm (`遮断機・遮断桿`)!
+/// Local frame: `+fwd` = along road, `+right` = across road, origin = crossing center at rail height.
+fn emit_railroad_crossing(b: &mut RailBuilder<'_>, road_hw: f64) {
+    let deck_col = [0.24, 0.25, 0.27];
+    let ramp_col = [0.16, 0.17, 0.19];
+    let yellow = [0.96, 0.78, 0.08];
+    let black = [0.12, 0.13, 0.15];
+    let red_lamp = [1.00, 0.14, 0.10];
+    let white = [0.94, 0.95, 0.96];
+
+    let hw = (road_hw + 0.45).clamp(4.0, 10.5);
+
+    // 1. Flush Drivable Grade-Crossing Deck Slab (`踏切板`) + smooth approach aprons!
+    b.add_box(-hw, hw, -0.45, 0.34, -2.35, 2.35, deck_col, 0.0);
+    for i in 0..8 {
+        let x0 = -hw + (i as f64) * (2.0 * hw / 8.0);
+        let x1 = x0 + (2.0 * hw / 8.0);
+        let c = if i % 2 == 0 { yellow } else { black };
+        b.add_box(x0, x1, 0.32, 0.37, 2.15, 2.48, c, 0.0);
+        b.add_box(x0, x1, 0.32, 0.37, -2.48, -2.15, c, 0.0);
+    }
+    b.add_box(-hw, hw, -0.45, 0.16, 2.35, 4.10, ramp_col, 0.0);
+    b.add_box(-hw, hw, -0.45, 0.16, -4.10, -2.35, ramp_col, 0.0);
+
+    // 2. Twin Railroad Crossing Signal Masts + Crossbucks + Alternating Red Lamps + Striped Gates!
+    for &side in &[-1.0f64, 1.0f64] {
+        let mx = side * (road_hw - 0.15).max(3.6);
+        let mz = side * 4.15;
+
+        b.add_box(mx - 0.34, mx + 0.34, -0.85, 0.32, mz - 0.34, mz + 0.34, [0.42, 0.43, 0.44], 0.0);
+        for bi in 0..7 {
+            let y0 = 0.30 + (bi as f64) * 0.50;
+            let y1 = y0 + 0.50;
+            b.add_box(mx - 0.10, mx + 0.10, y0, y1, mz - 0.10, mz + 0.10, if bi % 2 == 0 { yellow } else { black }, 0.0);
+        }
+
+        // Iconic X-shaped Yellow & Black Crossbuck (`踏切警標 ×`) facing approaching traffic!
+        let cb_z = mz + side * 0.14;
+        b.add_strut([mx - 0.72, 2.68, cb_z], [mx + 0.72, 3.72, cb_z], 0.09, yellow, 0.0);
+        b.add_strut([mx - 0.72, 3.72, cb_z], [mx + 0.72, 2.68, cb_z], 0.09, yellow, 0.0);
+        b.add_strut([mx - 0.52, 2.82, cb_z + side * 0.03], [mx + 0.52, 3.58, cb_z + side * 0.03], 0.045, black, 0.0);
+        b.add_strut([mx - 0.52, 3.58, cb_z + side * 0.03], [mx + 0.52, 2.82, cb_z + side * 0.03], 0.045, black, 0.0);
+
+        // Black Horizontal Lamp Crossbar + Twin Alternating Flashing Red Warning Lamps (`警報灯`)!
+        b.add_box(mx - 0.68, mx + 0.68, 2.02, 2.28, mz - 0.12, mz + 0.14, black, 0.0);
+        let lamp_z0 = if side > 0.0 { mz + 0.10 } else { mz - 0.24 };
+        let lamp_z1 = if side > 0.0 { mz + 0.24 } else { mz - 0.10 };
+        b.add_box(mx - 0.62, mx - 0.22, 1.96, 2.34, lamp_z0, lamp_z1, red_lamp, 10.0);
+        b.add_box(mx + 0.22, mx + 0.62, 1.96, 2.34, lamp_z0, lamp_z1, red_lamp, 11.0);
+        b.add_box(mx - 0.34, mx + 0.34, 1.48, 1.82, lamp_z0, lamp_z1, white, 0.0);
+
+        // Crossing Gate Mechanism Box (`遮断機本体`) & Raised Yellow-and-Black Striped Barrier Boom Arm (`遮断桿`)!
+        let gx = mx - side * 0.52;
+        b.add_box(gx - 0.26, gx + 0.26, -0.50, 1.18, mz - 0.26, mz + 0.26, yellow, 0.0);
+        b.add_box(gx - 0.28, gx + 0.28, 0.55, 0.85, mz - 0.28, mz + 0.28, black, 0.0);
+        let boom_len = (road_hw * 0.85).clamp(3.2, 5.2);
+        let tip_x = gx - side * (boom_len * 0.30);
+        let tip_y = 1.05 + boom_len * 0.95;
+        let segs = 6usize;
+        for si in 0..segs {
+            let t0 = (si as f64) / (segs as f64);
+            let t1 = ((si + 1) as f64) / (segs as f64);
+            let p0 = [gx + (tip_x - gx) * t0, 1.05 + (tip_y - 1.05) * t0, mz];
+            let p1 = [gx + (tip_x - gx) * t1, 1.05 + (tip_y - 1.05) * t1, mz];
+            b.add_strut(p0, p1, 0.065, if si % 2 == 0 { yellow } else { black }, 0.0);
+        }
+    }
+
+    let lp = b.pt(0.0, 3.6, 0.0);
+    b.lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 0.0]);
 }
 
 /// Emit a detailed 3D Train Station (`駅`) aligned along track direction (`+fwd`), with track running at `x = 0`!
@@ -267,10 +400,14 @@ fn sample_rail_elevation_profile(
 
 /// Emit 3D railway track geometry strictly clipped to THIS cell (`clip_m`) so neighboring cells
 /// NEVER draw overlapping rails or duplicate catenary poles!
+/// Automatically detects every exact intersection with `road_segments` and generates a flush
+/// Japanese-style Railroad Level Crossing (`踏切`) while keeping catenary poles off asphalt!
 #[allow(clippy::too_many_arguments)]
 fn emit_rail_geometry(
     out: &mut CellRailNetwork,
     _cache: &CellTerrainCache,
+    road_segments: &[RoadSegment],
+    placed_crossings: &mut Vec<(f64, f64)>,
     cell_dir: DVec3,
     cell_center: DVec3,
     east: DVec3,
@@ -303,7 +440,6 @@ fn emit_rail_geometry(
         }
         let mx = 0.5 * (x0 + x1);
         let mz = 0.5 * (z0 + z1);
-        // Only emit geometry for segments whose midpoint lies inside this cell's clean clip box!
         if mx.abs() > clip_m || mz.abs() > clip_m {
             acc_dist += seg_l;
             continue;
@@ -353,11 +489,59 @@ fn emit_rail_geometry(
             rb.add_box(hw - 0.30, hw, 0.14, 1.05, -0.15, len3 + 0.15, concrete_col, 0.0);
         }
 
+        // Skip catenary pole if it would fall inside any crossing asphalt roadway!
         if acc_dist + len3 >= next_pole && !mobile {
             let local_z = (next_pole - acc_dist).clamp(0.5, len3 - 0.5);
-            rb.add_box(2.15, 2.42, -0.8, 6.6, local_z - 0.14, local_z + 0.14, pole_col, 0.0);
-            rb.add_box(-1.4, 2.35, 5.85, 6.05, local_z - 0.10, local_z + 0.10, pole_col, 0.0);
+            let frac = local_z / len3;
+            let px = x0 + (x1 - x0) * frac;
+            let pz = z0 + (z1 - z0) * frac;
+            let on_road = road_segments.iter().any(|s| s.dist_to_point(px, pz) < s.half_w + 3.2);
+            if !on_road {
+                rb.add_box(2.15, 2.42, -0.8, 6.6, local_z - 0.14, local_z + 0.14, pole_col, 0.0);
+                rb.add_box(-1.4, 2.35, 5.85, 6.05, local_z - 0.10, local_z + 0.10, pole_col, 0.0);
+            }
             next_pole += 46.0;
+        }
+
+        // Detect exact intersections with non-bridge surface roads -> emit Japanese Railroad Level Crossing (`踏切`)!
+        if !bridge && !road_segments.is_empty() {
+            for rseg in road_segments {
+                if rseg.is_bridge {
+                    continue;
+                }
+                if let Some((ix, iz, ta, tb)) = intersect_seg_2d(x0, z0, x1, z1, rseg.x0, rseg.z0, rseg.x1, rseg.z1) {
+                    if placed_crossings.iter().any(|&(ox, oz)| (ix - ox).hypot(iz - oz) < 13.0) {
+                        continue;
+                    }
+                    let rail_h = h_rail[i] + (h_rail[i + 1] - h_rail[i]) * ta;
+                    let road_h = rseg.h0 + (rseg.h1 - rseg.h0) * tb;
+                    if (rail_h - road_h).abs() > 2.5 {
+                        continue;
+                    }
+                    let rlen = rseg.len().max(1.0);
+                    let rdx = (rseg.x1 - rseg.x0) / rlen;
+                    let rdz = (rseg.z1 - rseg.z0) / rlen;
+                    let cd = tangent_to_dir(cell_dir, east, north, ix, iz);
+                    let deck_h = rail_h.max(road_h);
+                    let origin = cd.scale(R_EARTH + deck_h).sub(cell_center);
+                    let cup = cd;
+                    let rfwd_raw = east.scale(rdx).add(north.scale(rdz));
+                    let rfwd = rfwd_raw.sub(cup.scale(rfwd_raw.dot(cup))).normalize();
+                    let rright = rfwd.cross(cup).normalize();
+                    let mut cb = RailBuilder {
+                        verts: &mut out.verts,
+                        indices: &mut out.indices,
+                        lights: &mut out.lights,
+                        origin,
+                        right: rright,
+                        up: cup,
+                        fwd: rfwd,
+                    };
+                    emit_railroad_crossing(&mut cb, rseg.half_w);
+                    placed_crossings.push((ix, iz));
+                    out.footprints.push((ix, iz, rseg.half_w + 6.0));
+                }
+            }
         }
 
         acc_dist += len3;
@@ -431,12 +615,13 @@ fn hash_route_id(a: DVec3, b: DVec3, leg_tag: u64) -> u64 {
     h
 }
 
-/// Build the procedural Railway Network & Train Stations for a canonical L13 cell,
-/// connecting city hubs, stadiums, industrial plants, and coastal container ports!
+/// Build the procedural Railway Network, Train Stations & Railroad Level Crossings (`踏切`)
+/// for a canonical L13 cell, connecting city hubs, stadiums, industrial plants, and coastal container ports!
 #[allow(clippy::too_many_arguments)]
 pub fn build_cell_rail_network(
     key: TileKey,
     cache: &CellTerrainCache,
+    road_segments: &[RoadSegment],
     city_hubs: &[CityHubInfo],
     port_and_ind_points: &[(f64, f64, bool)],
     cell_dir: DVec3,
@@ -446,6 +631,7 @@ pub fn build_cell_rail_network(
     mobile: bool,
 ) -> CellRailNetwork {
     let mut out = CellRailNetwork::default();
+    let mut placed_crossings: Vec<(f64, f64)> = Vec::new();
     let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.50;
     let geom_clip = half_cell_m + 18.0; // Tight clean clip -> ZERO overlapping neighbor rails or double catenary poles!
 
@@ -529,7 +715,7 @@ pub fn build_cell_rail_network(
             let dl = (b.0 - a.0).hypot(b.1 - a.1).max(1.0);
             let a_ext = (a.0 - (b.0 - a.0) / dl * 26.0, a.1 - (b.1 - a.1) / dl * 26.0);
             let b_ext = (b.0 + (b.0 - a.0) / dl * 26.0, b.1 + (b.1 - a.1) / dl * 26.0);
-            emit_rail_geometry(&mut out, cache, cell_dir, cell_center, east, north, &[a_ext, b_ext], geom_clip, mobile);
+            emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &[a_ext, b_ext], geom_clip, mobile);
 
             // Register the FULL Station-A <-> Station-B route with deterministic global `route_id`!
             // `populate_cell_living_actors` deduplicates by `route_id` -> STRICTLY 1 train per line, ZERO collisions,
@@ -580,7 +766,7 @@ pub fn build_cell_rail_network(
                     curve_pts.push((x, z));
                 }
                 if hits_cell {
-                    emit_rail_geometry(&mut out, cache, cell_dir, cell_center, east, north, &curve_pts, geom_clip, mobile);
+                    emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &curve_pts, geom_clip, mobile);
                     let rid = hash_route_id(adir, bdir, 3);
                     register_full_train_route(&mut out, rid, cell_dir, east, north, &curve_pts, false);
                 }
@@ -609,7 +795,7 @@ pub fn build_cell_rail_network(
         };
         if (tx - px).hypot(tz - pz) >= 85.0 {
             let pts = [(px, pz), (0.5 * (px + tx), 0.5 * (pz + tz)), (tx, tz)];
-            emit_rail_geometry(&mut out, cache, cell_dir, cell_center, east, north, &pts, geom_clip, mobile);
+            emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &pts, geom_clip, mobile);
             let pdir = tangent_to_dir(cell_dir, east, north, px, pz);
             let rid = hash_route_id(pdir, tdir, 4);
             register_full_train_route(&mut out, rid, cell_dir, east, north, &pts, true);
@@ -670,7 +856,7 @@ mod tests {
                 let cc = cd.scale(R_EARTH);
                 let (rnet, cache) = build_cell_road_network(k, cd, cc, false);
                 let hubs = collect_nearby_city_hubs(k);
-                let rail = build_cell_rail_network(k, &cache, &hubs, &[], cd, cc, rnet.east, rnet.north, false);
+                let rail = build_cell_rail_network(k, &cache, &rnet.segments, &hubs, &[], cd, cc, rnet.east, rnet.north, false);
                 let vc = rail.verts.len() / PROP_VERTEX_STRIDE;
                 assert_eq!(rail.verts.len() % PROP_VERTEX_STRIDE, 0);
                 assert_eq!(rail.indices.len() % 3, 0);
@@ -684,5 +870,30 @@ mod tests {
         assert!(total_stations >= 1, "expected at least 1 train station near city hub");
         assert!(total_tracks >= 1, "expected railway tracks near city hub");
         assert!(total_verts > 400, "expected detailed station & rail geometry, got {total_verts} verts");
+    }
+
+    #[test]
+    fn test_rail_road_level_crossing_emitter_valid() {
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let mut lights = Vec::new();
+        let mut rb = RailBuilder {
+            verts: &mut verts,
+            indices: &mut indices,
+            lights: &mut lights,
+            origin: DVec3::ZERO,
+            right: DVec3::X,
+            up: DVec3::Y,
+            fwd: DVec3::Z,
+        };
+        emit_railroad_crossing(&mut rb, 6.6);
+        let vc = (verts.len() / PROP_VERTEX_STRIDE) as u32;
+        assert!(vc > 150, "expected detailed crossing deck, crossbucks & gates, got {vc} verts");
+        assert_eq!(verts.len() % PROP_VERTEX_STRIDE, 0);
+        assert_eq!(indices.len() % 3, 0);
+        assert!(indices.iter().all(|&i| i < vc));
+        assert!(verts.iter().all(|v| v.is_finite()));
+        assert!(!lights.is_empty(), "expected crossing night light");
+        assert!(intersect_seg_2d(-10.0, 0.0, 10.0, 0.0, 0.0, -10.0, 0.0, 10.0).is_some());
     }
 }
