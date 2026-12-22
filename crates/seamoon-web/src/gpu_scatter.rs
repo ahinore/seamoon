@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
-    build_all_actor_meshes, populate_cell_living_actors, push_actor_instance, ActorKind,
+    build_all_actor_meshes, populate_cell_living_actors, push_actor_instance_morph, ActorKind,
     ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
@@ -775,31 +775,58 @@ impl GpuScatterSystem {
                 );
             }
         }
-        // Third-Person Voxel Player Buggy (Earth or Moon!)
-        if sim.mode == FlightMode::Buggy && sim.third_person && sim.vehicle.pos_abs.len_sq() > 1.0 {
-            let brake_glow = (sim.vehicle.brake as f32).max(if sim.vehicle.handbrake { 1.0 } else { 0.0 });
-            push_actor_instance(
-                &mut self.actor_scratch[ActorKind::PlayerBuggy as usize],
-                sim.vehicle.pos_abs.sub(sim.origin),
-                1.0,
-                sim.vehicle.body_fwd,
-                brake_glow,
-                sim.vehicle.body_up,
-                [0.92, 0.18, 0.16], // vibrant rally crimson-red!
-            );
-        }
-        // Third-Person Voxel Player Airplane (Cruise Mode!)
-        if sim.mode == FlightMode::Cruise && sim.third_person && sim.aero.pos_abs.len_sq() > 1.0 {
-            let ab_glow = (sim.aero.throttle as f32) + if sim.aero.afterburner { 0.9 } else { 0.0 };
-            push_actor_instance(
-                &mut self.actor_scratch[ActorKind::PlayerAirplane as usize],
-                sim.aero.pos_abs.sub(sim.origin),
-                1.0,
-                sim.aero.body_fwd(),
-                ab_glow,
-                sim.aero.body_up(),
-                [0.14, 0.48, 0.96], // sleek cobalt-blue & white sport jet!
-            );
+        // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)
+        if sim.third_person && (sim.mode == FlightMode::Buggy || sim.mode == FlightMode::Cruise) {
+            let (valid, buggy_pos, aero_pos, fwd, up) = if sim.mode == FlightMode::Buggy {
+                let valid = sim.vehicle.pos_abs.len_sq() > 1.0;
+                let bp = sim.vehicle.pos_abs;
+                let u = sim.vehicle.body_up;
+                (valid, bp, bp.add(u.scale(0.82)), sim.vehicle.body_fwd, u)
+            } else {
+                let valid = sim.aero.pos_abs.len_sq() > 1.0;
+                let ap = sim.aero.pos_abs;
+                let u = sim.aero.body_up();
+                (valid, ap.sub(u.scale(0.82)), ap, sim.aero.body_fwd(), u)
+            };
+            if valid {
+                let m = sim.transform_morph_eased() as f32;
+                if m < 0.985 {
+                    let brake_glow = if sim.mode == FlightMode::Buggy {
+                        (sim.vehicle.brake as f32).max(if sim.vehicle.handbrake { 1.0 } else { 0.0 })
+                    } else {
+                        0.0
+                    };
+                    let morph_pack = if m > 0.005 { -m } else { 0.0 };
+                    push_actor_instance_morph(
+                        &mut self.actor_scratch[ActorKind::PlayerBuggy as usize],
+                        buggy_pos.sub(sim.origin),
+                        1.0,
+                        fwd,
+                        brake_glow,
+                        up,
+                        morph_pack,
+                        [0.92, 0.18, 0.16], // vibrant rally crimson-red!
+                    );
+                }
+                if m > 0.015 {
+                    let ab_glow = if sim.mode == FlightMode::Cruise {
+                        (sim.aero.throttle as f32) + if sim.aero.afterburner { 0.9 } else { 0.0 }
+                    } else {
+                        0.45
+                    };
+                    let morph_pack = if m < 0.995 { m } else { 0.0 };
+                    push_actor_instance_morph(
+                        &mut self.actor_scratch[ActorKind::PlayerAirplane as usize],
+                        aero_pos.sub(sim.origin),
+                        1.0,
+                        fwd,
+                        ab_glow,
+                        up,
+                        morph_pack,
+                        [0.14, 0.48, 0.96], // sleek cobalt-blue & white sport jet!
+                    );
+                }
+            }
         }
         for i in 0..NUM_ACTOR_KINDS {
             self.actors[i].scratch.clear();

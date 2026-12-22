@@ -27,9 +27,9 @@ const errBanner = document.getElementById('err-banner') as HTMLDivElement;
 const FLIGHT_HELP_TEXT =
   'クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / T: 時間 / V: 画質 / M: 地図 / H: 詳細';
 const CRUISE_HELP_TEXT =
-  'W/S: 機首上下 / A・D: ロール旋回 / Z・X: ラダー / E・Q: スロットル / Shift: アフターバーナー / F: 3人称・1人称切替 / C: クルーズ解除 / T: 時間 / M: 地図 / H: 詳細';
+  'W/S: 機首上下 / A・D: ロール旋回 / Z・X: ラダー / E・Q: スロットル / Shift: AB / G・B: バギーへ変形 / F: 視点切替 / C: 解除 / T: 時間 / M: 地図';
 const BUGGY_HELP_TEXT =
-  'W: アクセル / S: ブレーキ・後退 / A・D: ステア / Space: サイドブレーキ(ドリフト) / Shift: ターボ / F: 3人称・1人称切替 / マウス: 周囲視点 / B: バギー解除 / T: 時間 / M: 地図 / H: 詳細';
+  'W: アクセル / S: ブレーキ・後退 / A・D: ステア / Space: ドリフト / Shift: ターボ / G・C: 飛行機へ変形 / F: 視点切替 / B: 解除 / T: 時間 / M: 地図';
 
 function showError(err: unknown) {
   errBanner.style.display = 'block';
@@ -120,6 +120,7 @@ async function boot() {
     switch (e.code) {
       case 'KeyC': engine.toggle_cruise(); syncButtons(); break;
       case 'KeyB': engine.toggle_buggy(); syncButtons(); break;
+      case 'KeyG': engine.transform_craft(); syncButtons(); break;
       case 'KeyF': engine.toggle_third_person(); syncButtons(); break;
       case 'KeyP': engine.toggle_voyage(); syncButtons(); break;
       case 'KeyL': engine.toggle_auto_level(); syncButtons(); break;
@@ -156,6 +157,7 @@ async function boot() {
   const btnVoyage = document.getElementById('btn-voyage')!;
   const btnCruise = document.getElementById('btn-cruise')!;
   const btnBuggy = document.getElementById('btn-buggy')!;
+  const btnTransform = document.getElementById('btn-transform')!;
   const btnCam = document.getElementById('btn-cam')!;
   const btnClouds = document.getElementById('btn-clouds')!;
   const btnLevel = document.getElementById('btn-level')!;
@@ -173,6 +175,8 @@ async function boot() {
     const isBuggy = mode === 2;
     btnCruise.classList.toggle('active', isCruise);
     btnBuggy.classList.toggle('active', isBuggy);
+    btnTransform.classList.toggle('active', isCruise || isBuggy);
+    btnTransform.textContent = isBuggy ? '✈ 変形' : isCruise ? '🚗 変形' : '変形';
     btnVoyage.classList.toggle('active', mode === 3);
     btnCam.classList.toggle('active', engine.third_person());
     btnCam.textContent = engine.third_person() ? '3人称' : '1人称';
@@ -191,6 +195,7 @@ async function boot() {
   btnVoyage.addEventListener('click', () => { engine.toggle_voyage(); syncButtons(); });
   btnCruise.addEventListener('click', () => { engine.toggle_cruise(); syncButtons(); });
   btnBuggy.addEventListener('click', () => { engine.toggle_buggy(); syncButtons(); });
+  btnTransform.addEventListener('click', () => { engine.transform_craft(); syncButtons(); });
   btnCam.addEventListener('click', () => { engine.toggle_third_person(); syncButtons(); });
   btnClouds.addEventListener('click', () => { engine.toggle_clouds(); syncButtons(); });
   btnLevel.addEventListener('click', () => { engine.toggle_auto_level(); syncButtons(); });

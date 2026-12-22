@@ -40,6 +40,158 @@ struct VoyageState {
     coast_dir: DVec3,
 }
 
+/// 2nd-Order Spring-Damper 3rd-Person Chase Camera shared seamlessly across Buggy, Airplane,
+/// and mid-motion Buggy ⇄ Airplane transformations!
+///
+/// Uses co-moving relative velocity damping (`a = k*(anchor - pos) - c*(vel - craft_vel_ema)`) so:
+/// - Steady-state flight at any speed (`10..300 m/s`) tracks smoothly without runaway drift;
+/// - Hard acceleration, turbo/afterburner, braking, drifting, and banking produce organic elastic lag!
+#[derive(Clone, Copy, Debug)]
+pub struct ChaseCameraSpring {
+    pub pos: DVec3,
+    pub vel: DVec3,
+    pub look: DVec3,
+    pub look_vel: DVec3,
+    pub up: DVec3,
+    pub craft_vel_ema: DVec3,
+    pub initialized: bool,
+}
+
+impl Default for ChaseCameraSpring {
+    fn default() -> Self {
+        Self {
+            pos: DVec3::ZERO,
+            vel: DVec3::ZERO,
+            look: DVec3::ZERO,
+            look_vel: DVec3::ZERO,
+            up: DVec3::Y,
+            craft_vel_ema: DVec3::ZERO,
+            initialized: false,
+        }
+    }
+}
+
+impl ChaseCameraSpring {
+    pub fn reset(&mut self, cam_pos: DVec3, look_pos: DVec3, up: DVec3, craft_vel: DVec3) {
+        self.pos = cam_pos;
+        self.vel = craft_vel;
+        self.look = look_pos;
+        self.look_vel = craft_vel;
+        self.up = if up.len_sq() > 1e-6 { up.normalize() } else { DVec3::Y };
+        self.craft_vel_ema = craft_vel;
+        self.initialized = true;
+    }
+
+    #[inline]
+    pub fn shift_origin(&mut self, delta: DVec3) {
+        if self.initialized {
+            self.pos = self.pos.add(delta);
+            self.look = self.look.add(delta);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step<F>(
+        &mut self,
+        dt: f64,
+        anchor_pos: DVec3,
+        target_look: DVec3,
+        target_up: DVec3,
+        craft_vel: DVec3,
+        craft_pos: DVec3,
+        on_moon: bool,
+        moon_center: DVec3,
+        surface_fn: &F,
+    ) -> (DVec3, DQuat)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        if !self.initialized || self.pos.dist(anchor_pos) > 120.0 {
+            self.reset(anchor_pos, target_look, target_up, craft_vel);
+        }
+
+        let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+        let planet_r = if on_moon { R_MOON } else { R_EARTH };
+
+        // 4 fixed substeps for unconditional spring-damper stability at any frame rate!
+        let substeps = 4usize;
+        let hdt = dt / (substeps as f64);
+
+        // Position spring: natural freq ~4.69 rad/s, damping ratio zeta ~0.84 (silky elastic lag, zero bounce!)
+        const K_POS: f64 = 22.0;
+        const C_POS: f64 = 7.88;
+        // Look-target spring: slightly stiffer so the craft stays centered while turns feel fluid
+        const K_LOOK: f64 = 42.0;
+        const C_LOOK: f64 = 11.67;
+
+        for _ in 0..substeps {
+            // Lagged craft velocity EMA (`tau = 0.16 s`) creates authentic accel/brake/turn spring stretch!
+            let ema_a = 1.0 - (-hdt / 0.16).exp();
+            self.craft_vel_ema = self.craft_vel_ema.lerp(craft_vel, ema_a);
+
+            let acc_pos = anchor_pos
+                .sub(self.pos)
+                .scale(K_POS)
+                .sub(self.vel.sub(self.craft_vel_ema).scale(C_POS));
+            self.vel = self.vel.add(acc_pos.scale(hdt));
+            self.pos = self.pos.add(self.vel.scale(hdt));
+
+            let acc_look = target_look
+                .sub(self.look)
+                .scale(K_LOOK)
+                .sub(self.look_vel.sub(self.craft_vel_ema).scale(C_LOOK));
+            self.look_vel = self.look_vel.add(acc_look.scale(hdt));
+            self.look = self.look.add(self.look_vel.scale(hdt));
+        }
+
+        // Prevent excessive stretch on extreme impulses so the craft never leaves the viewport
+        let err = self.pos.sub(anchor_pos);
+        let max_stretch = 11.5;
+        let err_len = err.len();
+        if err_len > max_stretch {
+            let dir = err.scale(1.0 / err_len);
+            self.pos = anchor_pos.add(dir.scale(max_stretch));
+            let v_out = self.vel.sub(craft_vel).dot(dir);
+            if v_out > 0.0 {
+                self.vel = self.vel.sub(dir.scale(v_out));
+            }
+        }
+
+        // Keep spring camera strictly above terrain, ocean, roads & viaduct decks!
+        let c_rel = self.pos.sub(body_center);
+        let c_up = c_rel.normalize();
+        let craft_alt = craft_pos.sub(body_center).len() - planet_r;
+        let c_hit = surface_fn(self.pos, craft_alt + 2.5);
+        let min_r = planet_r + c_hit.height_m + 1.20;
+        if c_rel.len() < min_r {
+            self.pos = body_center.add(c_up.scale(min_r));
+            let vn = self.vel.dot(c_up);
+            if vn < 0.0 {
+                self.vel = self.vel.sub(c_up.scale(vn));
+            }
+        }
+
+        // Smooth camera roll/up alignment
+        let up_k = 1.0 - (-dt * 6.5).exp();
+        let tup = if target_up.len_sq() > 1e-6 { target_up.normalize() } else { c_up };
+        self.up = self.up.scale(1.0 - up_k).add(tup.scale(up_k)).normalize();
+
+        let mut look_fwd = self.look.sub(self.pos);
+        if look_fwd.len_sq() < 1e-6 {
+            look_fwd = craft_pos.sub(self.pos);
+        }
+        look_fwd = look_fwd.normalize();
+        let mut look_right = look_fwd.cross(self.up);
+        if look_right.len_sq() < 1e-6 {
+            look_right = look_fwd.cross(c_up);
+        }
+        look_right = look_right.normalize();
+        let look_up = look_right.cross(look_fwd).normalize();
+        let q = DQuat::from_basis(look_right, look_up, look_fwd.neg());
+        (self.pos, q)
+    }
+}
+
 pub struct FlightSim {
     /// Absolute world position of the camera in double precision (Earth center = 0,0,0).
     pub cam_abs: DVec3,
@@ -68,6 +220,11 @@ pub struct FlightSim {
     pub vehicle: VehicleState,
     pub aero: AeroAircraftState,
     pub third_person: bool,
+    /// Smooth Buggy (`0.0`) ⇄ Airplane (`1.0`) 3D mechanical transformation morph factor!
+    pub transform_morph: f64,
+    transform_target: f64,
+    /// Persistent 2nd-order spring-damper 3rd-person chase camera!
+    pub chase_spring: ChaseCameraSpring,
     pub cur_speed_mps: f64,
     pub altitude_m: f64,
     pub agl_m: f64,
@@ -105,6 +262,9 @@ impl FlightSim {
             vehicle: VehicleState::default(),
             aero: AeroAircraftState::default(),
             third_person: true,
+            transform_morph: 0.0,
+            transform_target: 0.0,
+            chase_spring: ChaseCameraSpring::default(),
             cur_speed_mps: 0.0,
             altitude_m: 350.0,
             agl_m: 300.0,
@@ -482,10 +642,24 @@ impl FlightSim {
     {
         self.mode = FlightMode::Buggy;
         self.voyage = None;
+        self.transform_morph = 0.0;
+        self.transform_target = 0.0;
         let fwd = self.cam_fwd();
         let (eye_cam, eye_q) = self.vehicle.reset_at(self.cam_abs, fwd, self.on_moon, self.moon_center, surface_fn);
+        let (anchor, look, up, vel) = self.buggy_chase_anchor(0.0);
+        self.chase_spring.reset(anchor, look, up, vel);
         if self.third_person {
-            let (cp, cq) = self.vehicle.chase_camera(self.on_moon, self.moon_center, surface_fn);
+            let (cp, cq) = self.chase_spring.step(
+                0.0001,
+                anchor,
+                look,
+                up,
+                vel,
+                self.vehicle.pos_abs,
+                self.on_moon,
+                self.moon_center,
+                surface_fn,
+            );
             self.cam_abs = cp;
             self.quat = cq;
         } else {
@@ -497,22 +671,175 @@ impl FlightSim {
 
     /// Enter aerodynamic Cruise flight mode cleanly at current position & heading.
     pub fn enter_cruise(&mut self) {
+        let on_moon = self.on_moon;
+        let mc = self.moon_center;
+        let default_surf = |p: DVec3, _alt: f64| Self::default_surface_hit(p, on_moon, mc);
+        self.enter_cruise_with_surface(&default_surf);
+    }
+
+    /// Enter aerodynamic Cruise flight mode using an explicit surface sampler for chase-camera floor safety.
+    pub fn enter_cruise_with_surface<F>(&mut self, surface_fn: &F)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
         self.mode = FlightMode::Cruise;
         self.voyage = None;
+        self.transform_morph = 1.0;
+        self.transform_target = 1.0;
         let fwd = self.cam_fwd();
         self.aero.reset_at(self.cam_abs, fwd, self.on_moon, self.moon_center);
-        let (cp, cq) = self.aero.camera_transform(self.third_person, self.on_moon, self.moon_center);
-        self.cam_abs = cp;
-        self.quat = cq;
+        let (anchor, look, up, vel) = self.aero_chase_anchor(1.0);
+        self.chase_spring.reset(anchor, look, up, vel);
+        if self.third_person {
+            let (cp, cq) = self.chase_spring.step(
+                0.0001,
+                anchor,
+                look,
+                up,
+                vel,
+                self.aero.pos_abs,
+                self.on_moon,
+                self.moon_center,
+                surface_fn,
+            );
+            self.cam_abs = cp;
+            self.quat = cq;
+        } else {
+            let (cp, cq) = self.aero.camera_transform(false, self.on_moon, self.moon_center);
+            self.cam_abs = cp;
+            self.quat = cq;
+        }
         self.refresh_altitude();
+    }
+
+    /// Mutually transform Buggy ⇄ Airplane while preserving EXACT 3D position, inertial velocity,
+    /// and continuous spring-damper chase camera motion (zero teleport or camera snap)!
+    pub fn transform_craft<F>(&mut self, surface_fn: &F) -> FlightMode
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        let body_center = if self.on_moon { self.moon_center } else { DVec3::ZERO };
+        match self.mode {
+            FlightMode::Buggy => {
+                // Buggy -> Airplane with EXACT 3D inertial velocity!
+                let up = self.vehicle.pos_abs.sub(body_center).normalize();
+                let vel_3d = self.vehicle.vel_horiz.add(up.scale(self.vehicle.vel_up));
+                let aero_pos = self.vehicle.pos_abs.add(up.scale(0.82));
+                let init_throttle = if vel_3d.len() >= 1.5 || self.vehicle.throttle > 0.15 {
+                    0.72
+                } else {
+                    0.45
+                };
+                self.aero.enter_from_inertia(
+                    aero_pos,
+                    vel_3d,
+                    self.vehicle.body_fwd,
+                    self.vehicle.body_up,
+                    init_throttle,
+                    self.vehicle.turbo,
+                    self.on_moon,
+                    self.moon_center,
+                    surface_fn,
+                );
+                self.mode = FlightMode::Cruise;
+                self.voyage = None;
+                self.transform_target = 1.0;
+                // Keep `transform_morph` & `chase_spring` continuous so wings unfold & camera springs back smoothly!
+                if !self.chase_spring.initialized {
+                    let (a, l, u, v) = self.aero_chase_anchor(self.transform_morph_eased());
+                    self.chase_spring.reset(a, l, u, v);
+                }
+            }
+            FlightMode::Cruise => {
+                // Airplane -> Buggy with EXACT 3D inertial velocity (midair ballistic arc or smooth runway roll)!
+                self.vehicle.enter_from_inertia(
+                    self.aero.pos_abs,
+                    self.aero.vel,
+                    self.aero.body_fwd(),
+                    self.on_moon,
+                    self.moon_center,
+                    surface_fn,
+                );
+                self.mode = FlightMode::Buggy;
+                self.voyage = None;
+                self.transform_target = 0.0;
+                if !self.chase_spring.initialized {
+                    let (a, l, u, v) = self.buggy_chase_anchor(self.transform_morph_eased());
+                    self.chase_spring.reset(a, l, u, v);
+                }
+            }
+            _ => {
+                self.enter_buggy_with_surface(surface_fn);
+            }
+        }
+        self.refresh_altitude();
+        self.mode
+    }
+
+    #[inline]
+    pub fn is_transforming(&self) -> bool {
+        (self.transform_morph - self.transform_target).abs() > 0.002
+    }
+
+    #[inline]
+    pub fn transform_morph_eased(&self) -> f64 {
+        let x = self.transform_morph.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    }
+
+    fn buggy_chase_anchor(&self, morph_eased: f64) -> (DVec3, DVec3, DVec3, DVec3) {
+        let body_center = if self.on_moon { self.moon_center } else { DVec3::ZERO };
+        let up = self.vehicle.pos_abs.sub(body_center).normalize();
+        let yaw_off = self.vehicle.cam_look_yaw + self.vehicle.cam_slip_yaw * 0.75;
+        let q_yaw = DQuat::from_axis_angle(up, yaw_off);
+        let trail_dir = q_yaw.rotate_vec(self.vehicle.fwd).normalize();
+        let pitch_add = (-self.vehicle.cam_look_pitch * 0.65).clamp(-0.22, 0.45);
+        let buggy_dist = 9.2 + (self.vehicle.speed_mps * 0.055).min(2.8);
+        let buggy_lift = 3.35 + pitch_add * 4.5;
+        let dist = buggy_dist + (18.0 - buggy_dist) * morph_eased;
+        let lift = buggy_lift + (4.8 - buggy_lift) * morph_eased;
+        let look_ahead = 2.2 + (12.0 - 2.2) * morph_eased;
+        let anchor = self.vehicle.pos_abs.sub(trail_dir.scale(dist)).add(up.scale(lift));
+        let look = self.vehicle.pos_abs.add(up.scale(1.55)).add(self.vehicle.fwd.scale(look_ahead));
+        let vel_3d = self.vehicle.vel_horiz.add(up.scale(self.vehicle.vel_up));
+        (anchor, look, up, vel_3d)
+    }
+
+    fn aero_chase_anchor(&self, morph_eased: f64) -> (DVec3, DVec3, DVec3, DVec3) {
+        let body_center = if self.on_moon { self.moon_center } else { DVec3::ZERO };
+        let up_p = self.aero.pos_abs.sub(body_center).normalize();
+        let fwd = self.aero.body_fwd();
+        let b_up = self.aero.body_up();
+        let bank_w = 0.55 * morph_eased;
+        let target_up = b_up.scale(bank_w).add(up_p.scale(1.0 - bank_w)).normalize();
+        let aero_dist = if self.aero.afterburner { 21.0 } else { 18.0 };
+        let buggy_dist = 9.2 + (self.aero.airspeed_mps * 0.055).min(2.8);
+        let dist = buggy_dist + (aero_dist - buggy_dist) * morph_eased;
+        let lift = 3.35 + (4.8 - 3.35) * morph_eased;
+        let look_ahead = 2.2 + (14.0 - 2.2) * morph_eased;
+        let anchor = self.aero.pos_abs.sub(fwd.scale(dist)).add(target_up.scale(lift));
+        let look = self.aero.pos_abs.add(fwd.scale(look_ahead)).add(up_p.scale(1.2));
+        (anchor, look, target_up, self.aero.vel)
     }
 
     pub fn toggle_third_person(&mut self) -> bool {
         self.third_person = !self.third_person;
         if self.mode == FlightMode::Cruise {
-            let (cp, cq) = self.aero.camera_transform(self.third_person, self.on_moon, self.moon_center);
-            self.cam_abs = cp;
-            self.quat = cq;
+            if self.third_person {
+                let (a, l, u, v) = self.aero_chase_anchor(self.transform_morph_eased());
+                self.chase_spring.reset(a, l, u, v);
+                self.cam_abs = a;
+                self.look_along(l.sub(a), u);
+            } else {
+                let (cp, cq) = self.aero.camera_transform(false, self.on_moon, self.moon_center);
+                self.cam_abs = cp;
+                self.quat = cq;
+            }
+        } else if self.mode == FlightMode::Buggy && self.third_person {
+            let (a, l, u, v) = self.buggy_chase_anchor(self.transform_morph_eased());
+            self.chase_spring.reset(a, l, u, v);
+            self.cam_abs = a;
+            self.look_along(l.sub(a), u);
         }
         self.third_person
     }
@@ -552,17 +879,19 @@ impl FlightSim {
             } else {
                 1.0 - ((d_moon - 12.0e6) / 54.0e6).clamp(0.0, 1.0)
             };
-            self.cam_abs = self.cam_abs.add(moon_delta.scale(capture));
-            self.origin = self.origin.add(moon_delta.scale(capture));
-            self.vehicle.pos_abs = self.vehicle.pos_abs.add(moon_delta.scale(capture));
-            self.aero.pos_abs = self.aero.pos_abs.add(moon_delta.scale(capture));
+            let shift = moon_delta.scale(capture);
+            self.cam_abs = self.cam_abs.add(shift);
+            self.origin = self.origin.add(shift);
+            self.vehicle.pos_abs = self.vehicle.pos_abs.add(shift);
+            self.aero.pos_abs = self.aero.pos_abs.add(shift);
+            self.chase_spring.shift_origin(shift);
         }
 
         let prev_pos = self.cam_abs;
 
         match self.mode {
             FlightMode::Free => self.step_free(dt, inp),
-            FlightMode::Cruise => self.step_cruise(dt, inp),
+            FlightMode::Cruise => self.step_cruise(dt, inp, surface_fn),
             FlightMode::Buggy => self.step_buggy(dt, inp, surface_fn, obstacle_fn),
             FlightMode::Voyage => self.step_voyage(dt),
         }
@@ -695,7 +1024,15 @@ impl FlightSim {
         }
     }
 
-    fn step_cruise(&mut self, dt: f64, inp: &InputState) {
+    fn step_cruise<FS>(&mut self, dt: f64, inp: &InputState, surface_fn: &FS)
+    where
+        FS: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        // Advance 0.85s mechanical transformation morph (`0.0 -> 1.0`)
+        let diff = self.transform_target - self.transform_morph;
+        let max_step = dt / 0.85;
+        self.transform_morph = (self.transform_morph + diff.clamp(-max_step, max_step)).clamp(0.0, 1.0);
+
         let ainp = AeroInput {
             pitch: inp.forward,
             roll: inp.strafe,
@@ -705,10 +1042,27 @@ impl FlightSim {
             look_dx: inp.look_dx,
             look_dy: inp.look_dy,
         };
-        self.aero.step(dt, self.on_moon, self.moon_center, &ainp);
-        let (new_cam, new_q) = self.aero.camera_transform(self.third_person, self.on_moon, self.moon_center);
-        self.cam_abs = new_cam;
-        self.quat = new_q;
+        self.aero.step_with_surface(dt, self.on_moon, self.moon_center, &ainp, surface_fn);
+        if self.third_person {
+            let (anchor, look, up, vel) = self.aero_chase_anchor(self.transform_morph_eased());
+            let (new_cam, new_q) = self.chase_spring.step(
+                dt,
+                anchor,
+                look,
+                up,
+                vel,
+                self.aero.pos_abs,
+                self.on_moon,
+                self.moon_center,
+                surface_fn,
+            );
+            self.cam_abs = new_cam;
+            self.quat = new_q;
+        } else {
+            let (new_cam, new_q) = self.aero.camera_transform(false, self.on_moon, self.moon_center);
+            self.cam_abs = new_cam;
+            self.quat = new_q;
+        }
         self.cruise_speed_mps = self.aero.airspeed_mps;
         self.cruise_bank_rad = self.aero.bank_deg.to_radians();
         self.cruise_pitch_rad = self.aero.pitch_deg.to_radians();
@@ -725,6 +1079,11 @@ impl FlightSim {
         FS: Fn(DVec3, f64) -> SurfaceHit,
         FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
     {
+        // Advance 0.85s mechanical transformation morph (`1.0 -> 0.0`)
+        let diff = self.transform_target - self.transform_morph;
+        let max_step = dt / 0.85;
+        self.transform_morph = (self.transform_morph + diff.clamp(-max_step, max_step)).clamp(0.0, 1.0);
+
         let vinp = VehicleInput {
             throttle_brake: inp.forward,
             steer: inp.strafe,
@@ -748,7 +1107,18 @@ impl FlightSim {
             obstacle_fn,
         );
         if self.third_person {
-            let (cp, cq) = self.vehicle.chase_camera(self.on_moon, self.moon_center, surface_fn);
+            let (anchor, look, up, vel) = self.buggy_chase_anchor(self.transform_morph_eased());
+            let (cp, cq) = self.chase_spring.step(
+                dt,
+                anchor,
+                look,
+                up,
+                vel,
+                self.vehicle.pos_abs,
+                self.on_moon,
+                self.moon_center,
+                surface_fn,
+            );
             self.cam_abs = cp;
             self.quat = cq;
         } else {
@@ -964,13 +1334,74 @@ impl FlightSim {
             };
         }
 
-        // True AGL near plane (keep 0.18m in Buggy mode even when driving across elevated viaduct decks!)
+        // True AGL near plane (keep 0.18m in Buggy or low Cruise even on elevated viaduct decks!)
         let eff_agl = if self.mode == FlightMode::Buggy {
             (self.altitude_m - self.vehicle.chassis_alt).abs().min(self.agl_m.abs())
+        } else if self.mode == FlightMode::Cruise && self.aero.on_ground {
+            2.0
         } else {
             self.agl_m.abs()
         };
         self.near_plane = (eff_agl * 0.06).clamp(0.12, 50_000.0);
         self.far_plane = 6.0e8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spring_chase_camera_lags_smoothly_and_converges() {
+        let flat_road = |_p: DVec3, _alt: f64| SurfaceHit {
+            height_m: 100.0,
+            is_road: true,
+            is_bridge: false,
+            ceiling_m: None,
+            grip_mu: 1.18,
+        };
+        let no_obs = |_p: DVec3, _alt: f64, _r: f64, _b: bool| None;
+        let mut sim = FlightSim::new();
+        sim.cam_abs = DVec3::new(0.0, R_EARTH + 105.0, 0.0);
+        sim.look_along(DVec3::X, DVec3::Y);
+        sim.enter_buggy_with_surface(&flat_road);
+
+        // Hard turbo acceleration -> spring camera must lag behind ideal anchor slightly, then stay smooth!
+        let gas = InputState { forward: 1.0, boost: true, ..Default::default() };
+        let mut max_lag = 0.0f64;
+        for _ in 0..120 {
+            sim.step_with_surface(1.0 / 60.0, &gas, &flat_road, &no_obs);
+            let (anchor, _, _, _) = sim.buggy_chase_anchor(sim.transform_morph_eased());
+            let lag = sim.chase_spring.pos.dist(anchor);
+            max_lag = max_lag.max(lag);
+        }
+        assert!(max_lag > 0.15 && max_lag < 10.0, "expected organic elastic spring lag (0.15..10 m), got {:.3}", max_lag);
+
+        // Transform Buggy -> Airplane while moving!
+        let v_before = sim.vehicle.speed_mps;
+        let cam_before = sim.cam_abs;
+        sim.transform_craft(&flat_road);
+        assert_eq!(sim.mode, FlightMode::Cruise);
+        assert!(sim.is_transforming(), "transform must animate over 0.85s");
+        assert!((sim.aero.airspeed_mps - v_before).abs() < 0.05, "inertia mismatch: before={v_before:.2}, after={:.2}", sim.aero.airspeed_mps);
+
+        // Step 1 frame -> spring camera MUST NOT teleport/snap!
+        let neutral = InputState::default();
+        sim.step_with_surface(1.0 / 60.0, &neutral, &flat_road, &no_obs);
+        let jump_1f = sim.cam_abs.dist(cam_before);
+        assert!(jump_1f < 2.5, "camera snapped on transform! 1-frame jump={:.2}m", jump_1f);
+
+        // Step 60 frames (~1.0s) -> morph finishes cleanly to 1.0!
+        for _ in 0..60 {
+            sim.step_with_surface(1.0 / 60.0, &neutral, &flat_road, &no_obs);
+        }
+        assert!(!sim.is_transforming() && (sim.transform_morph - 1.0).abs() < 1e-6);
+
+        // Transform Airplane -> Buggy -> preserves inertia & starts morphing back 1.0 -> 0.0!
+        let v_aero = sim.aero.airspeed_mps;
+        sim.transform_craft(&flat_road);
+        assert_eq!(sim.mode, FlightMode::Buggy);
+        assert!(sim.is_transforming());
+        assert!((sim.vehicle.speed_mps - v_aero).abs() < 0.15, "airplane->buggy inertia mismatch");
     }
 }

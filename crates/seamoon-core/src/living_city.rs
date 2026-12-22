@@ -373,10 +373,29 @@ pub fn push_actor_instance(
     up: DVec3,
     tint: [f32; 3],
 ) {
+    push_actor_instance_morph(out, pos_rel, scale, fwd, phase_or_brake, up, 0.0, tint);
+}
+
+/// Push one 16-float actor instance with an explicit GPU 3D transformation morph parameter (`iUpPad.w`):
+/// - ` 0.0`: normal steady actor
+/// - `+0.001..+1.0`: morphing PlayerAirplane (`0 = folded inside buggy`, `1 = full jet`)
+/// - `-0.001..-1.0`: morphing PlayerBuggy (`0 = full rally car`, `1 = retracted inside jet`)
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn push_actor_instance_morph(
+    out: &mut Vec<f32>,
+    pos_rel: DVec3,
+    scale: f32,
+    fwd: DVec3,
+    phase_or_brake: f32,
+    up: DVec3,
+    morph_pack: f32,
+    tint: [f32; 3],
+) {
     out.extend_from_slice(&[
         pos_rel.x as f32, pos_rel.y as f32, pos_rel.z as f32, scale,
         fwd.x as f32, fwd.y as f32, fwd.z as f32, phase_or_brake,
-        up.x as f32, up.y as f32, up.z as f32, 0.0,
+        up.x as f32, up.y as f32, up.z as f32, morph_pack,
         tint[0], tint[1], tint[2], 0.0,
     ]);
 }

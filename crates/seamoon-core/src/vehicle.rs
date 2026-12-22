@@ -180,6 +180,89 @@ impl VehicleState {
         (new_cam_abs, q)
     }
 
+    /// Transform seamlessly from Airplane (in-flight or on-ground) into Buggy preserving EXACT 3D position & velocity!
+    /// When airborne, enters a true ballistic gravity arc until the tires touch down on suspension springs!
+    pub fn enter_from_inertia<F>(
+        &mut self,
+        pos_abs: DVec3,
+        vel_world: DVec3,
+        fwd_hint: DVec3,
+        on_moon: bool,
+        moon_center: DVec3,
+        surface_fn: &F,
+    ) where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        *self = Self::default();
+        let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+        let planet_r = if on_moon { R_MOON } else { R_EARTH };
+        let rel = pos_abs.sub(body_center);
+        let up = rel.normalize();
+        let cur_alt = rel.len() - planet_r;
+
+        // Offset -0.82m from airplane fuselage center to buggy tire-contact bottom
+        let desired_alt = cur_alt - 0.82;
+        let hit = surface_fn(pos_abs, desired_alt.max(cur_alt));
+        self.chassis_alt = desired_alt.max(hit.height_m);
+        self.on_road = hit.is_road;
+        self.on_bridge = hit.is_bridge;
+        self.grip_mu = if on_moon { 0.58 } else { hit.grip_mu };
+
+        // Preserve EXACT 3D inertial velocity split into radial vertical + tangent horizontal components!
+        self.vel_up = vel_world.dot(up);
+        self.vel_horiz = vel_world.sub(up.scale(self.vel_up));
+        self.speed_mps = self.vel_horiz.len();
+
+        let mut h_fwd = fwd_hint.sub(up.scale(fwd_hint.dot(up)));
+        if h_fwd.len_sq() < 1e-6 {
+            h_fwd = self.vel_horiz;
+        }
+        if h_fwd.len_sq() < 1e-6 {
+            let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+            h_fwd = ref_a.cross(up);
+        }
+        self.fwd = h_fwd.normalize();
+        let right = self.fwd.cross(up).normalize();
+        self.v_long = self.vel_horiz.dot(self.fwd);
+        self.v_lat = self.vel_horiz.dot(right);
+        self.grounded = (self.chassis_alt <= hit.height_m + 0.42) && (self.vel_up <= 1.2);
+        if self.grounded && self.vel_up < 0.0 {
+            self.vel_up = 0.0;
+        }
+
+        // Pre-select matching gear for inherited speed so high-speed touchdown doesn't slam gear 1!
+        self.gear = if self.v_long < -0.5 {
+            -1
+        } else if self.v_long > 42.0 {
+            6
+        } else if self.v_long > 31.0 {
+            5
+        } else if self.v_long > 22.0 {
+            4
+        } else if self.v_long > 14.0 {
+            3
+        } else if self.v_long > 7.0 {
+            2
+        } else {
+            1
+        };
+        self.rpm = (1400.0 + self.speed_mps * 95.0).clamp(950.0, 6600.0);
+
+        // Align airborne chassis pitch smoothly with velocity trajectory
+        self.ground_pitch = if self.grounded {
+            0.0
+        } else {
+            (self.vel_up / self.speed_mps.max(8.0)).atan().clamp(-0.4, 0.4)
+        };
+        self.pos_abs = body_center.add(up.scale(planet_r + self.chassis_alt));
+        self.body_fwd = self
+            .fwd
+            .scale(self.ground_pitch.cos())
+            .add(up.scale(self.ground_pitch.sin()))
+            .normalize();
+        self.body_up = right.cross(self.body_fwd).normalize();
+    }
+
     /// Step authentic automotive physics with fixed sub-stepping (`<= 1/120 s`) and return updated `(cam_abs, quat)`.
     pub fn step<FS, FO>(
         &mut self,
@@ -412,7 +495,7 @@ impl VehicleState {
             // 4. Longitudinal & Lateral Tire Physics (Pacejka + Weight Transfer + Drift!)
             // -----------------------------------------------------------------
             let mut ax_local;
-            let mut ay_local = 0.0f64;
+            let ay_local;
             let mut yaw_acc = 0.0f64;
 
             if self.grounded {
@@ -537,6 +620,7 @@ impl VehicleState {
                 // Airborne: only light air drag & gentle yaw damping
                 let rho_air = if on_moon { 0.0 } else { 1.225 };
                 ax_local = -0.5 * rho_air * 0.34 * 2.15 * v_long * v_long.abs() / MASS;
+                ay_local = -0.5 * rho_air * 0.45 * 2.15 * v_lat * v_lat.abs() / MASS;
                 yaw_acc = -self.yaw_rate * 1.4;
             }
 
@@ -969,5 +1053,53 @@ mod tests {
         println!("CROSS_CELL_CHECK total_bldgs={} overlaps={}", total_bldgs, overlaps);
         assert!(total_bldgs > 200, "expected city buildings in 5x5 patch");
         assert_eq!(overlaps, 0, "found {} building-on-road overlaps across 25 L13 cells!", overlaps);
+    }
+
+    #[test]
+    fn test_aero_to_buggy_midair_transform_preserves_inertia_and_lands() {
+        let flat_road = |_p: DVec3, _alt: f64| SurfaceHit {
+            height_m: 100.0,
+            is_road: true,
+            is_bridge: false,
+            ceiling_m: None,
+            grip_mu: 1.18,
+        };
+        let no_obs = |_p: DVec3, _alt: f64, _r: f64, _b: bool| None;
+        let mut v = VehicleState::default();
+        let air_pos = DVec3::new(0.0, R_EARTH + 135.82, 0.0); // 35m above road!
+        let air_vel = DVec3::new(62.0, 4.0, 0.0); // climbing slightly at 223 km/h!
+        v.enter_from_inertia(air_pos, air_vel, DVec3::X, false, DVec3::ZERO, &flat_road);
+
+        // 1. Exact midair position & 3D velocity preserved (NO instant ground snap!)
+        assert!(!v.grounded, "midair transform must start airborne");
+        assert!((v.chassis_alt - 135.0).abs() < 0.05, "expected alt=135m, got {}", v.chassis_alt);
+        assert!((v.speed_mps - 62.0).abs() < 0.05, "expected horizontal speed=62 m/s, got {}", v.speed_mps);
+        assert!((v.vel_up - 4.0).abs() < 0.05, "expected vel_up=+4 m/s, got {}", v.vel_up);
+
+        // 2. Coast under gravity -> arcs up slightly, falls ballistically, touches down & keeps rolling!
+        let coast = VehicleInput {
+            throttle_brake: 0.0,
+            steer: 0.0,
+            handbrake: false,
+            boost: false,
+            look_dx: 0.0,
+            look_dy: 0.0,
+        };
+        let mut peaked_higher = false;
+        let mut landed = false;
+        for _ in 0..300 {
+            let p = v.pos_abs;
+            let _ = v.step(1.0 / 60.0, p, false, DVec3::ZERO, &coast, &flat_road, &no_obs);
+            if v.chassis_alt > 135.5 {
+                peaked_higher = true;
+            }
+            if v.grounded {
+                landed = true;
+                break;
+            }
+        }
+        assert!(peaked_higher, "expected upward ballistic arc from +4 m/s initial climb");
+        assert!(landed, "expected buggy to fall under gravity and touch down on road");
+        assert!(v.speed_mps > 40.0, "expected inertial horizontal roll preserved on landing, got {}", v.speed_mps);
     }
 }

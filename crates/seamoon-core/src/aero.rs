@@ -11,6 +11,7 @@
 
 use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
+use crate::road_net::SurfaceHit;
 use crate::terrain::{terrain_height, R_EARTH};
 
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +55,7 @@ pub struct AeroAircraftState {
     pub pitch_deg: f64,     // Nose pitch above horizon (degrees)
     pub g_load: f64,        // Normal load factor (1.0 G in level flight)
     pub is_stalling: bool,
+    pub on_ground: bool,    // True while rolling on road/runway/terrain before liftoff!
 
     // Smooth 3rd-person chase camera state
     chase_fwd: DVec3,
@@ -81,6 +83,7 @@ impl Default for AeroAircraftState {
             pitch_deg: 0.0,
             g_load: 1.0,
             is_stalling: false,
+            on_ground: false,
             chase_fwd: DVec3::new(0.0, 0.0, -1.0),
             chase_up: DVec3::Y,
             cam_orbit_yaw: 0.0,
@@ -153,6 +156,75 @@ impl AeroAircraftState {
         self.pitch_deg = 0.0;
         self.g_load = 1.0;
         self.is_stalling = false;
+        self.on_ground = false;
+        self.chase_fwd = fwd;
+        self.chase_up = true_up;
+        self.cam_orbit_yaw = 0.0;
+        self.cam_orbit_pitch = 0.0;
+    }
+
+    /// Transform seamlessly from Buggy (or moving state) into Aircraft preserving EXACT 3D position & velocity!
+    /// Never teleports upward or snaps speed; supports realistic ground-roll acceleration & runway liftoff!
+    #[allow(clippy::too_many_arguments)]
+    pub fn enter_from_inertia<F>(
+        &mut self,
+        pos_abs: DVec3,
+        vel: DVec3,
+        fwd_hint: DVec3,
+        up_hint: DVec3,
+        init_throttle: f64,
+        afterburner: bool,
+        on_moon: bool,
+        moon_center: DVec3,
+        surface_fn: &F,
+    ) where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+        let planet_r = if on_moon { R_MOON } else { R_EARTH };
+        let rel = pos_abs.sub(body_center);
+        let up_p = rel.normalize();
+        let cur_alt = rel.len() - planet_r;
+        let hit = surface_fn(pos_abs, cur_alt);
+        let min_alt = hit.height_m + 0.85;
+        let clamped_alt = cur_alt.max(min_alt);
+        self.pos_abs = body_center.add(up_p.scale(planet_r + clamped_alt));
+
+        // Build clean orthonormal aircraft attitude aligned with previous chassis heading & up
+        let mut fwd = fwd_hint;
+        if fwd.len_sq() < 1e-6 {
+            fwd = vel.sub(up_p.scale(vel.dot(up_p)));
+        }
+        if fwd.len_sq() < 1e-6 {
+            let ref_a = if up_p.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+            fwd = ref_a.cross(up_p);
+        }
+        fwd = fwd.normalize();
+        let u_ref = if up_hint.len_sq() > 1e-6 && fwd.cross(up_hint).len_sq() > 1e-4 {
+            up_hint.normalize()
+        } else {
+            up_p
+        };
+        let right = fwd.cross(u_ref).normalize();
+        let true_up = right.cross(fwd).normalize();
+        self.quat = DQuat::from_basis(right, true_up, fwd.neg());
+
+        // Preserve EXACT 3D inertial velocity vector (zero artificial speed boost or stop!)
+        self.vel = vel;
+        self.airspeed_mps = vel.len();
+        self.vertical_speed_mps = vel.dot(up_p);
+        self.throttle = init_throttle.clamp(0.08, 1.0);
+        self.afterburner = afterburner;
+        self.omega_pitch = 0.0;
+        self.omega_yaw = 0.0;
+        self.omega_roll = 0.0;
+        self.aoa_deg = 0.0;
+        self.sideslip_deg = 0.0;
+        self.pitch_deg = fwd.dot(up_p).clamp(-1.0, 1.0).asin().to_degrees();
+        self.bank_deg = (-right.dot(up_p)).atan2(true_up.dot(up_p)).to_degrees();
+        self.g_load = 1.0;
+        self.is_stalling = false;
+        self.on_ground = (clamped_alt <= min_alt + 0.45) && (self.vertical_speed_mps <= 1.2);
         self.chase_fwd = fwd;
         self.chase_up = true_up;
         self.cam_orbit_yaw = 0.0;
@@ -185,7 +257,7 @@ impl AeroAircraftState {
         }
     }
 
-    /// Advance 6-DOF aerodynamic flight physics using 4× fixed-size substeps for numerical stability.
+    /// Advance 6-DOF aerodynamic flight physics using default planet terrain surface.
     pub fn step(
         &mut self,
         dt: f64,
@@ -193,6 +265,37 @@ impl AeroAircraftState {
         moon_center: DVec3,
         inp: &AeroInput,
     ) {
+        let default_surf = |p: DVec3, _alt: f64| {
+            let body_center = if on_moon { moon_center } else { DVec3::ZERO };
+            let up = p.sub(body_center).normalize();
+            let h = if on_moon {
+                moon_height(up.x, up.y, up.z, 0.0)
+            } else {
+                terrain_height(up.x, up.y, up.z, 5.45).max(0.0)
+            };
+            SurfaceHit {
+                height_m: h,
+                is_road: false,
+                is_bridge: false,
+                ceiling_m: None,
+                grip_mu: 0.9,
+            }
+        };
+        self.step_with_surface(dt, on_moon, moon_center, inp, &default_surf);
+    }
+
+    /// Advance 6-DOF aerodynamic flight physics (including runway/road ground-roll & natural liftoff!)
+    /// using 4× fixed-size substeps for numerical stability.
+    pub fn step_with_surface<F>(
+        &mut self,
+        dt: f64,
+        on_moon: bool,
+        moon_center: DVec3,
+        inp: &AeroInput,
+        surface_fn: &F,
+    ) where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
         let body_center = if on_moon { moon_center } else { DVec3::ZERO };
         let planet_r = if on_moon { R_MOON } else { R_EARTH };
         let gravity = if on_moon { 1.62 } else { 9.80665 };
@@ -249,7 +352,11 @@ impl AeroAircraftState {
 
             let (cl, stalling) = Self::cl_curve(alpha);
             let induced_cd = (cl * cl) / (std::f64::consts::PI * Self::OSWALD_E * Self::ASPECT_RATIO);
-            let stall_cd = if stalling { 0.35 * (alpha.abs() - 0.28).max(0.0) } else { 0.0 };
+            let stall_cd = if stalling && !self.on_ground {
+                0.35 * (alpha.abs() - 0.28).max(0.0)
+            } else {
+                0.0
+            };
             let cd = Self::CD_0 + induced_cd + stall_cd;
 
             // Aerodynamic force vectors relative to the relative wind (`v_dir`)!
@@ -283,50 +390,96 @@ impl AeroAircraftState {
             // Radial planetary gravity
             let f_grav = up_p.scale(-Self::MASS_KG * gravity);
 
-            let total_f = f_lift.add(f_drag).add(f_side).add(f_thrust).add(f_grav);
+            // Ground-roll tire friction & lateral alignment when landing gear is on road/runway!
+            let mut f_ground = DVec3::ZERO;
+            if self.on_ground {
+                let v_horiz = self.vel.sub(up_p.scale(self.vel.dot(up_p)));
+                let vh_len = v_horiz.len();
+                if vh_len > 0.15 {
+                    let c_rr = if self.throttle < 0.12 && inp.throttle_delta < -0.1 {
+                        0.42 // wheel brakes when cutting throttle on ground
+                    } else {
+                        0.016 // smooth aircraft tire rolling resistance
+                    };
+                    f_ground = f_ground.add(v_horiz.scale(-c_rr * Self::MASS_KG * gravity / vh_len));
+                }
+                // Tire lateral grip aligns horizontal velocity smoothly with fuselage nose during ground turns!
+                let h_right = right.sub(up_p.scale(right.dot(up_p)));
+                if h_right.len_sq() > 1e-5 {
+                    let hr = h_right.normalize();
+                    let v_lat_g = self.vel.dot(hr);
+                    f_ground = f_ground.add(hr.scale(-v_lat_g * Self::MASS_KG * 3.8));
+                }
+            }
+
+            let total_f = f_lift.add(f_drag).add(f_side).add(f_thrust).add(f_grav).add(f_ground);
             let accel = total_f.scale(1.0 / Self::MASS_KG);
             self.vel = self.vel.add(accel.scale(hdt));
             self.pos_abs = self.pos_abs.add(self.vel.scale(hdt));
 
-            // Normal G-load factor felt by pilot (`(L + T_up) / mg`)
-            last_g = (f_lift.add(f_side).dot(b_up) / (Self::MASS_KG * 9.80665)).clamp(-4.5, 9.0);
+            // Normal G-load factor felt by pilot (`(L + T_up) / mg`, 1.0G while supported by landing gear)
+            last_g = if self.on_ground {
+                1.0
+            } else {
+                (f_lift.add(f_side).dot(b_up) / (Self::MASS_KG * 9.80665)).clamp(-4.5, 9.0)
+            };
             last_alpha = alpha;
             last_beta = beta;
-            last_stall = stalling;
+            last_stall = stalling && !self.on_ground;
 
             // Control-surface authority scales cleanly with dynamic pressure (with min RCS authority at high alt)
             let q_auth = (q_dyn / 3_800.0).clamp(0.28, 1.35);
 
-            // Rotational Dynamics (body-frame Euler rates with natural stability & damping!):
-            // - Pitch: elevator + natural AoA static stability (`-alpha`) + stall nose-drop recovery
-            //   + subtle coordinated-turn back-pressure so banked turns hold altitude & carve cleanly!
+            // Rotational Dynamics (airborne 6-DOF vs runway ground-roll takeoff rotation!):
             let cur_bank = right.dot(up_p).atan2(b_up.dot(up_p)); // > 0 when LEFT wing is down!
-            let turn_pull = (1.0 / cur_bank.cos().clamp(0.42, 1.0) - 1.0).min(0.65) * 0.24 * q_auth.min(1.0);
-            let stall_nose_drop = if stalling { -alpha.signum() * 1.15 } else { 0.0 };
-            let target_p = pitch_cmd * 1.35 * q_auth + turn_pull + stall_nose_drop - alpha * 0.42 * q_auth;
-            self.omega_pitch += (target_p - self.omega_pitch) * (1.0 - (-hdt * 6.5).exp());
+            let cur_pitch = fwd.dot(up_p).clamp(-1.0, 1.0).asin();
 
-            // - Roll: ailerons (`roll_cmd < 0` => LEFT bank => positive rotation around `-fwd` = `+Z`!)
-            //   Smooth fly-by-wire bank envelope (`±62°`): holding `A`/`D` carves crisp banked turns without
-            //   uncontrollably flipping inverted, and releasing centers smoothly via wing dihedral stability!
-            let target_bank = -roll_cmd * 1.08; // ±62° max bank angle
-            let bank_err = (target_bank - cur_bank).clamp(-1.2, 1.2);
-            let target_r = if roll_cmd.abs() > 0.04 {
-                bank_err * 2.8 * q_auth.min(1.15)
-            } else {
-                -cur_bank * 1.15 // gentle wing-level dihedral stability when stick released
-            };
-            self.omega_roll += (target_r - self.omega_roll) * (1.0 - (-hdt * 7.5).exp());
+            if self.on_ground {
+                // Ground roll: keep wings strictly level, nose-wheel steering with A/D (roll_cmd) & Z/X,
+                // and allow smooth takeoff pitch rotation (`0°..+16°`) when pulling back (`S`) at speed!
+                let rot_auth = (speed / 26.0).clamp(0.15, 1.0);
+                let desired_pitch = if pitch_cmd > 0.05 {
+                    (pitch_cmd * 0.28 * rot_auth).clamp(0.0, 0.28) // up to +16 deg rotation!
+                } else {
+                    0.02 // gentle 1 deg positive runway stance
+                };
+                let target_p = (desired_pitch - cur_pitch) * 4.5;
+                self.omega_pitch += (target_p - self.omega_pitch) * (1.0 - (-hdt * 8.0).exp());
 
-            // - Yaw: manual rudder + true coordinated banked-turn rate `g * tan(bank) / v` + sideslip damping!
-            let bank_tan = cur_bank.clamp(-1.12, 1.12).tan();
-            let coord_yaw = if speed > 22.0 {
-                (gravity * bank_tan / speed.max(45.0)).clamp(-0.95, 0.95)
+                // Keep wings level on landing gear
+                let target_r = -cur_bank * 5.5;
+                self.omega_roll += (target_r - self.omega_roll) * (1.0 - (-hdt * 9.0).exp());
+
+                // Nose-wheel steering (`A` < 0 turns LEFT = +yaw around `b_up`, `D` > 0 turns RIGHT = -yaw)
+                let steer_rate = (-roll_cmd * 0.72 + yaw_cmd * 0.55) * (speed / 12.0).clamp(0.0, 1.0);
+                self.omega_yaw += (steer_rate - self.omega_yaw) * (1.0 - (-hdt * 7.5).exp());
             } else {
-                0.0
-            };
-            let target_y = yaw_cmd * 0.85 * q_auth + coord_yaw - beta * 1.25 * q_auth;
-            self.omega_yaw += (target_y - self.omega_yaw) * (1.0 - (-hdt * 5.8).exp());
+                // Full 6-DOF aerodynamic flight!
+                let turn_pull = (1.0 / cur_bank.cos().clamp(0.42, 1.0) - 1.0).min(0.65) * 0.24 * q_auth.min(1.0);
+                let stall_nose_drop = if stalling { -alpha.signum() * 1.15 } else { 0.0 };
+                let target_p = pitch_cmd * 1.35 * q_auth + turn_pull + stall_nose_drop - alpha * 0.42 * q_auth;
+                self.omega_pitch += (target_p - self.omega_pitch) * (1.0 - (-hdt * 6.5).exp());
+
+                // Fly-by-wire bank envelope (`±62°`) + dihedral stability
+                let target_bank = -roll_cmd * 1.08;
+                let bank_err = (target_bank - cur_bank).clamp(-1.2, 1.2);
+                let target_r = if roll_cmd.abs() > 0.04 {
+                    bank_err * 2.8 * q_auth.min(1.15)
+                } else {
+                    -cur_bank * 1.15
+                };
+                self.omega_roll += (target_r - self.omega_roll) * (1.0 - (-hdt * 7.5).exp());
+
+                // Coordinated banked-turn yaw rate `g * tan(bank) / v` + weathercock sideslip damping
+                let bank_tan = cur_bank.clamp(-1.12, 1.12).tan();
+                let coord_yaw = if speed > 22.0 {
+                    (gravity * bank_tan / speed.max(45.0)).clamp(-0.95, 0.95)
+                } else {
+                    0.0
+                };
+                let target_y = yaw_cmd * 0.85 * q_auth + coord_yaw - beta * 1.25 * q_auth;
+                self.omega_yaw += (target_y - self.omega_yaw) * (1.0 - (-hdt * 5.8).exp());
+            }
 
             // Integrate body orientation quaternion cleanly in body frame!
             let dq_pitch = DQuat::from_axis_angle(right, self.omega_pitch * hdt);
@@ -334,28 +487,26 @@ impl AeroAircraftState {
             let dq_roll = DQuat::from_axis_angle(fwd.neg(), self.omega_roll * hdt);
             self.quat = dq_yaw.mul(dq_pitch).mul(dq_roll).mul(self.quat).normalize();
 
-            // Safety Terrain / Sea Touchdown Cushion (prevents underground clipping & allows runway skims!)
-            let new_up = self.pos_abs.sub(body_center).normalize();
-            let gh = if on_moon {
-                moon_height(new_up.x, new_up.y, new_up.z, 0.0)
-            } else {
-                terrain_height(new_up.x, new_up.y, new_up.z, 5.45).max(0.0)
-            };
-            let min_r = planet_r + gh + 3.2;
-            let cur_r = self.pos_abs.sub(body_center).len();
-            if cur_r < min_r {
-                self.pos_abs = body_center.add(new_up.scale(min_r));
-                let vn = self.vel.dot(new_up);
-                if vn < 0.0 {
-                    // Absorb downward impact & pitch nose gently up along terrain
-                    self.vel = self.vel.sub(new_up.scale(vn * 1.15));
-                    if self.vel.len() < 42.0 {
-                        let horiz = self.body_fwd().sub(new_up.scale(self.body_fwd().dot(new_up))).normalize();
-                        self.vel = horiz.scale(48.0);
-                    }
-                    let q_pull = DQuat::from_axis_angle(self.body_right(), 0.10);
-                    self.quat = q_pull.mul(self.quat).normalize();
+            // Landing-Gear Terrain / Road / Viaduct Contact (preserves EXACT inertial speed; zero teleport!)
+            let new_rel = self.pos_abs.sub(body_center);
+            let new_up = new_rel.normalize();
+            let new_alt = new_rel.len() - planet_r;
+            let hit = surface_fn(self.pos_abs, new_alt);
+            let min_r = planet_r + hit.height_m + 0.85;
+            let cur_r = new_rel.len();
+            let vn = self.vel.dot(new_up);
+
+            if cur_r <= min_r + 0.08 && vn <= 0.45 {
+                self.on_ground = true;
+                if cur_r < min_r {
+                    self.pos_abs = body_center.add(new_up.scale(min_r));
                 }
+                if vn < 0.0 {
+                    // Absorb vertical touchdown cleanly without altering horizontal inertial speed!
+                    self.vel = self.vel.sub(new_up.scale(vn));
+                }
+            } else if cur_r > min_r + 0.35 || vn > 0.65 {
+                self.on_ground = false;
             }
         }
 
@@ -473,6 +624,45 @@ mod tests {
             "expected left bank to turn left (dot right < 0), got {:.3} (fwd_before={:?})",
             fwd_after.dot(right_before),
             fwd_before
+        );
+    }
+
+    #[test]
+    fn test_buggy_to_aero_transform_preserves_inertia_and_takes_off() {
+        let flat_road = |_p: DVec3, _alt: f64| SurfaceHit {
+            height_m: 120.0,
+            is_road: true,
+            is_bridge: false,
+            ceiling_m: None,
+            grip_mu: 1.18,
+        };
+        let mut ac = AeroAircraftState::default();
+        let spawn = DVec3::new(0.0, R_EARTH + 120.85, 0.0);
+        let init_vel = DVec3::new(28.0, 0.0, 0.0); // 100.8 km/h driving speed!
+        ac.enter_from_inertia(spawn, init_vel, DVec3::X, DVec3::Y, 0.85, false, false, DVec3::ZERO, &flat_road);
+
+        // 1. Exact velocity & ground-contact preservation at transform instant (ZERO speed/alt snap!)
+        assert!((ac.airspeed_mps - 28.0).abs() < 1e-6, "expected exact 28.0 m/s inertia, got {}", ac.airspeed_mps);
+        assert!(ac.on_ground, "expected aircraft to start rolling on ground");
+
+        // 2. Accelerate down road + pull back (`pitch = -0.85`) -> builds speed & lifts off naturally!
+        let takeoff = AeroInput {
+            pitch: -0.85, // S key = pull nose up!
+            roll: 0.0,
+            yaw: 0.0,
+            throttle_delta: 0.0,
+            afterburner: true,
+            look_dx: 0.0,
+            look_dy: 0.0,
+        };
+        for _ in 0..240 {
+            ac.step_with_surface(1.0 / 60.0, false, DVec3::ZERO, &takeoff, &flat_road);
+        }
+        let alt = ac.pos_abs.len() - R_EARTH;
+        assert!(
+            !ac.on_ground && alt > 135.0 && ac.airspeed_mps > 50.0,
+            "expected natural runway liftoff: on_ground={}, alt={:.1}, v={:.1}",
+            ac.on_ground, alt, ac.airspeed_mps
         );
     }
 }

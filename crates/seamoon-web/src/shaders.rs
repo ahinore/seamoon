@@ -2532,7 +2532,7 @@ pub fn actor_vs() -> String {
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColFlag;\nout float vPhase;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColFlag;\nout float vPhase;\nout float vMorphGlow;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -2555,6 +2555,51 @@ void main() {
     lp.y = pivotY + dy * ca - lp.z * sa;
     lp.z = dy * sa + lp.z * ca;
     ln = vec3(ln.x, ln.y * ca - ln.z * sa, ln.y * sa + ln.z * ca);
+  }
+
+  // Smooth GPU-animated 3D Buggy <-> Airplane mechanical transformation (`iUpPad.w`)!
+  float morph = iUpPad.w;
+  float morphGlow = 0.0;
+  if (morph > 0.001) {
+    // PlayerAirplane unfolding from Buggy hull (`m = 0 -> folded`, `m = 1 -> full swept jet`)
+    float m = clamp(morph, 0.0, 1.0);
+    float wOpen = smoothstep(0.14, 0.94, m);
+    float tOpen = smoothstep(0.22, 0.98, m);
+    float fOpen = smoothstep(0.0, 0.72, m);
+    if (abs(lp.x) > 0.82 && lp.z > -3.5) {
+      // Swept main wings & engine nacelles unfold outward from fuselage sides!
+      float sx = sign(lp.x);
+      float spanOut = abs(lp.x) - 0.80;
+      lp.x = sx * (0.76 + spanOut * wOpen);
+      lp.z -= (1.0 - wOpen) * spanOut * 0.28;
+      lp.y -= (1.0 - wOpen) * 0.14;
+    } else if (lp.z < -3.5) {
+      // Horizontal tailplane & vertical tailfin deploy from rear fuselage!
+      lp.x *= mix(0.22, 1.0, tOpen);
+      if (lp.y > 0.45) {
+        lp.y = mix(0.32, lp.y, tOpen);
+      }
+    }
+    lp.z *= mix(0.42, 1.0, fOpen);
+    lp.xy *= mix(0.68, 1.0, fOpen);
+    morphGlow = sin(m * 3.1415926);
+  } else if (morph < -0.001) {
+    // PlayerBuggy retracting wheels & spoiler into Jet fuselage (`m = 0 -> full car`, `m = 1 -> stowed`)
+    float m = clamp(-morph, 0.0, 1.0);
+    float wRetract = smoothstep(0.0, 0.62, m);
+    float sRetract = smoothstep(0.05, 0.55, m);
+    float cShrink = smoothstep(0.24, 1.0, m);
+    if (lp.y < 0.78 && abs(lp.x) > 0.78) {
+      // Retract all 4 chunky rally wheels inward & upward into the hull!
+      lp.x *= mix(1.0, 0.42, wRetract);
+      lp.y += wRetract * 0.50;
+    } else if (lp.z < -1.75 && lp.y > 0.96) {
+      // Fold GT rear spoiler flush into rear deck
+      lp.y = mix(lp.y, 0.96, sRetract);
+    }
+    lp.xy = vec2(lp.x * mix(1.0, 0.44, cShrink), 0.78 + (lp.y - 0.78) * mix(1.0, 0.46, cShrink));
+    lp.z *= mix(1.0, 0.62, cShrink);
+    morphGlow = sin(m * 3.1415926);
   }
 
   float sc = iPosScale.w;
@@ -2583,6 +2628,7 @@ void main() {
   vNormal = wNorm;
   vColFlag = vec4(col, flag);
   vPhase = iFwdPhase.w;
+  vMorphGlow = morphGlow;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt);
   gl_Position = uViewProj * vec4(wPos, 1.0);
@@ -2595,7 +2641,7 @@ void main() {
 pub fn actor_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vColFlag;\nin float vPhase;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vColFlag;\nin float vPhase;\nin float vMorphGlow;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
          out vec4 fragColor;\n{}",
         r#"
 void main() {
@@ -2621,6 +2667,11 @@ void main() {
   } else if (flag > 0.5) {
     // Headlights / train passenger windows / aircraft cockpit & wingtip nav lights!
     emissive = albedo * (0.55 + 5.8 * night);
+  }
+  // Sleek cyan-energy rim pulse during 0.85s mechanical Buggy <-> Airplane transformation!
+  if (vMorphGlow > 0.01) {
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+    emissive += vec3(0.24, 0.78, 1.0) * vMorphGlow * (0.14 + 1.15 * rim);
   }
 
   float ndl = max(dot(N, sunDir), 0.0);

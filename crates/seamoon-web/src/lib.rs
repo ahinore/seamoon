@@ -142,11 +142,30 @@ impl SeamoonEngine {
     }
 
     pub fn toggle_cruise(&mut self) -> bool {
-        self.sim.toggle_mode(FlightMode::Cruise);
-        self.sim.mode == FlightMode::Cruise
+        if self.sim.mode == FlightMode::Buggy {
+            self.transform_craft();
+            return true;
+        }
+        if self.sim.mode == FlightMode::Cruise {
+            self.sim.set_mode(FlightMode::Free);
+            false
+        } else {
+            if !self.sim.on_moon {
+                self.renderer.ensure_local_collider_cells(self.sim.cam_abs);
+                let renderer = &self.renderer;
+                self.sim.enter_cruise_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
+            } else {
+                self.sim.set_mode(FlightMode::Cruise);
+            }
+            true
+        }
     }
 
     pub fn toggle_buggy(&mut self) -> bool {
+        if self.sim.mode == FlightMode::Cruise {
+            self.transform_craft();
+            return true;
+        }
         if self.sim.mode == FlightMode::Buggy {
             self.sim.set_mode(FlightMode::Free);
             false
@@ -159,6 +178,24 @@ impl SeamoonEngine {
                 self.sim.set_mode(FlightMode::Buggy);
             }
             true
+        }
+    }
+
+    /// Mutually transform Buggy <-> Airplane preserving exact 3D inertial velocity & spring camera!
+    pub fn transform_craft(&mut self) -> u8 {
+        if !self.sim.on_moon {
+            let probe_pos = match self.sim.mode {
+                FlightMode::Buggy if self.sim.vehicle.pos_abs.len_sq() > 1.0 => self.sim.vehicle.pos_abs,
+                FlightMode::Cruise if self.sim.aero.pos_abs.len_sq() > 1.0 => self.sim.aero.pos_abs,
+                _ => self.sim.cam_abs,
+            };
+            self.renderer.ensure_local_collider_cells(probe_pos);
+            let renderer = &self.renderer;
+            self.sim.transform_craft(&|p, alt| renderer.query_earth_surface(p, alt)) as u8
+        } else {
+            let on_moon = self.sim.on_moon;
+            let mc = self.sim.moon_center;
+            self.sim.transform_craft(&|p, _alt| FlightSim::default_surface_hit(p, on_moon, mc)) as u8
         }
     }
 
@@ -211,8 +248,15 @@ impl SeamoonEngine {
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
         let t_sim = js_sys::Date::now();
-        if self.sim.mode == FlightMode::Buggy && !self.sim.on_moon {
-            self.renderer.ensure_local_collider_cells(self.sim.cam_abs);
+        if (self.sim.mode == FlightMode::Buggy || self.sim.mode == FlightMode::Cruise) && !self.sim.on_moon {
+            let probe_pos = if self.sim.mode == FlightMode::Buggy && self.sim.vehicle.pos_abs.len_sq() > 1.0 {
+                self.sim.vehicle.pos_abs
+            } else if self.sim.mode == FlightMode::Cruise && self.sim.aero.pos_abs.len_sq() > 1.0 {
+                self.sim.aero.pos_abs
+            } else {
+                self.sim.cam_abs
+            };
+            self.renderer.ensure_local_collider_cells(probe_pos);
             let renderer = &self.renderer;
             self.sim.step_with_surface(
                 dt_sec,
@@ -319,6 +363,7 @@ impl SeamoonEngine {
             let v = &self.sim.vehicle;
             let surf = v.surface_label(self.sim.on_moon);
             let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
+            let tf_tag = if self.sim.is_transforming() { " [TRANSFORM]" } else { "" };
             let drift_tag = if v.is_drifting {
                 format!(" | DRIFT {:.0}°", v.drift_deg)
             } else if v.handbrake {
@@ -329,7 +374,7 @@ impl SeamoonEngine {
                 String::new()
             };
             return format!(
-                "{:.0}fps | BUGGY {:.0} km/h G:{} {:.0}rpm | {surf} | {cam_tag}{drift_tag}",
+                "{:.0}fps | BUGGY {:.0} km/h G:{} {:.0}rpm | {surf} | {cam_tag}{tf_tag}{drift_tag}",
                 self.fps_ema,
                 v.speed_mps * 3.6,
                 v.gear_label(),
@@ -339,10 +384,12 @@ impl SeamoonEngine {
         if self.sim.mode == FlightMode::Cruise {
             let a = &self.sim.aero;
             let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
+            let tf_tag = if self.sim.is_transforming() { " [TRANSFORM]" } else { "" };
+            let gnd_tag = if a.on_ground { " [滑走]" } else { "" };
             let ab_tag = if a.afterburner { " [AB]" } else { "" };
             let stall_tag = if a.is_stalling { " [STALL!]" } else { "" };
             return format!(
-                "{:.0}fps | AERO {:.0} km/h | THR {:.0}%{ab_tag} | AoA {:.1}° | V/S {:+.1} m/s | {cam_tag}{stall_tag}",
+                "{:.0}fps | AERO {:.0} km/h | THR {:.0}%{ab_tag} | AoA {:.1}° | V/S {:+.1} m/s | {cam_tag}{tf_tag}{gnd_tag}{stall_tag}",
                 self.fps_ema,
                 a.airspeed_mps * 3.6,
                 a.throttle * 100.0,
@@ -390,8 +437,9 @@ impl SeamoonEngine {
                 ""
             };
             let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
+            let tf_tag = if self.sim.is_transforming() { " [TRANSFORM]" } else { "" };
             format!(
-                "\nBUGGY {:.0} km/h | Gear {} | [{rev_bar}] {:.0} rpm | {} | slip {:.0}° | {cam_tag}{state_tag}",
+                "\nBUGGY {:.0} km/h | Gear {} | [{rev_bar}] {:.0} rpm | {} | slip {:.0}° | {cam_tag}{tf_tag}{state_tag}",
                 v.speed_mps * 3.6,
                 v.gear_label(),
                 v.rpm,
@@ -401,10 +449,12 @@ impl SeamoonEngine {
         } else if self.sim.mode == FlightMode::Cruise {
             let a = &self.sim.aero;
             let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
+            let tf_tag = if self.sim.is_transforming() { " [TRANSFORM]" } else { "" };
+            let gnd_tag = if a.on_ground { " [滑走/離陸準備]" } else { "" };
             let ab_tag = if a.afterburner { " [AFTERBURNER]" } else { "" };
             let stall_tag = if a.is_stalling { " [STALL!]" } else { "" };
             format!(
-                "\nAERO {:.0} km/h ({:.0} kt) | THR {:.0}%{ab_tag} | AoA {:.1}° | Bank {:.0}° | V/S {:+.1} m/s | {:.1}G | {cam_tag}{stall_tag}",
+                "\nAERO {:.0} km/h ({:.0} kt) | THR {:.0}%{ab_tag} | AoA {:.1}° | Bank {:.0}° | V/S {:+.1} m/s | {:.1}G | {cam_tag}{tf_tag}{gnd_tag}{stall_tag}",
                 a.airspeed_mps * 3.6,
                 a.airspeed_mps * 1.94384,
                 a.throttle * 100.0,
