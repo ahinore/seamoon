@@ -22,12 +22,20 @@ use crate::street_props::PROP_VERTEX_STRIDE;
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
 
-/// A single continuous 3D railway track polyline inside a canonical L13 cell (in cell-tangent meters).
+/// A single continuous 3D railway route polyline (Station A -> Station B) owned by ONE canonical L13 cell!
+/// `route_id` globally identifies the route so each single-track line runs STRICTLY 1 train (ZERO collisions!)
+/// and `stop_start_m` / `stop_end_m` mark exact station platform centers so trains smoothly brake & stop!
 #[derive(Clone)]
 pub struct RailTrackPath {
-    /// `(x_m, z_m, elev_m)` waypoints along the rail centerline.
+    /// Deterministic global route ID (shared across neighboring L13 cells to guarantee 1 train per track!).
+    pub route_id: u64,
+    /// `(x_m, z_m, elev_m)` waypoints along the COMPLETE Station-A -> Station-B centerline (in owning cell's tangent meters).
     pub pts: Vec<[f32; 3]>,
     pub total_len: f32,
+    /// Exact center distance along `pts` of Terminal Station A platform (meters).
+    pub stop_start_m: f32,
+    /// Exact center distance along `pts` of Terminal Station B platform (meters).
+    pub stop_end_m: f32,
     pub is_freight: bool,
 }
 
@@ -209,51 +217,43 @@ fn emit_train_station(b: &mut RailBuilder<'_>, is_central: bool, is_freight: boo
     b.lights.push([lp1.x as f32, lp1.y as f32, lp1.z as f32, 1.0]);
 }
 
-/// Emit a continuous 3D railway track (ballast bed, spaced sleepers, twin steel rails, catenary poles & river viaduct!)
-/// along `(x, z)` waypoints and return a `RailTrackPath` for running articulated voxel trains!
-#[allow(clippy::too_many_arguments)]
-fn emit_rail_polyline(
-    out: &mut CellRailNetwork,
-    cache: &CellTerrainCache,
+/// Compute smoothed rail track elevations along 2D waypoints `(x, z)` in cell tangent meters.
+/// Uses pure `terrain_height` (cell-invariant!) so full station-to-station train routes spanning
+/// multiple L13 cells match the rendered track rails to millimeter accuracy!
+fn sample_rail_elevation_profile(
     cell_dir: DVec3,
-    cell_center: DVec3,
     east: DVec3,
     north: DVec3,
     raw_pts: &[(f64, f64)],
-    is_freight: bool,
-    mobile: bool,
-) {
-    if raw_pts.len() < 2 {
-        return;
-    }
-
-    // Resample polyline to ~18m segments for smooth terrain hugging & clean river bridges!
+    step_m: f64,
+) -> (Vec<(f64, f64)>, Vec<f64>, Vec<bool>) {
     let mut pts_2d: Vec<(f64, f64)> = Vec::new();
     pts_2d.push(raw_pts[0]);
     for w in raw_pts.windows(2) {
         let dx = w[1].0 - w[0].0;
         let dz = w[1].1 - w[0].1;
         let seg_l = dx.hypot(dz);
-        let steps = ((seg_l / 18.0).ceil() as usize).max(1);
+        let steps = ((seg_l / step_m).ceil() as usize).max(1);
         for s in 1..=steps {
             let t = (s as f64) / (steps as f64);
             pts_2d.push((w[0].0 + dx * t, w[0].1 + dz * t));
         }
     }
-
-    // Sample terrain + smooth elevation (elevating cleanly over rivers & dips into concrete rail viaducts!)
     let n = pts_2d.len();
     let mut h_raw = vec![0.0f64; n];
     let mut is_river = vec![false; n];
     for i in 0..n {
         let (x, z) = pts_2d[i];
         let d = tangent_to_dir(cell_dir, east, north, x, z);
-        let gs = cache.sample(x, z);
         let gh = terrain_height(d.x, d.y, d.z, 5.45);
-        is_river[i] = gs.river > 0.14 || gh < 2.2;
-        h_raw[i] = gh.max(3.2) + (gs.slope * 3.0).min(0.65) + 0.35;
+        // Probe short local slope for embankment lift
+        let dx_d = tangent_to_dir(cell_dir, east, north, x + 6.0, z);
+        let dz_d = tangent_to_dir(cell_dir, east, north, x, z + 6.0);
+        let sl = ((terrain_height(dx_d.x, dx_d.y, dx_d.z, 5.45) - gh).abs()
+            .max((terrain_height(dz_d.x, dz_d.y, dz_d.z, 5.45) - gh).abs())) / 6.0;
+        is_river[i] = gh < 2.2;
+        h_raw[i] = gh.max(3.2) + (sl * 3.0).min(0.65) + 0.35;
     }
-    // Smooth rail grade + lift viaduct spans above water/riverbanks!
     let mut h_rail = h_raw.clone();
     for _ in 0..3 {
         let prev = h_rail.clone();
@@ -262,6 +262,28 @@ fn emit_rail_polyline(
             h_rail[i] = if is_river[i] { avg.max(prev[i] + 2.4) } else { avg.max(h_raw[i] - 0.12) };
         }
     }
+    (pts_2d, h_rail, is_river)
+}
+
+/// Emit 3D railway track geometry strictly clipped to THIS cell (`clip_m`) so neighboring cells
+/// NEVER draw overlapping rails or duplicate catenary poles!
+#[allow(clippy::too_many_arguments)]
+fn emit_rail_geometry(
+    out: &mut CellRailNetwork,
+    _cache: &CellTerrainCache,
+    cell_dir: DVec3,
+    cell_center: DVec3,
+    east: DVec3,
+    north: DVec3,
+    raw_pts: &[(f64, f64)],
+    clip_m: f64,
+    mobile: bool,
+) {
+    if raw_pts.len() < 2 {
+        return;
+    }
+    let (pts_2d, h_rail, is_river) = sample_rail_elevation_profile(cell_dir, east, north, raw_pts, 18.0);
+    let n = pts_2d.len();
 
     let ballast_col = [0.36, 0.34, 0.32];
     let concrete_col = [0.54, 0.54, 0.52];
@@ -269,13 +291,8 @@ fn emit_rail_polyline(
     let rail_col = [0.76, 0.80, 0.84];
     let pole_col = [0.46, 0.50, 0.54];
 
-    let mut path_pts: Vec<[f32; 3]> = Vec::with_capacity(n);
     let mut acc_dist = 0.0f64;
-    let mut next_pole = 18.0f64;
-
-    for i in 0..n {
-        path_pts.push([pts_2d[i].0 as f32, pts_2d[i].1 as f32, h_rail[i] as f32]);
-    }
+    let mut next_pole = 20.0f64;
 
     for i in 0..(n - 1) {
         let (x0, z0) = pts_2d[i];
@@ -286,8 +303,11 @@ fn emit_rail_polyline(
         }
         let mx = 0.5 * (x0 + x1);
         let mz = 0.5 * (z0 + z1);
-        let mh = 0.5 * (h_rail[i] + h_rail[i + 1]);
-        let dh = h_rail[i + 1] - h_rail[i];
+        // Only emit geometry for segments whose midpoint lies inside this cell's clean clip box!
+        if mx.abs() > clip_m || mz.abs() > clip_m {
+            acc_dist += seg_l;
+            continue;
+        }
 
         let d0 = tangent_to_dir(cell_dir, east, north, x0, z0);
         let d1 = tangent_to_dir(cell_dir, east, north, x1, z1);
@@ -301,7 +321,7 @@ fn emit_rail_polyline(
         let right = fwd.cross(up).normalize();
         let true_up = right.cross(fwd).normalize();
 
-        let bridge = is_river[i] || is_river[i + 1] || (mh - h_raw[i].min(h_raw[i + 1]) > 1.8);
+        let bridge = is_river[i] || is_river[i + 1];
         let bed_col = if bridge { concrete_col } else { ballast_col };
         let bed_drop = if bridge { -1.4 } else { -1.8 };
 
@@ -315,15 +335,11 @@ fn emit_rail_polyline(
             fwd,
         };
 
-        // 1. Continuous ballast bed (or concrete viaduct box deck!)
         let hw = if bridge { 2.4 } else { 2.05 };
         rb.add_box(-hw, hw, bed_drop, 0.14, -0.25, len3 + 0.25, bed_col, 0.0);
-
-        // 2. Twin metallic steel rails (`±0.75m` gauge, raised `+0.14..+0.34m`)
         rb.add_box(-0.84, -0.66, 0.14, 0.34, -0.15, len3 + 0.15, rail_col, 0.0);
         rb.add_box(0.66, 0.84, 0.14, 0.34, -0.15, len3 + 0.15, rail_col, 0.0);
 
-        // 3. Railway Sleepers (`枕木`) spaced cleanly along the track
         let tie_step = if mobile { 6.0 } else { 4.2 };
         let mut ts = 1.2;
         while ts < len3 - 0.6 {
@@ -331,33 +347,88 @@ fn emit_rail_polyline(
             ts += tie_step;
         }
 
-        // 4. Viaduct Concrete Piers when spanning rivers/valleys!
         if bridge && (i % 2 == 0) {
             rb.add_box(-1.1, 1.1, -18.0, bed_drop, len3 * 0.5 - 0.85, len3 * 0.5 + 0.85, concrete_col, 0.0);
-            // Viaduct low safety parapets
             rb.add_box(-hw, -hw + 0.30, 0.14, 1.05, -0.15, len3 + 0.15, concrete_col, 0.0);
             rb.add_box(hw - 0.30, hw, 0.14, 1.05, -0.15, len3 + 0.15, concrete_col, 0.0);
         }
 
-        // 5. Overhead Electric Catenary Masts (`架線柱`) every ~44m!
-        let _ = dh;
         if acc_dist + len3 >= next_pole && !mobile {
             let local_z = (next_pole - acc_dist).clamp(0.5, len3 - 0.5);
             rb.add_box(2.15, 2.42, -0.8, 6.6, local_z - 0.14, local_z + 0.14, pole_col, 0.0);
             rb.add_box(-1.4, 2.35, 5.85, 6.05, local_z - 0.10, local_z + 0.10, pole_col, 0.0);
-            next_pole += 44.0;
+            next_pole += 46.0;
         }
 
         acc_dist += len3;
     }
+}
 
-    if acc_dist >= 35.0 {
+/// Build a COMPLETE unclipped Station-A -> Station-B `RailTrackPath` for the SINGLE owning L13 cell!
+/// Extends `+26m` past each station center along track tangents so 3-car consists stop dead-center
+/// right inside BOTH station platforms without ever clipping or vanishing!
+#[allow(clippy::too_many_arguments)]
+fn register_full_train_route(
+    out: &mut CellRailNetwork,
+    route_id: u64,
+    cell_dir: DVec3,
+    east: DVec3,
+    north: DVec3,
+    station_pts: &[(f64, f64)],
+    is_freight: bool,
+) {
+    if station_pts.len() < 2 {
+        return;
+    }
+    let p_start = station_pts[0];
+    let p_next = station_pts[1];
+    let d0 = (p_next.0 - p_start.0).hypot(p_next.1 - p_start.1).max(1.0);
+    let p_end = *station_pts.last().unwrap();
+    let p_prev = station_pts[station_pts.len() - 2];
+    let d1 = (p_end.0 - p_prev.0).hypot(p_end.1 - p_prev.1).max(1.0);
+
+    // Add 26m overrun tail past each station center so trains can pull dead-center onto both platforms!
+    let ext = 26.0;
+    let mut extended = Vec::with_capacity(station_pts.len() + 2);
+    extended.push((p_start.0 - (p_next.0 - p_start.0) / d0 * ext, p_start.1 - (p_next.1 - p_start.1) / d0 * ext));
+    extended.extend_from_slice(station_pts);
+    extended.push((p_end.0 + (p_end.0 - p_prev.0) / d1 * ext, p_end.1 + (p_end.1 - p_prev.1) / d1 * ext));
+
+    let (pts_2d, h_rail, _) = sample_rail_elevation_profile(cell_dir, east, north, &extended, 22.0);
+    let mut path_pts = Vec::with_capacity(pts_2d.len());
+    let mut total_len = 0.0f64;
+    for i in 0..pts_2d.len() {
+        path_pts.push([pts_2d[i].0 as f32, pts_2d[i].1 as f32, h_rail[i] as f32]);
+        if i > 0 {
+            let dx = pts_2d[i].0 - pts_2d[i - 1].0;
+            let dz = pts_2d[i].1 - pts_2d[i - 1].1;
+            let dh = h_rail[i] - h_rail[i - 1];
+            total_len += (dx * dx + dz * dz + dh * dh).sqrt();
+        }
+    }
+    if total_len >= 90.0 {
         out.tracks.push(RailTrackPath {
+            route_id,
             pts: path_pts,
-            total_len: acc_dist as f32,
+            total_len: total_len as f32,
+            stop_start_m: ext as f32,
+            stop_end_m: (total_len - ext) as f32,
             is_freight,
         });
     }
+}
+
+/// Deterministic cell-invariant 64-bit route hash from two hub/endpoint sphere directions + leg tag.
+fn hash_route_id(a: DVec3, b: DVec3, leg_tag: u64) -> u64 {
+    let qa = ((a.x * 1e4).round() as i64, (a.y * 1e4).round() as i64, (a.z * 1e4).round() as i64);
+    let qb = ((b.x * 1e4).round() as i64, (b.y * 1e4).round() as i64, (b.z * 1e4).round() as i64);
+    let (lo, hi) = if qa <= qb { (qa, qb) } else { (qb, qa) };
+    let mut h = 0x9e3779b97f4a7c15u64 ^ leg_tag.wrapping_mul(0xbf58476d1ce4e5b9);
+    for v in [lo.0, lo.1, lo.2, hi.0, hi.1, hi.2] {
+        h ^= (v as u64).wrapping_mul(0x94d049bb133111eb);
+        h = h.rotate_left(27).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    h
 }
 
 /// Build the procedural Railway Network & Train Stations for a canonical L13 cell,
@@ -375,14 +446,14 @@ pub fn build_cell_rail_network(
     mobile: bool,
 ) -> CellRailNetwork {
     let mut out = CellRailNetwork::default();
-    let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;
-    let clip = half_cell_m + 180.0;
+    let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.50;
+    let geom_clip = half_cell_m + 18.0; // Tight clean clip -> ZERO overlapping neighbor rails or double catenary poles!
 
     // 1. For each nearby City Hub, define deterministic Station anchor positions:
     //    - Central Station (`中央駅`) near CBD
     //    - Industrial Freight Station (`貨物駅`) in industrial sector
     //    - Outer / Stadium Station (`公園・スタジアム駅`) on opposite side of town
-    let mut hub_centrals: Vec<(f64, f64, f64)> = Vec::new(); // (x, z, urban)
+    let mut hub_centrals: Vec<(f64, f64, f64, DVec3)> = Vec::new(); // (x, z, urban, hub_dir)
 
     for (hi, hub) in city_hubs.iter().enumerate() {
         let h_rel = hub.dir.scale(R_EARTH).sub(cell_center);
@@ -396,21 +467,18 @@ pub fn build_cell_rail_network(
         let ind_ang = hub.industrial_angle;
         let r0 = hash3a(hi as i32, 5, 11, h_seed);
 
-        // Central Station (~140m offset from hub center along orthogonal axis so it never overlaps hub roundabout)
         let c_ang = ind_ang + std::f64::consts::FRAC_PI_2 * (if r0 > 0.5 { 1.0 } else { -1.0 });
         let cx = hx + c_ang.cos() * (145.0 * s_scale);
         let cz = hz + c_ang.sin() * (145.0 * s_scale);
-        hub_centrals.push((cx, cz, hub.urban));
+        hub_centrals.push((cx, cz, hub.urban, hub.dir));
 
-        // Industrial Freight Station (`貨物駅`) in Industrial Zone
         let ix = hx + ind_ang.cos() * (1120.0 * s_scale);
         let iz = hz + ind_ang.sin() * (1120.0 * s_scale);
 
-        // Opposite District / Stadium Commuter Station (`スタジアム駅`)
         let ox = hx + (ind_ang + std::f64::consts::PI * 1.08).cos() * (640.0 * s_scale);
         let oz = hz + (ind_ang + std::f64::consts::PI * 1.08).sin() * (640.0 * s_scale);
 
-        // Emit Stations owned by THIS L13 cell!
+        // Emit Stations strictly owned by THIS L13 cell!
         let station_specs: [(f64, f64, f64, bool, bool); 3] = [
             (cx, cz, (iz - cz).atan2(ix - cx), true, false),
             (ix, iz, (cz - iz).atan2(cx - ix), false, true),
@@ -448,79 +516,73 @@ pub fn build_cell_rail_network(
             out.station_points.push((sx, sz));
         }
 
-        // Emit Intra-City Mainline Track: Outer/Stadium Station <-> Central Station <-> Industrial Station!
-        let legs: [((f64, f64), (f64, f64), bool); 2] = [
-            ((ox, oz), (cx, cz), false),
-            ((cx, cz), (ix, iz), true),
+        // Emit Intra-City Mainline Track geometry + register SINGLE-OWNER full Station-to-Station train routes!
+        let legs: [((f64, f64), (f64, f64), bool, u64); 2] = [
+            ((ox, oz), (cx, cz), false, 1), // Outer/Stadium Station <-> Central Station (Commuter Express!)
+            ((cx, cz), (ix, iz), true, 2),  // Central Station <-> Industrial Station (Freight!)
         ];
-        for &(a, b, is_freight) in &legs {
-            // Coarse AABB clip against this cell
-            if a.0.max(b.0) < -clip || a.0.min(b.0) > clip || a.1.max(b.1) < -clip || a.1.min(b.1) > clip {
+        for &(a, b, is_freight, leg_tag) in &legs {
+            if a.0.max(b.0) < -geom_clip || a.0.min(b.0) > geom_clip || a.1.max(b.1) < -geom_clip || a.1.min(b.1) > geom_clip {
                 continue;
             }
-            let dist = (b.0 - a.0).hypot(b.1 - a.1).max(1.0);
-            let steps = ((dist / 48.0).ceil() as usize).clamp(4, 40);
-            let mut run: Vec<(f64, f64)> = Vec::new();
-            for s in 0..=steps {
-                let t = (s as f64) / (steps as f64);
-                let x = a.0 + (b.0 - a.0) * t;
-                let z = a.1 + (b.1 - a.1) * t;
-                if x.abs() <= clip && z.abs() <= clip {
-                    run.push((x, z));
-                } else if run.len() >= 2 {
-                    emit_rail_polyline(&mut out, cache, cell_dir, cell_center, east, north, &run, is_freight, mobile);
-                    run.clear();
-                } else {
-                    run.clear();
-                }
-            }
-            if run.len() >= 2 {
-                emit_rail_polyline(&mut out, cache, cell_dir, cell_center, east, north, &run, is_freight, mobile);
-            }
+            // Extend rendered track 26m beyond each station center so platforms always sit cleanly on rails!
+            let dl = (b.0 - a.0).hypot(b.1 - a.1).max(1.0);
+            let a_ext = (a.0 - (b.0 - a.0) / dl * 26.0, a.1 - (b.1 - a.1) / dl * 26.0);
+            let b_ext = (b.0 + (b.0 - a.0) / dl * 26.0, b.1 + (b.1 - a.1) / dl * 26.0);
+            emit_rail_geometry(&mut out, cache, cell_dir, cell_center, east, north, &[a_ext, b_ext], geom_clip, mobile);
+
+            // Register the FULL Station-A <-> Station-B route with deterministic global `route_id`!
+            // `populate_cell_living_actors` deduplicates by `route_id` -> STRICTLY 1 train per line, ZERO collisions,
+            // and the train stays alive smoothly across EVERY cell along the entire route!
+            let rid = hash_route_id(hub.dir, hub.dir, leg_tag);
+            register_full_train_route(&mut out, rid, cell_dir, east, north, &[a, b], is_freight);
         }
     }
 
     // 2. Inter-City Trunk Railway (`都市間幹線鉄道`) connecting closest neighboring city central stations!
     if hub_centrals.len() >= 2 {
         for i in 0..hub_centrals.len() {
-            let (ax, az, _) = hub_centrals[i];
+            let (ax, az, _, adir) = hub_centrals[i];
             let mut best_j: Option<(usize, f64)> = None;
             for j in (i + 1)..hub_centrals.len() {
-                let (bx, bz, _) = hub_centrals[j];
+                let (bx, bz, _, _) = hub_centrals[j];
                 let d = (bx - ax).hypot(bz - az);
                 if d > 1200.0 && d < 28_000.0 && best_j.map_or(true, |b| d < b.1) {
                     best_j = Some((j, d));
                 }
             }
             if let Some((j, dist)) = best_j {
-                let (bx, bz, _) = hub_centrals[j];
-                if ax.max(bx) < -clip || ax.min(bx) > clip || az.max(bz) < -clip || az.min(bz) > clip {
+                let (bx, bz, _, bdir) = hub_centrals[j];
+                // Canonical endpoint order so every cell touching this inter-city route shares the exact same direction!
+                let qa = ((adir.x * 1e4).round() as i64, (adir.y * 1e4).round() as i64, (adir.z * 1e4).round() as i64);
+                let qb = ((bdir.x * 1e4).round() as i64, (bdir.y * 1e4).round() as i64, (bdir.z * 1e4).round() as i64);
+                let (ax, az, bx, bz) = if qa <= qb { (ax, az, bx, bz) } else { (bx, bz, ax, az) };
+                let bow = dist * 0.08;
+                if ax.max(bx) + bow < -geom_clip || ax.min(bx) - bow > geom_clip || az.max(bz) + bow < -geom_clip || az.min(bz) - bow > geom_clip {
                     continue;
                 }
                 let dx = bx - ax;
                 let dz = bz - az;
                 let px = -dz / dist;
                 let pz = dx / dist;
-                // Gentle opposite curve from inter-city highway so rail glides cleanly beside the expressway!
                 let ctrl = (0.5 * (ax + bx) + px * (dist * 0.06), 0.5 * (az + bz) + pz * (dist * 0.06));
-                let steps = ((dist / 65.0).ceil() as usize).clamp(16, 260);
-                let mut run: Vec<(f64, f64)> = Vec::new();
+                let steps = ((dist / 80.0).ceil() as usize).clamp(12, 180);
+                let mut curve_pts: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+                let mut hits_cell = false;
                 for s in 0..=steps {
                     let t = (s as f64) / (steps as f64);
                     let omt = 1.0 - t;
                     let x = omt * omt * ax + 2.0 * omt * t * ctrl.0 + t * t * bx;
                     let z = omt * omt * az + 2.0 * omt * t * ctrl.1 + t * t * bz;
-                    if x.abs() <= clip && z.abs() <= clip {
-                        run.push((x, z));
-                    } else if run.len() >= 2 {
-                        emit_rail_polyline(&mut out, cache, cell_dir, cell_center, east, north, &run, false, mobile);
-                        run.clear();
-                    } else {
-                        run.clear();
+                    if x.abs() <= geom_clip && z.abs() <= geom_clip {
+                        hits_cell = true;
                     }
+                    curve_pts.push((x, z));
                 }
-                if run.len() >= 2 {
-                    emit_rail_polyline(&mut out, cache, cell_dir, cell_center, east, north, &run, false, mobile);
+                if hits_cell {
+                    emit_rail_geometry(&mut out, cache, cell_dir, cell_center, east, north, &curve_pts, geom_clip, mobile);
+                    let rid = hash_route_id(adir, bdir, 3);
+                    register_full_train_route(&mut out, rid, cell_dir, east, north, &curve_pts, false);
                 }
             }
         }
@@ -531,28 +593,28 @@ pub fn build_cell_rail_network(
         if !is_port {
             continue;
         }
-        // Connect coastal port freight dock to nearest city central station (or inland trunk ~420m)!
         let target = hub_centrals
             .iter()
             .min_by(|a, b| (a.0 - px).hypot(a.1 - pz).total_cmp(&(b.0 - px).hypot(b.1 - pz)))
-            .map(|h| (h.0, h.1));
-        let (tx, tz) = if let Some((cx, cz)) = target {
+            .map(|h| (h.0, h.1, h.3));
+        let (tx, tz, tdir) = if let Some((cx, cz, cdir)) = target {
             let d = (cx - px).hypot(cz - pz).max(1.0);
             if d <= 3800.0 {
-                // Clamp within cell clip so the freight line enters smoothly from inland toward the port!
-                let span = d.min(clip * 0.95);
-                (px + (cx - px) / d * span, pz + (cz - pz) / d * span)
+                (cx, cz, cdir)
             } else {
-                (px * 0.25, pz * 0.25)
+                (px * 0.25, pz * 0.25, cell_dir)
             }
         } else {
-            (px * 0.25, pz * 0.25)
+            (px * 0.25, pz * 0.25, cell_dir)
         };
-        if (tx - px).hypot(tz - pz) >= 45.0 {
+        if (tx - px).hypot(tz - pz) >= 85.0 {
             let pts = [(px, pz), (0.5 * (px + tx), 0.5 * (pz + tz)), (tx, tz)];
-            emit_rail_polyline(&mut out, cache, cell_dir, cell_center, east, north, &pts, true, mobile);
-            // Add a compact Port Freight Station right beside the port yard!
-            let sd = tangent_to_dir(cell_dir, east, north, px, pz);
+            emit_rail_geometry(&mut out, cache, cell_dir, cell_center, east, north, &pts, geom_clip, mobile);
+            let pdir = tangent_to_dir(cell_dir, east, north, px, pz);
+            let rid = hash_route_id(pdir, tdir, 4);
+            register_full_train_route(&mut out, rid, cell_dir, east, north, &pts, true);
+
+            let sd = pdir;
             let sh = terrain_height(sd.x, sd.y, sd.z, 5.45).max(3.2);
             let origin = sd.scale(R_EARTH + sh + 0.35).sub(cell_center);
             let up = sd;

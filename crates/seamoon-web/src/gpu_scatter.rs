@@ -749,13 +749,15 @@ impl GpuScatterSystem {
             b.clear();
         }
         if !sim.on_moon && earth_alt_km < 2.4 {
+            let mut seen_routes: HashSet<u64> = HashSet::with_capacity(16);
             for cell in self.cache.values() {
                 let has_seg = !cell.data.collider.segments.is_empty();
                 let has_rail = !cell.data.rail_tracks.is_empty();
                 if !has_seg && !has_rail {
                     continue;
                 }
-                if cell.center.dist(sim.cam_abs) > 1_650.0 {
+                let max_cell_d = if has_rail { 2_400.0 } else { 1_350.0 };
+                if cell.center.dist(sim.cam_abs) > max_cell_d {
                     continue;
                 }
                 populate_cell_living_actors(
@@ -768,6 +770,7 @@ impl GpuScatterSystem {
                     sim.origin,
                     sim.sim_time,
                     self.mobile,
+                    &mut seen_routes,
                     &mut self.actor_scratch,
                 );
             }

@@ -65,8 +65,11 @@ impl VoxelActorBuilder {
                 pt[0], pt[1], pt[2], n[0], n[1], n[2], col[0], col[1], col[2], flag,
             ]);
         }
+        // `actor_vs` maps `(x, y, z) -> right*x + trueUp*y + fwd*z` where `cross(right, trueUp) = -fwd`
+        // (left-handed reflection preserving `+X = starboard right`, `+Y = up`, `+Z = forward`),
+        // so reversing index winding here makes EVERY triangle strictly CCW / outward-facing!
         self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
     }
 
     /// Add an axis-aligned voxel box in local `(right = +X, up = +Y, forward = +Z)` meters!
@@ -410,8 +413,70 @@ fn sample_rail_path(
     (d.scale(R_EARTH + last[2] as f64 + 0.16), east, d)
 }
 
+/// Smooth trapezoidal velocity timetable between two terminal stations (`start_s` and `end_s`)
+/// with realistic braking into each station platform, a full `dwell_s` passenger/cargo stop,
+/// and smooth acceleration on departure!
+/// Returns `(center_dist_m, travel_dir_sign, is_stopped_at_station)`.
+pub fn eval_station_to_station_schedule(
+    sim_time: f64,
+    phase_offset_s: f64,
+    start_s: f64,
+    end_s: f64,
+    cruise_speed: f64,
+    accel: f64,
+    dwell_s: f64,
+) -> (f64, f64, bool) {
+    let run_dist = (end_s - start_s).max(1.0);
+    // Triangular vs trapezoidal kinematic profile
+    let t_acc_full = cruise_speed / accel;
+    let d_acc_full = 0.5 * accel * t_acc_full * t_acc_full;
+    let (t_acc, t_cruise, v_peak) = if 2.0 * d_acc_full <= run_dist {
+        let d_cr = run_dist - 2.0 * d_acc_full;
+        (t_acc_full, d_cr / cruise_speed, cruise_speed)
+    } else {
+        let t_half = (run_dist / accel).sqrt();
+        (t_half, 0.0, accel * t_half)
+    };
+    let t_leg = 2.0 * t_acc + t_cruise;
+    let t_half_cycle = dwell_s + t_leg;
+    let t_cycle = 2.0 * t_half_cycle;
+    let t = (sim_time + phase_offset_s).rem_euclid(t_cycle);
+
+    let eval_leg_progress = |u: f64| -> f64 {
+        if u <= 0.0 {
+            0.0
+        } else if u < t_acc {
+            0.5 * accel * u * u
+        } else if u < t_acc + t_cruise {
+            0.5 * accel * t_acc * t_acc + v_peak * (u - t_acc)
+        } else if u < t_leg {
+            let rem = t_leg - u;
+            run_dist - 0.5 * accel * rem * rem
+        } else {
+            run_dist
+        }
+    };
+
+    if t < dwell_s {
+        // Stopped at Station A platform waiting for passengers/cargo!
+        (start_s, 1.0, true)
+    } else if t < t_half_cycle {
+        // Departing Station A -> cruising -> braking smoothly into Station B!
+        let prog = eval_leg_progress(t - dwell_s);
+        (start_s + prog, 1.0, false)
+    } else if t < t_half_cycle + dwell_s {
+        // Stopped at Station B platform!
+        (end_s, -1.0, true)
+    } else {
+        // Departing Station B -> cruising -> braking smoothly back into Station A!
+        let prog = eval_leg_progress(t - (t_half_cycle + dwell_s));
+        (end_s - prog, -1.0, false)
+    }
+}
+
 /// Populate live moving voxel cars, buses, cargo trucks, multi-car trains & walking pedestrians
 /// for one cached L13 cell around `cam_abs` (analytical O(N) motion -> <0.25 ms total/frame!).
+/// `seen_routes` deduplicates global `route_id`s so EVERY railway route runs STRICTLY 1 train -> ZERO collisions!
 #[allow(clippy::too_many_arguments)]
 pub fn populate_cell_living_actors(
     cell_center: DVec3,
@@ -423,6 +488,7 @@ pub fn populate_cell_living_actors(
     origin: DVec3,
     sim_time: f64,
     mobile: bool,
+    seen_routes: &mut std::collections::HashSet<u64>,
     out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
 ) {
     let cell_dir = cell_center.normalize();
@@ -577,43 +643,62 @@ pub fn populate_cell_living_actors(
         }
     }
 
-    // 2. Articulated 4-Car Voxel Commuter/Express & Freight Trains gliding along Railway Tracks!
+    // 2. Articulated 3-Car Voxel Commuter/Express & Freight Trains gliding Station-to-Station!
+    //    - Globally deduplicated by `track.route_id` -> STRICTLY 1 train per single-track route (ZERO collisions!)
+    //    - Smooth braking, 5.5s full stop centered at EVERY terminal station platform, and smooth departure!
     for (ti, track) in rail_tracks.iter().enumerate() {
         if track.total_len < 65.0 || track.pts.len() < 2 {
             continue;
         }
-        let mid = track.pts[track.pts.len() / 2];
-        let md = tangent_to_dir(cell_dir, east, north, mid[0] as f64, mid[1] as f64);
-        if md.scale(R_EARTH + mid[2] as f64).dist(cam_abs) > train_max_d {
+        if !seen_routes.insert(track.route_id) {
             continue;
         }
-        let speed = if track.is_freight { 14.0 } else { 24.0 };
-        let phase = hash3a(ti as i32, 3, 19, 9973);
         let len_f = track.total_len as f64;
-        // Ping-pong articulated 4-car consist along the track corridor!
-        let span = (len_f - 48.0).max(10.0);
-        let cyc = (phase * 2.0 + (sim_time * speed) / span).rem_euclid(2.0);
-        let (head_d, dir_sgn) = if cyc <= 1.0 {
-            (46.0 + cyc * span, 1.0)
-        } else {
-            (46.0 + (2.0 - cyc) * span, -1.0)
-        };
+        let car_count: usize = 3; // 3 cars × 11.4m = 34.2m -> fits cleanly inside BOTH 36m & 48m station platforms!
+        let car_pitch = 11.4;
+        let half_consist = 0.5 * ((car_count - 1) as f64) * car_pitch;
+        let start_s = (track.stop_start_m as f64).clamp(half_consist + 2.0, (len_f * 0.45).max(half_consist + 2.0));
+        let end_s = (track.stop_end_m as f64).clamp((start_s + 20.0).min(len_f - half_consist - 2.0), len_f - half_consist - 2.0);
+        if end_s <= start_s + 10.0 {
+            continue;
+        }
+
+        let speed = if track.is_freight { 14.0 } else { 22.0 };
+        let accel = if track.is_freight { 1.1 } else { 1.65 };
+        let dwell_s = 5.5;
+        let phase_s = hash3a((track.route_id & 0xffff) as i32, ((track.route_id >> 16) & 0xffff) as i32, 19, 9973) * 120.0;
+
+        let (center_s, dir_sgn, is_stopped) = eval_station_to_station_schedule(
+            sim_time,
+            phase_s,
+            start_s,
+            end_s,
+            speed,
+            accel,
+            dwell_s,
+        );
+
+        let (c_pos, _, _) = sample_rail_path(track, center_s, cell_dir, east, north);
+        if c_pos.dist(cam_abs) > train_max_d {
+            continue;
+        }
+
         let train_tint = if track.is_freight {
             [0.82, 0.22, 0.16]
-        } else if ti % 2 == 0 {
-            [0.14, 0.52, 0.88] // Shinkansen / Express Blue stripe
+        } else if (track.route_id as usize + ti) % 2 == 0 {
+            [0.14, 0.52, 0.88] // Express Blue stripe
         } else {
-            [0.18, 0.72, 0.34] // Commuter Yamanote Emerald stripe
+            [0.18, 0.72, 0.34] // Commuter Emerald stripe
         };
-        let car_count = if mobile { 3 } else { 4 };
+        let brake_light = if is_stopped { 1.0 } else { 0.0 };
+
         for ci in 0..car_count {
-            let cd_m = head_d - dir_sgn * ((ci as f64) * 11.4);
-            if cd_m < 0.0 || cd_m > len_f {
-                continue;
-            }
+            // Center the 3-car consist symmetrically around `center_s` so when stopped at a station,
+            // the entire train sits dead-center between the twin station platforms!
+            let offset_from_center = ((ci as f64) - 0.5 * ((car_count - 1) as f64)) * car_pitch;
+            let cd_m = (center_s - dir_sgn * offset_from_center).clamp(0.5, len_f - 0.5);
             let (pos, fwd_raw, up) = sample_rail_path(track, cd_m, cell_dir, east, north);
             let fwd = if dir_sgn > 0.0 { fwd_raw } else { fwd_raw.scale(-1.0) };
-            // Lead car is always locomotive/cab; trailing cars on freight lines carry containers!
             let kind = if track.is_freight && ci > 0 {
                 ActorKind::FreightCar
             } else {
@@ -624,7 +709,7 @@ pub fn populate_cell_living_actors(
                 pos.sub(origin),
                 1.0,
                 fwd,
-                0.0,
+                brake_light,
                 up,
                 train_tint,
             );
@@ -640,6 +725,16 @@ mod tests {
     fn test_all_8_voxel_actor_meshes_valid() {
         let meshes = build_all_actor_meshes();
         assert_eq!(meshes.len(), NUM_ACTOR_KINDS);
+        // Verify exact shader transform `wPos = right * x + trueUp * y + fwd * z` produces
+        // 100% outward-facing CCW triangles (dot(cross(v1-v0, v2-v0), n_world) > 0)!
+        let fwd = DVec3::new(0.0, 0.0, -1.0);
+        let up0 = DVec3::Y;
+        let right = fwd.cross(up0).normalize();
+        let true_up = right.cross(fwd).normalize();
+        let xform = |x: f32, y: f32, z: f32| -> DVec3 {
+            right.scale(x as f64).add(true_up.scale(y as f64)).add(fwd.scale(z as f64))
+        };
+
         for (i, (v, idx)) in meshes.iter().enumerate() {
             let vc = v.len() / ACTOR_VERTEX_STRIDE;
             assert!(vc >= 24, "actor {i}: expected voxel geometry, got {vc} verts");
@@ -647,6 +742,45 @@ mod tests {
             assert_eq!(idx.len() % 3, 0);
             assert!(idx.iter().all(|&ix| (ix as usize) < vc), "actor {i}: index OOB");
             assert!(v.iter().all(|x| x.is_finite()), "actor {i}: NaN/Inf");
+
+            for tri in idx.chunks_exact(3) {
+                let b0 = (tri[0] as usize) * ACTOR_VERTEX_STRIDE;
+                let b1 = (tri[1] as usize) * ACTOR_VERTEX_STRIDE;
+                let b2 = (tri[2] as usize) * ACTOR_VERTEX_STRIDE;
+                let p0 = xform(v[b0], v[b0 + 1], v[b0 + 2]);
+                let p1 = xform(v[b1], v[b1 + 1], v[b1 + 2]);
+                let p2 = xform(v[b2], v[b2 + 1], v[b2 + 2]);
+                let wn = xform(v[b0 + 3], v[b0 + 4], v[b0 + 5]).normalize();
+                let geo_n = p1.sub(p0).cross(p2.sub(p0));
+                assert!(
+                    geo_n.dot(wn) > 0.0,
+                    "actor {i}: inverted triangle winding detected! dot={}",
+                    geo_n.dot(wn)
+                );
+            }
         }
+    }
+
+    #[test]
+    fn test_train_smoothly_stops_at_both_stations_and_departs() {
+        let start_s = 25.0;
+        let end_s = 625.0;
+        let (s0, d0, stop0) = eval_station_to_station_schedule(1.0, 0.0, start_s, end_s, 20.0, 1.5, 5.5);
+        assert!(stop0 && (s0 - start_s).abs() < 1e-6 && d0 > 0.0, "must dwell stopped at Station A");
+        let (s_mid, d_mid, stop_mid) = eval_station_to_station_schedule(22.0, 0.0, start_s, end_s, 20.0, 1.5, 5.5);
+        assert!(!stop_mid && s_mid > start_s + 50.0 && s_mid < end_s - 50.0 && d_mid > 0.0, "must cruise mid-route");
+        // Verify smooth arrival & 5.5s stop at Station B
+        let mut stopped_at_b = false;
+        let mut prev_s = s0;
+        for step in 0..900 {
+            let t = (step as f64) * 0.1;
+            let (s, _, st) = eval_station_to_station_schedule(t, 0.0, start_s, end_s, 20.0, 1.5, 5.5);
+            assert!((s - prev_s).abs() < 3.0, "train must never teleport/jump! ds={}", (s - prev_s).abs());
+            if st && (s - end_s).abs() < 1e-6 {
+                stopped_at_b = true;
+            }
+            prev_s = s;
+        }
+        assert!(stopped_at_b, "train must smoothly arrive and stop at Station B");
     }
 }
