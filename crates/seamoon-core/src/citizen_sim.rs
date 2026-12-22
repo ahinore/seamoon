@@ -49,6 +49,7 @@ struct GraphEdge {
     kind: RoadKind,
     drivable: bool,
     walkable: bool,
+    is_bridge: bool,
 }
 
 #[derive(Clone)]
@@ -110,6 +111,7 @@ struct SimRailStation {
 
 #[derive(Default)]
 struct CityGraph {
+    use_real_terrain: bool,
     anchor_center: DVec3,
     anchor_dir: DVec3,
     east: DVec3,
@@ -242,13 +244,13 @@ impl CityGraph {
         None
     }
 
-    /// Convert a node sequence into Japan left-hand lane waypoints `(x, z, h)` for a driving car!
-    fn build_car_waypoints(&self, node_path: &[usize], start_bay: usize, dest_bay: usize) -> Vec<[f64; 3]> {
+    /// Convert a node sequence into Japan left-hand lane waypoints `(x, z, h, is_bridge_f)` for a driving car!
+    fn build_car_waypoints(&self, node_path: &[usize], start_bay: usize, dest_bay: usize) -> Vec<[f64; 4]> {
         let mut wps = Vec::with_capacity(node_path.len() + 6);
         let sb = &self.bays[start_bay];
         // Pull cleanly out of origin stall -> driveway entry -> road lane
-        wps.push([sb.x + sb.fx * 3.4, sb.z + sb.fz * 3.4, sb.h]);
-        wps.push([sb.entry_x, sb.entry_z, self.nodes[sb.road_node].h + 0.05]);
+        wps.push([sb.x + sb.fx * 3.4, sb.z + sb.fz * 3.4, sb.h, 0.0]);
+        wps.push([sb.entry_x, sb.entry_z, self.nodes[sb.road_node].h + 0.05, 0.0]);
 
         for w in node_path.windows(2) {
             let a = &self.nodes[w[0]];
@@ -259,33 +261,35 @@ impl CityGraph {
             let ux = dx / l;
             let uz = dz / l;
             // Right vector is `(uz, -ux)` -> Japan LEFT lane is `-right = (-uz, ux)`!
-            let lane_w = a
-                .edges
-                .iter()
-                .find(|e| e.to == w[1])
+            let edge_opt = a.edges.iter().find(|e| e.to == w[1]);
+            let lane_w = edge_opt
                 .map(|e| match e.kind {
                     RoadKind::Highway => (e.half_w as f64) * 0.44,
                     RoadKind::Arterial => (e.half_w as f64) * 0.34,
                     _ => (e.half_w as f64) * 0.30,
                 })
                 .unwrap_or(1.8);
+            let br = if edge_opt.map_or(false, |e| e.is_bridge) { 1.0 } else { 0.0 };
             let ox = -uz * lane_w;
             let oz = ux * lane_w;
-            if wps.last().map_or(true, |p| (p[0] - (a.x + ox)).hypot(p[1] - (a.z + oz)) > 2.2) {
-                wps.push([a.x + ox, a.z + oz, a.h + 0.05]);
+            if wps
+                .last()
+                .map_or(true, |p: &[f64; 4]| (p[0] - (a.x + ox)).hypot(p[1] - (a.z + oz)) > 2.2)
+            {
+                wps.push([a.x + ox, a.z + oz, a.h + 0.05, br]);
             }
-            wps.push([b.x + ox, b.z + oz, b.h + 0.05]);
+            wps.push([b.x + ox, b.z + oz, b.h + 0.05, br]);
         }
 
         // Turn cleanly into destination driveway -> approach point -> final striped bay center!
         let db = &self.bays[dest_bay];
-        wps.push([db.entry_x, db.entry_z, self.nodes[db.road_node].h + 0.05]);
-        wps.push([db.x + db.fx * 3.4, db.z + db.fz * 3.4, db.h]);
-        wps.push([db.x, db.z, db.h]);
+        wps.push([db.entry_x, db.entry_z, self.nodes[db.road_node].h + 0.05, 0.0]);
+        wps.push([db.x + db.fx * 3.4, db.z + db.fz * 3.4, db.h, 0.0]);
+        wps.push([db.x, db.z, db.h, 0.0]);
         wps
     }
 
-    /// Convert a node sequence into sidewalk/alley walking waypoints `(x, z, h)` for a pedestrian!
+    /// Convert a node sequence into sidewalk/alley walking waypoints `(x, z, h, is_bridge_f)` for a pedestrian!
     fn build_walk_waypoints(
         &self,
         node_path: &[usize],
@@ -293,7 +297,7 @@ impl CityGraph {
         dest_z: f64,
         dest_h: f64,
         side_pref: f64,
-    ) -> Vec<[f64; 3]> {
+    ) -> Vec<[f64; 4]> {
         let mut wps = Vec::with_capacity(node_path.len() + 3);
         for w in node_path.windows(2) {
             let a = &self.nodes[w[0]];
@@ -303,10 +307,8 @@ impl CityGraph {
             let l = dx.hypot(dz).max(1e-4);
             let ux = dx / l;
             let uz = dz / l;
-            let sw_off = a
-                .edges
-                .iter()
-                .find(|e| e.to == w[1])
+            let edge_opt = a.edges.iter().find(|e| e.to == w[1]);
+            let sw_off = edge_opt
                 .map(|e| match e.kind {
                     RoadKind::Alley => side_pref * 0.35,
                     RoadKind::Arterial => side_pref * (e.half_w as f64) * 0.84,
@@ -314,18 +316,29 @@ impl CityGraph {
                     RoadKind::Highway => 0.0,
                 })
                 .unwrap_or(0.0);
+            let br = if edge_opt.map_or(false, |e| e.is_bridge) { 1.0 } else { 0.0 };
             let rx = uz;
             let rz = -ux;
-            let p1 = [b.x + rx * sw_off, b.z + rz * sw_off, b.h + 0.04];
+            let p1 = [b.x + rx * sw_off, b.z + rz * sw_off, b.h + 0.04, br];
             if wps
                 .last()
-                .map_or(true, |p: &[f64; 3]| (p[0] - p1[0]).hypot(p[1] - p1[1]) > 1.5)
+                .map_or(true, |p: &[f64; 4]| (p[0] - p1[0]).hypot(p[1] - p1[1]) > 1.5)
             {
                 wps.push(p1);
             }
         }
-        wps.push([dest_x, dest_z, dest_h + 0.04]);
+        wps.push([dest_x, dest_z, dest_h + 0.04, 0.0]);
         wps
+    }
+
+    /// Sample exact L16 terrain elevation at tangent `(x, z)` so NO pedestrian or car can EVER float in mid-air!
+    #[inline]
+    fn sample_ground_h(&self, x: f64, z: f64) -> f64 {
+        if !self.use_real_terrain {
+            return 100.0; // synthetic unit test flat world
+        }
+        let d = tangent_to_dir(self.anchor_dir, self.east, self.north, x, z);
+        terrain_height(d.x, d.y, d.z, 5.45)
     }
 }
 
@@ -353,7 +366,7 @@ pub struct SimCar {
     pub tint: [f32; 3],
     pub state: CarState,
     pub driver_id: Option<usize>,
-    pub waypoints: Vec<[f64; 3]>,
+    pub waypoints: Vec<[f64; 4]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -385,7 +398,7 @@ pub struct Citizen {
     pub phase: f32,
     pub tint: [f32; 3],
     pub state: CitizenState,
-    pub waypoints: Vec<[f64; 3]>,
+    pub waypoints: Vec<[f64; 4]>,
     pub standing_still: bool,
     /// Smooth seated / ducking-into-car pose `[0.0 = standing .. 1.0 = seated at steering wheel]`!
     pub sit_pose: f32,
@@ -487,6 +500,7 @@ impl CitizenWorldSim {
         let north = anchor_dir.cross(east).normalize();
 
         let mut graph = CityGraph {
+            use_real_terrain: true,
             anchor_center,
             anchor_dir,
             east,
@@ -558,6 +572,7 @@ impl CitizenWorldSim {
                         kind: seg.kind,
                         drivable,
                         walkable,
+                        is_bridge: seg.is_bridge,
                     });
                 }
                 if !graph.nodes[n1].edges.iter().any(|e| e.to == n0) {
@@ -568,6 +583,7 @@ impl CitizenWorldSim {
                         kind: seg.kind,
                         drivable,
                         walkable,
+                        is_bridge: seg.is_bridge,
                     });
                 }
             }
@@ -882,11 +898,13 @@ impl CitizenWorldSim {
             let (sx, sz, sh, init_poi) = if n_pois > 0 {
                 let pi = self.rand_range(n_pois);
                 let p = self.graph.pois[pi];
-                (p.x, p.z, p.h, pi)
+                let gh = self.graph.sample_ground_h(p.x, p.z);
+                (p.x, p.z, p.h.clamp(gh + 0.03, gh + 0.35), pi)
             } else {
                 let bi = self.rand_range(n_bays);
                 let b = self.graph.bays[bi];
-                (b.walk_x, b.walk_z, b.h, 0)
+                let gh = self.graph.sample_ground_h(b.walk_x, b.walk_z);
+                (b.walk_x, b.walk_z, b.h.clamp(gh + 0.03, gh + 0.35), 0)
             };
 
             let cid = self.citizens.len();
@@ -953,7 +971,7 @@ impl CitizenWorldSim {
                 let wps = if let Some(path) = self.graph.find_path(start_walk, st.walk_node, false) {
                     self.graph.build_walk_waypoints(&path, st.wait_x, st.wait_z, st.wait_h, side_pref)
                 } else {
-                    vec![[st.wait_x, st.wait_z, st.wait_h]]
+                    vec![[st.wait_x, st.wait_z, st.wait_h, 0.0]]
                 };
                 self.citizens[cid].waypoints = wps;
                 self.citizens[cid].state = CitizenState::WalkingToStation {
@@ -1023,7 +1041,7 @@ impl CitizenWorldSim {
                         let wps = if let Some(wp) = self.graph.find_path(start_walk, orig_bay.walk_node, false) {
                             self.graph.build_walk_waypoints(&wp, door_x, door_z, car.h, side_pref)
                         } else {
-                            vec![[door_x, door_z, car.h + 0.04]]
+                            vec![[door_x, door_z, car.h + 0.04, 0.0]]
                         };
 
                         // Pick associated destination POI near the destination parking bay
@@ -1348,7 +1366,7 @@ impl CitizenWorldSim {
                         // Now walk from the parking bay straight into the Mall / Izakaya / Building / Station!
                         if dest_poi < self.graph.pois.len() {
                             let dp = self.graph.pois[dest_poi];
-                            self.citizens[cid].waypoints = vec![[dp.x, dp.z, dp.h + 0.04]];
+                            self.citizens[cid].waypoints = vec![[dp.x, dp.z, dp.h + 0.04, 0.0]];
                             self.citizens[cid].state = CitizenState::WalkingToPoi {
                                 dest_poi,
                                 wp_idx: 0,
@@ -1636,7 +1654,14 @@ impl CitizenWorldSim {
             self.cars[car_i].x += fx * step_d;
             self.cars[car_i].z += fz * step_d;
             let h_blend = (step_d / dist.max(0.1)).clamp(0.0, 1.0);
-            self.cars[car_i].h = self.cars[car_i].h * (1.0 - h_blend) + target[2] * h_blend;
+            let raw_h = self.cars[car_i].h * (1.0 - h_blend) + target[2] * h_blend;
+            let on_bridge = target[3] > 0.5;
+            if on_bridge {
+                self.cars[car_i].h = raw_h;
+            } else {
+                let gh = self.graph.sample_ground_h(self.cars[car_i].x, self.cars[car_i].z);
+                self.cars[car_i].h = raw_h.clamp(gh + 0.05, gh + 0.45);
+            }
         }
     }
 
@@ -1783,7 +1808,17 @@ impl CitizenWorldSim {
         self.citizens[cid].x += self.citizens[cid].vx * dt + push_x;
         self.citizens[cid].z += self.citizens[cid].vz * dt + push_z;
         let h_blend = ((walk_spd * dt) / dist.max(0.25)).clamp(0.0, 1.0);
-        self.citizens[cid].h = self.citizens[cid].h * (1.0 - h_blend) + target[2] * h_blend;
+        let raw_h = self.citizens[cid].h * (1.0 - h_blend) + target[2] * h_blend;
+        let on_bridge = target[3] > 0.5;
+        if on_bridge {
+            self.citizens[cid].h = raw_h;
+        } else {
+            // Strictly glue walking citizen's feet to real L16 terrain / sidewalk elevation (ZERO sky-walking!)
+            let gh = self.graph.sample_ground_h(self.citizens[cid].x, self.citizens[cid].z);
+            let on_last_leg_to_poi = wp_idx + 1 >= n_wps;
+            let max_lift = if on_last_leg_to_poi { 0.20 } else { 0.38 };
+            self.citizens[cid].h = raw_h.clamp(gh + 0.04, gh + max_lift);
+        }
 
         let cur_spd = self.citizens[cid].vx.hypot(self.citizens[cid].vz);
         self.citizens[cid].standing_still = cur_spd < 0.18;
@@ -1947,7 +1982,7 @@ mod tests {
             phase: 0.0,
             tint: [1.0, 0.2, 0.2],
             state: CitizenState::WalkingToPoi { dest_poi: 1, wp_idx: 0 },
-            waypoints: vec![[10.0, 0.0, 100.0]],
+            waypoints: vec![[10.0, 0.0, 100.0, 0.0]],
             standing_still: false,
             sit_pose: 0.0,
         });
@@ -1964,7 +1999,7 @@ mod tests {
             phase: 1.0,
             tint: [0.2, 0.4, 1.0],
             state: CitizenState::WalkingToPoi { dest_poi: 0, wp_idx: 0 },
-            waypoints: vec![[-10.0, 0.0, 100.0]],
+            waypoints: vec![[-10.0, 0.0, 100.0, 0.0]],
             standing_still: false,
             sit_pose: 0.0,
         });
@@ -2009,11 +2044,11 @@ mod tests {
             nodes: vec![
                 GraphNode {
                     x: 0.0, z: 0.0, h: 100.0,
-                    edges: vec![GraphEdge { to: 1, len: 60.0, half_w: 7.4, kind: RoadKind::Arterial, drivable: true, walkable: true }],
+                    edges: vec![GraphEdge { to: 1, len: 60.0, half_w: 7.4, kind: RoadKind::Arterial, drivable: true, walkable: true, is_bridge: false }],
                 },
                 GraphNode {
                     x: 60.0, z: 0.0, h: 100.0,
-                    edges: vec![GraphEdge { to: 0, len: 60.0, half_w: 7.4, kind: RoadKind::Arterial, drivable: true, walkable: true }],
+                    edges: vec![GraphEdge { to: 0, len: 60.0, half_w: 7.4, kind: RoadKind::Arterial, drivable: true, walkable: true, is_bridge: false }],
                 },
             ],
             pois: vec![
@@ -2054,7 +2089,7 @@ mod tests {
             vx: 0.0, vz: 0.0, walk_speed: 1.5, side_pref: 1.0, phase: 0.0,
             tint: [0.2, 0.5, 0.9],
             state: CitizenState::WalkingToCar { car_idx: 0, dest_bay: 1, dest_poi: 1, wp_idx: 0 },
-            waypoints: vec![[1.25, -10.0, 100.0]],
+            waypoints: vec![[1.25, -10.0, 100.0, 0.0]],
             standing_still: false,
             sit_pose: 0.0,
         });
@@ -2150,12 +2185,26 @@ mod tests {
         assert!(cars >= 10, "expected persistent owned cars in parking bays, got {cars}");
         assert!(cits >= 20, "expected autonomous goal-driven citizens, got {cits}");
 
-        // Step 10 seconds -> verify zero NaN/Inf positions & active state transitions!
+        // Step 10 seconds -> verify zero NaN/Inf positions AND ZERO floating sky-walking citizens on sloped terrain!
         for step in 0..600 {
             sim.step((step as f64) * (1.0 / 60.0), cam_abs);
         }
         assert!(sim.cars.iter().all(|c| c.x.is_finite() && c.z.is_finite() && c.h.is_finite()));
         assert!(sim.citizens.iter().all(|c| c.x.is_finite() && c.z.is_finite() && c.h.is_finite()));
+        for cit in &sim.citizens {
+            if matches!(
+                cit.state,
+                CitizenState::WalkingToPoi { .. } | CitizenState::WalkingToCar { .. }
+            ) {
+                let gh = sim.graph.sample_ground_h(cit.x, cit.z);
+                let clearance = cit.h - gh;
+                assert!(
+                    clearance >= -0.10 && clearance <= 0.50,
+                    "floating/sunk walking citizen detected! clearance={clearance:.2}m (h={:.2}, gh={:.2})",
+                    cit.h, gh
+                );
+            }
+        }
     }
 
     #[test]

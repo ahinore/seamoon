@@ -928,10 +928,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                 UrbanZone::Industrial => PoiKind::Industrial,
                                 UrbanZone::Residential => PoiKind::Home,
                             };
+                            let door_d = crate::road_net::tangent_to_dir(cd, r_east, r_north, door_x, door_z);
+                            let door_gh = terrain_height(door_d.x, door_d.y, door_d.z, 5.45);
                             cell_pois.push(WorldPoi {
                                 x: door_x as f32,
                                 z: door_z as f32,
-                                h: (bh + 0.12) as f32,
+                                h: (door_gh + 0.06) as f32,
                                 kind: poi_kind,
                             });
 
