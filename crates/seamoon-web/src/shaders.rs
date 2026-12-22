@@ -801,7 +801,7 @@ void main() {
                  * (1.0 - smoothstep(0.14, 0.30, slope)) * (1.0 - urbanW) * detailBiomeW;
     float desertW = (1.0 - smoothstep(-0.22, 0.02, moist)) * (1.0 - snowW) * (1.0 - beachW)
                   * (1.0 - forestW) * (1.0 - urbanW) * detailBiomeW;
-    float cliffW = max(canyonW, smoothstep(0.32, 0.66, slope) * detailBiomeW) * (1.0 - urbanW * 0.6);
+    float cliffW = max(canyonW, smoothstep(0.24, 0.56, slope) * detailBiomeW) * (1.0 - urbanW * 0.6);
 
     // 1. Broad natural land mottling + crisp multi-scale micro-grain
     float macroVar = (n64.x - 0.5) * 0.22 * w64 + (n16.x - 0.5) * 0.18 * w16;
@@ -814,17 +814,20 @@ void main() {
     meadowW = grassMask * (1.0 - forestW) * detailBiomeW;
     surfAo = mix(1.0, 0.56, forestW) * mix(1.0, 0.78, smoothstep(0.24, 0.65, slope));
     if (grassMask > 0.02 && w64 > 0.005) {
-      vec3 lushGrass  = vec3(0.145, 0.275, 0.078);
-      vec3 dryGrass   = vec3(0.295, 0.315, 0.130);
-      vec3 bladeTip   = vec3(0.255, 0.365, 0.115);
-      vec3 soilSpeck  = vec3(0.185, 0.155, 0.105);
+      vec3 lushGrass  = vec3(0.098, 0.238, 0.068);
+      vec3 dryGrass   = vec3(0.218, 0.272, 0.106);
+      vec3 alpineMoss = vec3(0.115, 0.165, 0.064);
+      vec3 bladeTip   = vec3(0.245, 0.365, 0.108);
+      vec3 soilSpeck  = vec3(0.165, 0.138, 0.092);
       float tuft = smoothstep(0.24, 0.76, n4.x * 0.50 + n1.x * 0.32 + n025.x * 0.18);
       float blade = smoothstep(0.42, 0.78, n006.x + g002 * 0.55);
-      // Multi-scale ecological patches (species density, wet hollows & dry ridges)
+      // Multi-scale ecological patches (emerald hollows, warm fescue ridges, mossy slopes & wildflower glades)
       float pLarge = (n64.x - 0.5) * 2.0 * w64;
       float pSmall = (n16.x - 0.5) * 2.0 * w16;
-      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.9 + pSmall * 0.25 + pLarge * 0.22, 0.0, 1.0));
-      grassTex *= clamp(1.0 + 0.18 * pLarge + 0.14 * pSmall, 0.72, 1.32);
+      vec3 grassTex = mix(dryGrass, lushGrass, clamp(moist * 0.85 + 0.28 + pSmall * 0.28 + pLarge * 0.26, 0.0, 1.0));
+      float heatherW = smoothstep(0.54, 0.86, n64.x * 0.55 + (1.0 - n16.x) * 0.45) * smoothstep(140.0, 620.0, elev);
+      grassTex = mix(grassTex, alpineMoss, heatherW * 0.42);
+      grassTex *= clamp(1.0 + 0.20 * pLarge + 0.15 * pSmall, 0.70, 1.34);
       // Subtle wildflower meadow clusters (buttercups, daisies & clover in moist open meadows)
       if (meadowW > 0.05 && elev < 900.0 && w16 > 0.02) {
         float flPatch = smoothstep(0.62, 0.86, n16.x * 0.65 + n4.x * 0.35) * smoothstep(0.05, 0.38, moist);
@@ -915,18 +918,28 @@ void main() {
       normalGain = mix(normalGain, 1.15, desertW);
     }
 
-    // 7. Cliffs, canyons & alpine rock: crisp strata + fractured crevices + coarse scree
+    // 7. Cliffs, canyons & alpine rock: tilted geological strata + iron-oxide veins + mossy ledges + fractured crevices
     if (cliffW > 0.02) {
-      float strata = 0.5 + 0.5 * sin(elev * 0.22 + n64.x * 4.5 + n16.x * 2.4 + n4.x * 0.9);
-      float crack = 1.0 - smoothstep(0.02, 0.16, abs(n4.x * 2.0 - 1.0));
-      float scree = smoothstep(0.65, 0.86, n1.x) * 0.24 - smoothstep(0.34, 0.14, n1.x) * 0.26;
-      vec3 redRock = mix(vec3(0.46, 0.22, 0.13), vec3(0.70, 0.44, 0.27), strata);
-      vec3 alpineRock = mix(vec3(0.24, 0.24, 0.25), vec3(0.50, 0.49, 0.47), strata);
+      float tiltElev = elev * 0.24 + (surfXY.x * 0.018 - surfXY.y * 0.012);
+      float strataA = 0.5 + 0.5 * sin(tiltElev + n64.x * 5.2 + n16.x * 2.6 + n4.x * 0.95);
+      float strataB = 0.5 + 0.5 * sin(tiltElev * 2.7 + n16.x * 3.8);
+      float strata = strataA * 0.68 + strataB * 0.32;
+      float crack = 1.0 - smoothstep(0.02, 0.15, abs(n4.x * 2.0 - 1.0));
+      float scree = smoothstep(0.64, 0.86, n1.x) * 0.24 - smoothstep(0.36, 0.14, n1.x) * 0.26;
+      vec3 redRock = mix(vec3(0.44, 0.20, 0.12), vec3(0.70, 0.44, 0.26), strata);
+      vec3 slateDark = vec3(0.19, 0.22, 0.26);
+      vec3 graniteLit = vec3(0.48, 0.49, 0.47);
+      vec3 ironOchre = vec3(0.44, 0.28, 0.17);
+      vec3 alpineRock = mix(slateDark, graniteLit, strata);
+      alpineRock = mix(alpineRock, ironOchre, smoothstep(0.68, 0.90, n64.x * 0.6 + strataB * 0.4) * 0.36);
       vec3 rockCol = mix(alpineRock, redRock, canyonW);
-      rockCol *= clamp(1.0 - crack * 0.36 * w4 + scree * w1 + (n025.x - 0.5) * 0.24 * w025, 0.45, 1.48);
-      albedo = mix(albedo, rockCol, cliffW * 0.86);
+      // Moss & lichen clinging to flatter horizontal rock ledges below snowline
+      float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist);
+      rockCol = mix(rockCol, vec3(0.13, 0.21, 0.085), ledgeMoss * 0.48 * w16);
+      rockCol *= clamp(1.0 - crack * 0.40 * w4 + scree * w1 + (n025.x - 0.5) * 0.26 * w025, 0.42, 1.50);
+      albedo = mix(albedo, rockCol, cliffW * 0.90);
       rough = mix(rough, 0.92, cliffW);
-      normalGain = mix(normalGain, 1.65, cliffW);
+      normalGain = mix(normalGain, 1.75, cliffW);
     }
 
     // 8. Alpine snow & polar ice: wind-carved sastrugi + sunlit ice crystal micro-sparkle
@@ -2254,7 +2267,7 @@ void main() {
     albedo = mix(glassCol, frameCol, mullion);
     glassMask = 1.0 - mullion;
     float night = smoothstep(0.16, -0.06, sunH);
-    float lit = step(zone == 0 ? 0.34 : 0.44, roomRnd) * (1.0 - mullion);
+    float lit = step(zone == 0 ? 0.34 : 0.44, roomRnd) * (1.0 - mullion) * (1.0 - step(0.55, absLn.y));
     vec3 warmLamp = (style == 3 || style == 0)
       ? vec3(1.0, 0.74, 0.36)
       : mix(vec3(1.0, 0.80, 0.46), vec3(0.80, 0.90, 1.0), step(0.78, roomRnd));
@@ -2302,10 +2315,28 @@ void main() {
     glossMask = 0.28 * seam;
     indoorBounce = 1.0;
   } else if (matId == 10) {
-    // Hero Interior: Warm recessed architectural LED ceiling light panels!
-    albedo = vec3(0.98, 0.94, 0.84);
-    emissive = vec3(2.4, 2.05, 1.48);
-    indoorBounce = 1.0;
+    if (absLn.y > 0.55) {
+      // Hero Interior: Warm recessed architectural LED ceiling light panels!
+      albedo = vec3(0.98, 0.94, 0.84);
+      emissive = vec3(1.55, 1.32, 0.96);
+      indoorBounce = 1.0;
+    } else {
+      // Exterior Shop Fascia & Vertical Blade Signboard: colorful graphic Tokyo/HK neon sign (ZERO daytime white blowout!)
+      float nightS = smoothstep(0.18, -0.06, sunH);
+      vec3 neonHue = mix(colTrim * 1.35 + vec3(0.12), vec3(1.0, 0.22, 0.48), step(0.65, vSeed));
+      vec2 gCell = floor(surfUv * vec2(2.6, 2.2));
+      vec2 gLoc = fract(surfUv * vec2(2.6, 2.2));
+      float h1 = bHash(gCell + vec2(vSeed * 19.0, 3.7));
+      float h2 = bHash(gCell + vec2(vSeed * 31.0, 11.3));
+      // Calligraphic horizontal + vertical glyph strokes inside each character cell
+      float stH = step(abs(gLoc.y - (0.28 + 0.44 * h1)), 0.095) * step(0.16, gLoc.x) * step(gLoc.x, 0.84);
+      float stV = step(abs(gLoc.x - (0.26 + 0.48 * h2)), 0.095) * step(0.14, gLoc.y) * step(gLoc.y, 0.86);
+      float stH2 = step(abs(gLoc.y - (0.18 + 0.62 * h2)), 0.075) * step(0.22, gLoc.x) * step(gLoc.x, 0.78) * step(0.32, h1);
+      float glyph = clamp(stH + stV + stH2, 0.0, 1.0);
+      vec3 backing = neonHue * 0.14 + vec3(0.04, 0.045, 0.055);
+      albedo = mix(backing, mix(neonHue, vec3(1.0, 0.96, 0.86), 0.32), glyph);
+      emissive = mix(neonHue * 0.10, neonHue * 1.15 + vec3(0.18), glyph) * mix(0.28, 2.55, nightS);
+    }
   } else {
     // Hero Interior (`matId == 11`): Dark walnut / upholstered lounge furniture & shop counters!
     vec3 furnCol = (zone == 0) ? vec3(0.20, 0.24, 0.30)
@@ -2545,10 +2576,21 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec;
 
-  // Dynamic 3D streetlamp pools up close + rhythmic warm boulevard lamp pools illuminating distant city roads at night!
+  // Dynamic 3D streetlamp pools + Kabukicho / Hong Kong rain-damp wet asphalt neon mirror reflections at dusk/night!
   float night = smoothstep(0.18, -0.06, dot(uPlanetUpTime.xyz, sunDir));
   if (night > 0.005) {
-    col += evalCityLights(vWorld, N, V, rough, albedo);
+    float effRough = rough;
+    float wetPuddle = 0.0;
+    if (kind != 3 && kind != 7) {
+      float pA = pNoise3Grad(dp * 0.11, 512.0).x;
+      float pB = pNoise3Grad(dp * 0.38, 1024.0).x;
+      wetPuddle = smoothstep(0.40, 0.72, pA * 0.64 + pB * 0.36) * night;
+      // Wet asphalt darkens diffuse slightly & drops roughness into crisp glossy neon reflection mirror!
+      col *= (1.0 - 0.30 * wetPuddle);
+      effRough = mix(rough, 0.065, wetPuddle * 0.92);
+    }
+    vec3 cityLit = evalCityLights(vWorld, N, V, effRough, albedo);
+    col += cityLit * (1.0 + 0.85 * wetPuddle);
     if (kind != 3 && kind != 7) {
       float poolPeriod = (kind == 1 || kind == 2) ? 34.0 : 44.0;
       float phase = abs(fract(vM / poolPeriod) - 0.5) * 2.0;
@@ -2556,6 +2598,19 @@ void main() {
       float farBoost = mix(0.14, 1.10, smoothstep(95.0, 320.0, camDist));
       vec3 lampTint = (kind == 1 || kind == 2 || kind == 6) ? vec3(1.00, 0.82, 0.52) : vec3(1.00, 0.68, 0.30);
       col += (albedo * 1.10 + vec3(0.03, 0.022, 0.01)) * lampTint * (0.18 + 0.82 * pool) * night * farBoost;
+
+      // Grazing-angle rain-damp wet pavement neon reflection streaks (stretched along view ray!)
+      if (wetPuddle > 0.02 && camDist < 260.0) {
+        float fresW = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.8);
+        float streakN = pNoise3Grad(dp * vec3(0.42, 0.42, 0.42) + V * 1.8, 1024.0).x;
+        float ripple = smoothstep(0.32, 0.82, streakN);
+        float huePick = pNoise3Grad(dp * 0.055, 256.0).x;
+        vec3 neonRefl = (huePick < 0.33) ? vec3(0.12, 0.82, 1.00)
+                      : ((huePick < 0.66) ? vec3(1.00, 0.22, 0.58) : vec3(1.00, 0.62, 0.16));
+        float nearUrbanFade = 1.0 - smoothstep(140.0, 260.0, camDist);
+        float localGlow = clamp(length(cityLit) * 2.2 + 0.22 * pool, 0.0, 1.35);
+        col += neonRefl * wetPuddle * fresW * (0.35 + 0.65 * ripple) * localGlow * nearUrbanFade * 0.62;
+      }
     }
   }
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -2983,7 +3038,66 @@ void main() {
   float specStr = 0.22;
   float specPow = 28.0;
 
-  if (emisFlag > 9.5) {
+  if (emisFlag > 13.5) {
+    // Glowing Japanese Beverage Vending Machine (`自動販売機`) Illuminated Drink Showcase!
+    vec3 dpP = vWorld + uOriginModMobile.xyz;
+    vec3 absN = abs(N);
+    vec2 fUv = (absN.x > absN.z) ? vec2(dpP.z, dpP.y) : vec2(dpP.x, dpP.y);
+    // 3 shelves of colorful miniature drink cans + cool-white LED shelf light strips
+    float shelfY = fract(fUv.y * 3.6);
+    float canX = fract(fUv.x * 7.5);
+    float canId = floor(fUv.x * 7.5) + floor(fUv.y * 3.6) * 13.0;
+    float cRnd = fract(sin(canId * 43.17) * 43758.5453);
+    vec3 canCol = (cRnd < 0.22) ? vec3(0.92, 0.16, 0.14)
+                : ((cRnd < 0.44) ? vec3(0.14, 0.76, 0.36)
+                : ((cRnd < 0.66) ? vec3(0.12, 0.56, 0.98)
+                : ((cRnd < 0.84) ? vec3(0.98, 0.72, 0.12) : vec3(0.94, 0.96, 0.98))));
+    float isCan = step(0.16, canX) * step(canX, 0.84) * step(0.24, shelfY) * step(shelfY, 0.86);
+    float isShelfBar = step(shelfY, 0.14);
+    vec3 showcase = mix(vec3(0.86, 0.94, 1.0), canCol, isCan * 0.85);
+    showcase = mix(showcase, vec3(0.18, 0.22, 0.28), isShelfBar);
+    albedo = showcase;
+    emissive = showcase * mix(0.45, 2.35, night) * (1.0 - 0.75 * isShelfBar);
+    specStr = 0.55;
+    specPow = 48.0;
+  } else if (emisFlag > 12.5) {
+    // Ribbed Japanese Akachochin Paper Lantern (`赤提灯`): bamboo ribs + warm incandescent paper core!
+    vec3 dpL = vWorld + uOriginModMobile.xyz;
+    float rib = smoothstep(0.12, 0.52, abs(sin(dpL.y * 38.0)));
+    float band = 0.78 + 0.28 * sin(dpL.y * 9.0);
+    // Subtle dark brush-ink kanji stripe down front center of paper lantern
+    float ink = smoothstep(0.88, 0.96, sin(dpL.x * 24.0 + dpL.z * 24.0) * sin(dpL.y * 16.0));
+    vec3 paperCol = baseCol * mix(0.32, 1.08, rib) * (1.0 - 0.52 * ink);
+    albedo = paperCol;
+    // Calibrated rich crimson/amber glow — stays deeply saturated instead of clipping white!
+    emissive = paperCol * band * mix(0.28, 2.65, night);
+  } else if (emisFlag > 11.5) {
+    // Procedural Tokyo / Hong Kong Neon Signboard (`ネオン看板`): dark enamel backing + bright neon border tube + kanji strokes!
+    vec3 dpS = vWorld + uOriginModMobile.xyz;
+    vec3 absN = abs(N);
+    vec2 sUv = (absN.y > 0.65) ? dpS.xz : ((absN.x > absN.z) ? vec2(dpS.z, dpS.y) : vec2(dpS.x, dpS.y));
+    vec2 cell = floor(sUv * vec2(2.4, 2.1));
+    vec2 loc = fract(sUv * vec2(2.4, 2.1));
+    float h1 = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);
+    float h2 = fract(sin(dot(cell, vec2(269.5, 183.3))) * 43758.5453);
+    // Crisp multi-stroke calligraphic kanji / katakana neon tube bars
+    float strokeH1 = step(abs(loc.y - (0.28 + 0.44 * h1)), 0.095) * step(0.14, loc.x) * step(loc.x, 0.86);
+    float strokeV1 = step(abs(loc.x - (0.26 + 0.48 * h2)), 0.095) * step(0.12, loc.y) * step(loc.y, 0.88);
+    float strokeH2 = step(abs(loc.y - (0.16 + 0.66 * h2)), 0.075) * step(0.20, loc.x) * step(loc.x, 0.80) * step(0.28, h1);
+    float strokeV2 = step(abs(loc.x - (0.18 + 0.64 * h1)), 0.075) * step(0.22, loc.y) * step(loc.y, 0.78) * step(0.42, h2);
+    float glyph = clamp(strokeH1 + strokeV1 + strokeH2 + strokeV2, 0.0, 1.0);
+    // Glowing outer neon border frame + crisp graphic contrast
+    vec2 rimUv = fract(sUv * 0.65);
+    float border = 1.0 - smoothstep(0.03, 0.07, min(min(rimUv.x, 1.0 - rimUv.x), min(rimUv.y, 1.0 - rimUv.y)));
+    float tube = clamp(glyph + border * 0.75, 0.0, 1.0);
+    float buzz = 0.94 + 0.06 * sin(uPlanetUpTime.w * 11.0 + floor(dpS.x * 0.3) * 4.7);
+    vec3 enamelBack = baseCol * 0.14 + vec3(0.03, 0.035, 0.045);
+    vec3 neonCore = mix(baseCol, vec3(1.0, 0.97, 0.92), 0.24 * glyph);
+    albedo = mix(enamelBack, neonCore, tube);
+    emissive = mix(baseCol * 0.08, neonCore * buzz, tube) * mix(0.36, 2.95, night);
+    specStr = 0.48;
+    specPow = 42.0;
+  } else if (emisFlag > 9.5) {
     // Alternating Flashing Red Railroad Crossing Warning Lamps (`踏切警報灯`: 10.0 = Left, 11.0 = Right!)
     float phase = (emisFlag > 10.5) ? 3.14159265 : 0.0;
     float on = step(0.0, sin(uPlanetUpTime.w * 7.2 + phase));
@@ -3021,14 +3135,19 @@ void main() {
       albedo = baseCol * 0.45;
       emissive = baseCol * (2.6 + 2.4 * night);
     } else {
-      albedo = baseCol * 0.14;
-      specStr = 0.40;
+      // Strictly dark charcoal unlit lens so ONLY the single active signal glows!
+      albedo = vec3(0.032, 0.036, 0.042);
+      specStr = 0.42;
       specPow = 64.0;
     }
   } else if (emisFlag > 0.5) {
-    // Illuminated warm streetlamps & vibrant commercial neon signs (vivid HDR bloom at dusk/night!)
+    // Illuminated warm streetlamps & storefront windows (calibrated to never clip white at noon!)
     albedo = baseCol;
-    emissive = baseCol * (0.60 + 8.5 * night);
+    emissive = baseCol * (0.24 + 3.8 * night);
+  } else if (emisFlag > 0.05) {
+    // Softly glowing shoji doors & apartment windows (`0.12..0.56`)
+    albedo = baseCol;
+    emissive = baseCol * emisFlag * (0.14 + 2.4 * night);
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
@@ -3536,10 +3655,12 @@ void main() {
   }
 
   // Nested-layer per-tuft staggered fade (`iParams.y = fadeMaxM`, strictly inside CPU layer radius!)
-  // -> ZERO mid-distance density jump or sprouting when driving in buggy mode!
+  // Blend horizontal ground distance so low scenic overlooks (`agl 10..60m`) keep dense foreground meadows!
   float maxD = max(uGrassMaxDist, 60.0);
   float fadeMax = min(max(iParams.y, 10.0), maxD);
-  float distFade = 1.0 - smoothstep(fadeMax * 0.56, fadeMax, dist);
+  float horizDist = length(toTuft - up * dot(toTuft, up));
+  float fadeDist = mix(horizDist, dist, 0.35);
+  float distFade = 1.0 - smoothstep(fadeMax * 0.56, fadeMax, fadeDist);
   if (distFade <= 0.008) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;

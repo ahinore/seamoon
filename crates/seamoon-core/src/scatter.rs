@@ -165,6 +165,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             &road_net.segments,
             &city_hubs,
             &lm.access_points,
+            &lm_footprints,
             cd,
             cell_center,
             r_east,
@@ -302,7 +303,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     }
                     if let Some((sx, sz, sh, st_tx, st_tz, st_sl, _)) = best_st {
                         let yd = crate::road_net::tangent_to_dir(cd, r_east, r_north, yk_cx, yk_cz);
-                        let yh = terrain_height(yd.x, yd.y, yd.z, 5.45);
+                        let mut yh = terrain_height(yd.x, yd.y, yd.z, 5.45);
+                        // Sample 4 corners of the 24m yokocho block so stone alley floor sits cleanly above sloped grass!
+                        for &(ox, oz) in &[(-11.0, -9.0), (11.0, -9.0), (-11.0, 9.0), (11.0, 9.0)] {
+                            let cd_k = crate::road_net::tangent_to_dir(cd, r_east, r_north, yk_cx + ox, yk_cz + oz);
+                            yh = yh.max(terrain_height(cd_k.x, cd_k.y, cd_k.z, 5.45));
+                        }
                         let fwd_x = -out_x;
                         let fwd_z = -out_z;
                         emit_kowloon_yokocho_quarter(
@@ -699,8 +705,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                     let spread = if in_greenbelt { 20.0 } else { 14.0 };
                                     let t_ox = px0 + (hash3a(lot_i, pi, 11, lot_seed) - 0.5) * spread;
                                     let t_oz = pz0 + (hash3a(lot_i, pi, 19, lot_seed) - 0.5) * spread;
-                                    if !road_net.is_clear_of_roads(t_ox, t_oz, 3.0, 2.5)
-                                        || !rail.is_clear_of_rails(t_ox, t_oz, 3.0, 3.5)
+                                    if !road_net.is_clear_of_roads(t_ox, t_oz, 5.2, 4.2)
+                                        || !rail.is_clear_of_rails(t_ox, t_oz, 4.8, 4.2)
+                                        || placed_footprints.iter().any(|&(ox, oz, orad)| (t_ox - ox).hypot(t_oz - oz) < orad + 4.8)
                                     {
                                         continue;
                                     }
@@ -723,6 +730,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                         sz_r as f32, if sz_r < 0.30 { 1.0 } else { 0.0 },
                                     ]);
                                     out.tree_count += 1;
+                                    placed_footprints.push((t_ox, t_oz, 4.2));
                                     cyl_colliders.push(CylinderCollider {
                                         x: t_ox as f32,
                                         z: t_oz as f32,
@@ -878,8 +886,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         // street sidewalk via a stone-paved Alley (`路地`) at exact parent street elevation!
                         if pending_alleys.len() < max_alleys {
                             let (sn_r, cs_r) = q_rot.sin_cos();
-                            // Front entrance (+local_z) world offset: local `(0, +z)` maps to `(-z * sin(rot), -z * cos(rot))`!
-                            let door_off = spec.half_d + ramp_len + 0.9;
+                            // Front entrance (+local_z) world offset: tuck stone alley 15cm under bottom ramp tread -> ZERO grass gap!
+                            let door_off = spec.half_d + 1.15 + ramp_len - 0.15;
                             let door_x = bx - sn_r * door_off;
                             let door_z = bz - cs_r * door_off;
                             // `(sx, sz, street_h, st_tx, st_tz, st_slope, edge_d)`
@@ -1035,7 +1043,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let adx = ax1 - ax0;
             let adz = az1 - az0;
             let alen = adx.hypot(adz);
-            if alen < 2.2 {
+            if alen < 2.6 {
                 continue;
             }
             let samples = ((alen / 5.0).ceil() as usize).clamp(2, 14);
@@ -1128,18 +1136,23 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     if th < 18.0 || th > 2800.0 {
                         continue;
                     }
-                    // Keep inter-city expressways, arterial roads, railway tracks & landmark plazas 100% clear of forest trees!
-                    if has_roads || !lm_footprints.is_empty() || !rail.rail_segments.is_empty() {
+                    // Keep inter-city expressways, sidewalks, railway tracks, landmarks & ALL placed buildings 100% clear of forest trees!
+                    if has_roads || !lm_footprints.is_empty() || !rail.rail_segments.is_empty() || !bldg_colliders.is_empty() {
                         let trel_tmp = td.scale(R_EARTH).sub(cell_center);
                         let tx_r = trel_tmp.dot(r_east);
                         let tz_r = trel_tmp.dot(r_north);
-                        if has_roads && !road_net.is_clear_of_roads(tx_r, tz_r, 3.8, 3.5) {
+                        if has_roads && !road_net.is_clear_of_roads(tx_r, tz_r, 5.0, 4.2) {
                             continue;
                         }
-                        if !rail.is_clear_of_rails(tx_r, tz_r, 3.8, 4.0) {
+                        if !rail.is_clear_of_rails(tx_r, tz_r, 4.8, 4.5) {
                             continue;
                         }
-                        if lm_footprints.iter().any(|&(lx, lz, lr)| (tx_r - lx).hypot(tz_r - lz) < lr + 4.0) {
+                        if lm_footprints.iter().any(|&(lx, lz, lr)| (tx_r - lx).hypot(tz_r - lz) < lr + 5.2) {
+                            continue;
+                        }
+                        if bldg_colliders.iter().any(|b| {
+                            (tx_r - b.x as f64).hypot(tz_r - b.z as f64) < (b.width as f64) * 0.74 + 4.8
+                        }) {
                             continue;
                         }
                     }

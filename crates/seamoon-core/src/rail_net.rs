@@ -461,6 +461,10 @@ fn sample_rail_elevation_profile(
             let tdz = tz / tlen;
 
             for rseg in road_segments {
+                // Narrow residential alleys never trigger heavy railway concrete viaducts!
+                if rseg.kind == RoadKind::Alley {
+                    continue;
+                }
                 // Quick bounding rejection
                 let pad = rseg.half_w + 12.0;
                 if px < rseg.x0.min(rseg.x1) - pad || px > rseg.x0.max(rseg.x1) + pad
@@ -485,13 +489,13 @@ fn sample_rail_elevation_profile(
                     continue;
                 }
 
-                // Highways, low bridges, or shallow-angle / parallel overlaps (< 26 deg) -> Concrete Overpass (`高架`)!
-                let need_overpass = rseg.kind == RoadKind::Highway || rseg.is_bridge || sin_ang < 0.44;
+                // Highways, low bridges, or truly near-parallel overlaps (< 16 deg) -> Concrete Overpass (`高架`)!
+                let need_overpass = rseg.kind == RoadKind::Highway || rseg.is_bridge || sin_ang < 0.28;
                 if need_overpass {
-                    let deck_h = (road_h + 6.0).max(h_raw[i] + 5.6);
+                    let deck_h = (road_h + 5.8).max(h_raw[i] + 5.4);
                     overpass_target[i] = overpass_target[i].max(deck_h);
                 } else {
-                    // Clean crossing (`>= 26 deg`) with surface arterial/local road -> flush `踏切`!
+                    // Clean crossing (`>= 16 deg`) with surface arterial/local road -> flush `踏切`!
                     flush_road_h[i] = Some(flush_road_h[i].map_or(road_h, |prev| prev.max(road_h)));
                     if dist <= rseg.half_w + 1.8 {
                         on_level_crossing[i] = true;
@@ -501,12 +505,12 @@ fn sample_rail_elevation_profile(
         }
     }
 
-    // Apply smooth cosine approach ramps (`±85m`) for every railway overpass!
+    // Apply gentle cosine approach ramps (`±105m`) + 5 smoothing passes -> ZERO rollercoaster viaduct humps!
     let mut h_rail = h_raw.clone();
-    let ramp_half_pts = ((85.0 / step_m).ceil() as isize).clamp(3, 7);
+    let ramp_half_pts = ((105.0 / step_m).ceil() as isize).clamp(4, 8);
     for i in 0..n {
         if overpass_target[i] > 0.0 {
-            let peak_lift = (overpass_target[i] - h_raw[i]).max(5.5);
+            let peak_lift = (overpass_target[i] - h_raw[i]).max(5.2);
             for d in -ramp_half_pts..=ramp_half_pts {
                 let j = i as isize + d;
                 if j < 0 || (j as usize) >= n {
@@ -514,7 +518,7 @@ fn sample_rail_elevation_profile(
                 }
                 let ju = j as usize;
                 let u = ((d.abs() as f64) / (ramp_half_pts as f64)).clamp(0.0, 1.0);
-                // Smooth raised-cosine bridge approach profile (`1.0` at center -> `0.0` at ±85m)
+                // Smooth raised-cosine bridge approach profile (`1.0` at center -> `0.0` at ±105m)
                 let w = 0.5 * (1.0 + (u * std::f64::consts::PI).cos());
                 let cand = h_raw[ju] + peak_lift * w;
                 if cand > h_rail[ju] {
@@ -524,7 +528,7 @@ fn sample_rail_elevation_profile(
         }
     }
 
-    for _ in 0..3 {
+    for _ in 0..5 {
         let prev = h_rail.clone();
         for i in 1..(n - 1) {
             let avg = 0.25 * prev[i - 1] + 0.50 * prev[i] + 0.25 * prev[i + 1];
@@ -854,6 +858,7 @@ pub fn build_cell_rail_network(
     road_segments: &[RoadSegment],
     city_hubs: &[CityHubInfo],
     port_and_ind_points: &[(f64, f64, bool)],
+    lm_footprints: &[(f64, f64, f64)],
     cell_dir: DVec3,
     cell_center: DVec3,
     east: DVec3,
@@ -904,15 +909,20 @@ pub fn build_cell_rail_network(
             if sx.abs() > half_cell_m + 60.0 || sz.abs() > half_cell_m + 60.0 {
                 continue;
             }
-            // Ensure station headhouse/platforms never sit directly on top of an existing road!
+            // Ensure station headhouse/platforms never sit on top of an existing road, landmark, or other station!
             let (mut sx, mut sz) = (sx, sz);
-            if road_segments.iter().any(|s| s.dist_to_point(sx, sz) < s.half_w + 10.5) {
+            let station_blocked = |qx: f64, qz: f64| -> bool {
+                road_segments.iter().any(|s| s.dist_to_point(qx, qz) < s.half_w + 10.5)
+                    || lm_footprints.iter().any(|&(lx, lz, lr)| (qx - lx).hypot(qz - lz) < lr + 24.0)
+                    || out.footprints.iter().any(|&(fx, fz, fr)| (qx - fx).hypot(qz - fz) < fr + 30.0)
+            };
+            if station_blocked(sx, sz) {
                 let (sa0, ca0) = track_ang.sin_cos();
                 let mut nudged = false;
-                for &shift in &[32.0f64, -32.0, 56.0, -56.0] {
+                for &shift in &[34.0f64, -34.0, 62.0, -62.0] {
                     let nx = sx + ca0 * shift;
                     let nz = sz + sa0 * shift;
-                    if !road_segments.iter().any(|s| s.dist_to_point(nx, nz) < s.half_w + 10.5) {
+                    if !station_blocked(nx, nz) {
                         sx = nx;
                         sz = nz;
                         nudged = true;
@@ -1031,24 +1041,47 @@ pub fn build_cell_rail_network(
                 let dz = bz - az;
                 let px = -dz / dist;
                 let pz = dx / dist;
-                let ctrl = (0.5 * (ax + bx) + px * (dist * 0.06), 0.5 * (az + bz) + pz * (dist * 0.06));
+                // Choose a quadratic curve bow that strictly clears ALL landmarks (Eiffel Tower, Stadium, etc.)
+                // and intermediate non-endpoint Train Stations!
                 let steps = ((dist / 80.0).ceil() as usize).clamp(12, 180);
-                let mut curve_pts: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+                let mut best_curve: Vec<(f64, f64)> = Vec::new();
                 let mut hits_cell = false;
-                for s in 0..=steps {
-                    let t = (s as f64) / (steps as f64);
-                    let omt = 1.0 - t;
-                    let x = omt * omt * ax + 2.0 * omt * t * ctrl.0 + t * t * bx;
-                    let z = omt * omt * az + 2.0 * omt * t * ctrl.1 + t * t * bz;
-                    if x.abs() <= geom_clip && z.abs() <= geom_clip {
-                        hits_cell = true;
+                for &bow_frac in &[0.06f64, -0.06, 0.13, -0.13] {
+                    let ctrl = (0.5 * (ax + bx) + px * (dist * bow_frac), 0.5 * (az + bz) + pz * (dist * bow_frac));
+                    let mut cand: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+                    let mut cand_hits = false;
+                    let mut collides = false;
+                    for s in 0..=steps {
+                        let t = (s as f64) / (steps as f64);
+                        let omt = 1.0 - t;
+                        let x = omt * omt * ax + 2.0 * omt * t * ctrl.0 + t * t * bx;
+                        let z = omt * omt * az + 2.0 * omt * t * ctrl.1 + t * t * bz;
+                        if x.abs() <= geom_clip && z.abs() <= geom_clip {
+                            cand_hits = true;
+                            if lm_footprints.iter().any(|&(lx, lz, lr)| (x - lx).hypot(z - lz) < lr + 14.0) {
+                                collides = true;
+                            }
+                            if (x - ax).hypot(z - az) > 55.0
+                                && (x - bx).hypot(z - bz) > 55.0
+                                && out.footprints.iter().any(|&(fx, fz, fr)| (x - fx).hypot(z - fz) < fr + 12.0)
+                            {
+                                collides = true;
+                            }
+                        }
+                        cand.push((x, z));
                     }
-                    curve_pts.push((x, z));
+                    if best_curve.is_empty() || !collides {
+                        best_curve = cand;
+                        hits_cell = cand_hits;
+                        if !collides {
+                            break;
+                        }
+                    }
                 }
                 if hits_cell {
-                    emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &curve_pts, geom_clip, mobile);
+                    emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &best_curve, geom_clip, mobile);
                     let rid = hash_route_id(adir, bdir, 3);
-                    register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &curve_pts, false);
+                    register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &best_curve, false);
                 }
             }
         }
@@ -1155,7 +1188,7 @@ mod tests {
                 let cc = cd.scale(R_EARTH);
                 let (rnet, cache) = build_cell_road_network(k, cd, cc, false);
                 let hubs = collect_nearby_city_hubs(k);
-                let rail = build_cell_rail_network(k, &cache, &rnet.segments, &hubs, &[], cd, cc, rnet.east, rnet.north, false);
+                let rail = build_cell_rail_network(k, &cache, &rnet.segments, &hubs, &[], &[], cd, cc, rnet.east, rnet.north, false);
                 let vc = rail.verts.len() / PROP_VERTEX_STRIDE;
                 assert_eq!(rail.verts.len() % PROP_VERTEX_STRIDE, 0);
                 assert_eq!(rail.indices.len() % 3, 0);

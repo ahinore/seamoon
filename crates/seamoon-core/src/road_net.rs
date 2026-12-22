@@ -1022,13 +1022,13 @@ impl CellRoadNetwork {
             let d = tangent_to_dir(cell_dir, east, north, x, z);
             let gs = cache.sample(x, z);
             let gh = terrain_height(d.x, d.y, d.z, 5.45);
-            // Slim walkway profile (~7cm on flat ground) so alley hugs grass without thick walls
-            let natural_h = gh + 0.07 + (gs.slope * 1.4).min(0.24);
+            // Slim slope-safe walkway profile so curved terrain bumps NEVER bury mid-span stone pavers!
+            let natural_h = gh + 0.13 + (gs.slope * 2.2).min(0.32);
             // Smoothly ramp the last `blend_len` meters straight onto the parent street's EXACT `street_deck_h`!
             let rem_to_street = (1.0 - t) * dist;
             let u_st = (1.0 - rem_to_street / blend_len).clamp(0.0, 1.0);
             let smooth_st = u_st * u_st * (3.0 - 2.0 * u_st);
-            let target_st_h = street_deck_h + 0.010;
+            let target_st_h = street_deck_h + 0.012;
             let h = natural_h * (1.0 - smooth_st) + target_st_h * smooth_st;
             pts.push(AlleyPt {
                 x,

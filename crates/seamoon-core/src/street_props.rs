@@ -226,21 +226,40 @@ fn emit_commercial_sign(b: &mut PropBuilder<'_>, variant: usize, color_idx: usiz
         b.add_box(-0.88, 0.08, 4.95, 5.06, -0.06, 0.06, frame, 0.0);
         // Dark metallic frame housing
         b.add_box(-0.96, -0.14, 2.40, 5.18, -0.11, 0.11, frame, 0.0);
-        // Double-sided glowing signboard faces (`+fwd` & `-fwd`, `emis = 1.0`!)
-        b.add_box(-0.90, -0.20, 2.48, 5.10, -0.14, 0.14, accent, 1.0);
+        // Double-sided procedural kanji/tube neon signboard faces (`+fwd` & `-fwd`, `emis = 12.0`!)
+        b.add_box(-0.90, -0.20, 2.48, 5.10, -0.14, 0.14, accent, 12.0);
         // Contrasting logo accent band in upper third
-        b.add_box(-0.86, -0.24, 4.22, 4.66, -0.16, 0.16, stripe, 1.0);
-        b.add_box(-0.84, -0.26, 2.75, 3.05, -0.16, 0.16, [0.98, 0.98, 0.96], 1.0);
+        b.add_box(-0.86, -0.24, 4.22, 4.66, -0.16, 0.16, stripe, 12.0);
+        b.add_box(-0.84, -0.26, 2.75, 3.05, -0.16, 0.16, [0.98, 0.98, 0.96], 12.0);
     } else {
         // Street-Side Illuminated Storefront Totem / Café Stand Sign (`スタンド看板`)
         b.add_box(-0.46, 0.46, -0.40, 0.14, -0.24, 0.24, frame, 0.0);
         b.add_box(-0.44, -0.34, 0.10, 1.75, -0.12, 0.12, frame, 0.0);
         b.add_box(0.34, 0.44, 0.10, 1.75, -0.12, 0.12, frame, 0.0);
         b.add_box(-0.42, 0.42, 0.35, 1.72, -0.09, 0.09, frame, 0.0);
-        // Illuminated poster face
-        b.add_box(-0.36, 0.36, 0.44, 1.62, -0.12, 0.12, accent, 1.0);
-        b.add_box(-0.30, 0.30, 1.24, 1.50, -0.14, 0.14, [0.99, 0.97, 0.92], 1.0);
+        // Illuminated poster face (`emis = 12.0`)
+        b.add_box(-0.36, 0.36, 0.44, 1.62, -0.12, 0.12, accent, 12.0);
+        b.add_box(-0.30, 0.30, 1.24, 1.50, -0.14, 0.14, [0.99, 0.97, 0.92], 12.0);
     }
+}
+
+/// 3b. Glowing Japanese Sidewalk Vending Machine (`自動販売機`) facing `-right` toward the street!
+/// Crisp white/red/blue cabinet + recessed pickup bin + bright cool-white beverage showcase (`emis = 14.0`).
+fn emit_vending_machine(b: &mut PropBuilder<'_>, variant: usize) {
+    let cab = match variant % 3 {
+        0 => [0.92, 0.94, 0.96], // classic crisp white drink machine
+        1 => [0.84, 0.16, 0.18], // crimson cola vending machine
+        _ => [0.16, 0.44, 0.84], // cobalt-blue coffee/tea vending machine
+    };
+    let dark = [0.14, 0.16, 0.19];
+    // Grounded base plinth + cabinet body (`0.68m` deep × `1.16m` wide × `1.92m` tall)
+    b.add_box(-0.34, 0.34, -0.45, 0.12, -0.58, 0.58, dark, 0.0);
+    b.add_box(-0.34, 0.34, 0.10, 1.92, -0.58, 0.58, cab, 0.0);
+    // Illuminated cool-white beverage showcase facing `-right` toward the sidewalk & road (`emis = 14.0`)!
+    b.add_box(-0.38, -0.32, 0.88, 1.76, -0.48, 0.48, [0.92, 0.97, 1.00], 14.0);
+    // Dark recessed drink dispenser chute + glowing selection/coin strip
+    b.add_box(-0.37, -0.31, 0.26, 0.54, -0.42, 0.42, dark, 0.0);
+    b.add_box(-0.37, -0.31, 0.64, 0.78, -0.44, 0.16, [0.22, 0.76, 1.00], 1.0);
 }
 
 /// 4. Blue Arterial (`青看板`) or Green Expressway (`緑看板`) Road Directional Guide Sign!
@@ -475,22 +494,28 @@ pub fn build_cell_street_props(
                 }
             }
 
-            // Blue Arterial Directional Guide Sign (`青看板`) ~14m before major arterial intersections!
+            // Blue Arterial Directional Guide Sign (`青看板`) ~8.5m before major arterial intersections (strictly outside junctions!)
             if arm.kind == RoadKind::Arterial && (ji % 2 == 0) {
-                let dx_s = arm.sx + app_rx * (arm.half_w - 0.45) + arm.dx * 14.0;
-                let dz_s = arm.sz + app_rz * (arm.half_w - 0.45) + arm.dz * 14.0;
-                if let Some((go, gr, gu, gf, _)) = make_prop_frame(
-                    cell_dir, cell_center, east, north, cache, dx_s, dz_s, arm.dx, arm.dz,
-                ) {
-                    let mut gpb = PropBuilder {
-                        verts: &mut verts,
-                        indices: &mut indices,
-                        origin: go,
-                        right: gr,
-                        up: gu,
-                        fwd: gf,
-                    };
-                    emit_directional_sign(&mut gpb, false);
+                let dx_s = arm.sx + app_rx * (arm.half_w - 0.45) + arm.dx * 8.5;
+                let dz_s = arm.sz + app_rz * (arm.half_w - 0.45) + arm.dz * 8.5;
+                let clear_junc = !road_net
+                    .junction_pads
+                    .iter()
+                    .any(|jp| (dx_s - jp[0]).hypot(dz_s - jp[1]) < jp[2] + 2.5);
+                if clear_junc {
+                    if let Some((go, gr, gu, gf, _)) = make_prop_frame(
+                        cell_dir, cell_center, east, north, cache, dx_s, dz_s, arm.dx, arm.dz,
+                    ) {
+                        let mut gpb = PropBuilder {
+                            verts: &mut verts,
+                            indices: &mut indices,
+                            origin: go,
+                            right: gr,
+                            up: gu,
+                            fwd: gf,
+                        };
+                        emit_directional_sign(&mut gpb, false);
+                    }
                 }
             }
         } else {
@@ -600,7 +625,6 @@ pub fn build_cell_street_props(
                             ) {
                                 let r_var = hash3a(si as i32, step_i, 11, p_seed);
                                 let c_idx = (hash3a(si as i32, step_i, 19, p_seed) * 12.0) as usize;
-                                let var_i = if r_var < 0.62 { 0 } else { 1 };
                                 let mut spb = PropBuilder {
                                     verts: &mut verts,
                                     indices: &mut indices,
@@ -609,13 +633,21 @@ pub fn build_cell_street_props(
                                     up: su,
                                     fwd: sf,
                                 };
-                                let lp = if var_i == 0 {
-                                    spb.pt(-0.55, 3.75, 0.0)
+                                if r_var < 0.24 {
+                                    // Glowing Japanese Vending Machine (`自動販売機`) casting cool-white sidewalk glow!
+                                    let lp = spb.pt(-0.65, 1.35, 0.0);
+                                    lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 1.0]);
+                                    emit_vending_machine(&mut spb, c_idx);
                                 } else {
-                                    spb.pt(0.0, 1.15, 0.0)
-                                };
-                                lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 3.0 + (c_idx % 6) as f32]);
-                                emit_commercial_sign(&mut spb, var_i, c_idx);
+                                    let var_i = if r_var < 0.72 { 0 } else { 1 };
+                                    let lp = if var_i == 0 {
+                                        spb.pt(-0.55, 3.75, 0.0)
+                                    } else {
+                                        spb.pt(0.0, 1.15, 0.0)
+                                    };
+                                    lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 3.0 + (c_idx % 6) as f32]);
+                                    emit_commercial_sign(&mut spb, var_i, c_idx);
+                                }
                                 colliders.push(CylinderCollider {
                                     x: sx as f32,
                                     z: sz as f32,
@@ -649,10 +681,15 @@ pub fn build_cell_street_props(
                                         up: fu,
                                         fwd: ff,
                                     };
-                                    if r_furn < 0.30 {
+                                    if r_furn < 0.22 {
                                         emit_bench(&mut fpb);
+                                    } else if r_furn < 0.36 {
+                                        // Neighborhood glowing Japanese Vending Machine (`自動販売機`)!
+                                        let lp = fpb.pt(-0.65, 1.35, 0.0);
+                                        lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 1.0]);
+                                        emit_vending_machine(&mut fpb, (si + step_i as usize) % 3);
                                     } else {
-                                        emit_hydrant_or_postbox(&mut fpb, r_furn < 0.42);
+                                        emit_hydrant_or_postbox(&mut fpb, r_furn < 0.46);
                                     }
                                     colliders.push(CylinderCollider {
                                         x: fx_p as f32,

@@ -608,10 +608,10 @@ pub fn build_hero_building_mesh(
     let n_bays_z = ((hd * 2.0 / 3.9).round() as usize).clamp(2, 6);
 
     // =========================================================================
-    // 1. FOUNDATION PLINTH (-4.8m skirt), INTERIOR GROUND FLOOR & GROUNDED ENTRANCE RAMP
+    // 1. FOUNDATION PLINTH (-6.8m skirt), INTERIOR GROUND FLOOR & GROUNDED ENTRANCE RAMP
     // =========================================================================
     b.add_box_faces(
-        -hw - 0.14, -4.8, -hd - 0.14,
+        -hw - 0.14, -6.8, -hd - 0.14,
         hw + 0.14, fy, hd + 0.14,
         [0.0, 0.0, floor_mat, -1.0, 0.0, 0.0],
         0.74, 0.98,
@@ -620,7 +620,7 @@ pub fn build_hero_building_mesh(
     let (entry_drop, ramp_len) = compute_entry_ramp(bldg_abs, rot_y, hd, fy);
     let porch_z = hd + 1.15;
     // Top entrance landing flush with interior floor
-    b.add_box(-dw - 0.95, -4.4, hd, dw + 0.95, fy, porch_z, porch_mat, 0.82, 0.98);
+    b.add_box(-dw - 0.95, -6.5, hd, dw + 0.95, fy, porch_z, porch_mat, 0.82, 0.98);
     // Smooth stepped stone ramp descending ALL THE WAY down to meet sloped ground flush (`fy - entry_drop - 0.16`)!
     let n_treads = ((entry_drop / 0.20).ceil() as usize).clamp(3, 14);
     let dz_step = ramp_len / (n_treads as f64);
@@ -970,18 +970,24 @@ pub fn build_hero_building_mesh(
             let px = sx * (hw + 0.05);
             b.add_box(px - 0.08, fy, -hd + 0.45, px + 0.08, body_top - 0.15, -hd + 0.62, 6.0, 0.84, 0.96);
         }
-        // Bolted exterior AC compressor units (`室外機`) staggered cleanly along side facades!
+        // Bolted exterior AC compressor units (`室外機`) mounted strictly on the solid rear corner pier
+        // and solid inter-floor spandrel bands — NEVER overlapping glass window panes!
         let ac_floors = (((body_top - fy) / 3.6).floor() as usize).clamp(1, 5);
         for fi in 0..ac_floors {
-            let ay = fy + 0.85 + (fi as f64) * 3.55;
-            if ay + 0.85 > body_top {
+            let ay = if fi == 0 {
+                fy + 0.10 // sits low on the solid ground-floor sill spandrel (strictly below `gf_sill = 0.92`!)
+            } else {
+                gf_top - 0.48 + ((fi - 1) as f64) * 3.50 // sits on solid floor-slab spandrel band!
+            };
+            if ay + 0.62 > body_top - 0.35 {
                 break;
             }
             let side = if (fi + if seed > 0.5 { 1 } else { 0 }) % 2 == 0 { 1.0 } else { -1.0 };
-            let az = -hd * 0.45 + ((fi % 3) as f64) * (hd * 0.42);
-            let x0 = if side > 0.0 { hw - 0.02 } else { -hw - 0.36 };
-            let x1 = if side > 0.0 { hw + 0.36 } else { -hw + 0.02 };
-            b.add_box(x0, ay, az - 0.42, x1, ay + 0.64, az + 0.42, 6.0, 0.84, 0.96);
+            // Anchor cleanly against the solid rear corner pilaster (`-hd + 0.65` or `hd - 0.65`), clear of all window openings!
+            let az = if fi % 2 == 0 { -hd + 0.56 } else { -hd + 1.25_f64.min(hd * 0.22) };
+            let x0 = if side > 0.0 { hw - 0.02 } else { -hw - 0.34 };
+            let x1 = if side > 0.0 { hw + 0.34 } else { -hw + 0.02 };
+            b.add_box(x0, ay, az - 0.36, x1, ay + 0.56, az + 0.36, 6.0, 0.84, 0.96);
         }
     }
 

@@ -199,53 +199,53 @@ impl GpuGrassField {
             if quality == 0 {
                 (
                     [
-                        (20.0, 10.0, 14.0, 1.05, 101),
-                        (44.0, 26.0, 37.0, 1.95, 211),
-                        (76.0, 48.0, 68.0, 3.10, 307),
-                        (112.0, 76.0, 104.0, 4.40, 419),
+                        (26.0, 16.0, 22.0, 1.05, 101),
+                        (52.0, 32.0, 45.0, 1.90, 211),
+                        (88.0, 56.0, 80.0, 3.05, 307),
+                        (128.0, 86.0, 120.0, 4.35, 419),
                     ],
-                    112.0,
+                    128.0,
                 )
             } else {
                 (
                     [
-                        (24.0, 12.0, 17.5, 0.88, 101),
-                        (52.0, 30.0, 44.0, 1.70, 211),
-                        (92.0, 56.0, 82.0, 2.80, 307),
-                        (138.0, 94.0, 128.0, 4.10, 419),
+                        (30.0, 18.0, 25.0, 0.88, 101),
+                        (60.0, 38.0, 53.0, 1.65, 211),
+                        (104.0, 66.0, 95.0, 2.75, 307),
+                        (154.0, 104.0, 144.0, 4.05, 419),
                     ],
-                    138.0,
+                    154.0,
                 )
             }
         } else if quality == 0 {
             (
                 [
-                    (24.0, 12.0, 17.5, 0.84, 101),
-                    (54.0, 32.0, 46.0, 1.60, 211),
-                    (98.0, 60.0, 88.0, 2.65, 307),
-                    (152.0, 104.0, 142.0, 3.95, 419),
+                    (30.0, 18.0, 25.0, 0.84, 101),
+                    (62.0, 40.0, 54.0, 1.58, 211),
+                    (110.0, 70.0, 100.0, 2.60, 307),
+                    (166.0, 114.0, 156.0, 3.90, 419),
                 ],
-                152.0,
+                166.0,
             )
         } else if quality == 1 {
             (
                 [
-                    (28.0, 14.0, 21.0, 0.72, 101),
-                    (62.0, 36.0, 53.0, 1.40, 211),
-                    (116.0, 70.0, 105.0, 2.45, 307),
-                    (192.0, 130.0, 182.0, 3.75, 419),
+                    (36.0, 22.0, 31.0, 0.72, 101),
+                    (74.0, 46.0, 65.0, 1.38, 211),
+                    (130.0, 82.0, 120.0, 2.42, 307),
+                    (206.0, 140.0, 196.0, 3.70, 419),
                 ],
-                192.0,
+                206.0,
             )
         } else {
             (
                 [
-                    (32.0, 16.0, 25.0, 0.65, 101),
-                    (70.0, 40.0, 61.0, 1.30, 211),
-                    (132.0, 80.0, 120.0, 2.35, 307),
-                    (226.0, 152.0, 215.0, 3.65, 419),
+                    (40.0, 25.0, 35.0, 0.65, 101),
+                    (82.0, 52.0, 73.0, 1.28, 211),
+                    (146.0, 92.0, 134.0, 2.30, 307),
+                    (236.0, 160.0, 225.0, 3.60, 419),
                 ],
-                226.0,
+                236.0,
             )
         };
         self.max_dist_m = max_r as f32;
@@ -317,7 +317,7 @@ impl GpuGrassField {
                     let idx = gz * g_dim + gx;
                     let h = self.eco_grid[idx].h;
                     let moist = self.eco_grid[idx].moist as f64;
-                    if h < 17.5 || moist < -0.04 {
+                    if h < 19.5 || moist < -0.14 {
                         continue;
                     }
                     let d = dirs[idx];
@@ -335,7 +335,7 @@ impl GpuGrassField {
                     let dhx = (self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * grid_step);
                     let dhz = (self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * grid_step);
                     let slope = dhx.hypot(dhz).min(2.0);
-                    if slope > 0.30 {
+                    if slope > 0.38 {
                         continue;
                     }
 
@@ -344,24 +344,26 @@ impl GpuGrassField {
                         continue;
                     }
 
-                    let beach_w = (1.0 - smoothstep(4.0, 21.5, h)) * (1.0 - smoothstep(0.14, 0.30, slope));
-                    let desert_w = 1.0 - smoothstep(-0.22, 0.02, moist);
-                    let cliff_w = smoothstep(0.24, 0.34, slope).max(tf.canyon);
+                    let beach_w = (1.0 - smoothstep(4.0, 22.5, h)) * (1.0 - smoothstep(0.14, 0.30, slope));
+                    let desert_w = 1.0 - smoothstep(-0.22, -0.04, moist);
+                    let cliff_w = smoothstep(0.28, 0.40, slope).max(tf.canyon);
                     let green_biome = (1.0 - beach_w) * (1.0 - desert_w) * (1.0 - cliff_w) * (1.0 - tf.urban);
-                    if green_biome < 0.35 {
+                    if green_biome < 0.30 {
                         continue;
                     }
 
                     let col = terrain_color(d.x, d.y, d.z, h, slope, moist);
-                    let green_chroma = smoothstep(0.005, 0.065, (col[1] - col[0]) as f64);
+                    // Covers sunny olive-green & lush alpine meadows (`col[1]-col[0] >= -0.04`), while strictly
+                    // rejecting sandy beaches (`h < 22.5m`, `col[1]-col[0] = -0.06`) & arid desert (`moist < -0.14`)!
+                    let green_chroma = smoothstep(-0.045, 0.035, (col[1] - col[0]) as f64);
                     if green_chroma < 0.15 {
                         continue;
                     }
 
                     let lush = green_biome
                         * green_chroma
-                        * (0.45 + 0.55 * smoothstep(0.0, 0.28, moist))
-                        * (1.0 - 0.38 * tf.forest);
+                        * (0.52 + 0.48 * smoothstep(-0.10, 0.24, moist))
+                        * (1.0 - 0.34 * tf.forest);
                     self.eco_grid[idx].lush = lush as f32;
                     self.eco_grid[idx].flower_ok = if tf.forest < 0.55 && lush > 0.45 { 1.0 } else { 0.0 };
                     if lush >= 0.28 {

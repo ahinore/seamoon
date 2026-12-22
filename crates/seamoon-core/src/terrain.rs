@@ -271,10 +271,13 @@ pub fn terrain_features(
         forest = clamp01(woodland * moist_gate * slope_gate * alt_gate * clear_city * clear_river);
     }
 
-    let slope_pinch = smoothstep(0.03, 0.13, slope);
-    let thin_stream = smoothstep(0.68, 0.96, rc.river);
+    // Rivers strictly flow in lowland/valley floors and NEVER climb uphill across high mountain ridges!
+    let elev_river_gate = 1.0 - smoothstep(210.0, 420.0, h);
+    let slope_pinch = smoothstep(0.025, 0.10, slope);
+    let thin_stream = smoothstep(0.72, 0.96, rc.river);
     let river_out = clamp01(
-        rc.river * (1.0 - slope_pinch) + thin_stream * slope_pinch * (1.0 - smoothstep(0.30, 0.55, slope)),
+        (rc.river * (1.0 - slope_pinch) + thin_stream * slope_pinch * (1.0 - smoothstep(0.11, 0.22, slope)))
+            * elev_river_gate,
     );
 
     TerrainFeatures {

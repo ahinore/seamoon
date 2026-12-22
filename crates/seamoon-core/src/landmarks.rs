@@ -1129,10 +1129,13 @@ pub fn build_cell_landmarks(
         let r1 = hash3a(hi as i32, 2, 13, h_seed);
         let r2 = hash3a(hi as i32, 3, 29, h_seed);
         let ind_ang = hub.industrial_angle;
-        // 4 well-separated quadrant slots per city hub (guaranteed >= 650m apart!)
+        // 4 well-separated quadrant slots per city hub (guaranteed >= 650m apart & clear of Central<->Outer rail line!)
+        // Central station sits at `ind_ang ± PI/2` (`+PI/2` when `r0 > 0.5`, else `-PI/2`); place Tourist Centerpiece
+        // strictly in the OPPOSITE hemisphere so mainline railway tracks NEVER slice through the Eiffel Tower!
+        let c_sign = if hash3a(hi as i32, 5, 11, h_seed) > 0.5 { 1.0 } else { -1.0 };
         let slots: [(u8, f64, f64, f64); 4] = [
-            // 0: SINGLE Iconic Tourist Centerpiece per city (240..380m from hub)
-            (0, ind_ang + std::f64::consts::PI * (0.72 + 0.16 * r0), (240.0 + 140.0 * r1) * s_scale, 34.0),
+            // 0: SINGLE Iconic Tourist Centerpiece per city (250..390m on opposite side from railway corridor!)
+            (0, ind_ang - c_sign * std::f64::consts::PI * (0.48 + 0.16 * r0), (250.0 + 140.0 * r1) * s_scale, 34.0),
             // 1: Grand Oval Sports Stadium far across town (680..920m on opposite quadrant!)
             (1, ind_ang + std::f64::consts::PI * (1.38 + 0.14 * r1), (680.0 + 240.0 * r2) * s_scale, 52.0),
             // 3: Heavy Industrial Complex (Smokestacks OR Refinery) deep in Industrial Sector (1,180..1,560m!)
@@ -1583,8 +1586,8 @@ pub fn emit_kowloon_yokocho_quarter(
         [1.00, 0.80, 0.16], // warm gold neon
     ];
 
-    // Wet dark-stone back-alley floor slab (`32m × 24m`, sunk `-3.2m` into slopes!)
-    b.add_box(-16.0, 16.0, -3.2, 0.10, -12.0, 12.0, stone_alley, 0.0);
+    // Wet dark-stone back-alley floor slab (`32m × 24m`, sunk `-5.5m` into slopes & raised to `+0.26m` so grass never pokes through!)
+    b.add_box(-16.0, 16.0, -5.5, 0.26, -12.0, 12.0, stone_alley, 0.0);
 
     // 4 Corner Micro-Tenement & Izakaya Blocks flanking the `3.0m` Central Alley (`x in -1.5..1.5`)
     // and `2.6m` Cross Alley (`z in -1.3..1.3`)!
@@ -1655,9 +1658,9 @@ pub fn emit_kowloon_yokocho_quarter(
                 let bz = z0 + 1.4 + (bar_i as f64) * ((z1 - z0 - 2.8) / 3.0);
                 b.add_box(bx_out - 0.05, bx_out + 0.05, fy, fy + 2.3, bz - 0.05, bz + 0.05, rust_cage, 0.0);
             }
-            // Bolted exterior AC compressor box (`室外機`)!
+            // Bolted exterior AC compressor box (`室外機`) tucked cleanly BELOW window sill (`fy - 0.18 .. fy + 0.38`)!
             let ac_z = z0 + 2.0 + ((bi + st) % 3) as f64 * 2.2;
-            b.add_box(cx0, cx1, fy + 0.25, fy + 0.95, ac_z, ac_z + 0.95, ac_grey, 0.0);
+            b.add_box(cx0, cx1, fy - 0.18, fy + 0.38, ac_z, ac_z + 0.92, ac_grey, 0.0);
         }
 
         // Exposed vertical Kowloon water/drainage pipes along cross-alley corner!
@@ -1671,7 +1674,7 @@ pub fn emit_kowloon_yokocho_quarter(
         b.add_box(mid_x - 3.2, mid_x + 3.2, top_h, top_h + 2.7, mid_z - 2.6, mid_z + 2.6, tin_roof, 0.0);
         b.add_box(mid_x + 3.6, mid_x + 5.0, top_h, top_h + 2.2, mid_z - 1.0, mid_z + 1.0, ac_grey, 0.0);
 
-        // Protruding Hong Kong / Shinjuku Neon Signboards (`ネオン看板`) jutting out over BOTH alleys!
+        // Protruding Hong Kong / Shinjuku Neon Signboards (`ネオン看板`, `emis = 12.0` -> crisp border tubes + kanji strokes!)
         let n_signs = if tall_metropolis { 3 } else { 2 };
         for si in 0..n_signs {
             let sy = 4.5 + (si as f64) * 4.2;
@@ -1683,38 +1686,66 @@ pub fn emit_kowloon_yokocho_quarter(
             let s_in = inward_x;
             let s_out = inward_x + inward_sgn * (1.25 + 0.35 * ((bi + si) % 2) as f64);
             let (sx0, sx1) = (s_in.min(s_out), s_in.max(s_out));
-            // Iron mounting bracket + glowing double-sided vertical/horizontal neon sign!
+            // Iron mounting bracket + double-sided procedural kanji neon signboard!
             b.add_box(sx0, sx1, sy + 1.8, sy + 1.92, sz - 0.08, sz + 0.08, cable_blk, 0.0);
-            b.add_box(sx0, sx1, sy, sy + 1.85, sz - 0.14, sz + 0.14, s_col, 0.98);
+            b.add_box(sx0, sx1, sy, sy + 1.85, sz - 0.14, sz + 0.14, s_col, 12.0);
         }
-        // Cross-alley horizontal neon bar above izakaya entrance
+        // Cross-alley horizontal neon bar above izakaya entrance (`emis = 12.0`)
         let cz_s = cross_z + cross_sgn * 0.45;
         let nc = neon_palette[(bi + 3) % neon_palette.len()];
-        b.add_box(mid_x - 3.0, mid_x + 3.0, 4.1, 5.2, cz_s - 0.14, cz_s + 0.14, nc, 0.95);
+        b.add_box(mid_x - 3.0, mid_x + 3.0, 4.1, 5.2, cz_s - 0.14, cz_s + 0.14, nc, 12.0);
 
         // ---------------------------------------------------------------------
         // OUTER STREET-FACING & SIDE-WALL KOWLOON ARCHITECTURE (360° DETAIL!):
-        // Windows, protruding iron balcony cages, AC units, vertical pipes & HK neon signs
-        // on ALL exterior faces (`±X` outer sides & `±Z` street-facing facades)!
+        // Rich ground-floor izakaya shopfronts (shoji sliding doors, lattice frames,
+        // menu lightboxes, beer crates), iron balcony cages, AC units & HK neon signs!
         // ---------------------------------------------------------------------
         let outer_x = if x1 < 0.0 { x0 } else { x1 };
         let outer_x_sgn = if x1 < 0.0 { -1.0 } else { 1.0 };
         let outer_z = if z0 > 0.0 { z1 } else { z0 };
         let outer_z_sgn = if z0 > 0.0 { 1.0 } else { -1.0 };
 
-        // Ground-floor street-facing izakaya display window & noren/awning on outer ±Z face
-        let oz0 = outer_z.min(outer_z + outer_z_sgn * 0.12);
-        let oz1 = outer_z.max(outer_z + outer_z_sgn * 0.12);
-        b.add_box(x0 + 1.4, x1 - 1.4, 0.55, 3.0, oz0, oz1, warm_glow, 0.48);
+        // Ground-floor street-facing izakaya sliding shoji/glass storefront + vertical wooden lattice mullions on outer ±Z!
+        let oz0 = outer_z.min(outer_z + outer_z_sgn * 0.14);
+        let oz1 = outer_z.max(outer_z + outer_z_sgn * 0.14);
+        b.add_box(x0 + 1.1, x1 - 1.1, 0.35, 3.05, oz0, oz1, warm_glow, 0.56);
+        // Dark timber shoji door mullions + horizontal transom framing (`格子戸`)
+        for mi in 0..5 {
+            let mx = x0 + 1.2 + (mi as f64) * ((x1 - x0 - 2.4) / 4.0);
+            let mz0 = outer_z.min(outer_z + outer_z_sgn * 0.20);
+            let mz1 = outer_z.max(outer_z + outer_z_sgn * 0.20);
+            b.add_box(mx - 0.07, mx + 0.07, 0.35, 3.10, mz0, mz1, wood_dark, 0.0);
+        }
+        let mz0 = outer_z.min(outer_z + outer_z_sgn * 0.20);
+        let mz1 = outer_z.max(outer_z + outer_z_sgn * 0.20);
+        b.add_box(x0 + 1.1, x1 - 1.1, 1.35, 1.48, mz0, mz1, wood_dark, 0.0);
+        b.add_box(x0 + 1.1, x1 - 1.1, 2.95, 3.12, mz0, mz1, wood_dark, 0.0);
+        // Ground-floor glowing menu lightbox (`メニュー看板`) + stacked plastic beer crates on sidewalk!
+        let ml_x = x0 + 1.4;
+        let ml_z0 = outer_z.min(outer_z + outer_z_sgn * 0.36);
+        let ml_z1 = outer_z.max(outer_z + outer_z_sgn * 0.36);
+        b.add_box(ml_x - 0.52, ml_x + 0.52, 0.65, 1.85, ml_z0, ml_z1, neon_palette[(bi + 4) % neon_palette.len()], 12.0);
+        let cr_x = x1 - 1.6;
+        let cr_z0 = outer_z.min(outer_z + outer_z_sgn * 0.58);
+        let cr_z1 = outer_z.max(outer_z + outer_z_sgn * 0.58);
+        b.add_box(cr_x - 0.45, cr_x + 0.45, 0.10, 0.82, cr_z0, cr_z1, [0.88, 0.64, 0.12], 0.0);
+        // Ground-floor side-wall shopfront display window + awning on outer ±X wall (eliminates blank side walls!)
+        let sx_w0 = outer_x.min(outer_x + outer_x_sgn * 0.14);
+        let sx_w1 = outer_x.max(outer_x + outer_x_sgn * 0.14);
+        b.add_box(sx_w0, sx_w1, 0.45, 2.95, z0 + 1.2, z1 - 1.2, warm_glow, 0.52);
+        let sx_e0 = outer_x.min(outer_x + outer_x_sgn * 0.82);
+        let sx_e1 = outer_x.max(outer_x + outer_x_sgn * 0.82);
+        b.add_box(sx_e0, sx_e1, 3.30, 3.72, z0 + 0.4, z1 - 0.4, n_col, 0.0);
+        // Glowing street-facing awning eave on outer ±Z
         let oev0 = outer_z.min(outer_z + outer_z_sgn * 0.95);
         let oev1 = outer_z.max(outer_z + outer_z_sgn * 0.95);
         b.add_box(x0 + 0.4, x1 - 0.4, 3.35, 3.78, oev0, oev1, n_col, 0.0);
-        // Street-facing red & gold akachochin lanterns under eave!
+        // Street-facing ribbed red & gold akachochin lanterns under eave (`emis = 13.0`)!
         for lk in 0..3 {
             let lkx = x0 + 2.5 + (lk as f64) * 3.8;
             let lkz = outer_z + outer_z_sgn * 0.58;
             let lc = if (bi + lk) % 2 == 0 { red_lantern } else { gold_lantern };
-            b.add_box(lkx - 0.20, lkx + 0.20, 2.75, 3.32, lkz - 0.20, lkz + 0.20, lc, 0.95);
+            b.add_box(lkx - 0.22, lkx + 0.22, 2.70, 3.32, lkz - 0.22, lkz + 0.22, lc, 13.0);
         }
 
         // Upper-story windows, protruding balcony cages, bolted AC units & vertical drainpipes on outer ±Z and ±X walls!
@@ -1741,10 +1772,10 @@ pub fn emit_kowloon_yokocho_quarter(
                         b.add_box(bx - 0.05, bx + 0.05, fy + 0.20, fy + 2.28, front_z - 0.05, front_z + 0.05, rust_cage, 0.0);
                     }
                 } else {
-                    // Bolted exterior AC compressor (`室外機`)
+                    // Bolted exterior AC compressor (`室外機`) mounted strictly on the solid wall BELOW the window sill!
                     let az0 = outer_z.min(outer_z + outer_z_sgn * 0.55);
                     let az1 = outer_z.max(outer_z + outer_z_sgn * 0.55);
-                    b.add_box(wx0 + 0.2, wx0 + 1.15, fy + 0.15, fy + 0.85, az0, az1, ac_grey, 0.0);
+                    b.add_box(wx0 + 0.2, wx0 + 1.15, fy - 0.18, fy + 0.42, az0, az1, ac_grey, 0.0);
                 }
             }
             // 2 window bays + AC unit along outer ±X side wall!
@@ -1758,7 +1789,7 @@ pub fn emit_kowloon_yokocho_quarter(
                     let cx0 = outer_x.min(outer_x + outer_x_sgn * 0.58);
                     let cx1 = outer_x.max(outer_x + outer_x_sgn * 0.58);
                     b.add_box(cx0, cx1, fy + 0.15, fy + 0.30, wz0 - 0.1, wz1 + 0.1, rust_cage, 0.0);
-                    b.add_box(cx0, cx1, fy + 0.30, fy + 0.98, wz0 + 0.2, wz0 + 1.15, ac_grey, 0.0);
+                    b.add_box(cx0, cx1, fy - 0.20, fy + 0.42, wz0 + 0.2, wz0 + 1.15, ac_grey, 0.0);
                 }
             }
         }
@@ -1770,20 +1801,34 @@ pub fn emit_kowloon_yokocho_quarter(
         let vn_x = if inward_sgn > 0.0 { x1 - 1.2 } else { x0 + 1.2 };
         let vn_top = (top_h - 1.2).min(14.5);
         if vn_top > 5.5 {
-            b.add_box(vn_x - 0.14, vn_x + 0.14, 4.6, vn_top, vn_z0, vn_z1, vn_col, 0.98);
+            b.add_box(vn_x - 0.14, vn_x + 0.14, 4.6, vn_top, vn_z0, vn_z1, vn_col, 12.0);
         }
+    }
+
+    // Glowing Japanese Beverage Vending Machines (`自動販売機`, `emis = 14.0`) tucked beside Yokocho entrance corners!
+    for &(vx, vz, vz_s, cab_col) in &[
+        (-3.2_f64,  11.45_f64,  1.0_f64, [0.92, 0.94, 0.96]),
+        ( 3.2_f64, -11.45_f64, -1.0_f64, [0.84, 0.18, 0.18]),
+    ] {
+        let vz0 = vz.min(vz + vz_s * 0.65);
+        let vz1 = vz.max(vz + vz_s * 0.65);
+        b.add_box(vx - 0.58, vx + 0.58, 0.10, 1.94, vz0, vz1, cab_col, 0.0);
+        let disp_z = vz + vz_s * 0.66;
+        b.add_box(vx - 0.48, vx + 0.48, 0.86, 1.78, disp_z - 0.04, disp_z + 0.04, [0.92, 0.97, 1.0], 14.0);
+        b.add_box(vx - 0.42, vx + 0.42, 0.26, 0.54, disp_z - 0.04, disp_z + 0.04, cable_blk, 0.0);
+        b.push_light(vx, 1.4, vz + vz_s * 1.1, 1.0);
     }
 
     // Glowing Illuminated Yokocho Entrance Archway Gates (`横丁ゲート・赤提灯アーチ`) spanning BOTH street mouths!
     for &gz in &[-11.35f64, 11.35f64] {
-        // Steel gate pillars + glowing neon marquee header beam (`y: 4.2..5.5`) + hanging red lanterns!
+        // Steel gate pillars + procedural kanji neon marquee header (`emis = 12.0`) + ribbed red lanterns (`emis = 13.0`)!
         b.add_box(-2.05, -1.70, 0.10, 5.6, gz - 0.18, gz + 0.18, rust_cage, 0.0);
         b.add_box(1.70, 2.05, 0.10, 5.6, gz - 0.18, gz + 0.18, rust_cage, 0.0);
         let gate_col = if gz > 0.0 { neon_palette[0] } else { neon_palette[1] };
-        b.add_box(-2.15, 2.15, 4.35, 5.55, gz - 0.22, gz + 0.22, gate_col, 0.98);
-        for k in -1..=1 {
+        b.add_box(-2.15, 2.15, 4.35, 5.55, gz - 0.22, gz + 0.22, gate_col, 12.0);
+        for k in -1i32..=1 {
             let lx = (k as f64) * 1.05;
-            b.add_box(lx - 0.22, lx + 0.22, 3.55, 4.28, gz - 0.22, gz + 0.22, red_lantern, 0.98);
+            b.add_box(lx - 0.22, lx + 0.22, 3.55, 4.28, gz - 0.22, gz + 0.22, red_lantern, 13.0);
         }
     }
 
@@ -1814,11 +1859,11 @@ pub fn emit_kowloon_yokocho_quarter(
         // Dark power cable spanning left-to-right across the narrow alley
         b.add_box(-2.0, 2.0, 3.95, 4.03, lz - 0.04, lz + 0.04, cable_blk, 0.0);
         b.add_box(-2.0, 2.0, 8.6, 8.69, lz - 0.06, lz + 0.06, cable_blk, 0.0);
-        // 3 hanging glowing lanterns per wire (alternating crimson & warm amber!)
-        for k in -1..=1 {
+        // 3 hanging ribbed glowing lanterns per wire (alternating crimson & warm amber, `emis = 13.0`)!
+        for k in -1i32..=1 {
             let lx = (k as f64) * 0.95;
             let l_col = if (li + (k + 1) as usize) % 2 == 0 { red_lantern } else { gold_lantern };
-            b.add_box(lx - 0.18, lx + 0.18, 3.35, 3.90, lz - 0.18, lz + 0.18, l_col, 0.95);
+            b.add_box(lx - 0.20, lx + 0.20, 3.30, 3.90, lz - 0.20, lz + 0.20, l_col, 13.0);
         }
     }
     // Overhead Kowloon concrete/steel skybridge linking opposing upper tenements in Metropolises!
