@@ -22,7 +22,7 @@ use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs,
 
 pub const CASCADE_COUNT: usize = 3;
 pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
-const CASCADE_Z_HALF: [f64; CASCADE_COUNT] = [1_500.0, 6_500.0, 24_000.0];
+const CASCADE_Z_HALF: [f64; CASCADE_COUNT] = [500.0, 4_500.0, 20_000.0];
 
 pub struct ShadowCascades {
     pub size: i32,
@@ -72,7 +72,7 @@ impl ShadowCascades {
         gl.tex_storage_3d(
             GL::TEXTURE_2D_ARRAY,
             1,
-            GL::DEPTH_COMPONENT16,
+            GL::DEPTH_COMPONENT24,
             size,
             size,
             CASCADE_COUNT as i32,
@@ -224,7 +224,7 @@ impl ShadowCascades {
         gl.enable(GL::CULL_FACE);
         gl.cull_face(GL::BACK);
         gl.enable(GL::POLYGON_OFFSET_FILL);
-        gl.polygon_offset(1.6, 2.5);
+        gl.polygon_offset(1.8, 3.0);
         gl.color_mask(false, false, false, false);
         gl.viewport(0, 0, self.size, self.size);
 

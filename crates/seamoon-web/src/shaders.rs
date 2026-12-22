@@ -2259,7 +2259,7 @@ void main() {
     float mullion = (1.0 - isHero) * (1.0 - (smoothstep(0.04, 0.08, wF.x) * smoothstep(0.04, 0.08, 1.0 - wF.x)
                          * smoothstep(0.05, 0.10, wF.y) * smoothstep(0.05, 0.10, 1.0 - wF.y)));
     mullion *= microFade;
-    vec2 roomId = floor(surfUv * vec2(0.28, 0.26));
+    vec2 roomId = floor((surfUv - vec2(0.0, 0.35)) * vec2(0.28, 0.285));
     float roomRnd = bHash(roomId + vec2(vSeed * 41.0, float(style) * 13.0));
     float blindGrad = mix(0.76, 1.14, smoothstep(0.15, 0.85, wF.y));
     vec3 glassCol = mix(vec3(0.08, 0.14, 0.22), vec3(0.17, 0.27, 0.38), (zone == 0 ? 0.58 : 0.28) + 0.34 * roomRnd) * blindGrad;
@@ -2347,14 +2347,17 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
-  // Push Hero recessed glass shadow sample `+0.44m` outward past its own 0.28m window frame (ZERO sub-texel shadow acne!)
-  vec3 shadowPos = (uFarMode < -0.5 && matId == 3) ? (vWorld + N * 0.44) : vWorld;
-  float sunVis = (uFarMode < 0.5 && ndl > 0.001) ? sampleSunShadow(shadowPos, N, sunDir) : 1.0;
+  // Push Hero recessed glass shadow sample `+0.68m` outward past its frame/cornice AND fade out
+  // shadow-map sampling on grazing-angle faces (`ndl < 0.28`) -> ZERO diagonal shadow-acne flicker on upper windows!
+  float shadowNdl = smoothstep(0.06, 0.28, ndl);
+  vec3 shadowPos = (uFarMode < -0.5 && matId == 3) ? (vWorld + N * 0.68) : vWorld;
+  float rawSunVis = (uFarMode < 0.5 && ndl > 0.04) ? sampleSunShadow(shadowPos, N, sunDir) : 1.0;
+  float sunVis = mix(1.0, rawSunVis, shadowNdl);
   vec3 H = normalize(sunDir + V);
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
   float specPow = mix(22.0, 48.0, max(max(glassMask, metalMask), glossMask));
   float specStr = 0.06 + 0.48 * glassMask + 0.34 * metalMask + 0.28 * glossMask;
-  float spec = min(pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis, 1.35);
+  float spec = min(pow(max(dot(N, H), 0.0), specPow) * specStr * smoothstep(0.04, 0.24, ndl) * sunVis, 1.35);
   vec3 skyRefl = vAmbSky * (0.28 + 0.85 * fresnel) * (glassMask + 0.45 * metalMask + 0.32 * glossMask);
 
   // Combine baked corner voxel AO with gentle ground-contact height AO (preserve indoor ceiling brightness!)
