@@ -1018,13 +1018,13 @@ pub fn populate_cell_living_actors(
 
         // 1a. Continuous Two-Way Simulated Traffic (Sedans, City Buses & Cargo Trucks; ZERO cars in Alleys!)
         if kind != RoadKind::Alley {
-            let spacing = match kind {
-                RoadKind::Highway => 46.0,
-                RoadKind::Arterial => 34.0,
-                RoadKind::Local => 42.0,
-                RoadKind::Alley => 999.0,
+            let (spacing, car_occ) = match kind {
+                RoadKind::Highway => (52.0, 0.78),
+                RoadKind::Arterial => (44.0, 0.72),
+                RoadKind::Local => (56.0, 0.62),
+                RoadKind::Alley => (999.0, 0.0),
             };
-            let n_per_lane = ((chain_len / spacing).round() as usize).clamp(1, 18);
+            let n_per_lane = ((chain_len / spacing).ceil() as usize).clamp(1, 14);
             for lane_i in 0..2usize {
                 let dir_sgn = if lane_i == 0 { 1.0f64 } else { -1.0f64 };
                 // Uniform per-lane cruise speed + staggered spacing => ZERO car-on-car overlap!
@@ -1036,6 +1036,11 @@ pub fn populate_cell_living_actors(
                     RoadKind::Alley => 0.0,
                 };
                 for vi in 0..n_per_lane {
+                    // Organic probabilistic occupancy so traffic has natural gaps instead of a uniform parade!
+                    let occ = hash3a(ci as i32, (lane_i * 64 + vi) as i32, 5, cell_seed);
+                    if occ > car_occ {
+                        continue;
+                    }
                     let h0 = hash3a(ci as i32, (lane_i * 64 + vi) as i32, 11, cell_seed);
                     let h1 = hash3a(ci as i32, (lane_i * 64 + vi) as i32, 29, cell_seed);
                     // Evenly staggered slot along full chain with gentle natural jitter
@@ -1097,24 +1102,30 @@ pub fn populate_cell_living_actors(
             }
         }
 
-        // 1b. Bustling Sidewalk & Residential Alley Pedestrians (`歩道・路地`)!
+        // 1b. Naturally Sparse, Organically Randomized Sidewalk & Alley Pedestrians (`歩道・路地`)!
         if kind != RoadKind::Highway && box_dist <= ped_max_d + 14.0 {
-            let (ped_spacing, n_sides) = match kind {
-                RoadKind::Arterial => (16.0, 2usize),
-                RoadKind::Local => (22.0, 2usize),
-                RoadKind::Alley => (14.0, 1usize),
-                RoadKind::Highway => (999.0, 0usize),
+            let (ped_spacing, ped_occ, n_sides) = match kind {
+                RoadKind::Arterial => (42.0, 0.54, 2usize),
+                RoadKind::Local => (58.0, 0.42, 2usize),
+                RoadKind::Alley => (26.0, 0.22, 1usize),
+                RoadKind::Highway => (999.0, 0.0, 0usize),
             };
             for side_i in 0..n_sides {
                 let side = if side_i == 0 { 1.0f64 } else { -1.0f64 };
-                let n_peds = ((chain_len / ped_spacing).round() as usize).clamp(1, 24);
-                for pi in 0..n_peds {
+                let n_slots = ((chain_len / ped_spacing).ceil() as usize).clamp(1, 12);
+                for pi in 0..n_slots {
+                    // Per-pedestrian Bernoulli presence + independent uniform random position along the chain
+                    // => organic Poisson-like quiet stretches & occasional casual passersby (NO uniform line!)
+                    let p_occ = hash3a(ci as i32, (side_i * 128 + pi) as i32, 19, cell_seed);
+                    if p_occ > ped_occ {
+                        continue;
+                    }
                     let p0 = hash3a(ci as i32, (side_i * 128 + pi) as i32, 47, cell_seed);
                     let p1 = hash3a(ci as i32, (side_i * 128 + pi) as i32, 83, cell_seed);
-                    let speed = 1.15 + 0.55 * p0;
-                    // Smooth ping-pong stroll along the FULL continuous sidewalk / residential alley!
-                    let u_slot = ((pi as f64) + 0.12 + 0.76 * p1) / (n_peds as f64);
-                    let cyc = (u_slot * 2.0 + (sim_time * speed) / chain_len).rem_euclid(2.0);
+                    let p2 = hash3a(ci as i32, (side_i * 128 + pi) as i32, 131, cell_seed);
+                    let speed = 0.95 + 0.65 * p0;
+                    // Smooth ping-pong stroll from an independent random start & heading (`p1 * 2.0`)
+                    let cyc = (p1 * 2.0 + (sim_time * speed) / chain_len).rem_euclid(2.0);
                     let (u_pos, dir_sgn) = if cyc <= 1.0 { (cyc, 1.0) } else { (2.0 - cyc, -1.0) };
                     let s_pos = u_pos * chain_len;
 
@@ -1125,11 +1136,11 @@ pub fn populate_cell_living_actors(
                     let rx = dz;
                     let rz = -dx;
                     let sw_off = if kind == RoadKind::Alley {
-                        (p0 - 0.5) * 1.15
+                        (p2 - 0.5) * 1.15
                     } else {
-                        // Dead-center of the widened sidewalk (`asphalt_frac .. 1.0`) with natural personal lateral offset!
+                        // Natural random lateral position within the widened sidewalk (`asphalt_frac .. 1.0`)
                         let sw_mid = 0.5 * (kind.asphalt_frac() + 0.96);
-                        let lat_j = (p0 - 0.5) * 0.06;
+                        let lat_j = (p2 - 0.5) * 0.14;
                         side * (hw * (sw_mid + lat_j))
                     };
                     let px = cx + rx * sw_off;
@@ -1619,9 +1630,9 @@ mod tests {
         println!(
             "LIVING_CITY_DENSITY sim_cars={sim_cars} sim_peds={sim_peds} drawn_cars={drawn_cars} drawn_peds={drawn_peds} close_cars(<120m)={close_cars} close_peds(<90m)={close_peds}"
         );
-        assert!(sim_cars >= 40 && drawn_cars >= 40, "expected abundant simulated & drawn cars, got sim={sim_cars} drawn={drawn_cars}");
-        assert!(sim_peds >= 40 && drawn_peds >= 40, "expected abundant simulated & drawn pedestrians, got sim={sim_peds} drawn={drawn_peds}");
-        assert!(close_cars >= 4, "expected cars right on nearby streets (<120m), got {close_cars}");
-        assert!(close_peds >= 8, "expected pedestrians right on nearby sidewalks (<90m), got {close_peds}");
+        assert!(sim_cars >= 25 && drawn_cars >= 25, "expected simulated & drawn cars, got sim={sim_cars} drawn={drawn_cars}");
+        assert!(sim_peds >= 10 && drawn_peds >= 10, "expected natural sparse pedestrians, got sim={sim_peds} drawn={drawn_peds}");
+        assert!(close_cars >= 2, "expected cars on nearby streets (<120m), got {close_cars}");
+        assert!(close_peds >= 2 && close_peds <= 16, "expected sparse natural pedestrians (<90m) in [2..16], got {close_peds}");
     }
 }

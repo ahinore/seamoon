@@ -826,8 +826,8 @@ impl GpuScatterSystem {
                 }
             }
             // Draw ONLY the closest simulated vehicles & pedestrians near the camera (O(N) selection)!
-            let max_cars = if self.mobile { 110 } else { 340 };
-            let max_peds = if self.mobile { 110 } else { 380 };
+            let max_cars = if self.mobile { 85 } else { 240 };
+            let max_peds = if self.mobile { 55 } else { 160 };
             self.actor_cands
                 .flush_closest_to_buckets(max_cars, max_peds, &mut self.actor_scratch);
         }
