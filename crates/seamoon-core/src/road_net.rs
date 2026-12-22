@@ -909,7 +909,10 @@ impl CellRoadNetwork {
     }
 
     /// Emit a charming stone-paved residential Alley / Walkway (`路地`, width 3.1m) connecting
-    /// a set-back house or apartment doorway directly to the nearest street sidewalk!
+    /// a set-back house or apartment doorway (`x0, z0`) flush onto its parent street sidewalk
+    /// (`x1, z1`) at the EXACT parent street elevation `street_deck_h` with a street-parallel apron
+    /// (ZERO vertical step, ZERO oblique gap, ZERO hanging side-skirt over the sidewalk!).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_building_alley(
         &mut self,
         cache: &CellTerrainCache,
@@ -919,18 +922,170 @@ impl CellRoadNetwork {
         z0: f64,
         x1: f64,
         z1: f64,
+        street_deck_h: f64,
+        st_tx: f64,
+        st_tz: f64,
+        st_slope: f64,
     ) {
         let dist = (x1 - x0).hypot(z1 - z0);
-        if dist < 4.0 || dist > 78.0 {
+        if dist < 2.2 || dist > 78.0 {
             return;
         }
-        let steps = ((dist / 12.0).ceil() as usize).clamp(2, 8);
-        let mut pts = Vec::with_capacity(steps + 1);
+        let east = self.east;
+        let north = self.north;
+        let up = self.up;
+        let hw = RoadKind::Alley.half_width();
+        let steps = ((dist / 3.2).ceil() as usize).clamp(3, 24);
+
+        struct AlleyPt {
+            x: f64,
+            z: f64,
+            d: DVec3,
+            h: f64,
+            s_along: f64,
+        }
+        let mut pts: Vec<AlleyPt> = Vec::with_capacity(steps + 1);
+        let blend_len = (dist * 0.55).min(11.0).max(2.5);
         for s in 0..=steps {
             let t = (s as f64) / (steps as f64);
-            pts.push((x0 + (x1 - x0) * t, z0 + (z1 - z0) * t));
+            let x = x0 + (x1 - x0) * t;
+            let z = z0 + (z1 - z0) * t;
+            let d = tangent_to_dir(cell_dir, east, north, x, z);
+            let gs = cache.sample(x, z);
+            let gh = terrain_height(d.x, d.y, d.z, 5.45);
+            // Slim walkway profile (~7cm on flat ground) so alley hugs grass without thick walls
+            let natural_h = gh + 0.07 + (gs.slope * 1.4).min(0.24);
+            // Smoothly ramp the last `blend_len` meters straight onto the parent street's EXACT `street_deck_h`!
+            let rem_to_street = (1.0 - t) * dist;
+            let u_st = (1.0 - rem_to_street / blend_len).clamp(0.0, 1.0);
+            let smooth_st = u_st * u_st * (3.0 - 2.0 * u_st);
+            let target_st_h = street_deck_h + 0.010;
+            let h = natural_h * (1.0 - smooth_st) + target_st_h * smooth_st;
+            pts.push(AlleyPt {
+                x,
+                z,
+                d,
+                h,
+                s_along: t * dist,
+            });
         }
-        emit_road_polyline(self, cache, cell_center, cell_dir, &pts, RoadKind::Alley);
+
+        // Record exact collision & pedestrian-walk segments matching the blended alley elevation
+        for i in 0..steps {
+            self.segments.push(RoadSegment {
+                x0: pts[i].x,
+                z0: pts[i].z,
+                x1: pts[i + 1].x,
+                z1: pts[i + 1].z,
+                h0: pts[i].h,
+                h1: pts[i + 1].h,
+                half_w: hw,
+                kind: RoadKind::Alley,
+                is_bridge: false,
+            });
+        }
+
+        // Build left/right ribbon vertices — with the final sidewalk-joining edge strictly PARALLEL
+        // to the parent street tangent `(st_tx, st_tz)` and gently flared (+0.35m) into a clean apron!
+        let adx = (x1 - x0) / dist;
+        let adz = (z1 - z0) / dist;
+        let alley_dir = east.scale(adx).add(north.scale(adz)).normalize();
+        let alley_right = alley_dir.cross(up).normalize();
+
+        let mut st_t = east.scale(st_tx).add(north.scale(st_tz));
+        let mut st_slope_s = st_slope;
+        if st_t.len_sq() < 1e-6 {
+            st_t = alley_right;
+            st_slope_s = 0.0;
+        } else {
+            st_t = st_t.normalize();
+            // Orient `st_t` to match `alley_right` so the final quad NEVER twists or self-intersects!
+            if st_t.dot(alley_right) < 0.0 {
+                st_t = st_t.neg();
+                st_slope_s = -st_slope_s;
+            }
+        }
+        // Full 3D street-tangent vector (including longitudinal hill grade!) so BOTH apron corners
+        // lie 100% coplanar with the parent sidewalk even on steep hillside roads!
+        let st_t_3d = st_t.add(up.scale(st_slope_s));
+
+        let n = pts.len();
+        let mut left_pts: Vec<DVec3> = Vec::with_capacity(n);
+        let mut right_pts: Vec<DVec3> = Vec::with_capacity(n);
+        for (i, p) in pts.iter().enumerate() {
+            let c = p.d.scale(R_EARTH + p.h).sub(cell_center);
+            if i == n - 1 {
+                // Flush apron edge aligned 100% parallel & coplanar to the parent sidewalk (ZERO oblique gap/step!)
+                let apron_hw = hw + 0.35;
+                left_pts.push(c.sub(st_t_3d.scale(apron_hw)));
+                right_pts.push(c.add(st_t_3d.scale(apron_hw)));
+            } else if i == n - 2 && n >= 4 {
+                // Gentle half-blend toward street tangent 1 step before sidewalk for crisp corner join
+                let r_blend = alley_right.scale(0.65).add(st_t.scale(0.35)).normalize();
+                let mid_hw = hw + 0.12;
+                left_pts.push(c.sub(r_blend.scale(mid_hw)));
+                right_pts.push(c.add(r_blend.scale(mid_hw)));
+            } else {
+                let r_loc = alley_dir.cross(p.d).normalize();
+                left_pts.push(c.sub(r_loc.scale(hw)));
+                right_pts.push(c.add(r_loc.scale(hw)));
+            }
+        }
+
+        let k_alley = RoadKind::Alley.shader_id();
+        let k_curb = 3.0f32;
+        for i in 0..(n - 1) {
+            let l0 = left_pts[i];
+            let r0 = right_pts[i];
+            let l1 = left_pts[i + 1];
+            let r1 = right_pts[i + 1];
+            let v0 = pts[i].s_along as f32;
+            let v1 = pts[i + 1].s_along as f32;
+
+            let mut deck_nrm = (r0.sub(l0)).cross(l1.sub(l0));
+            let dnl = deck_nrm.len();
+            deck_nrm = if dnl > 1e-6 {
+                let nt = deck_nrm.scale(1.0 / dnl);
+                if nt.dot(up) >= 0.0 { nt } else { nt.neg() }
+            } else {
+                up
+            };
+            let base = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+            let nf = [deck_nrm.x as f32, deck_nrm.y as f32, deck_nrm.z as f32];
+            for (p, uv) in [(l0, [-1.0f32, v0]), (r0, [1.0, v0]), (r1, [1.0, v1]), (l1, [-1.0, v1])] {
+                self.verts.extend_from_slice(&[
+                    p.x as f32, p.y as f32, p.z as f32,
+                    nf[0], nf[1], nf[2],
+                    uv[0], uv[1], k_alley,
+                ]);
+            }
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+
+            // Emit slim grounded stone curb embankments ONLY on the grass span (NOT on the sidewalk apron!)
+            if i + 1 < n - 1 {
+                for (p0, p1) in [(l1, l0), (r0, r1)] {
+                    let edge = p1.sub(p0);
+                    let mut out_n = edge.cross(up);
+                    let sl = out_n.len();
+                    out_n = if sl > 1e-5 { out_n.scale(1.0 / sl) } else { up };
+                    let shade_n = out_n.scale(0.50).add(up.scale(0.866)).normalize();
+                    let b0 = p0.add(out_n.scale(0.18)).sub(up.scale(0.45));
+                    let b1 = p1.add(out_n.scale(0.18)).sub(up.scale(0.45));
+                    let sb = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+                    let sn = [shade_n.x as f32, shade_n.y as f32, shade_n.z as f32];
+                    for (sp, suv) in [(p0, [0.0f32, 0.0]), (b0, [1.0, 0.0]), (b1, [1.0, 1.0]), (p1, [0.0, 1.0])] {
+                        self.verts.extend_from_slice(&[
+                            sp.x as f32, sp.y as f32, sp.z as f32,
+                            sn[0], sn[1], sn[2],
+                            suv[0], suv[1], k_curb,
+                        ]);
+                    }
+                    self.indices
+                        .extend_from_slice(&[sb, sb + 1, sb + 2, sb, sb + 2, sb + 3]);
+                }
+            }
+        }
     }
 
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
@@ -3310,5 +3465,84 @@ mod tests {
         let c_con = discover_radar_cities(d0.scale(R_EARTH + 45_000.0), 450_000.0, 16);
         assert!(c_reg.len() >= 3, "expected >= 3 cities at 120km zoom, got {}", c_reg.len());
         assert!(c_con.len() >= 3, "expected >= 3 cities at 450km zoom, got {}", c_con.len());
+    }
+
+    #[test]
+    fn test_alleys_connect_flush_to_parent_street_sidewalk_height_and_position() {
+        use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
+        use crate::tiles::{sphere_dir_to_tile_key, TileKey};
+
+        let lat0 = 44.365f64.to_radians();
+        let lon0 = (-120.595f64).to_radians();
+        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
+        let ck0 = sphere_dir_to_tile_key(d0, SCATTER_LEVEL);
+
+        let mut total_alleys = 0usize;
+        let mut max_h_err = 0.0f64;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let ck = TileKey {
+                    face: ck0.face,
+                    level: SCATTER_LEVEL,
+                    ix: (ck0.ix as i32 + dx) as u32,
+                    iy: (ck0.iy as i32 + dy) as u32,
+                };
+                let (_, sc) = build_tile_scatter(ck, false);
+                let segs = &sc.collider.segments;
+                // Find the final segment of every stitched Alley chain (`end_i - 1`)
+                let mut i = 0usize;
+                while i < segs.len() {
+                    if segs[i].kind != RoadKind::Alley {
+                        i += 1;
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < segs.len()
+                        && segs[j].kind == RoadKind::Alley
+                        && (segs[j - 1].x1 - segs[j].x0).hypot(segs[j - 1].z1 - segs[j].z0) < 0.25
+                    {
+                        j += 1;
+                    }
+                    let last = &segs[j - 1];
+                    total_alleys += 1;
+                    // Find closest parent street segment (Arterial or Local) to the alley's street-joining endpoint!
+                    let mut best: Option<(f64, f64, f64, f64)> = None; // `(dist, h_err, half_w, asphalt_frac)`
+                    for rseg in segs {
+                        if rseg.kind != RoadKind::Arterial && rseg.kind != RoadKind::Local {
+                            continue;
+                        }
+                        let rdx = rseg.x1 - rseg.x0;
+                        let rdz = rseg.z1 - rseg.z0;
+                        let rl2 = rdx * rdx + rdz * rdz;
+                        if rl2 < 0.25 {
+                            continue;
+                        }
+                        let u = (((last.x1 - rseg.x0) * rdx + (last.z1 - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
+                        let cx = rseg.x0 + rdx * u;
+                        let cz = rseg.z0 + rdz * u;
+                        let d = (last.x1 - cx).hypot(last.z1 - cz);
+                        let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
+                        let herr = (last.h1 - sh).abs();
+                        if best.map_or(true, |b| d < b.0) {
+                            best = Some((d, herr, rseg.half_w, rseg.kind.asphalt_frac()));
+                        }
+                    }
+                    let (d, herr, hw, af) = best.expect("alley must connect to a parent street");
+                    max_h_err = max_h_err.max(herr);
+                    assert!(
+                        d >= hw * af && d <= hw * 0.98,
+                        "alley endpoint not seated on sidewalk! d={d:.2}m expected [{:.2}..{:.2}]m",
+                        hw * af, hw * 0.98
+                    );
+                    assert!(
+                        herr <= 0.025,
+                        "alley endpoint height step too large! herr={herr:.4}m (must be <= 0.025m)"
+                    );
+                    i = j;
+                }
+            }
+        }
+        println!("ALLEY_FLUSH_CHECK total_alleys={total_alleys} max_h_err={max_h_err:.4}m");
+        assert!(total_alleys >= 20, "expected >= 20 alleys in 3x3 city patch, got {total_alleys}");
     }
 }

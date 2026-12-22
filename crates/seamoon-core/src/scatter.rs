@@ -204,8 +204,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         placed_footprints.extend_from_slice(&lm_footprints);
         let max_cell_bldgs: usize = if mobile { 130 } else { 360 };
         bldg_colliders.reserve(max_cell_bldgs);
-        let mut pending_alleys: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(64);
-        let max_alleys: usize = if mobile { 24 } else { 72 };
+        let mut pending_alleys: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(128);
+        let max_alleys: usize = if mobile { 48 } else { 140 };
 
         let max_rows: usize = if mobile { 1 } else { 3 };
         for row in 0..max_rows {
@@ -446,32 +446,54 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             ramp_len: ramp_len as f32,
                         });
 
-                        // Connect set-back houses & 2nd/3rd-row buildings to the nearest street sidewalk via a charming paved Alley (`路地`)!
-                        if pending_alleys.len() < max_alleys && (row >= 1 || setback - seg.half_w - bldg_rad > 4.5) {
+                        // Connect EVERY set-back house, shop & 2nd/3rd-row building flush onto the nearest
+                        // street sidewalk via a stone-paved Alley (`路地`) at exact parent street elevation!
+                        if pending_alleys.len() < max_alleys {
                             let (sn_r, cs_r) = q_rot.sin_cos();
                             // Front entrance (+local_z) world offset: local `(0, +z)` maps to `(-z * sin(rot), -z * cos(rot))`!
-                            let door_off = spec.half_d + ramp_len + 1.2;
+                            let door_off = spec.half_d + ramp_len + 0.9;
                             let door_x = bx - sn_r * door_off;
                             let door_z = bz - cs_r * door_off;
-                            let mut best_st: Option<(f64, f64, f64)> = None;
+                            // `(sx, sz, street_h, st_tx, st_tz, st_slope, edge_d)`
+                            let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
                             for rseg in &road_net.segments {
                                 if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
                                     continue;
                                 }
-                                let (cx, cz, d) = rseg.closest_point(door_x, door_z);
-                                let edge_d = d - rseg.half_w * 0.85;
-                                if edge_d > 4.5 && edge_d < 66.0 && best_st.map_or(true, |b| edge_d < b.2) {
-                                    // Stop cleanly at the sidewalk edge so the alley meets the sidewalk flush!
-                                    let vx = door_x - cx;
-                                    let vz = door_z - cz;
-                                    let vl = vx.hypot(vz).max(1e-4);
-                                    let sx = cx + (vx / vl) * (rseg.half_w * 0.78);
-                                    let sz = cz + (vz / vl) * (rseg.half_w * 0.78);
-                                    best_st = Some((sx, sz, edge_d));
+                                let rdx = rseg.x1 - rseg.x0;
+                                let rdz = rseg.z1 - rseg.z0;
+                                let rl2 = rdx * rdx + rdz * rdz;
+                                if rl2 < 0.25 {
+                                    continue;
+                                }
+                                let u = (((door_x - rseg.x0) * rdx + (door_z - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
+                                let cx = rseg.x0 + rdx * u;
+                                let cz = rseg.z0 + rdz * u;
+                                let d = (door_x - cx).hypot(door_z - cz);
+                                let edge_d = d - rseg.half_w;
+                                if edge_d > 1.8 && edge_d < 66.0 && best_st.map_or(true, |b| edge_d < b.6) {
+                                    let rl = rl2.sqrt();
+                                    let st_tx = rdx / rl;
+                                    let st_tz = rdz / rl;
+                                    let st_slope = (rseg.h1 - rseg.h0) / rl;
+                                    // True perpendicular normal pointing from street centerline toward the building!
+                                    let mut nx = st_tz;
+                                    let mut nz = -st_tx;
+                                    if (door_x - cx) * nx + (door_z - cz) * nz < 0.0 {
+                                        nx = -nx;
+                                        nz = -nz;
+                                    }
+                                    // Tuck alley apron cleanly INTO the concrete sidewalk (`asphalt_frac + 0.14 .. 0.96`),
+                                    // strictly outside the asphalt road lane and strictly inside the sidewalk outer edge!
+                                    let sw_r = rseg.half_w * (rseg.kind.asphalt_frac() + 0.14);
+                                    let sx = cx + nx * sw_r;
+                                    let sz = cz + nz * sw_r;
+                                    let street_h = rseg.h0 + (rseg.h1 - rseg.h0) * u;
+                                    best_st = Some((sx, sz, street_h, st_tx, st_tz, st_slope, edge_d));
                                 }
                             }
-                            if let Some((sx, sz, _)) = best_st {
-                                pending_alleys.push((door_x, door_z, sx, sz));
+                            if let Some((sx, sz, street_h, st_tx, st_tz, st_slope, _)) = best_st {
+                                pending_alleys.push((door_x, door_z, sx, sz, street_h, st_tx, st_tz, st_slope));
                             }
                         }
                     }
@@ -480,14 +502,14 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         }
 
         // Emit validated paved residential Alleys (`路地`) — skipping any alley that would pierce a building or rail track!
-        for (ax0, az0, ax1, az1) in pending_alleys {
+        for (ax0, az0, ax1, az1, street_h, st_tx, st_tz, st_slope) in pending_alleys {
             let adx = ax1 - ax0;
             let adz = az1 - az0;
             let alen = adx.hypot(adz);
-            if alen < 4.5 {
+            if alen < 2.2 {
                 continue;
             }
-            let samples = ((alen / 6.0).ceil() as usize).clamp(2, 12);
+            let samples = ((alen / 5.0).ceil() as usize).clamp(2, 14);
             let mut blocked = false;
             for si in 1..samples {
                 let t = (si as f64) / (samples as f64);
@@ -503,7 +525,19 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 }
             }
             if !blocked {
-                road_net.add_building_alley(&terrain_cache, cell_center, cd, ax0, az0, ax1, az1);
+                road_net.add_building_alley(
+                    &terrain_cache,
+                    cell_center,
+                    cd,
+                    ax0,
+                    az0,
+                    ax1,
+                    az1,
+                    street_h,
+                    st_tx,
+                    st_tz,
+                    st_slope,
+                );
             }
         }
     }
