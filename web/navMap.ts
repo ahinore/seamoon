@@ -83,12 +83,11 @@ export class NavMapOverlay {
         this.curRadiusM += (targetRadiusM - this.curRadiusM) * 0.22;
       }
 
-      // Re-sample when moving >= ~5% of current map radius OR when altitude zoom shifts radius >= 14%!
+      // Re-sample topographic bitmap when moving >= ~5% of current map radius OR when altitude zoom shifts radius >= 14%!
       const moveDegThresh = Math.max(0.0025, (this.curRadiusM / 6_371_000) * (180 / Math.PI) * 0.055);
       const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > moveDegThresh;
       const zoomed = Math.abs(this.curRadiusM - this.lastSampleRadiusM) / Math.max(1, this.lastSampleRadiusM) > 0.14;
       const elapsed = nowMs - this.lastSampleMs;
-      let resampled = false;
       if (this.lastSampleMs === 0 || (zoomed && elapsed > 180) || (moved && elapsed > 550)) {
         const bytes = engine.sample_surface_map(this.curRadiusM, this.grid);
         this.imgData.data.set(bytes);
@@ -97,14 +96,24 @@ export class NavMapOverlay {
         this.lastSampleLon = lon;
         this.lastSampleRadiusM = this.curRadiusM;
         this.lastSampleMs = nowMs;
-        resampled = true;
       }
 
-      // Refresh city coordinates from latest sample if we just re-sampled this frame
-      const st2 = resampled ? engine.nav_state() : st;
-      const cDx = st2[5], cDz = st2[6], cDist = st2[7];
+      // Query LIVE deterministic world-fixed multi-city list (O(1) cached in Rust WASM -> zero flicker & live tracking!)
+      const cities = engine.radar_cities(this.curRadiusM);
+      const cityCount = Math.floor(cities.length / 4);
+      const cDist = cityCount > 0 ? cities[2] : -1;
       const zoomScale = Math.max(0.65, Math.min(1.55, this.lastSampleRadiusM / Math.max(1, this.curRadiusM)));
       const radiusKm = this.curRadiusM * 0.001;
+
+      // Smoothly shift cached terrain bitmap between resamples so terrain & live city markers stay glued together!
+      const degToM = (Math.PI / 180) * 6_371_000;
+      let dLon = lon - this.lastSampleLon;
+      if (dLon > 180) dLon -= 360;
+      else if (dLon < -180) dLon += 360;
+      const shiftEastM = dLon * Math.cos((lat * Math.PI) / 180) * degToM;
+      const shiftNorthM = (lat - this.lastSampleLat) * degToM;
+      const shiftPxX = Math.max(-r * 0.35, Math.min(r * 0.35, -(shiftEastM / this.curRadiusM) * r));
+      const shiftPxY = Math.max(-r * 0.35, Math.min(r * 0.35, (shiftNorthM / this.curRadiusM) * r));
 
       // Draw circular topographic radar rotated by player heading (heading-up!) with smooth live zoom scaling
       ctx.save();
@@ -116,34 +125,83 @@ export class NavMapOverlay {
       ctx.translate(cx, cy);
       ctx.rotate((-hdg * Math.PI) / 180);
       const drawR = r * zoomScale;
-      ctx.drawImage(this.offscreen, -drawR, -drawR, drawR * 2, drawR * 2);
+      ctx.drawImage(this.offscreen, -drawR + shiftPxX, -drawR + shiftPxY, drawR * 2, drawR * 2);
 
-      // Nearest city glowing diamond marker (clamped inside radar ring with directional beacon if near edge!)
-      if (cDist >= 0) {
-        const rawX = (cDx / radiusKm) * r;
-        const rawY = -(cDz / radiusKm) * r;
+      // Draw ALL discovered nearby cities (secondary cities first, nearest primary city on top!)
+      for (let ci = cityCount - 1; ci >= 0; ci--) {
+        const dxKm = cities[ci * 4];
+        const dzKm = cities[ci * 4 + 1];
+        const urban = cities[ci * 4 + 3];
+        const rawX = (dxKm / radiusKm) * r;
+        const rawY = -(dzKm / radiusKm) * r;
         const dPix = Math.hypot(rawX, rawY);
-        const clamped = dPix > r - 7;
-        const mx = clamped ? (rawX / dPix) * (r - 7) : rawX;
-        const my = clamped ? (rawY / dPix) * (r - 7) : rawY;
+        const isPrimary = ci === 0;
 
-        ctx.strokeStyle = 'rgba(255, 224, 102, 0.55)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(mx, my, 7.5, 0, Math.PI * 2);
-        ctx.stroke();
+        if (!isPrimary) {
+          // Secondary city inside radar circle
+          if (dPix > r - 4) continue;
+          const isMajor = urban >= 0.36;
+          const sz = isMajor ? 3.8 : 2.9;
+          if (isMajor) {
+            ctx.strokeStyle = 'rgba(255, 196, 88, 0.42)';
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.arc(rawX, rawY, 5.4, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          ctx.fillStyle = isMajor ? '#ffb74d' : '#ffe082';
+          ctx.strokeStyle = '#1b1200';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(rawX, rawY - sz);
+          ctx.lineTo(rawX + sz, rawY);
+          ctx.lineTo(rawX, rawY + sz);
+          ctx.lineTo(rawX - sz, rawY);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          // Nearest primary city: glowing gold diamond inside radar, or crisp directional rim chevron if outside!
+          const clamped = dPix > r - 7;
+          if (clamped) {
+            const ang = Math.atan2(rawY, rawX);
+            const mx = (rawX / dPix) * (r - 6.5);
+            const my = (rawY / dPix) * (r - 6.5);
+            ctx.save();
+            ctx.translate(mx, my);
+            ctx.rotate(ang);
+            ctx.fillStyle = '#ffd54f';
+            ctx.strokeStyle = '#1b1400';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(5.2, 0);
+            ctx.lineTo(-3.6, -4.0);
+            ctx.lineTo(-1.8, 0);
+            ctx.lineTo(-3.6, 4.0);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          } else {
+            ctx.strokeStyle = 'rgba(255, 224, 102, 0.65)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(rawX, rawY, 7.5, 0, Math.PI * 2);
+            ctx.stroke();
 
-        ctx.fillStyle = '#ffd54f';
-        ctx.strokeStyle = '#1b1400';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(mx, my - 5.2);
-        ctx.lineTo(mx + 5.2, my);
-        ctx.lineTo(mx, my + 5.2);
-        ctx.lineTo(mx - 5.2, my);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
+            ctx.fillStyle = '#ffd54f';
+            ctx.strokeStyle = '#1b1400';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(rawX, rawY - 5.0);
+            ctx.lineTo(rawX + 5.0, rawY);
+            ctx.lineTo(rawX, rawY + 5.0);
+            ctx.lineTo(rawX - 5.0, rawY);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
       }
       ctx.restore();
 
@@ -169,7 +227,7 @@ export class NavMapOverlay {
       ctx.closePath();
       ctx.fill();
 
-      // Labels: title, current altitude-driven map radius, heading, lat/lon & nearest city distance
+      // Labels: title, current altitude-driven map radius, heading, lat/lon & nearest city distance + count
       const rangeStr = radiusKm >= 100 ? `R:${Math.round(radiusKm)}km` : `R:${radiusKm.toFixed(0)}km`;
       ctx.fillStyle = '#dceaff';
       ctx.font = 'bold 10px system-ui, sans-serif';
@@ -177,16 +235,18 @@ export class NavMapOverlay {
       ctx.fillStyle = '#9ec2f0';
       ctx.font = '10px ui-monospace, monospace';
       ctx.fillText(`${Math.round(hdg)}°`, w - 30, 14);
-      ctx.fillText(`${lat.toFixed(1)}°,${lon.toFixed(1)}°`, 8, h - 7);
+      ctx.font = '9.5px ui-monospace, monospace';
+      ctx.fillText(`${lat.toFixed(1)},${lon.toFixed(1)}`, 7, h - 7);
+      const extraCnt = cityCount > 1 ? `(+${cityCount - 1})` : '';
       const cityTxt =
         cDist >= 0
           ? cDist >= 100
-            ? `都市 ${Math.round(cDist)}km`
-            : `都市 ${cDist.toFixed(1)}km`
-          : '上昇で広域探索';
+            ? `都市${Math.round(cDist)}km${extraCnt}`
+            : `都市${cDist.toFixed(1)}km${extraCnt}`
+          : '上昇で探索';
       ctx.fillStyle = cDist >= 0 ? '#ffd54f' : '#8aa2c2';
       ctx.textAlign = 'right';
-      ctx.fillText(cityTxt, w - 7, h - 7);
+      ctx.fillText(cityTxt, w - 6, h - 7);
       ctx.textAlign = 'left';
     } else {
       // 2D Earth-Moon Orbital Space Map

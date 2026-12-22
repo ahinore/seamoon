@@ -883,12 +883,206 @@ pub(crate) fn find_l11_city_hub(face: u8, ix: i32, iy: i32) -> Option<(DVec3, f6
     }
     HUB_CACHE.with(|c| {
         let mut map = c.borrow_mut();
-        if map.len() > 4096 {
+        if map.len() > 16384 {
             map.clear();
         }
         map.insert((face, ix, iy), best);
     });
     best
+}
+
+/// Find a deterministic world-fixed macro city hub inside a Level-9 (~25 km) or Level-7 (~100 km) tile,
+/// snapping to the exact underlying Level-11 city hub when present so radar markers match real 3D cities 1:1!
+fn find_macro_city_hub(level: u8, face: u8, ix: i32, iy: i32) -> Option<(DVec3, f64)> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static MACRO_HUB_CACHE: RefCell<HashMap<(u8, u8, i32, i32), Option<(DVec3, f64)>>> =
+            RefCell::new(HashMap::with_capacity(1024));
+    }
+
+    let n = 1i32 << level;
+    if ix < 0 || iy < 0 || ix >= n || iy >= n {
+        return None;
+    }
+    if let Some(hit) = MACRO_HUB_CACHE.with(|c| c.borrow().get(&(level, face, ix, iy)).copied()) {
+        return hit;
+    }
+
+    let scale = 2.0 / (n as f64);
+    let u0 = -1.0 + (ix as f64) * scale;
+    let v0 = -1.0 + (iy as f64) * scale;
+    let mut best: Option<(DVec3, f64)> = None;
+    for py in 0..4 {
+        for px in 0..4 {
+            let u = u0 + ((px as f64) + 0.5) * (scale / 4.0);
+            let v = v0 + ((py as f64) + 0.5) * (scale / 4.0);
+            let d = cube_to_sphere_dir(face, u, v);
+            let h = terrain_height(d.x, d.y, d.z, 25.0);
+            if h < 24.0 || h > 900.0 {
+                continue;
+            }
+            let eps = 35.0 / R_EARTH;
+            let t1 = if d.y.abs() < 0.9 {
+                DVec3::Y.cross(d).normalize()
+            } else {
+                DVec3::X.cross(d).normalize()
+            };
+            let t2 = d.cross(t1).normalize();
+            let d1 = d.add(t1.scale(eps)).normalize();
+            let d2 = d.add(t2.scale(eps)).normalize();
+            let h1 = terrain_height(d1.x, d1.y, d1.z, 25.0);
+            let h2 = terrain_height(d2.x, d2.y, d2.z, 25.0);
+            let slope = (h1 - h).abs().max((h2 - h).abs()) / 35.0;
+            if slope > 0.13 {
+                continue;
+            }
+            let m = terrain_moisture(d.x, d.y, d.z);
+            let f = terrain_features(d.x, d.y, d.z, h, slope, m);
+            if f.urban > 0.14 && best.map_or(true, |b| f.urban > b.1) {
+                best = Some((d, f.urban));
+            }
+        }
+    }
+
+    // Refine any discovered macro peak to its exact underlying L11 world-fixed city hub!
+    let refined = best.map(|(bd, bu)| {
+        let k11 = sphere_dir_to_tile_key(bd, 11);
+        find_l11_city_hub(k11.face, k11.ix as i32, k11.iy as i32).unwrap_or((bd, bu))
+    });
+
+    MACRO_HUB_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 8192 {
+            map.clear();
+        }
+        map.insert((level, face, ix, iy), refined);
+    });
+    refined
+}
+
+/// Collect world-fixed, flicker-free city hubs around `cam_abs` for the 2D Surface Radar!
+///
+/// Uses fixed world-space cube-sphere tiles (L11 locally + overlapping L9/L7 at high altitude) with
+/// camera-independent priority deduplication, then projects every city onto the player's LIVE
+/// `(east, north)` great-circle frame.
+///
+/// Returns up to `max_cities` tuples of `[dx_km, dz_km, dist_km, urban_strength]`, sorted by distance!
+pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -> Vec<[f32; 4]> {
+    use std::collections::HashSet;
+
+    let up = cam_abs.normalize();
+    let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
+    let east = ref_a.cross(up).normalize();
+    let north = up.cross(east).normalize();
+
+    let mut raw_hubs: Vec<(DVec3, f64, u64)> = Vec::with_capacity(64);
+    let mut visited_tiles: HashSet<(u8, u8, i32, i32)> = HashSet::with_capacity(256);
+
+    let mut scan_level = |level: u8, span: i32| {
+        let k0 = sphere_dir_to_tile_key(up, level);
+        let n = 1i32 << level;
+        let scale = 2.0 / (n as f64);
+        for dy in -span..=span {
+            for dx in -span..=span {
+                let tx = k0.ix as i32 + dx;
+                let ty = k0.iy as i32 + dy;
+                let (face, ix, iy) = if tx >= 0 && tx < n && ty >= 0 && ty < n {
+                    (k0.face, tx, ty)
+                } else {
+                    // Seam-safe cross-face lookup!
+                    let u = -1.0 + ((tx as f64) + 0.5) * scale;
+                    let v = -1.0 + ((ty as f64) + 0.5) * scale;
+                    let d = cube_to_sphere_dir(k0.face, u, v);
+                    let nk = sphere_dir_to_tile_key(d, level);
+                    (nk.face, nk.ix as i32, nk.iy as i32)
+                };
+                if !visited_tiles.insert((level, face, ix, iy)) {
+                    continue;
+                }
+                let hit = if level == 11 {
+                    find_l11_city_hub(face, ix, iy)
+                } else {
+                    find_macro_city_hub(level, face, ix, iy)
+                };
+                if let Some((dir, urban)) = hit {
+                    let k11 = sphere_dir_to_tile_key(dir, 11);
+                    let id = ((k11.face as u64) << 40) | ((k11.ix as u64) << 20) | (k11.iy as u64);
+                    raw_hubs.push((dir, urban, id));
+                }
+            }
+        }
+    };
+
+    // Overlapping multi-scale scan: nearby L11 cities remain rock-steady while zooming out to L9 / L7!
+    if radius_m <= 38_000.0 {
+        let span = (((radius_m * 1.35) / 4_400.0).ceil() as i32 + 1).clamp(5, 9);
+        scan_level(11, span);
+    } else if radius_m <= 220_000.0 {
+        let span9 = (((radius_m * 1.25) / 17_500.0).ceil() as i32 + 1).clamp(4, 11);
+        scan_level(9, span9);
+        // Also merge local cached L11 ring (~25 km) so nearby towns never pop out when climbing!
+        scan_level(11, 5);
+    } else {
+        let span7 = (((radius_m * 1.25) / 70_000.0).ceil() as i32 + 1).clamp(4, 14);
+        scan_level(7, span7);
+        scan_level(9, 4);
+    }
+
+    // Remove exact duplicate L11 hub IDs first, then sort by CAMERA-INDEPENDENT priority
+    // `(urban desc, id asc)` so spatial deduplication NEVER flickers or swaps between two hubs as you move!
+    raw_hubs.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    raw_hubs.dedup_by_key(|h| h.2);
+
+    let min_sep_m = (radius_m * 0.075).clamp(2_600.0, 42_000.0);
+    let min_sep_cos = (min_sep_m / R_EARTH).cos();
+    let mut kept: Vec<(DVec3, f64)> = Vec::with_capacity(raw_hubs.len().min(48));
+    for &(dir, urban, _) in &raw_hubs {
+        if kept.iter().any(|&(kd, _)| kd.dot(dir) > min_sep_cos) {
+            continue;
+        }
+        kept.push((dir, urban));
+    }
+
+    // Project onto live great-circle `(east, north)` radar coordinates & sort by distance from player!
+    let mut projected: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(kept.len());
+    for &(dir, urban) in &kept {
+        let cos_t = up.dot(dir).clamp(-1.0, 1.0);
+        let theta = cos_t.acos();
+        let dist_m = theta * R_EARTH;
+        let tang = dir.sub(up.scale(cos_t));
+        let (dx_m, dz_m) = if tang.len_sq() > 1e-12 {
+            let tu = tang.normalize();
+            (tu.dot(east) * dist_m, tu.dot(north) * dist_m)
+        } else {
+            (0.0, 0.0)
+        };
+        projected.push((dx_m, dz_m, dist_m, urban));
+    }
+    projected.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Include all cities within radar circle (`radius_m * 1.03`), plus always keep nearest 1 outside as beacon!
+    let in_limit = radius_m * 1.03;
+    let outer_limit = (radius_m * 2.6).max(40_000.0);
+    let mut out = Vec::with_capacity(max_cities.min(projected.len()));
+    for &(dx_m, dz_m, dist_m, urban) in &projected {
+        if out.len() >= max_cities {
+            break;
+        }
+        if dist_m <= in_limit || (out.is_empty() && dist_m <= outer_limit) {
+            out.push([
+                (dx_m * 0.001) as f32,
+                (dz_m * 0.001) as f32,
+                (dist_m * 0.001) as f32,
+                urban as f32,
+            ]);
+        }
+    }
+    out
 }
 
 /// Collect nearby L11 city hubs (`±2` macro tiles) once per L13 cell for fast concentric urban zoning.
@@ -2854,5 +3048,51 @@ mod tests {
         println!("DIAG: found_hw_hub_cells={} found_hw_crossings={}", found_hw_hub_cells, found_hw_crossings);
         assert!(found_hw_hub_cells >= 1, "expected at least one owned Grand Highway Interchange Roundabout");
         assert_eq!(found_hw_crossings, 0, "expected ZERO urban streets slicing flat across 4-lane highways!");
+    }
+
+    #[test]
+    fn test_radar_cities_multi_city_and_zero_flicker_across_movement() {
+        let lat0 = 44.365f64.to_radians();
+        let lon0 = (-120.595f64).to_radians();
+        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
+        let east = DVec3::Y.cross(d0).normalize();
+        let north = d0.cross(east).normalize();
+
+        // 1. At 25 km radius around the city, MUST discover multiple distinct cities consistently!
+        let c0 = discover_radar_cities(d0.scale(R_EARTH + 320.0), 25_000.0, 16);
+        assert!(c0.len() >= 2, "expected multiple cities in 25km radar, got {}", c0.len());
+        let first_dist0 = c0[0][2];
+        assert!(first_dist0 < 5.0, "expected nearest city within 5km, got {:.2} km", first_dist0);
+
+        // 2. Move smoothly in 120m steps for 10 steps -> EVERY city well inside the radar (<18 km)
+        //    MUST remain present on every single step and glide smoothly with ZERO vanishing or jumping!
+        let mut prev_cities = c0.clone();
+        for step in 1..=10 {
+            let off_m = (step as f64) * 120.0;
+            let p_dir = d0
+                .add(east.scale(off_m / R_EARTH))
+                .add(north.scale(off_m * 0.5 / R_EARTH))
+                .normalize();
+            let cs = discover_radar_cities(p_dir.scale(R_EARTH + 320.0), 25_000.0, 16);
+            assert!(cs.len() >= 2, "cities disappeared on radar at step {step}!");
+            for pc in prev_cities.iter().filter(|c| c[2] < 18.0) {
+                let min_move = cs
+                    .iter()
+                    .map(|nc| (nc[0] - pc[0]).hypot(nc[1] - pc[1]))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    min_move < 0.25,
+                    "step {step}: city at ({:.2}, {:.2}) dist={:.2}km vanished or jumped {:.2}km!",
+                    pc[0], pc[1], pc[2], min_move
+                );
+            }
+            prev_cities = cs;
+        }
+
+        // 3. Wide regional zoom (120 km) & continental zoom (450 km) also discover multiple cities!
+        let c_reg = discover_radar_cities(d0.scale(R_EARTH + 8_000.0), 120_000.0, 16);
+        let c_con = discover_radar_cities(d0.scale(R_EARTH + 45_000.0), 450_000.0, 16);
+        assert!(c_reg.len() >= 3, "expected >= 3 cities at 120km zoom, got {}", c_reg.len());
+        assert!(c_con.len() >= 3, "expected >= 3 cities at 450km zoom, got {}", c_con.len());
     }
 }

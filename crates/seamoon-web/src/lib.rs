@@ -12,6 +12,7 @@ mod shadows;
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
+use seamoon_core::road_net::discover_radar_cities;
 use seamoon_core::scatter::sample_surface_map_rgba;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -306,6 +307,26 @@ impl SeamoonEngine {
         let (rgba, dx_km, dz_km, dist_km) = sample_surface_map_rgba(self.sim.cam_abs, radius_m, grid);
         self.last_city_info = [dx_km, dz_km, dist_km];
         rgba
+    }
+
+    /// Return up to 14 deterministic world-fixed cities visible on the radar around current `cam_abs`,
+    /// projected LIVE into current `(east, north)` great-circle coordinates!
+    /// Flat `Vec<f32>` with 4 floats per city: `[dx_km, dz_km, dist_km, urban_strength]`.
+    pub fn radar_cities(&mut self, radius_m: f64) -> Vec<f32> {
+        if self.sim.on_moon {
+            return Vec::new();
+        }
+        let cities = discover_radar_cities(self.sim.cam_abs, radius_m, 14);
+        if let Some(c0) = cities.first() {
+            self.last_city_info = [c0[0], c0[1], c0[2]];
+        } else {
+            self.last_city_info = [0.0, 0.0, -1.0];
+        }
+        let mut flat = Vec::with_capacity(cities.len() * 4);
+        for c in cities {
+            flat.extend_from_slice(&c);
+        }
+        flat
     }
 
     /// Compact navigation state for the 2D Surface / Space Map overlay:

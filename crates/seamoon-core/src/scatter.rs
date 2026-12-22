@@ -803,9 +803,8 @@ pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
 /// Supports seamless altitude-adaptive zoom from local city scale (`10 km`) up to continental scale (`1,800 km`)
 /// using exact spherical great-circle projection and wide-area peak urban detection so cities remain clearly visible!
 pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (Vec<u8>, f32, f32, f32) {
-    use crate::math::smoothstep;
-    use crate::noise::grad_fbm3;
-    use crate::terrain::SEED;
+    use crate::city_map::sample_planetary_city_density;
+    use crate::road_net::discover_radar_cities;
 
     let up = cam_abs.normalize();
     let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
@@ -813,12 +812,7 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
     let north = up.cross(east).normalize();
 
     let mut rgba = vec![0u8; grid * grid * 4];
-    let mut best_city_dist = f64::INFINITY;
-    let mut best_dx = 0.0f64;
-    let mut best_dz = 0.0f64;
     let map_spacing = (radius_m * 2.0) / (grid.max(1) as f64);
-    let wide_mode = radius_m > 42_000.0;
-    let sub_ang = (map_spacing * 0.36) / R_EARTH;
 
     // Precompute `grid x grid` heights ONCE using exact spherical projection (accurate even at 1,800 km radius!)
     let mut heights = vec![0.0f64; grid * grid];
@@ -845,11 +839,7 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
     }
 
     for py in 0..grid {
-        let ny = 1.0 - 2.0 * (py as f64 + 0.5) / (grid as f64);
-        let dz_m = ny * radius_m;
         for px in 0..grid {
-            let nx = 2.0 * (px as f64 + 0.5) / (grid as f64) - 1.0;
-            let dx_m = nx * radius_m;
             let idx = py * grid + px;
             let d = dirs[idx];
             let h = heights[idx];
@@ -859,60 +849,33 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
                 (0.06 * (1.0 - t) + 0.02 * t, 0.24 * (1.0 - t) + 0.09 * t, 0.44 * (1.0 - t) + 0.22 * t)
             } else {
                 let m = terrain_moisture(d.x, d.y, d.z);
-                let lat_norm = d.y.clamp(-1.0, 1.0).asin().abs() / (std::f64::consts::PI * 0.5);
-                let mut is_city = false;
-                let mut urb_peak = 0.0f64;
-                if h >= 22.0 && h < 940.0 && lat_norm < 0.72 && m > -0.55 {
-                    let h_l = heights[py * grid + px.saturating_sub(1)];
-                    let h_r = heights[py * grid + (px + 1).min(grid - 1)];
-                    let h_u = heights[py.saturating_sub(1) * grid + px];
-                    let h_d = heights[(py + 1).min(grid - 1) * grid + px];
-                    let sl = ((h_r - h_l).abs().max((h_u - h_d).abs())) / (2.0 * map_spacing).max(1.0);
-                    let sl_limit = if wide_mode { 0.165 } else { 0.145 };
-                    if sl < sl_limit {
-                        let reg = grad_fbm3(d.x * 22.0, d.y * 22.0, d.z * 22.0, SEED + 911, 3, 0.0, 0.0);
-                        let mut blob = grad_fbm3(d.x * 175.0, d.y * 175.0, d.z * 175.0, SEED + 929, 3, 0.0, 0.0);
-                        // At wide regional/continental zoom (>42 km), also probe 2 sub-pixel offsets inside
-                        // habitable plains so 3-6 km city centers never alias away between coarse grid pixels!
-                        if wide_mode && reg > -0.18 && blob < 0.36 {
-                            let d1 = d.add(east.scale(sub_ang)).normalize();
-                            let d2 = d.add(north.scale(sub_ang)).normalize();
-                            let b1 = grad_fbm3(d1.x * 175.0, d1.y * 175.0, d1.z * 175.0, SEED + 929, 2, 0.0, 0.0);
-                            let b2 = grad_fbm3(d2.x * 175.0, d2.y * 175.0, d2.z * 175.0, SEED + 929, 2, 0.0, 0.0);
-                            blob = blob.max(b1).max(b2);
-                        }
-                        let coast_b = 0.22 * smoothstep(24.0, 42.0, h) * (1.0 - smoothstep(75.0, 175.0, h));
-                        let raw_m = reg * 0.45 + blob * 0.55 + coast_b;
-                        if raw_m > 0.15 {
-                            let hab_lat = 1.0 - smoothstep(0.56, 0.72, lat_norm);
-                            let hab_sl = 1.0 - smoothstep(0.045, if wide_mode { 0.145 } else { 0.125 }, sl);
-                            let hab_el = smoothstep(22.0, 40.0, h) * (1.0 - smoothstep(450.0, 940.0, h));
-                            let hab_m = smoothstep(-0.55, -0.10, m);
-                            let urb = smoothstep(0.15, 0.50, raw_m) * hab_lat * hab_sl * hab_el * hab_m;
-                            if urb > 0.14 {
-                                is_city = true;
-                                urb_peak = urb;
-                                let dist = (dx_m * dx_m + dz_m * dz_m).sqrt();
-                                if dist < best_city_dist {
-                                    best_city_dist = dist;
-                                    best_dx = dx_m;
-                                    best_dz = dz_m;
-                                }
-                            }
-                        }
-                    }
-                }
-                if is_city {
-                    // Vivid amber-gold city hubs (brighter at dense downtown cores!)
-                    let k = ((urb_peak - 0.14) / 0.55).clamp(0.0, 1.0) as f32;
-                    (0.96 + 0.04 * k, 0.68 + 0.18 * k, 0.18 + 0.14 * k)
-                } else if h > 2200.0 {
+                let h_l = heights[py * grid + px.saturating_sub(1)];
+                let h_r = heights[py * grid + (px + 1).min(grid - 1)];
+                let h_u = heights[py.saturating_sub(1) * grid + px];
+                let h_d = heights[(py + 1).min(grid - 1) * grid + px];
+                let sl = ((h_r - h_l).abs().max((h_u - h_d).abs())) / (2.0 * map_spacing).max(1.0);
+                // Smooth unified planetary city footprint (zero coarse-grid flicker!)
+                let urb = sample_planetary_city_density(d, h, sl, m, map_spacing);
+
+                let base: (f32, f32, f32) = if h > 2200.0 {
                     (0.86, 0.88, 0.92)
                 } else if m > 0.04 && h < 1400.0 {
                     (0.14, 0.38, 0.16)
                 } else {
                     let t = (h / 1800.0).clamp(0.0, 1.0) as f32;
                     (0.30 + 0.40 * t, 0.48 + 0.14 * t, 0.22 + 0.16 * t)
+                };
+                if urb > 0.10 {
+                    let k = ((urb - 0.10) / 0.55).clamp(0.0, 1.0) as f32;
+                    let w = (0.48 + 0.52 * k).clamp(0.0, 1.0);
+                    let city_c = (0.94 + 0.06 * k, 0.66 + 0.20 * k, 0.18 + 0.12 * k);
+                    (
+                        base.0 * (1.0 - w) + city_c.0 * w,
+                        base.1 * (1.0 - w) + city_c.1 * w,
+                        base.2 * (1.0 - w) + city_c.2 * w,
+                    )
+                } else {
+                    base
                 }
             };
 
@@ -924,8 +887,10 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
         }
     }
 
-    if best_city_dist.is_finite() {
-        (rgba, (best_dx * 0.001) as f32, (best_dz * 0.001) as f32, (best_city_dist * 0.001) as f32)
+    // Use deterministic world-fixed city hubs for exact nearest-city telemetry!
+    let cities = discover_radar_cities(cam_abs, radius_m, 1);
+    if let Some(c0) = cities.first() {
+        (rgba, c0[0], c0[1], c0[2])
     } else {
         (rgba, 0.0, 0.0, -1.0)
     }
