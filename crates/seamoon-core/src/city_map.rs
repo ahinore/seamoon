@@ -165,6 +165,7 @@ impl CellCityMap {
                 RoadKind::Highway => 255,
                 RoadKind::Arterial => 200,
                 RoadKind::Local => 128,
+                RoadKind::Alley => 96,
             };
             let steps = ((len / (step * 0.6)).ceil() as usize).max(1);
             for s in 0..=steps {
@@ -186,6 +187,7 @@ impl CellCityMap {
                     RoadKind::Highway => 210,
                     RoadKind::Arterial => 235,
                     RoadKind::Local => 165,
+                    RoadKind::Alley => 120,
                 };
                 if road_glow > c.night_light {
                     c.night_light = road_glow;

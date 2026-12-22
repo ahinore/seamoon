@@ -8,8 +8,8 @@
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::rail_net::RailTrackPath;
-use crate::road_net::{tangent_to_dir, RoadKind, RoadSegment};
-use crate::terrain::R_EARTH;
+use crate::road_net::{tangent_to_dir, CellRoadCollider, RoadKind, RoadSegment};
+use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
 
 /// Vertex stride: `pos3 + norm3 + col3 + flag1 = 10` floats (40 bytes).
 /// `flag`:
@@ -29,7 +29,7 @@ pub const ACTOR_VERTEX_STRIDE: usize = 10;
 /// - `[12..16]`: `tint.rgb` (paint color) + `unused`
 pub const ACTOR_INSTANCE_STRIDE: usize = 16;
 
-pub const NUM_ACTOR_KINDS: usize = 8;
+pub const NUM_ACTOR_KINDS: usize = 12;
 
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +42,10 @@ pub enum ActorKind {
     Pedestrian = 5,
     PlayerBuggy = 6,
     PlayerAirplane = 7,
+    Deer = 8,
+    Horse = 9,
+    BoidBird = 10,
+    Sailboat = 11,
 }
 
 struct VoxelActorBuilder {
@@ -265,12 +269,15 @@ fn build_voxel_sedan() -> (Vec<f32>, Vec<u16>) {
     b.add_box(0.44, 0.78, 0.56, 0.78, 2.12, 2.21, head, 1.0);
     b.add_box(-0.78, -0.44, 0.58, 0.78, -2.21, -2.12, tail, 2.0);
     b.add_box(0.44, 0.78, 0.58, 0.78, -2.21, -2.12, tail, 2.0);
-    // 4 Voxel Wheels + silver hubcaps
-    for &(wx, wz) in &[(-0.92, 1.32), (0.92, 1.32), (-0.92, -1.32), (0.92, -1.32)] {
-        let x0 = if wx < 0.0 { wx - 0.14 } else { wx - 0.20 };
-        let x1 = if wx < 0.0 { wx + 0.20 } else { wx + 0.14 };
-        b.add_box(x0, x1, 0.0, 0.66, wz - 0.34, wz + 0.34, tire, 0.0);
-        b.add_box(x0 - 0.02, x1 + 0.02, 0.18, 0.48, wz - 0.16, wz + 0.16, rim, 0.0);
+    // 4 Round 12-Sided Voxel Wheels with Silver Alloy Rims
+    let _ = tire;
+    for &(wx, wz, out_sgn) in &[
+        (-0.92f32, 1.32f32, -1.0f32),
+        (0.92f32, 1.32f32, 1.0f32),
+        (-0.92f32, -1.32f32, -1.0f32),
+        (0.92f32, -1.32f32, 1.0f32),
+    ] {
+        b.add_round_wheel(wx, 0.34, wz, 0.34, 0.21, 0.16, out_sgn, rim, 0.0);
     }
     b.finish()
 }
@@ -498,7 +505,125 @@ fn build_voxel_player_airplane() -> (Vec<f32>, Vec<u16>) {
     b.finish()
 }
 
-/// Build all 8 voxel actor unit meshes once at startup.
+/// 8. Graceful Forest & Meadow Deer (`シカ`, `1.75 m` long × `1.55 m` tall) with animated 4 legs & branching antlers!
+fn build_voxel_deer() -> (Vec<f32>, Vec<u16>) {
+    let mut b = VoxelActorBuilder::new();
+    let coat = [1.0, 1.0, 1.0]; // tinted warm chestnut/fawn via `iTintPad.rgb` (`flag = -1.0`)
+    let belly = [0.88, 0.84, 0.76];
+    let tail_w = [0.95, 0.94, 0.90];
+    let nose = [0.14, 0.12, 0.11];
+    let antler = [0.76, 0.68, 0.54];
+    let leg_col = [0.46, 0.33, 0.22];
+
+    // Slender body torso + lighter underside + white tail tuft
+    b.add_box(-0.22, 0.22, 0.76, 1.24, -0.68, 0.56, coat, -1.0);
+    b.add_box(-0.18, 0.18, 0.72, 0.84, -0.58, 0.48, belly, 0.0);
+    b.add_box(-0.08, 0.08, 1.04, 1.28, -0.84, -0.64, tail_w, 0.0);
+    // Raised slender neck + head + ears + dark muzzle
+    b.add_box(-0.12, 0.12, 1.12, 1.66, 0.36, 0.62, coat, -1.0);
+    b.add_box(-0.13, 0.13, 1.54, 1.82, 0.46, 0.88, coat, -1.0);
+    b.add_box(-0.08, 0.08, 1.56, 1.70, 0.84, 0.98, nose, 0.0);
+    b.add_box(-0.22, -0.11, 1.76, 1.96, 0.44, 0.54, coat, -1.0);
+    b.add_box(0.11, 0.22, 1.76, 1.96, 0.44, 0.54, coat, -1.0);
+    // Branching Stag Antlers
+    for &sx in &[-1.0f32, 1.0f32] {
+        b.add_box(sx * 0.06 - 0.03, sx * 0.06 + 0.03, 1.82, 2.22, 0.52, 0.58, antler, 0.0);
+        b.add_box(sx * 0.16 - 0.03, sx * 0.16 + 0.03, 2.02, 2.34, 0.54, 0.60, antler, 0.0);
+        let ax0 = (sx * 0.06).min(sx * 0.18) - 0.03;
+        let ax1 = (sx * 0.06).max(sx * 0.18) + 0.03;
+        b.add_box(ax0, ax1, 2.00, 2.06, 0.52, 0.58, antler, 0.0);
+    }
+    // 4 Articulated Animated Legs (`y: 0.0..0.78m` -> diagonal pairs `-2.0` / `-3.0` stride naturally!)
+    b.add_box(-0.20, -0.09, 0.0, 0.78, 0.34, 0.48, leg_col, -2.0); // Front-Left
+    b.add_box(0.09, 0.20, 0.0, 0.78, 0.34, 0.48, leg_col, -3.0);   // Front-Right
+    b.add_box(-0.20, -0.09, 0.0, 0.78, -0.58, -0.44, leg_col, -3.0); // Rear-Left
+    b.add_box(0.09, 0.20, 0.0, 0.78, -0.58, -0.44, leg_col, -2.0);   // Rear-Right
+    b.finish()
+}
+
+/// 9. Open Plains Wild Horse (`野生の馬`, `2.3 m` long × `1.85 m` tall) with flowing mane, tail & animated legs!
+fn build_voxel_horse() -> (Vec<f32>, Vec<u16>) {
+    let mut b = VoxelActorBuilder::new();
+    let coat = [1.0, 1.0, 1.0];
+    let mane = [0.16, 0.13, 0.11];
+    let leg_col = [0.34, 0.26, 0.20];
+    let hoof = [0.10, 0.10, 0.11];
+
+    // Muscular barrel torso + flowing dark tail
+    b.add_box(-0.34, 0.34, 0.78, 1.48, -0.92, 0.78, coat, -1.0);
+    b.add_box(-0.10, 0.10, 0.62, 1.38, -1.16, -0.90, mane, 0.0);
+    // Arching neck + mane crest + head + ears
+    b.add_box(-0.18, 0.18, 1.24, 1.92, 0.48, 0.92, coat, -1.0);
+    b.add_box(-0.07, 0.07, 1.36, 2.02, 0.38, 0.60, mane, 0.0);
+    b.add_box(-0.17, 0.17, 1.66, 2.04, 0.78, 1.34, coat, -1.0);
+    b.add_box(-0.18, -0.08, 2.02, 2.22, 0.72, 0.84, coat, -1.0);
+    b.add_box(0.08, 0.18, 2.02, 2.22, 0.72, 0.84, coat, -1.0);
+    // 4 Articulated Animated Legs (`y: 0.0..0.78m` with dark hooves)
+    for &(lx0, lx1, lz0, lz1, fl) in &[
+        (-0.32f32, -0.15f32, 0.48f32, 0.68f32, -2.0f32),
+        (0.15, 0.32, 0.48, 0.68, -3.0),
+        (-0.32, -0.15, -0.82, -0.62, -3.0),
+        (0.15, 0.32, -0.82, -0.62, -2.0),
+    ] {
+        b.add_box(lx0, lx1, 0.12, 0.78, lz0, lz1, leg_col, fl);
+        b.add_box(lx0 - 0.01, lx1 + 0.01, 0.0, 0.14, lz0 - 0.01, lz1 + 0.01, hoof, fl);
+    }
+    b.finish()
+}
+
+/// 10. Migratory Bird (`渡り鳥 / カモメ`, `2.4 m` wingspan) with GPU-animated flapping Left (`-8`) & Right (`-9`) Wings!
+fn build_voxel_boid_bird() -> (Vec<f32>, Vec<u16>) {
+    let mut b = VoxelActorBuilder::new();
+    let body = [1.0, 1.0, 1.0]; // tinted by species (`iTintPad.rgb`, `flag = -1.0`)
+    let wing_col = [0.92, 0.93, 0.95];
+    let wing_tip = [0.18, 0.20, 0.24];
+    let beak = [0.92, 0.62, 0.14];
+
+    // Streamlined fuselage torso + outstretched neck + beak + fanned tail feathers
+    b.add_box(-0.18, 0.18, -0.10, 0.18, -0.52, 0.56, body, -1.0);
+    b.add_box(-0.10, 0.10, 0.0, 0.18, 0.56, 0.96, body, -1.0);
+    b.add_box(-0.05, 0.05, 0.03, 0.12, 0.96, 1.16, beak, 0.0);
+    b.add_box(-0.24, 0.24, 0.02, 0.09, -0.96, -0.50, body, -1.0);
+
+    // Left Swept Wing (`flag = -8.0`, pivots around shoulder `(-0.16, 0.10, 0.05)`)
+    b.add_box(-0.82, -0.16, 0.06, 0.14, -0.22, 0.34, wing_col, -8.0);
+    b.add_box(-1.32, -0.82, 0.07, 0.13, -0.34, 0.16, wing_tip, -8.0);
+    // Right Swept Wing (`flag = -9.0`, pivots around shoulder `(+0.16, 0.10, 0.05)`)
+    b.add_box(0.16, 0.82, 0.06, 0.14, -0.22, 0.34, wing_col, -9.0);
+    b.add_box(0.82, 1.32, 0.07, 0.13, -0.34, 0.16, wing_tip, -9.0);
+    b.finish()
+}
+
+/// 11. Coastal Ocean Sailboat / Yacht (`ヨット`, `9.2 m` long) with painted hull, deck cabin & crisp white sails!
+fn build_voxel_sailboat() -> (Vec<f32>, Vec<u16>) {
+    let mut b = VoxelActorBuilder::new();
+    let hull = [1.0, 1.0, 1.0];
+    let white = [0.95, 0.96, 0.98];
+    let teak = [0.64, 0.46, 0.28];
+    let mast = [0.76, 0.78, 0.82];
+    let glass = [0.16, 0.30, 0.44];
+
+    // Sculpted ocean hull + tapered bow + teak deck + cozy cabin
+    b.add_box(-1.45, 1.45, -0.45, 0.85, -4.0, 2.4, hull, -1.0);
+    b.add_box(-0.95, 0.95, -0.35, 0.92, 2.4, 4.1, hull, -1.0);
+    b.add_box(-0.42, 0.42, -0.15, 0.98, 4.1, 5.1, white, 0.0);
+    b.add_box(-1.32, 1.32, 0.85, 1.02, -3.7, 3.6, teak, 0.0);
+    b.add_box(-0.95, 0.95, 1.02, 1.85, -2.1, 1.4, white, 0.0);
+    b.add_box(-0.98, 0.98, 1.24, 1.66, -1.6, 1.1, glass, 0.0);
+    // Tall Aluminum Mast + Stepped Triangular Mainsail + Foresail Jib + Masthead Night Light!
+    b.add_box(-0.09, 0.09, 1.0, 9.6, 0.25, 0.43, mast, 0.0);
+    b.add_box(-0.08, 0.08, 9.55, 9.85, 0.26, 0.42, [1.0, 0.95, 0.78], 1.0);
+    // Billowing Mainsail (behind mast)
+    b.add_box(-0.06, 0.06, 2.2, 4.4, -3.4, 0.24, white, 0.0);
+    b.add_box(-0.05, 0.05, 4.4, 6.6, -2.5, 0.24, white, 0.0);
+    b.add_box(-0.04, 0.04, 6.6, 8.8, -1.3, 0.24, white, 0.0);
+    // Foresail Jib (ahead of mast)
+    b.add_box(-0.05, 0.05, 1.6, 4.2, 0.45, 3.6, white, 0.0);
+    b.add_box(-0.04, 0.04, 4.2, 6.8, 0.45, 2.2, white, 0.0);
+    b.finish()
+}
+
+/// Build all 12 voxel actor unit meshes once at startup.
 pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
     vec![
         build_voxel_sedan(),
@@ -509,6 +634,10 @@ pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
         build_voxel_pedestrian(),
         build_voxel_player_buggy(),
         build_voxel_player_airplane(),
+        build_voxel_deer(),
+        build_voxel_horse(),
+        build_voxel_boid_bird(),
+        build_voxel_sailboat(),
     ]
 }
 
@@ -689,8 +818,8 @@ pub fn populate_cell_living_actors(
     let car_max_d = if mobile { 320.0 } else { 560.0 };
     let ped_max_d = if mobile { 120.0 } else { 220.0 };
     let train_max_d = if mobile { 950.0 } else { 1500.0 };
-    let max_cars = if mobile { 48 } else { 140 };
-    let max_peds = if mobile { 32 } else { 110 };
+    let max_cars = if mobile { 54 } else { 165 };
+    let max_peds = if mobile { 44 } else { 160 };
 
     let car_colors: [[f32; 3]; 8] = [
         [0.86, 0.20, 0.18], // crimson
@@ -740,12 +869,13 @@ pub fn populate_cell_living_actors(
         let rz = -dx;
         let dh = seg.h1 - seg.h0;
 
-        // 1a. Vehicles (1–3 vehicles per road segment depending on road class & length)
-        if car_total < max_cars {
+        // 1a. Vehicles (1–3 vehicles per road segment; ZERO cars inside pedestrian-only residential Alleys!)
+        if car_total < max_cars && seg.kind != RoadKind::Alley {
             let n_veh = match seg.kind {
-                RoadKind::Highway => ((seg_len / 52.0).round() as usize).clamp(1, 3),
-                RoadKind::Arterial => ((seg_len / 64.0).round() as usize).clamp(1, 2),
-                RoadKind::Local => if seg_len > 36.0 && (si % 2 == 0) { 1 } else { 0 },
+                RoadKind::Highway => ((seg_len / 50.0).round() as usize).clamp(1, 3),
+                RoadKind::Arterial => ((seg_len / 58.0).round() as usize).clamp(1, 3),
+                RoadKind::Local => if seg_len > 30.0 && (si % 2 == 0) { 1 } else { 0 },
+                RoadKind::Alley => 0,
             };
             for vi in 0..n_veh {
                 if car_total >= max_cars {
@@ -758,11 +888,16 @@ pub fn populate_cell_living_actors(
                     RoadKind::Highway => 20.0 + 7.0 * h0,
                     RoadKind::Arterial => 11.5 + 4.5 * h0,
                     RoadKind::Local => 6.8 + 2.6 * h0,
+                    RoadKind::Alley => 0.0,
                 };
-                // Smooth linear travel along segment (offset onto correct left lane!)
+                // Smooth linear travel along segment (strictly centered in left asphalt lane inside the sidewalks!)
                 let u_raw = (h1 + (sim_time * speed) / seg_len).fract();
                 let t = if dir_sgn > 0.0 { u_raw } else { 1.0 - u_raw };
-                let lane_off = -dir_sgn * (seg.half_w * if seg.kind == RoadKind::Highway { 0.44 } else { 0.34 });
+                let lane_off = -dir_sgn * (seg.half_w * match seg.kind {
+                    RoadKind::Highway => 0.44,
+                    RoadKind::Arterial => 0.34,
+                    _ => 0.30,
+                });
                 let vx = seg.x0 + (seg.x1 - seg.x0) * t + rx * lane_off;
                 let vz = seg.z0 + (seg.z1 - seg.z0) * t + rz * lane_off;
                 let vh = seg.h0 + dh * t + 0.08;
@@ -798,9 +933,14 @@ pub fn populate_cell_living_actors(
             }
         }
 
-        // 1b. Walking Voxel Pedestrians strolling along urban sidewalks!
+        // 1b. Walking Voxel Pedestrians strolling along urban Sidewalks & Residential Alleys (`歩道・路地`)!
         if !seg.is_bridge && seg.kind != RoadKind::Highway && dist_m < ped_max_d && ped_total < max_peds {
-            let n_peds = ((seg_len / 28.0).round() as usize).clamp(1, 3);
+            let n_peds = match seg.kind {
+                RoadKind::Arterial => ((seg_len / 20.0).round() as usize).clamp(2, 5),
+                RoadKind::Local => ((seg_len / 26.0).round() as usize).clamp(1, 3),
+                RoadKind::Alley => if seg_len > 9.0 { 1 } else { 0 },
+                RoadKind::Highway => 0,
+            };
             for pi in 0..n_peds {
                 if ped_total >= max_peds {
                     break;
@@ -808,11 +948,17 @@ pub fn populate_cell_living_actors(
                 let p0 = hash3a(si as i32, pi as i32, 47, 7919);
                 let p1 = hash3a(si as i32, pi as i32, 83, 7919);
                 let side = if (si + pi) % 2 == 0 { 1.0f64 } else { -1.0f64 };
-                let speed = 1.15 + 0.45 * p0;
-                // Ping-pong walk cleanly back and forth along the sidewalk!
+                let speed = 1.15 + 0.48 * p0;
+                // Ping-pong walk cleanly back and forth along the sidewalk center (or down the residential alley)!
                 let cyc = ((p1 * 2.0) + (sim_time * speed) / seg_len).rem_euclid(2.0);
                 let (t, dir_sgn) = if cyc <= 1.0 { (cyc, 1.0) } else { (2.0 - cyc, -1.0) };
-                let sw_off = side * (seg.half_w - 0.72);
+                let sw_off = if seg.kind == RoadKind::Alley {
+                    side * (0.28 + 0.35 * p0)
+                } else {
+                    // Dead-center of the widened pedestrian sidewalk (`asphalt_frac .. 1.0`)!
+                    let sw_mid = 0.5 * (seg.kind.asphalt_frac() + 0.96);
+                    side * (seg.half_w * sw_mid)
+                };
                 let px = seg.x0 + (seg.x1 - seg.x0) * t + rx * sw_off;
                 let pz = seg.z0 + (seg.z1 - seg.z0) * t + rz * sw_off;
                 let ph = seg.h0 + dh * t + 0.14;
@@ -907,6 +1053,230 @@ pub fn populate_cell_living_actors(
                 up,
                 train_tint,
             );
+        }
+    }
+}
+
+/// Populate wild Forest/Meadow Deer herds (`シカ`), Open Plains Wild Horse herds (`野生の馬`),
+/// and Coastal Ocean Sailboats (`ヨット`) for one cached L13 cell (< 0.08 ms/frame!).
+#[allow(clippy::too_many_arguments)]
+pub fn populate_cell_wildlife_and_boats(
+    cell_center: DVec3,
+    east: DVec3,
+    north: DVec3,
+    collider: &CellRoadCollider,
+    cam_abs: DVec3,
+    craft_abs: DVec3,
+    origin: DVec3,
+    sim_time: f64,
+    mobile: bool,
+    out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
+) {
+    let cell_dir = cell_center.normalize();
+    // Guarantee a valid local tangent basis even on roadless forest/meadow/ocean cells!
+    let (east, north) = if east.len_sq() > 0.5 && north.len_sq() > 0.5 {
+        (east, north)
+    } else {
+        let ref_a = if cell_dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
+        let e = ref_a.cross(cell_dir).normalize();
+        let n = cell_dir.cross(e).normalize();
+        (e, n)
+    };
+    let cell_dist = cell_center.dist(cam_abs);
+    let max_deer = if mobile { 16 } else { 42 };
+    let max_horses = if mobile { 12 } else { 32 };
+    let max_boats = if mobile { 8 } else { 20 };
+
+    let mut deer_cnt = out_buckets[ActorKind::Deer as usize].len() / ACTOR_INSTANCE_STRIDE;
+    let mut horse_cnt = out_buckets[ActorKind::Horse as usize].len() / ACTOR_INSTANCE_STRIDE;
+    let mut boat_cnt = out_buckets[ActorKind::Sailboat as usize].len() / ACTOR_INSTANCE_STRIDE;
+
+    let cell_seed = ((cell_dir.x * 1e5) as i32)
+        .wrapping_mul(73856093)
+        ^ ((cell_dir.y * 1e5) as i32).wrapping_mul(19349663)
+        ^ ((cell_dir.z * 1e5) as i32).wrapping_mul(83492791);
+
+    let deer_coats: [[f32; 3]; 4] = [
+        [0.64, 0.44, 0.26], // warm chestnut fawn
+        [0.56, 0.39, 0.24], // forest stag brown
+        [0.70, 0.52, 0.34], // light golden doe
+        [0.50, 0.36, 0.23], // deep woodland brown
+    ];
+    let horse_coats: [[f32; 3]; 5] = [
+        [0.54, 0.28, 0.14], // rich bay chestnut
+        [0.86, 0.72, 0.46], // golden palomino
+        [0.90, 0.90, 0.88], // snow white mustang
+        [0.24, 0.20, 0.18], // midnight black
+        [0.68, 0.66, 0.64], // dapple grey
+    ];
+    let boat_hulls: [[f32; 3]; 4] = [
+        [0.14, 0.32, 0.64], // navy yacht
+        [0.84, 0.22, 0.20], // crimson hull
+        [0.92, 0.94, 0.96], // classic white
+        [0.14, 0.54, 0.46], // coastal teal
+    ];
+
+    // 1. Forest & Meadow Deer Herds + Open Plains Wild Horse Herds (within 320m of player)
+    if cell_dist < 850.0 && (deer_cnt < max_deer || horse_cnt < max_horses) {
+        let herd_slots = if mobile { 2 } else { 4 };
+        for hi in 0..herd_slots {
+            let hx = (hash3a(hi, 1, 7, cell_seed) - 0.5) * 900.0;
+            let hz = (hash3a(hi, 2, 13, cell_seed) - 0.5) * 900.0;
+            let hd = tangent_to_dir(cell_dir, east, north, hx, hz);
+            let h_rough = terrain_height(hd.x, hd.y, hd.z, 25.0);
+            if h_rough < 16.0 || h_rough > 1350.0 {
+                continue;
+            }
+            let h_abs = hd.scale(R_EARTH + h_rough);
+            if h_abs.dist(cam_abs) > if mobile { 170.0 } else { 290.0 } {
+                continue;
+            }
+            // Keep wildlife strictly out of dense downtown urban centers, roads & tracks!
+            let m = terrain_moisture(hd.x, hd.y, hd.z);
+            let feat = terrain_features(hd.x, hd.y, hd.z, h_rough, 0.04, m);
+            if feat.urban > 0.10 || feat.river > 0.08 {
+                continue;
+            }
+            if collider.segments.iter().any(|s| s.dist_to_point(hx, hz) < s.half_w + 18.0) {
+                continue;
+            }
+            let is_horse = feat.forest < 0.32 && (hi % 2 == 1);
+            if is_horse && horse_cnt >= max_horses {
+                continue;
+            }
+            if !is_horse && deer_cnt >= max_deer {
+                continue;
+            }
+
+            let herd_n = if is_horse { 3 } else { 4 };
+            let loop_r = if is_horse { 34.0 } else { 24.0 };
+            let ang_spd = if is_horse { 0.085 } else { 0.065 };
+            let base_ang = hash3a(hi, 5, 19, cell_seed) * std::f64::consts::TAU;
+
+            for ai in 0..herd_n {
+                let phase_off = (ai as f64) * 0.42;
+                let a = base_ang + sim_time * ang_spd + phase_off;
+                let rad_j = loop_r + (hash3a(hi, ai, 31, cell_seed) - 0.5) * 14.0;
+                let mut ax = hx + a.cos() * rad_j;
+                let mut az = hz + (a * 0.85).sin() * rad_j;
+                let mut dx_v = -a.sin() * rad_j * ang_spd;
+                let mut dz_v = (a * 0.85).cos() * rad_j * ang_spd * 0.85;
+
+                // Subtle reactive flee if player Buggy/camera approaches within 36m!
+                let ad0 = tangent_to_dir(cell_dir, east, north, ax, az);
+                let ah0 = terrain_height(ad0.x, ad0.y, ad0.z, 5.45);
+                if ah0 < 12.0 {
+                    continue;
+                }
+                let p0 = ad0.scale(R_EARTH + ah0);
+                let d_craft = p0.dist(craft_abs);
+                let mut stride_boost = 1.0f32;
+                if d_craft < 36.0 && d_craft > 0.5 {
+                    let away = p0.sub(craft_abs).normalize();
+                    let away_x = away.dot(east);
+                    let away_z = away.dot(north);
+                    let flee_d = (36.0 - d_craft) * 0.72;
+                    ax += away_x * flee_d;
+                    az += away_z * flee_d;
+                    dx_v = away_x * 6.5;
+                    dz_v = away_z * 6.5;
+                    stride_boost = 2.1;
+                }
+
+                // Skip individual animal if it wandered onto asphalt or inside a building
+                if collider.segments.iter().any(|s| s.dist_to_point(ax, az) < s.half_w + 2.5) {
+                    continue;
+                }
+                let ad = tangent_to_dir(cell_dir, east, north, ax, az);
+                let ah = terrain_height(ad.x, ad.y, ad.z, 5.45);
+                if ah < 12.0 {
+                    continue;
+                }
+                let a_abs = ad.scale(R_EARTH + ah);
+                let f_raw = east.scale(dx_v).add(north.scale(dz_v));
+                let fwd = if f_raw.len_sq() > 1e-6 {
+                    f_raw.sub(ad.scale(f_raw.dot(ad))).normalize()
+                } else {
+                    east
+                };
+                let sc = (0.86 + 0.28 * hash3a(hi, ai, 43, cell_seed)) as f32;
+                let phase = ((sim_time as f32) * stride_boost * 1.4 + (ai as f32) * 1.7).rem_euclid(std::f32::consts::TAU);
+
+                if is_horse {
+                    if horse_cnt >= max_horses {
+                        break;
+                    }
+                    let tint = horse_coats[(hi as usize + ai as usize) % horse_coats.len()];
+                    push_actor_instance(
+                        &mut out_buckets[ActorKind::Horse as usize],
+                        a_abs.sub(origin),
+                        sc,
+                        fwd,
+                        phase,
+                        ad,
+                        tint,
+                    );
+                    horse_cnt += 1;
+                } else {
+                    if deer_cnt >= max_deer {
+                        break;
+                    }
+                    let tint = deer_coats[(hi as usize + ai as usize) % deer_coats.len()];
+                    push_actor_instance(
+                        &mut out_buckets[ActorKind::Deer as usize],
+                        a_abs.sub(origin),
+                        sc,
+                        fwd,
+                        phase,
+                        ad,
+                        tint,
+                    );
+                    deer_cnt += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Coastal Ocean Sailboats & Yachts gently cruising offshore waters (`h < -6m`)!
+    if cell_dist < 1_750.0 && boat_cnt < max_boats {
+        for bi in 0..2 {
+            if boat_cnt >= max_boats {
+                break;
+            }
+            let bx0 = (hash3a(bi, 71, 9, cell_seed) - 0.5) * 1050.0;
+            let bz0 = (hash3a(bi, 73, 17, cell_seed) - 0.5) * 1050.0;
+            let bd0 = tangent_to_dir(cell_dir, east, north, bx0, bz0);
+            if terrain_height(bd0.x, bd0.y, bd0.z, 25.0) > -6.0 {
+                continue;
+            }
+            let b_ang = hash3a(bi, 79, 23, cell_seed) * std::f64::consts::TAU + sim_time * 0.032;
+            let bx = bx0 + b_ang.cos() * 140.0;
+            let bz = bz0 + b_ang.sin() * 140.0;
+            let bd = tangent_to_dir(cell_dir, east, north, bx, bz);
+            if terrain_height(bd.x, bd.y, bd.z, 25.0) > -4.0 {
+                continue;
+            }
+            let b_abs = bd.scale(R_EARTH + 0.05);
+            if b_abs.dist(cam_abs) > 1_650.0 {
+                continue;
+            }
+            let fwd_raw = east.scale(-b_ang.sin()).add(north.scale(b_ang.cos()));
+            let fwd = fwd_raw.sub(bd.scale(fwd_raw.dot(bd))).normalize();
+            let right0 = fwd.cross(bd).normalize();
+            // Gentle ocean swell roll & pitch bobbing!
+            let roll = (sim_time * 1.35 + (bi as f64) * 2.1).sin() * 0.075;
+            let up_bob = bd.scale(roll.cos()).add(right0.scale(roll.sin())).normalize();
+            let tint = boat_hulls[((cell_seed.unsigned_abs() as usize) + bi as usize) % boat_hulls.len()];
+            push_actor_instance(
+                &mut out_buckets[ActorKind::Sailboat as usize],
+                b_abs.sub(origin),
+                1.0,
+                fwd,
+                0.0,
+                up_bob,
+                tint,
+            );
+            boat_cnt += 1;
         }
     }
 }

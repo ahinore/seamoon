@@ -2423,7 +2423,17 @@ void main() {
   vec3 albedo = asphalt;
   float rough = 0.58;
 
-  if (kind == 7) {
+  if (kind == 8) {
+    // Charming Stone-Paved Residential Alley / Walkway (`路地`): interlocking paver blocks + dark stone border curbs!
+    float curb = smoothstep(0.82, 0.90, au);
+    float tileX = abs(fract(u * 2.5 + 0.5 * floor(vM * 0.9)) - 0.5);
+    float tileY = abs(fract(vM * 0.9) - 0.5);
+    float seam = 1.0 - 0.14 * max(smoothstep(0.42, 0.49, tileX), smoothstep(0.42, 0.49, tileY));
+    vec3 paver = vec3(0.52, 0.50, 0.46) * (1.0 + grit * 0.85) * seam;
+    vec3 edgeCurb = vec3(0.36, 0.36, 0.35) * (1.0 + grit * 0.6);
+    albedo = mix(paver, edgeCurb, curb);
+    rough = mix(0.76, 0.86, curb);
+  } else if (kind == 7) {
     // Roundabout Landscaped Central Island: curbed stone rim + manicured park grass + center plaza medallion!
     float rim = smoothstep(0.78, 0.86, au);
     float centerStone = 1.0 - smoothstep(0.22, 0.34, au);
@@ -2474,21 +2484,42 @@ void main() {
     albedo = mix(albedo, paintY, dblYellow * 0.95);
     rough = mix(0.48, 0.80, barrier);
   } else if (kind == 1) {
-    // Major Urban Arterial Boulevard: dark asphalt + concrete sidewalks + crisp dashed yellow divider + white edge lines
-    float walk = smoothstep(0.73, 0.78, au);
-    float edgeW = smoothstep(0.66, 0.69, au) * (1.0 - smoothstep(0.72, 0.74, au));
-    float dashY = (1.0 - smoothstep(0.035, 0.065, au)) * step(0.38, fract(vM * 0.11));
-    albedo = mix(asphalt, concrete * 1.08, walk);
+    // Major Urban Arterial Boulevard: asphalt + granite curb + tiled concrete sidewalks + yellow tactile guide strip (`点字ブロック`)!
+    float walk = smoothstep(0.68, 0.72, au);
+    float curbShadow = smoothstep(0.66, 0.685, au) * (1.0 - smoothstep(0.685, 0.71, au));
+    float curbTop = smoothstep(0.685, 0.705, au) * (1.0 - smoothstep(0.725, 0.745, au));
+    float swTile = 1.0 - 0.11 * max(
+      smoothstep(0.44, 0.49, abs(fract(vM * 0.75) - 0.5)),
+      smoothstep(0.44, 0.49, abs(fract((au - 0.70) * 6.0) - 0.5))
+    );
+    float tactileY = smoothstep(0.785, 0.800, au) * (1.0 - smoothstep(0.835, 0.850, au));
+    vec3 swCol = concrete * 1.12 * swTile;
+    swCol = mix(swCol, paintY * 0.96, tactileY * 0.82);
+    swCol = mix(swCol, concrete * 1.24, curbTop * 0.65);
+    float edgeW = smoothstep(0.61, 0.635, au) * (1.0 - smoothstep(0.655, 0.675, au));
+    float dashY = (1.0 - smoothstep(0.030, 0.055, au)) * step(0.38, fract(vM * 0.11));
+    albedo = mix(asphalt, swCol, walk);
+    albedo *= 1.0 - curbShadow * 0.34;
     albedo = mix(albedo, paintW, edgeW * 0.84);
     albedo = mix(albedo, paintY, dashY * 0.92);
-    rough = mix(0.54, 0.82, walk);
+    rough = mix(0.54, 0.80, walk);
   } else {
-    // Local Neighborhood Street: lighter weathered asphalt + crisp raised concrete sidewalks
-    float walk = smoothstep(0.68, 0.74, au);
-    float dashW = (1.0 - smoothstep(0.03, 0.055, au)) * step(0.52, fract(vM * 0.14));
-    albedo = mix(asphalt * 1.15, concrete * 1.08, walk);
-    albedo = mix(albedo, paintW, dashW * 0.58);
-    rough = mix(0.62, 0.84, walk);
+    // Local Neighborhood Street: weathered asphalt + crisp granite curb + tiled pedestrian sidewalks on BOTH sides!
+    float walk = smoothstep(0.61, 0.65, au);
+    float curbShadow = smoothstep(0.59, 0.615, au) * (1.0 - smoothstep(0.615, 0.64, au));
+    float curbTop = smoothstep(0.615, 0.635, au) * (1.0 - smoothstep(0.66, 0.68, au));
+    float swTile = 1.0 - 0.10 * max(
+      smoothstep(0.44, 0.49, abs(fract(vM * 0.82) - 0.5)),
+      smoothstep(0.44, 0.49, abs(fract((au - 0.63) * 4.5) - 0.5))
+    );
+    vec3 swCol = concrete * 1.12 * swTile;
+    swCol = mix(swCol, concrete * 1.24, curbTop * 0.60);
+    float edgeW = smoothstep(0.55, 0.575, au) * (1.0 - smoothstep(0.59, 0.608, au));
+    float dashW = (1.0 - smoothstep(0.025, 0.048, au)) * step(0.52, fract(vM * 0.14));
+    albedo = mix(asphalt * 1.12, swCol, walk);
+    albedo *= 1.0 - curbShadow * 0.32;
+    albedo = mix(albedo, paintW, clamp(dashW * 0.58 + edgeW * 0.65, 0.0, 1.0));
+    rough = mix(0.60, 0.82, walk);
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
@@ -2545,9 +2576,19 @@ void main() {
   vec3 ln = aNormal;
   float flag = aColFlag.a;
 
-  // Smooth GPU-animated wheel spin & front-wheel steering for PlayerBuggy (`flag = -4..-7`),
-  // and walking stride for voxel pedestrian arms & legs (`flag = -2 / -3`)!
-  if (flag < -3.5) {
+  // Smooth GPU-animated wing-flapping for 3D Boids migratory birds (`flag = -8/-9`),
+  // wheel spin & front-wheel steering for PlayerBuggy (`flag = -4..-7`),
+  // and walking stride for voxel pedestrians & wild quadrupeds (`flag = -2 / -3`)!
+  if (flag < -7.5) {
+    float side = (flag < -8.5) ? 1.0 : -1.0;
+    vec3 pivot = vec3(side * 0.16, 0.10, 0.05);
+    vec3 rel = lp - pivot;
+    float flap = sin(iFwdPhase.w) * 0.64 * side;
+    float cf = cos(flap), sf = sin(flap);
+    rel = vec3(rel.x * cf - rel.y * sf, rel.x * sf + rel.y * cf, rel.z);
+    ln = vec3(ln.x * cf - ln.y * sf, ln.x * sf + ln.y * cf, ln.z);
+    lp = pivot + rel;
+  } else if (flag < -3.5) {
     float wx = (flag < -4.5 && flag > -5.5) || (flag < -6.5) ? 1.02 : -1.02;
     float wz = (flag > -5.5) ? 1.38 : -1.38;
     float wy = 0.38;
@@ -2629,9 +2670,11 @@ void main() {
 
   vec3 col = aColFlag.rgb;
   if (flag < -0.5 && flag > -1.5) {
-    col *= iTintPad.rgb; // painted car/bus/truck/train/jacket body!
+    col *= iTintPad.rgb; // painted car/bus/truck/train/jacket/animal/hull body!
   } else if (flag < -1.5 && flag > -3.5 && aPos.y > 0.79) {
     col *= iTintPad.rgb; // painted pedestrian sleeves!
+  } else if (flag < -7.5 && abs(aPos.x) < 0.85) {
+    col *= iTintPad.rgb; // bird inner-wing plumage tint (dark wingtips stay crisp)!
   }
 
   vec3 up = uPlanetUpTime.xyz;
@@ -3719,7 +3762,15 @@ void main() {
 
   vec3 lp = aPos;
   float flag = aColFlag.a;
-  if (flag < -3.5) {
+  if (flag < -7.5) {
+    float side = (flag < -8.5) ? 1.0 : -1.0;
+    vec3 pivot = vec3(side * 0.16, 0.10, 0.05);
+    vec3 rel = lp - pivot;
+    float flap = sin(iFwdPhase.w) * 0.64 * side;
+    float cf = cos(flap), sf = sin(flap);
+    rel = vec3(rel.x * cf - rel.y * sf, rel.x * sf + rel.y * cf, rel.z);
+    lp = pivot + rel;
+  } else if (flag < -3.5) {
     float wx = (flag < -4.5 && flag > -5.5) || (flag < -6.5) ? 1.02 : -1.02;
     float wz = (flag > -5.5) ? 1.38 : -1.38;
     float wy = 0.38;

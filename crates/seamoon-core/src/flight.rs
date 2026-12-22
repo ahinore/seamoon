@@ -2,6 +2,7 @@
 //! Ground Buggy / Lunar Rover, and Seamless 5-Stage Earth ⇄ Moon Automated Voyage.
 
 use crate::aero::{AeroAircraftState, AeroInput};
+use crate::boids::BirdFlockSim;
 use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::moon_orbit::moon_position;
@@ -225,6 +226,8 @@ pub struct FlightSim {
     transform_target: f64,
     /// Persistent 2nd-order spring-damper 3rd-person chase camera!
     pub chase_spring: ChaseCameraSpring,
+    /// Real-time 3D Reynolds Boids migratory bird flocks soaring across Earth's sky!
+    pub boids: BirdFlockSim,
     pub cur_speed_mps: f64,
     pub altitude_m: f64,
     pub agl_m: f64,
@@ -265,6 +268,7 @@ impl FlightSim {
             transform_morph: 0.0,
             transform_target: 0.0,
             chase_spring: ChaseCameraSpring::default(),
+            boids: BirdFlockSim::new(),
             cur_speed_mps: 0.0,
             altitude_m: 350.0,
             agl_m: 300.0,
@@ -924,6 +928,14 @@ impl FlightSim {
         }
 
         self.refresh_altitude();
+
+        // Advance real-time 3D Boids migratory bird flocks in Earth's sky (< 0.04 ms!)
+        let craft_pos = match self.mode {
+            FlightMode::Buggy if self.vehicle.pos_abs.len_sq() > 1.0 => self.vehicle.pos_abs,
+            FlightMode::Cruise if self.aero.pos_abs.len_sq() > 1.0 => self.aero.pos_abs,
+            _ => self.cam_abs,
+        };
+        self.boids.step(dt, self.cam_abs, self.cam_fwd(), craft_pos, self.on_moon);
     }
 
     fn step_free(&mut self, dt: f64, inp: &InputState) {

@@ -1082,6 +1082,10 @@ mod tests {
                     let px = rel.dot(col_r.east);
                     let pz = rel.dot(col_r.north);
                     for seg in &col_r.segments {
+                        if seg.kind == RoadKind::Alley {
+                            // Residential alleys intentionally terminate right at a set-back building's front doorway!
+                            continue;
+                        }
                         let d = seg.dist_to_point(px, pz);
                         let b_rad = (b.width as f64) * 0.54;
                         if d < seg.half_w + b_rad * 0.85 {

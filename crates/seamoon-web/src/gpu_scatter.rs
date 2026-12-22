@@ -8,8 +8,9 @@ use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
     build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_living_actors,
-    push_actor_instance_full, push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE,
-    ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
+    populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
+    push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
+    NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
@@ -543,7 +544,7 @@ impl GpuScatterSystem {
         let actor_meshes = build_all_actor_meshes();
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
-            actors.push(BatchedActorMesh::new(gl, av, ai, 64)?);
+            actors.push(BatchedActorMesh::new(gl, av, ai, 192)?);
         }
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
@@ -556,7 +557,7 @@ impl GpuScatterSystem {
             props,
             landmarks,
             actors,
-            actor_scratch: std::array::from_fn(|_| Vec::with_capacity(128 * ACTOR_INSTANCE_STRIDE)),
+            actor_scratch: std::array::from_fn(|_| Vec::with_capacity(192 * ACTOR_INSTANCE_STRIDE)),
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
             cache: HashMap::with_capacity(320),
@@ -756,30 +757,69 @@ impl GpuScatterSystem {
         self.actors_origin = sim.origin;
         self.has_actors_origin = true;
         if !sim.on_moon && earth_alt_km < 2.4 {
+            let craft_abs = if sim.mode == FlightMode::Buggy && sim.vehicle.pos_abs.len_sq() > 1.0 {
+                sim.vehicle.pos_abs
+            } else if sim.mode == FlightMode::Cruise && sim.aero.pos_abs.len_sq() > 1.0 {
+                sim.aero.pos_abs
+            } else {
+                sim.cam_abs
+            };
             let mut seen_routes: HashSet<u64> = HashSet::with_capacity(16);
             for cell in self.cache.values() {
+                let d_cell = cell.center.dist(sim.cam_abs);
                 let has_seg = !cell.data.collider.segments.is_empty();
                 let has_rail = !cell.data.rail_tracks.is_empty();
-                if !has_seg && !has_rail {
-                    continue;
+                if has_seg || has_rail {
+                    let max_cell_d = if has_rail { 2_400.0 } else { 1_350.0 };
+                    if d_cell <= max_cell_d {
+                        populate_cell_living_actors(
+                            cell.center,
+                            cell.data.collider.east,
+                            cell.data.collider.north,
+                            &cell.data.collider.segments,
+                            &cell.data.rail_tracks,
+                            sim.cam_abs,
+                            sim.origin,
+                            sim.sim_time,
+                            self.mobile,
+                            &mut seen_routes,
+                            &mut self.actor_scratch,
+                        );
+                    }
                 }
-                let max_cell_d = if has_rail { 2_400.0 } else { 1_350.0 };
-                if cell.center.dist(sim.cam_abs) > max_cell_d {
-                    continue;
+                // Forest/Meadow Deer herds, Open Plains Wild Horse herds & Offshore Ocean Sailboats!
+                if d_cell <= 1_800.0 {
+                    populate_cell_wildlife_and_boats(
+                        cell.center,
+                        cell.data.collider.east,
+                        cell.data.collider.north,
+                        &cell.data.collider,
+                        sim.cam_abs,
+                        craft_abs,
+                        sim.origin,
+                        sim.sim_time,
+                        self.mobile,
+                        &mut self.actor_scratch,
+                    );
                 }
-                populate_cell_living_actors(
-                    cell.center,
-                    cell.data.collider.east,
-                    cell.data.collider.north,
-                    &cell.data.collider.segments,
-                    &cell.data.rail_tracks,
-                    sim.cam_abs,
-                    sim.origin,
-                    sim.sim_time,
-                    self.mobile,
-                    &mut seen_routes,
-                    &mut self.actor_scratch,
-                );
+            }
+        }
+        // 3D Reynolds Boids Migratory Bird Flocks with banked turns & GPU wing-flapping!
+        if !sim.on_moon && earth_alt_km < 3.0 {
+            let max_bird_d = if self.mobile { 650.0 } else { 950.0 };
+            for b in &sim.boids.birds {
+                if b.pos_abs.dist(sim.cam_abs) <= max_bird_d {
+                    let fwd = if b.vel.len_sq() > 1e-4 { b.vel.normalize() } else { DVec3::X };
+                    push_actor_instance(
+                        &mut self.actor_scratch[ActorKind::BoidBird as usize],
+                        b.pos_abs.sub(sim.origin),
+                        b.scale,
+                        fwd,
+                        b.flap_phase,
+                        b.up,
+                        b.tint,
+                    );
+                }
             }
         }
         // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)

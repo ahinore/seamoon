@@ -507,7 +507,7 @@ pub fn build_cell_street_props(
         if verts.len() / PROP_VERTEX_STRIDE >= max_verts {
             break;
         }
-        if seg.is_bridge || seg.kind == RoadKind::Highway {
+        if seg.is_bridge || seg.kind == RoadKind::Highway || seg.kind == RoadKind::Alley {
             continue;
         }
         let seg_len = seg.len();

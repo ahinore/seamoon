@@ -204,6 +204,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         placed_footprints.extend_from_slice(&lm_footprints);
         let max_cell_bldgs: usize = if mobile { 130 } else { 360 };
         bldg_colliders.reserve(max_cell_bldgs);
+        let mut pending_alleys: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(64);
+        let max_alleys: usize = if mobile { 24 } else { 72 };
 
         let max_rows: usize = if mobile { 1 } else { 3 };
         for row in 0..max_rows {
@@ -443,8 +445,65 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             entry_drop: entry_drop as f32,
                             ramp_len: ramp_len as f32,
                         });
+
+                        // Connect set-back houses & 2nd/3rd-row buildings to the nearest street sidewalk via a charming paved Alley (`路地`)!
+                        if pending_alleys.len() < max_alleys && (row >= 1 || setback - seg.half_w - bldg_rad > 4.5) {
+                            let (sn_r, cs_r) = q_rot.sin_cos();
+                            // Front entrance (+local_z) world offset: local `(0, +z)` maps to `(-z * sin(rot), -z * cos(rot))`!
+                            let door_off = spec.half_d + ramp_len + 1.2;
+                            let door_x = bx - sn_r * door_off;
+                            let door_z = bz - cs_r * door_off;
+                            let mut best_st: Option<(f64, f64, f64)> = None;
+                            for rseg in &road_net.segments {
+                                if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
+                                    continue;
+                                }
+                                let (cx, cz, d) = rseg.closest_point(door_x, door_z);
+                                let edge_d = d - rseg.half_w * 0.85;
+                                if edge_d > 4.5 && edge_d < 66.0 && best_st.map_or(true, |b| edge_d < b.2) {
+                                    // Stop cleanly at the sidewalk edge so the alley meets the sidewalk flush!
+                                    let vx = door_x - cx;
+                                    let vz = door_z - cz;
+                                    let vl = vx.hypot(vz).max(1e-4);
+                                    let sx = cx + (vx / vl) * (rseg.half_w * 0.78);
+                                    let sz = cz + (vz / vl) * (rseg.half_w * 0.78);
+                                    best_st = Some((sx, sz, edge_d));
+                                }
+                            }
+                            if let Some((sx, sz, _)) = best_st {
+                                pending_alleys.push((door_x, door_z, sx, sz));
+                            }
+                        }
                     }
                 }
+            }
+        }
+
+        // Emit validated paved residential Alleys (`路地`) — skipping any alley that would pierce a building or rail track!
+        for (ax0, az0, ax1, az1) in pending_alleys {
+            let adx = ax1 - ax0;
+            let adz = az1 - az0;
+            let alen = adx.hypot(adz);
+            if alen < 4.5 {
+                continue;
+            }
+            let samples = ((alen / 6.0).ceil() as usize).clamp(2, 12);
+            let mut blocked = false;
+            for si in 1..samples {
+                let t = (si as f64) / (samples as f64);
+                let px = ax0 + adx * t;
+                let pz = az0 + adz * t;
+                if !rail.is_clear_of_rails(px, pz, 1.8, 2.5) {
+                    blocked = true;
+                    break;
+                }
+                if placed_footprints.iter().any(|&(ox, oz, orad)| (px - ox).hypot(pz - oz) < orad + 0.6) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                road_net.add_building_alley(&terrain_cache, cell_center, cd, ax0, az0, ax1, az1);
             }
         }
     }

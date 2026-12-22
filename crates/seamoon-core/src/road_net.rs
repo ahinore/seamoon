@@ -31,15 +31,17 @@ pub enum RoadKind {
     Local = 0,
     Arterial = 1,
     Highway = 2,
+    Alley = 3,
 }
 
 impl RoadKind {
     #[inline]
     pub fn half_width(self) -> f64 {
         match self {
-            RoadKind::Local => 4.2,
-            RoadKind::Arterial => 6.6,
+            RoadKind::Local => 4.9,
+            RoadKind::Arterial => 7.4,
             RoadKind::Highway => 9.5,
+            RoadKind::Alley => 1.55,
         }
     }
 
@@ -49,15 +51,17 @@ impl RoadKind {
             RoadKind::Local => 0.0,
             RoadKind::Arterial => 1.0,
             RoadKind::Highway => 2.0,
+            RoadKind::Alley => 8.0,
         }
     }
 
     #[inline]
     pub fn asphalt_frac(self) -> f64 {
         match self {
-            RoadKind::Local => 0.685,
-            RoadKind::Arterial => 0.735,
+            RoadKind::Local => 0.61,
+            RoadKind::Arterial => 0.68,
             RoadKind::Highway => 0.86,
+            RoadKind::Alley => 0.84,
         }
     }
 
@@ -67,6 +71,7 @@ impl RoadKind {
             RoadKind::Local => 0.015,
             RoadKind::Arterial => 0.015,
             RoadKind::Highway => 0.015,
+            RoadKind::Alley => 0.008,
         }
     }
 }
@@ -901,6 +906,31 @@ impl CellRoadNetwork {
             pts.push((ax + (tx - ax) * t, az + (tz - az) * t));
         }
         emit_road_polyline(self, cache, cell_center, cell_dir, &pts, kind);
+    }
+
+    /// Emit a charming stone-paved residential Alley / Walkway (`路地`, width 3.1m) connecting
+    /// a set-back house or apartment doorway directly to the nearest street sidewalk!
+    pub fn add_building_alley(
+        &mut self,
+        cache: &CellTerrainCache,
+        cell_center: DVec3,
+        cell_dir: DVec3,
+        x0: f64,
+        z0: f64,
+        x1: f64,
+        z1: f64,
+    ) {
+        let dist = (x1 - x0).hypot(z1 - z0);
+        if dist < 4.0 || dist > 78.0 {
+            return;
+        }
+        let steps = ((dist / 12.0).ceil() as usize).clamp(2, 8);
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let t = (s as f64) / (steps as f64);
+            pts.push((x0 + (x1 - x0) * t, z0 + (z1 - z0) * t));
+        }
+        emit_road_polyline(self, cache, cell_center, cell_dir, &pts, RoadKind::Alley);
     }
 
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
@@ -2086,7 +2116,7 @@ fn emit_road_polyline(
     }
 
     // Elevate river/valley spans on highways & arterials into arched viaduct bridges with piers!
-    if kind != RoadKind::Local && samples.len() >= 4 {
+    if kind != RoadKind::Local && kind != RoadKind::Alley && samples.len() >= 4 {
         let n = samples.len();
         let orig_h: Vec<f64> = samples.iter().map(|s| s.ground_h).collect();
         for i in 1..(n - 1) {
