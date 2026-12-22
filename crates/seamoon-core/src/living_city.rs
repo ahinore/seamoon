@@ -918,7 +918,6 @@ pub fn populate_cell_living_actors(
     let cell_dir = cell_center.normalize();
     let car_max_d = if mobile { 280.0 } else { 520.0 };
     let ped_max_d = if mobile { 130.0 } else { 240.0 };
-    let train_max_d = if mobile { 950.0 } else { 1500.0 };
 
     let cell_seed = ((cell_dir.x * 1e5) as i32)
         .wrapping_mul(73856093)
@@ -1174,8 +1173,37 @@ pub fn populate_cell_living_actors(
     }
 
     // 2. Articulated 3-Car Voxel Commuter/Express & Freight Trains gliding Station-to-Station!
-    //    - Globally deduplicated by `track.route_id` -> STRICTLY 1 train per single-track route (ZERO collisions!)
-    //    - Smooth braking, 5.5s full stop centered at EVERY terminal station platform, and smooth departure!
+    populate_cell_trains(
+        cell_center,
+        east,
+        north,
+        rail_tracks,
+        cam_abs,
+        origin,
+        sim_time,
+        mobile,
+        seen_routes,
+        out_buckets,
+    );
+}
+
+/// Emit articulated 3-car Commuter/Express & Freight Trains gliding smoothly Station-to-Station!
+/// Synchronized 1:1 with `CitizenWorldSim` railway commuters (`eval_station_to_station_schedule`).
+#[allow(clippy::too_many_arguments)]
+pub fn populate_cell_trains(
+    cell_center: DVec3,
+    east: DVec3,
+    north: DVec3,
+    rail_tracks: &[RailTrackPath],
+    cam_abs: DVec3,
+    origin: DVec3,
+    sim_time: f64,
+    mobile: bool,
+    seen_routes: &mut std::collections::HashSet<u64>,
+    out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
+) {
+    let cell_dir = cell_center.normalize();
+    let train_max_d = if mobile { 950.0 } else { 1500.0 };
     for (ti, track) in rail_tracks.iter().enumerate() {
         if track.total_len < 65.0 || track.pts.len() < 2 {
             continue;

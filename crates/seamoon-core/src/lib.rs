@@ -15,6 +15,7 @@ pub mod landmarks;
 pub mod rail_net;
 pub mod boids;
 pub mod living_city;
+pub mod citizen_sim;
 pub mod scatter;
 pub mod vehicle;
 pub mod aero;

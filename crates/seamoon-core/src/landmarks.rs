@@ -1432,6 +1432,92 @@ pub fn build_cell_landmarks(
     }
 }
 
+/// 15. Modern 2-Story Regional Shopping Mall (`ショッピングモール`, `34m × 18m × 11.5m`) with
+/// grand glazed atrium entrance, colorful storefront signage, rooftop skylights & parking floodlights!
+#[allow(clippy::too_many_arguments)]
+pub fn emit_shopping_mall_at(
+    cell_center: DVec3,
+    cell_dir: DVec3,
+    east: DVec3,
+    north: DVec3,
+    x: f64,
+    z: f64,
+    base_h: f64,
+    fwd_x: f64,
+    fwd_z: f64,
+    out_verts: &mut Vec<f32>,
+    out_indices: &mut Vec<u32>,
+    out_lights: &mut Vec<[f32; 4]>,
+) {
+    let d = tangent_to_dir(cell_dir, east, north, x, z);
+    let origin = d.scale(R_EARTH + base_h).sub(cell_center);
+    let mut fwd = east.scale(fwd_x).add(north.scale(fwd_z));
+    if fwd.len_sq() < 1e-6 {
+        fwd = north;
+    }
+    fwd = fwd.sub(d.scale(fwd.dot(d))).normalize();
+    let right = fwd.cross(d).normalize();
+
+    let mut b = LmBuilder {
+        verts: out_verts,
+        indices: out_indices,
+        lights: out_lights,
+        origin,
+        right,
+        up: d,
+        fwd,
+    };
+
+    let plinth = [0.46, 0.45, 0.44];
+    let wall_cream = [0.88, 0.85, 0.79];
+    let wall_slate = [0.34, 0.38, 0.44];
+    let roof_col = [0.58, 0.60, 0.63];
+    let glass = [0.22, 0.42, 0.60];
+    let warm_lit = [1.00, 0.88, 0.64];
+    let coral = [0.90, 0.30, 0.24];
+    let teal = [0.14, 0.64, 0.68];
+    let gold = [0.96, 0.74, 0.18];
+
+    // Sunk foundation plinth so hillside malls never float!
+    b.add_box(-17.4, 17.4, -3.5, 0.25, -9.4, 9.4, plinth, 0.0);
+    // Main 2-story Mall body (Left & Right retail wings flanking central glazed atrium)
+    b.add_box(-17.0, -5.8, 0.25, 10.6, -9.0, 8.6, wall_cream, 0.0);
+    b.add_box(5.8, 17.0, 0.25, 10.6, -9.0, 8.6, wall_cream, 0.0);
+    // Central grand double-height Atrium volume (taller 12.6m crown!)
+    b.add_box(-6.0, 6.0, 0.25, 12.4, -9.0, 9.0, wall_slate, 0.0);
+    // Glowing panoramic glass atrium facade + sunlit storefront bays on BOTH wings!
+    b.add_box(-5.2, 5.2, 0.35, 10.4, 8.85, 9.18, warm_lit, 0.45);
+    b.add_box(-5.2, 5.2, 4.8, 5.25, 8.95, 9.30, wall_slate, 0.0); // 2nd-floor mezzanine mullion
+    // Ground & 2nd floor retail display windows across left & right wings
+    for &sx in &[-1.0f64, 1.0f64] {
+        let wx0 = (sx * 7.2).min(sx * 15.8);
+        let wx1 = (sx * 7.2).max(sx * 15.8);
+        b.add_box(wx0, wx1, 0.65, 4.2, 8.45, 8.75, warm_lit, 0.35);
+        b.add_box(wx0, wx1, 5.6, 8.8, 8.45, 8.75, glass, 0.15);
+        // Side windows
+        let side_x = sx * 17.05;
+        b.add_box(side_x - 0.12, side_x + 0.12, 5.4, 8.4, -6.5, 6.5, glass, 0.12);
+    }
+    // Colorful modern Mall entrance canopy & glowing marquee fascia (`MALL` sign band!)
+    b.add_box(-6.8, 6.8, 4.25, 4.85, 9.0, 11.4, coral, 0.0);
+    b.add_box(-6.2, -5.8, 0.25, 4.30, 10.8, 11.2, wall_slate, 0.0);
+    b.add_box(5.8, 6.2, 0.25, 4.30, 10.8, 11.2, wall_slate, 0.0);
+    // Iconic vibrant rooftop / parapet signage panels (coral, teal, gold blocks!)
+    b.add_box(-16.8, -6.2, 9.6, 10.8, 8.55, 8.95, teal, 0.28);
+    b.add_box(6.2, 16.8, 9.6, 10.8, 8.55, 8.95, coral, 0.28);
+    b.add_box(-4.6, 4.6, 11.0, 12.2, 8.95, 9.40, gold, 0.85);
+    // Roof slab, glass atrium skylights & rooftop HVAC units
+    b.add_box(-17.2, 17.2, 10.6, 11.1, -9.2, 8.8, roof_col, 0.0);
+    b.add_box(-4.8, 4.8, 12.4, 13.3, -5.5, 5.5, glass, 0.22);
+    b.add_box(-13.5, -10.2, 11.1, 12.5, -4.5, -1.5, wall_slate, 0.0);
+    b.add_box(10.2, 13.5, 11.1, 12.5, -4.5, -1.5, wall_slate, 0.0);
+
+    // Warm night illumination for entrance plaza & attached parking lot!
+    b.push_light(0.0, 5.5, 11.8, 1.0);
+    b.push_light(-10.0, 8.5, 12.0, 4.0);
+    b.push_light(10.0, 8.5, 12.0, 3.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

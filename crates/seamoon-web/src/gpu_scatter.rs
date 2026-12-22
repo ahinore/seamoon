@@ -4,13 +4,14 @@
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
 use std::collections::{HashMap, HashSet};
+use seamoon_core::citizen_sim::{CitizenWorldSim, SimCellRef};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
-    build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_living_actors,
+    build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_trains,
     populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
-    push_actor_instance_morph, ActorKind, PrioritizedActors, ACTOR_INSTANCE_STRIDE,
-    ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
+    push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
+    NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
@@ -511,7 +512,8 @@ pub struct GpuScatterSystem {
     /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
-    actor_cands: PrioritizedActors,
+    /// Stateful autonomous citizen, goal-driven vehicle, parking lot, boarding & train-commuter simulator!
+    citizen_sim: CitizenWorldSim,
     actors_origin: DVec3,
     has_actors_origin: bool,
     cache: HashMap<TileKey, CachedCell>,
@@ -559,7 +561,7 @@ impl GpuScatterSystem {
             landmarks,
             actors,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
-            actor_cands: PrioritizedActors::with_capacity(1024, 1536),
+            citizen_sim: CitizenWorldSim::new(),
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
             cache: HashMap::with_capacity(320),
@@ -766,19 +768,17 @@ impl GpuScatterSystem {
             } else {
                 sim.cam_abs
             };
-            let cam_fwd = sim.cam_fwd();
-            self.actor_cands.clear();
             let mut seen_routes: HashSet<u64> = HashSet::with_capacity(16);
 
-            // Sort cached cells closest-to-camera FIRST so nearby streets, wildlife herds & boats
-            // ALWAYS take priority over distant cells (never arbitrary HashMap order!)
-            let mut sorted_cells: Vec<(f64, &CachedCell)> = self
+            // Sort cached cells closest-to-camera FIRST so nearby cities, parking lots, wildlife & boats
+            // ALWAYS take priority over distant cells!
+            let mut sorted_cells: Vec<(f64, TileKey, &CachedCell)> = self
                 .cache
-                .values()
-                .filter_map(|c| {
+                .iter()
+                .filter_map(|(&k, c)| {
                     let d = c.center.dist(sim.cam_abs);
                     if d <= 2_400.0 {
-                        Some((d, c))
+                        Some((d, k, c))
                     } else {
                         None
                     }
@@ -786,30 +786,43 @@ impl GpuScatterSystem {
                 .collect();
             sorted_cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-            for &(d_cell, cell) in &sorted_cells {
-                let has_seg = !cell.data.collider.segments.is_empty();
-                let has_rail = !cell.data.rail_tracks.is_empty();
-                if has_seg || has_rail {
-                    let max_cell_d = if has_rail { 2_400.0 } else { 1_450.0 };
-                    if d_cell <= max_cell_d {
-                        populate_cell_living_actors(
-                            cell.center,
-                            cell.data.collider.east,
-                            cell.data.collider.north,
-                            &cell.data.collider.segments,
-                            &cell.data.rail_tracks,
-                            sim.cam_abs,
-                            cam_fwd,
-                            sim.origin,
-                            sim.sim_time,
-                            self.mobile,
-                            &mut seen_routes,
-                            &mut self.actor_cands,
-                            &mut self.actor_scratch,
-                        );
-                    }
+            // 1. Stateful Autonomous Citizens, Goal-Driven Cars (Board -> Drive -> Park -> Alight),
+            //    Pedestrian Collision Avoidance & Synchronized Railway Station Commuters!
+            let cell_refs: Vec<SimCellRef<'_>> = sorted_cells
+                .iter()
+                .map(|&(_, k, c)| SimCellRef {
+                    key: k,
+                    center: c.center,
+                    collider: &c.data.collider,
+                    rail_tracks: &c.data.rail_tracks,
+                })
+                .collect();
+            self.citizen_sim.sync_cells(&cell_refs, sim.cam_abs, self.mobile);
+            self.citizen_sim.step(sim.sim_time, craft_abs);
+            self.citizen_sim.emit_visible_actors(
+                sim.cam_abs,
+                sim.origin,
+                self.mobile,
+                &mut self.actor_scratch,
+            );
+
+            for &(d_cell, _, cell) in &sorted_cells {
+                // 2. Synchronized 3-Car Commuter & Freight Trains gliding Station-to-Station!
+                if !cell.data.rail_tracks.is_empty() && d_cell <= 2_400.0 {
+                    populate_cell_trains(
+                        cell.center,
+                        cell.data.collider.east,
+                        cell.data.collider.north,
+                        &cell.data.rail_tracks,
+                        sim.cam_abs,
+                        sim.origin,
+                        sim.sim_time,
+                        self.mobile,
+                        &mut seen_routes,
+                        &mut self.actor_scratch,
+                    );
                 }
-                // Forest/Meadow Deer herds, Open Plains Wild Horse herds & Offshore Ocean Sailboats!
+                // 3. Forest/Meadow Deer herds, Open Plains Wild Horse herds & Offshore Ocean Sailboats!
                 if d_cell <= 1_800.0 {
                     populate_cell_wildlife_and_boats(
                         cell.center,
@@ -825,11 +838,6 @@ impl GpuScatterSystem {
                     );
                 }
             }
-            // Draw ONLY the closest simulated vehicles & pedestrians near the camera (O(N) selection)!
-            let max_cars = if self.mobile { 85 } else { 240 };
-            let max_peds = if self.mobile { 55 } else { 160 };
-            self.actor_cands
-                .flush_closest_to_buckets(max_cars, max_peds, &mut self.actor_scratch);
         }
         // 3D Reynolds Boids Migratory Bird Flocks with banked turns & GPU wing-flapping!
         if !sim.on_moon && earth_alt_km < 3.0 {

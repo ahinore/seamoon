@@ -2423,7 +2423,22 @@ void main() {
   vec3 albedo = asphalt;
   float rough = 0.58;
 
-  if (kind == 8) {
+  if (kind == 9) {
+    // Striped Asphalt Parking Lot (`駐車場`): painted white bay lines, wheel-stop bar & accessible stall!
+    float fu = fract(u);
+    float inBay = smoothstep(0.24, 0.28, vM) * (1.0 - smoothstep(0.92, 0.96, vM));
+    float stallDiv = (1.0 - smoothstep(0.04, 0.075, min(fu, 1.0 - fu))) * inBay;
+    float backLine = smoothstep(0.91, 0.935, vM) * (1.0 - smoothstep(0.965, 0.99, vM));
+    float wheelStop = smoothstep(0.81, 0.835, vM) * (1.0 - smoothstep(0.865, 0.89, vM))
+                    * smoothstep(0.16, 0.22, fu) * (1.0 - smoothstep(0.78, 0.84, fu));
+    float blueStall = (1.0 - step(0.96, u)) * smoothstep(0.32, 0.36, vM) * (1.0 - smoothstep(0.80, 0.84, vM))
+                    * smoothstep(0.12, 0.16, fu) * (1.0 - smoothstep(0.84, 0.88, fu));
+    albedo = asphalt * 0.94;
+    albedo = mix(albedo, vec3(0.14, 0.38, 0.72), blueStall * 0.42);
+    albedo = mix(albedo, paintW, clamp(stallDiv + backLine, 0.0, 1.0) * 0.90);
+    albedo = mix(albedo, concrete * 1.18, wheelStop * 0.88);
+    rough = mix(0.56, 0.72, clamp(stallDiv + wheelStop, 0.0, 1.0));
+  } else if (kind == 8) {
     // Charming Stone-Paved Residential Alley / Walkway (`路地`): interlocking paver blocks + dark stone border curbs!
     float curb = smoothstep(0.82, 0.90, au);
     float tileX = abs(fract(u * 2.5 + 0.5 * floor(vM * 0.9)) - 0.5);
@@ -2610,7 +2625,8 @@ void main() {
     lp = vec3(wx, wy, wz) + rel;
   } else if (flag < -1.5) {
     float sgn = (flag < -2.5) ? -1.0 : 1.0;
-    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * 0.48 * sgn;
+    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : 0.48;
+    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
     float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
     float dy = lp.y - pivotY;
     float ca = cos(ang), sa = sin(ang);
@@ -3788,7 +3804,8 @@ void main() {
     lp = vec3(wx, wy, wz) + rel;
   } else if (flag < -1.5) {
     float sgn = (flag < -2.5) ? -1.0 : 1.0;
-    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * 0.48 * sgn;
+    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : 0.48;
+    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
     float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
     float dy = lp.y - pivotY;
     float ca = cos(ang), sa = sin(ang);

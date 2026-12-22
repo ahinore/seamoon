@@ -3,13 +3,14 @@
 
 use crate::city_map::{CellCityMap, MapZone};
 use crate::hero_building::{compute_entry_ramp, EnterableSpec};
-use crate::landmarks::build_cell_landmarks;
+use crate::landmarks::{build_cell_landmarks, emit_shopping_mall_at};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::rail_net::{build_cell_rail_network, RailTrackPath};
 use crate::road_net::{
     build_cell_road_network, collect_nearby_city_hubs,
-    BuildingCollider, CellRoadCollider, CylinderCollider, RoadKind,
+    BuildingCollider, CellRoadCollider, CylinderCollider, OrientedBoxCollider, PoiKind, RoadKind,
+    WorldPoi,
 };
 use crate::street_props::build_cell_street_props;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
@@ -111,6 +112,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     // =========================================================================
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
     let mut cyl_colliders: Vec<CylinderCollider> = Vec::with_capacity(128);
+    let mut extra_oboxes: Vec<OrientedBoxCollider> = Vec::new();
+    let mut cell_pois: Vec<WorldPoi> = Vec::with_capacity(160);
     let city_hubs = if has_roads || ch < 200.0 { collect_nearby_city_hubs(key) } else { Vec::new() };
 
     let lm = build_cell_landmarks(
@@ -206,10 +209,247 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         bldg_colliders.reserve(max_cell_bldgs);
         let mut pending_alleys: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(128);
         let max_alleys: usize = if mobile { 48 } else { 140 };
+        let mut bldg_lots_placed: usize = 0;
+        let max_bldg_lots: usize = if mobile { 14 } else { 36 };
+
+        // ---------------------------------------------------------------------
+        // PHASE 2.0: REGIONAL SHOPPING MALL (`ショッピングモール`) + 8-BAY STRIPED PARKING LOT!
+        // Placed FIRST on a clear urban arterial/local parcel so it gets a grand storefront & parking!
+        // ---------------------------------------------------------------------
+        let mut mall_placed = false;
+        for seg_idx in 0..road_net.lot_edges.len() {
+            let seg = road_net.lot_edges[seg_idx];
+            if mall_placed {
+                break;
+            }
+            if seg.is_bridge || seg.kind == RoadKind::Highway {
+                continue;
+            }
+            let seg_len = seg.len();
+            if seg_len < 36.0 {
+                continue;
+            }
+            let dx = (seg.x1 - seg.x0) / seg_len;
+            let dz = (seg.z1 - seg.z0) / seg_len;
+            let nx = -dz;
+            let nz = dx;
+            let mid_s = seg_len * 0.5;
+            for &side in &[-1.0f64, 1.0f64] {
+                if mall_placed {
+                    break;
+                }
+                let out_x = nx * side;
+                let out_z = nz * side;
+                // Parking lot sits directly beside street (`half_w + 9.5m`), Mall sits right behind lot (`+17m`)!
+                let lot_cx = seg.x0 + dx * mid_s + out_x * (seg.half_w + 9.5);
+                let lot_cz = seg.z0 + dz * mid_s + out_z * (seg.half_w + 9.5);
+                let mall_cx = seg.x0 + dx * mid_s + out_x * (seg.half_w + 26.5);
+                let mall_cz = seg.z0 + dz * mid_s + out_z * (seg.half_w + 26.5);
+
+                let m_gs = terrain_cache.sample(mall_cx, mall_cz);
+                let l_gs = terrain_cache.sample(lot_cx, lot_cz);
+                if m_gs.h < 18.0 || m_gs.river > 0.05 || m_gs.slope > 0.16 || l_gs.slope > 0.16 || m_gs.urban < 0.14 {
+                    continue;
+                }
+                let mall_clear = road_net.is_clear_of_roads(mall_cx, mall_cz, 20.0, 2.0)
+                    && rail.is_clear_of_rails(mall_cx, mall_cz, 20.0, 4.0)
+                    && road_net.is_clear_of_roads(lot_cx, lot_cz, 6.2, 0.5)
+                    && rail.is_clear_of_rails(lot_cx, lot_cz, 12.0, 3.0)
+                    && placed_footprints.iter().all(|&(ox, oz, orad)| {
+                        (mall_cx - ox).hypot(mall_cz - oz) >= 21.0 + orad
+                            && (lot_cx - ox).hypot(lot_cz - oz) >= 13.5 + orad
+                    });
+                if !mall_clear {
+                    continue;
+                }
+                // Find exact adjacent road segment height & tangent for flush driveway connection!
+                let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
+                for rseg in &road_net.segments {
+                    if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
+                        continue;
+                    }
+                    let rdx = rseg.x1 - rseg.x0;
+                    let rdz = rseg.z1 - rseg.z0;
+                    let rl2 = rdx * rdx + rdz * rdz;
+                    if rl2 < 0.25 {
+                        continue;
+                    }
+                    let u = (((lot_cx - rseg.x0) * rdx + (lot_cz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
+                    let cx = rseg.x0 + rdx * u;
+                    let cz = rseg.z0 + rdz * u;
+                    let d = (lot_cx - cx).hypot(lot_cz - cz);
+                    if d < 28.0 && best_st.map_or(true, |b| d < b.6) {
+                        let rl = rl2.sqrt();
+                        let st_tx = rdx / rl;
+                        let st_tz = rdz / rl;
+                        let st_sl = (rseg.h1 - rseg.h0) / rl;
+                        let mut snx = st_tz;
+                        let mut snz = -st_tx;
+                        if (lot_cx - cx) * snx + (lot_cz - cz) * snz < 0.0 {
+                            snx = -snx;
+                            snz = -snz;
+                        }
+                        let sx = cx + snx * (rseg.half_w * rseg.kind.asphalt_frac());
+                        let sz = cz + snz * (rseg.half_w * rseg.kind.asphalt_frac());
+                        let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
+                        best_st = Some((sx, sz, sh, st_tx, st_tz, st_sl, d));
+                    }
+                }
+                if let Some((sx, sz, sh, st_tx, st_tz, st_sl, _)) = best_st {
+                    let md = crate::road_net::tangent_to_dir(cd, r_east, r_north, mall_cx, mall_cz);
+                    let mh = terrain_height(md.x, md.y, md.z, 5.45);
+                    // Mall faces `-out` (directly toward its front parking lot & arterial road!)
+                    let fwd_x = -out_x;
+                    let fwd_z = -out_z;
+                    emit_shopping_mall_at(
+                        cell_center,
+                        cd,
+                        r_east,
+                        r_north,
+                        mall_cx,
+                        mall_cz,
+                        mh,
+                        fwd_x,
+                        fwd_z,
+                        &mut out.landmark_verts,
+                        &mut out.landmark_indices,
+                        &mut out.prop_lights,
+                    );
+                    let door_x = mall_cx + fwd_x * 11.2;
+                    let door_z = mall_cz + fwd_z * 11.2;
+                    road_net.add_parking_lot(
+                        &terrain_cache,
+                        cell_center,
+                        cd,
+                        lot_cx,
+                        lot_cz,
+                        13.0,
+                        6.8,
+                        fwd_x,
+                        fwd_z,
+                        sx,
+                        sz,
+                        sh,
+                        st_tx,
+                        st_tz,
+                        st_sl,
+                        8,
+                        door_x,
+                        door_z,
+                        PoiKind::ShoppingMall,
+                    );
+                    cell_pois.push(WorldPoi {
+                        x: door_x as f32,
+                        z: door_z as f32,
+                        h: (mh + 0.25) as f32,
+                        kind: PoiKind::ShoppingMall,
+                    });
+                    // Solid OBB collision for the Shopping Mall structure
+                    let cos_r = fwd_z;
+                    let sin_r = fwd_x;
+                    extra_oboxes.push(OrientedBoxCollider {
+                        x: mall_cx as f32,
+                        z: mall_cz as f32,
+                        half_w: 17.3,
+                        half_d: 9.3,
+                        cos_r: cos_r as f32,
+                        sin_r: sin_r as f32,
+                        base_h: (mh - 3.0) as f32,
+                        top_h: (mh + 13.5) as f32,
+                    });
+                    placed_footprints.push((mall_cx, mall_cz, 20.5));
+                    placed_footprints.push((lot_cx, lot_cz, 13.5));
+                    lm_footprints.push((mall_cx, mall_cz, 20.5));
+                    lm_footprints.push((lot_cx, lot_cz, 13.5));
+                    mall_placed = true;
+                    let _ = seg_idx;
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // PHASE 2.1: STATION FORECOURT POIs & 4-BAY KISS-AND-RIDE PARKING LOTS!
+        // ---------------------------------------------------------------------
+        for &(fx, fz) in &rail.station_points {
+            let sd = crate::road_net::tangent_to_dir(cd, r_east, r_north, fx, fz);
+            let sh_g = terrain_height(sd.x, sd.y, sd.z, 5.45);
+            cell_pois.push(WorldPoi {
+                x: fx as f32,
+                z: fz as f32,
+                h: (sh_g + 0.12) as f32,
+                kind: PoiKind::Station,
+            });
+            // Place a neat 4-bay station drop-off parking lot beside the nearest street if space permits
+            let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64, f64, f64)> = None;
+            for rseg in &road_net.segments {
+                if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
+                    continue;
+                }
+                let rdx = rseg.x1 - rseg.x0;
+                let rdz = rseg.z1 - rseg.z0;
+                let rl2 = rdx * rdx + rdz * rdz;
+                if rl2 < 0.25 {
+                    continue;
+                }
+                let u = (((fx - rseg.x0) * rdx + (fz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
+                let cx = rseg.x0 + rdx * u;
+                let cz = rseg.z0 + rdz * u;
+                let d = (fx - cx).hypot(fz - cz);
+                if d > rseg.half_w + 6.0 && d < 46.0 && best_st.map_or(true, |b| d < b.8) {
+                    let rl = rl2.sqrt();
+                    let st_tx = rdx / rl;
+                    let st_tz = rdz / rl;
+                    let st_sl = (rseg.h1 - rseg.h0) / rl;
+                    let mut snx = st_tz;
+                    let mut snz = -st_tx;
+                    if (fx - cx) * snx + (fz - cz) * snz < 0.0 {
+                        snx = -snx;
+                        snz = -snz;
+                    }
+                    let sx = cx + snx * (rseg.half_w * rseg.kind.asphalt_frac());
+                    let sz = cz + snz * (rseg.half_w * rseg.kind.asphalt_frac());
+                    let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
+                    best_st = Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, d));
+                }
+            }
+            if let Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, _)) = best_st {
+                let lx = sx + snx * 7.2;
+                let lz = sz + snz * 7.2;
+                if road_net.is_clear_of_roads(lx, lz, 4.2, 0.2)
+                    && rail.is_clear_of_rails(lx, lz, 6.5, 2.0)
+                    && placed_footprints.iter().all(|&(ox, oz, orad)| (lx - ox).hypot(lz - oz) >= 7.0 + orad)
+                {
+                    road_net.add_parking_lot(
+                        &terrain_cache,
+                        cell_center,
+                        cd,
+                        lx,
+                        lz,
+                        6.4,
+                        4.8,
+                        -snx,
+                        -snz,
+                        sx,
+                        sz,
+                        sh,
+                        st_tx,
+                        st_tz,
+                        st_sl,
+                        4,
+                        fx,
+                        fz,
+                        PoiKind::Station,
+                    );
+                    placed_footprints.push((lx, lz, 7.2));
+                    lm_footprints.push((lx, lz, 7.2));
+                }
+            }
+        }
 
         let max_rows: usize = if mobile { 1 } else { 3 };
         for row in 0..max_rows {
-            for (seg_idx, seg) in road_net.lot_edges.iter().enumerate() {
+            for seg_idx in 0..road_net.lot_edges.len() {
+                let seg = road_net.lot_edges[seg_idx];
                 if out.building_count >= max_cell_bldgs {
                     break;
                 }
@@ -495,6 +735,105 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             if let Some((sx, sz, street_h, st_tx, st_tz, st_slope, _)) = best_st {
                                 pending_alleys.push((door_x, door_z, sx, sz, street_h, st_tx, st_tz, st_slope));
                             }
+                            let poi_kind = match zone {
+                                UrbanZone::CommercialCore | UrbanZone::CommercialStrip => PoiKind::Commercial,
+                                UrbanZone::Industrial => PoiKind::Industrial,
+                                UrbanZone::Residential => PoiKind::Home,
+                            };
+                            cell_pois.push(WorldPoi {
+                                x: door_x as f32,
+                                z: door_z as f32,
+                                h: (bh + 0.12) as f32,
+                                kind: poi_kind,
+                            });
+
+                            // Add a dedicated 2-bay or 3-bay striped Parking Pad (`駐車場`) beside houses,
+                            // apartments, shops & offices along street frontages!
+                            if row == 0 && bldg_lots_placed < max_bldg_lots {
+                                let is_big = matches!(
+                                    zone,
+                                    UrbanZone::CommercialCore | UrbanZone::CommercialStrip | UrbanZone::Industrial
+                                );
+                                let lot_hw = if is_big { 4.6 } else { 3.3 };
+                                let lot_hd = 3.8;
+                                let lot_cols = if is_big { 3 } else { 2 };
+                                let side_off = bldg_rad + lot_hw + 1.4;
+                                let lpx = bx + dx * side_off;
+                                let lpz = bz + dz * side_off;
+                                let l_gs = terrain_cache.sample(lpx, lpz);
+                                if l_gs.h >= 18.0
+                                    && l_gs.river < 0.05
+                                    && l_gs.slope < 0.18
+                                    && road_net.is_clear_of_roads(lpx, lpz, lot_hd - 0.5, 0.5)
+                                    && rail.is_clear_of_rails(lpx, lpz, lot_hw + 1.5, 2.0)
+                                    && placed_footprints.iter().all(|&(ox, oz, orad)| {
+                                        (lpx - ox).hypot(lpz - oz) >= (lot_hw.max(lot_hd) + 0.6) + orad
+                                    })
+                                {
+                                    // Connect parking pad directly onto the adjacent street segment!
+                                    let mut best_p: Option<(f64, f64, f64, f64, f64, f64, f64, f64, f64)> = None;
+                                    for rseg in &road_net.segments {
+                                        if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
+                                            continue;
+                                        }
+                                        let rdx = rseg.x1 - rseg.x0;
+                                        let rdz = rseg.z1 - rseg.z0;
+                                        let rl2 = rdx * rdx + rdz * rdz;
+                                        if rl2 < 0.25 {
+                                            continue;
+                                        }
+                                        let u = (((lpx - rseg.x0) * rdx + (lpz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
+                                        let cx = rseg.x0 + rdx * u;
+                                        let cz = rseg.z0 + rdz * u;
+                                        let d = (lpx - cx).hypot(lpz - cz);
+                                        if d > rseg.half_w + lot_hd * 0.6
+                                            && d < rseg.half_w + 22.0
+                                            && best_p.map_or(true, |b| d < b.8)
+                                        {
+                                            let rl = rl2.sqrt();
+                                            let st_tx = rdx / rl;
+                                            let st_tz = rdz / rl;
+                                            let st_sl = (rseg.h1 - rseg.h0) / rl;
+                                            let mut snx = st_tz;
+                                            let mut snz = -st_tx;
+                                            if (lpx - cx) * snx + (lpz - cz) * snz < 0.0 {
+                                                snx = -snx;
+                                                snz = -snz;
+                                            }
+                                            let sx = cx + snx * (rseg.half_w * rseg.kind.asphalt_frac());
+                                            let sz = cz + snz * (rseg.half_w * rseg.kind.asphalt_frac());
+                                            let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
+                                            best_p = Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, d));
+                                        }
+                                    }
+                                    if let Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, _)) = best_p {
+                                        road_net.add_parking_lot(
+                                            &terrain_cache,
+                                            cell_center,
+                                            cd,
+                                            lpx,
+                                            lpz,
+                                            lot_hw,
+                                            lot_hd,
+                                            -snx,
+                                            -snz,
+                                            sx,
+                                            sz,
+                                            sh,
+                                            st_tx,
+                                            st_tz,
+                                            st_sl,
+                                            lot_cols,
+                                            door_x,
+                                            door_z,
+                                            poi_kind,
+                                        );
+                                        placed_footprints.push((lpx, lpz, lot_hw.max(lot_hd) + 0.6));
+                                        lm_footprints.push((lpx, lpz, lot_hw.max(lot_hd) + 0.6));
+                                        bldg_lots_placed += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -681,8 +1020,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         cyl_colliders.extend(p_cols);
     }
 
-    // Merge railway pier / catenary / crossing-mast cylinders, station boxes & track barriers!
+    // Merge railway pier / catenary / crossing-mast cylinders, station boxes, Mall OBBs & track barriers!
     cyl_colliders.extend(rail.cylinders);
+    let mut oboxes = rail.oriented_boxes;
+    oboxes.extend(extra_oboxes);
 
     out.road_verts = road_net.verts;
     out.road_indices = road_net.indices;
@@ -695,8 +1036,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         junction_pads: road_net.junction_pads,
         buildings: bldg_colliders,
         cylinders: cyl_colliders,
-        oriented_boxes: rail.oriented_boxes,
+        oriented_boxes: oboxes,
         rail_barriers: rail.rail_barriers,
+        parking_bays: road_net.parking_bays,
+        pois: cell_pois,
     };
 
     (cell_center, out)

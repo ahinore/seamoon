@@ -224,6 +224,44 @@ pub struct RailBarrierCollider {
     pub is_elevated: bool,
 }
 
+/// Destination category for autonomous citizens, parked/driven cars, and train commuters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PoiKind {
+    Home = 0,
+    Commercial = 1,
+    Industrial = 2,
+    ShoppingMall = 3,
+    Station = 4,
+}
+
+/// A painted 3D parking stall (`駐車場`) belonging to a Shopping Mall, House, Building, or Station!
+#[derive(Clone, Copy, Debug)]
+pub struct ParkingBay {
+    /// Center of the parking stall in cell tangent meters `(x, z)` and exact surface elevation `h`.
+    pub x: f32,
+    pub z: f32,
+    pub h: f32,
+    /// Unit heading `(fx, fz)` pointing OUT of the bay toward the drive aisle / street.
+    pub fx: f32,
+    pub fz: f32,
+    /// Street/aisle connection point `(entry_x, entry_z)` where a car pulls onto the road.
+    pub entry_x: f32,
+    pub entry_z: f32,
+    /// Associated building/mall/station doorway `(walk_x, walk_z)` for the driver after alighting.
+    pub walk_x: f32,
+    pub walk_z: f32,
+    pub kind: PoiKind,
+}
+
+/// A walkable destination doorway / plaza (`家・商店・ビル・ショッピングモール・駅`) in cell tangent meters.
+#[derive(Clone, Copy, Debug)]
+pub struct WorldPoi {
+    pub x: f32,
+    pub z: f32,
+    pub h: f32,
+    pub kind: PoiKind,
+}
+
 /// Compact per-L13-cell 3D road deck, viaduct guardrail, building, rail, station, landmark, tree & prop collider.
 #[derive(Default)]
 pub struct CellRoadCollider {
@@ -238,6 +276,10 @@ pub struct CellRoadCollider {
     pub cylinders: Vec<CylinderCollider>,
     pub oriented_boxes: Vec<OrientedBoxCollider>,
     pub rail_barriers: Vec<RailBarrierCollider>,
+    /// Striped parking lot stalls across Shopping Malls, Houses, Offices & Train Stations!
+    pub parking_bays: Vec<ParkingBay>,
+    /// Walkable POIs (homes, shops, offices, shopping malls, stations) for autonomous citizen routing!
+    pub pois: Vec<WorldPoi>,
 }
 
 impl CellRoadCollider {
@@ -829,6 +871,7 @@ pub struct CellRoadNetwork {
     pub junction_pads: Vec<[f64; 4]>,
     pub border_portals: Vec<(f64, f64)>,
     pub prop_junctions: Vec<PropJunctionArm>,
+    pub parking_bays: Vec<ParkingBay>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub east: DVec3,
@@ -847,6 +890,7 @@ impl CellRoadNetwork {
             junction_pads: Vec::new(),
             border_portals: Vec::new(),
             prop_junctions: Vec::new(),
+            parking_bays: Vec::new(),
             verts: Vec::new(),
             indices: Vec::new(),
             east,
@@ -1085,6 +1129,218 @@ impl CellRoadNetwork {
                         .extend_from_slice(&[sb, sb + 1, sb + 2, sb, sb + 2, sb + 3]);
                 }
             }
+        }
+    }
+
+    /// Emit a striped asphalt Parking Lot (`駐車場`, `shader_id = 9.0`) with a flush driveway apron
+    /// connecting directly into the adjacent street asphalt, plus `n_cols` individual `ParkingBay`s!
+    /// `(fwd_x, fwd_z)` points FROM the lot back curb OUTWARD toward the street (`v = 1 -> v = 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_parking_lot(
+        &mut self,
+        cache: &CellTerrainCache,
+        cell_center: DVec3,
+        cell_dir: DVec3,
+        lot_cx: f64,
+        lot_cz: f64,
+        half_w: f64,
+        half_d: f64,
+        fwd_x: f64,
+        fwd_z: f64,
+        street_x: f64,
+        street_z: f64,
+        street_deck_h: f64,
+        st_tx: f64,
+        st_tz: f64,
+        st_slope: f64,
+        n_cols: usize,
+        walk_x: f64,
+        walk_z: f64,
+        kind: PoiKind,
+    ) {
+        let n_cols = n_cols.clamp(1, 10);
+        let east = self.east;
+        let north = self.north;
+        let up = self.up;
+        // Right axis along the lot width (`right_x, right_z`) perpendicular to `(fwd_x, fwd_z)`
+        let rx = fwd_z;
+        let rz = -fwd_x;
+
+        // Sample lot center elevation & blend gently toward street elevation near the front edge
+        let c_dir = tangent_to_dir(cell_dir, east, north, lot_cx, lot_cz);
+        let c_gh = terrain_height(c_dir.x, c_dir.y, c_dir.z, 5.45);
+        let c_gs = cache.sample(lot_cx, lot_cz);
+        let lot_h_back = c_gh + 0.12 + (c_gs.slope * 2.2).min(0.35);
+        // Smoothly tilt lot plane toward the street so cars glide smoothly into & out of every bay!
+        let front_x = lot_cx + fwd_x * half_d;
+        let front_z = lot_cz + fwd_z * half_d;
+        let front_d = (street_x - front_x).hypot(street_z - front_z);
+        let lot_h_front = if front_d < 16.0 {
+            let w_st = (1.0 - front_d / 16.0).clamp(0.25, 0.85);
+            lot_h_back * (1.0 - w_st) + (street_deck_h + 0.018) * w_st
+        } else {
+            lot_h_back
+        };
+
+        // Build 3x3 terrain-conforming parking pad quad grid (`shader_id = 9.0` striped bays!)
+        let nx = 2usize;
+        let nz = 2usize;
+        let mut grid_pts: Vec<DVec3> = Vec::with_capacity((nx + 1) * (nz + 1));
+        for iz in 0..=nz {
+            // `v_lot = 0.0` at front street-facing drive aisle, `1.0` at back wheel-stop curb
+            let v_lot = (iz as f64) / (nz as f64);
+            let local_f = half_d * (1.0 - 2.0 * v_lot);
+            let base_h = lot_h_front * (1.0 - v_lot) + lot_h_back * v_lot;
+            for ix in 0..=nx {
+                let u_lot = (ix as f64) / (nx as f64);
+                let local_r = half_w * (2.0 * u_lot - 1.0);
+                let px = lot_cx + rx * local_r + fwd_x * local_f;
+                let pz = lot_cz + rz * local_r + fwd_z * local_f;
+                let pd = tangent_to_dir(cell_dir, east, north, px, pz);
+                let pgh = terrain_height(pd.x, pd.y, pd.z, 5.45);
+                // Keep pad comfortably above grass while staying smooth and flat for parked cars
+                let ph = base_h.max(pgh + 0.08);
+                grid_pts.push(pd.scale(R_EARTH + ph).sub(cell_center));
+            }
+        }
+
+        let k_lot = 9.0f32;
+        let k_curb = 3.0f32;
+        for iz in 0..nz {
+            let v0 = (iz as f32) / (nz as f32);
+            let v1 = ((iz + 1) as f32) / (nz as f32);
+            for ix in 0..nx {
+                let u0 = ((ix as f32) / (nx as f32)) * (n_cols as f32);
+                let u1 = (((ix + 1) as f32) / (nx as f32)) * (n_cols as f32);
+                let p00 = grid_pts[iz * (nx + 1) + ix];
+                let p10 = grid_pts[iz * (nx + 1) + ix + 1];
+                let p11 = grid_pts[(iz + 1) * (nx + 1) + ix + 1];
+                let p01 = grid_pts[(iz + 1) * (nx + 1) + ix];
+                let mut nrm = p10.sub(p00).cross(p01.sub(p00));
+                let nl = nrm.len();
+                nrm = if nl > 1e-6 {
+                    let nt = nrm.scale(1.0 / nl);
+                    if nt.dot(up) >= 0.0 { nt } else { nt.neg() }
+                } else {
+                    up
+                };
+                let base = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+                let nf = [nrm.x as f32, nrm.y as f32, nrm.z as f32];
+                // Ensure outward CCW facing `up`
+                let ccw = p10.sub(p00).cross(p11.sub(p00)).dot(up) >= 0.0;
+                for (p, uv) in [(p00, [u0, v0]), (p10, [u1, v0]), (p11, [u1, v1]), (p01, [u0, v1])] {
+                    self.verts.extend_from_slice(&[
+                        p.x as f32, p.y as f32, p.z as f32,
+                        nf[0], nf[1], nf[2],
+                        uv[0], uv[1], k_lot,
+                    ]);
+                }
+                if ccw {
+                    self.indices
+                        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                } else {
+                    self.indices
+                        .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+                }
+            }
+        }
+
+        // Grounded perimeter curb skirts on the 3 non-driveway sides (back, left, right)
+        let emit_skirt = |verts: &mut Vec<f32>, indices: &mut Vec<u32>, p0: DVec3, p1: DVec3| {
+            let edge = p1.sub(p0);
+            let mut out_n = edge.cross(up);
+            let sl = out_n.len();
+            out_n = if sl > 1e-5 { out_n.scale(1.0 / sl) } else { up };
+            let shade_n = out_n.scale(0.50).add(up.scale(0.866)).normalize();
+            let b0 = p0.add(out_n.scale(0.24)).sub(up.scale(0.75));
+            let b1 = p1.add(out_n.scale(0.24)).sub(up.scale(0.75));
+            let sb = (verts.len() / ROAD_VERTEX_STRIDE) as u32;
+            let sn = [shade_n.x as f32, shade_n.y as f32, shade_n.z as f32];
+            for (sp, suv) in [(p0, [0.0f32, 0.0]), (b0, [1.0, 0.0]), (b1, [1.0, 1.0]), (p1, [0.0, 1.0])] {
+                verts.extend_from_slice(&[
+                    sp.x as f32, sp.y as f32, sp.z as f32,
+                    sn[0], sn[1], sn[2],
+                    suv[0], suv[1], k_curb,
+                ]);
+            }
+            indices.extend_from_slice(&[sb, sb + 1, sb + 2, sb, sb + 2, sb + 3]);
+        };
+        let fl = grid_pts[0];
+        let fr = grid_pts[nx];
+        let bl = grid_pts[nz * (nx + 1)];
+        let br = grid_pts[nz * (nx + 1) + nx];
+        emit_skirt(&mut self.verts, &mut self.indices, bl, br);
+        emit_skirt(&mut self.verts, &mut self.indices, fl, bl);
+        emit_skirt(&mut self.verts, &mut self.indices, br, fr);
+
+        // Flush asphalt driveway apron (`shader_id = 4.0`) bridging smoothly from lot front right onto the street!
+        if front_d > 0.3 && front_d < 34.0 {
+            let ap_hw = (half_w * 0.72).clamp(2.2, 4.2);
+            let d_f = tangent_to_dir(cell_dir, east, north, front_x, front_z);
+            let d_s = tangent_to_dir(cell_dir, east, north, street_x, street_z);
+            let c_f = d_f.scale(R_EARTH + lot_h_front + 0.008).sub(cell_center);
+            let c_s = d_s.scale(R_EARTH + street_deck_h + 0.012).sub(cell_center);
+            let lot_r = east.scale(rx).add(north.scale(rz)).normalize();
+            let mut st_t = east.scale(st_tx).add(north.scale(st_tz));
+            let mut st_sl = st_slope;
+            if st_t.len_sq() < 1e-6 {
+                st_t = lot_r;
+                st_sl = 0.0;
+            } else {
+                st_t = st_t.normalize();
+                if st_t.dot(lot_r) < 0.0 {
+                    st_t = st_t.neg();
+                    st_sl = -st_sl;
+                }
+            }
+            let st_t_3d = st_t.add(up.scale(st_sl));
+            let a0 = c_f.sub(lot_r.scale(ap_hw));
+            let a1 = c_f.add(lot_r.scale(ap_hw));
+            let a2 = c_s.add(st_t_3d.scale(ap_hw + 0.5));
+            let a3 = c_s.sub(st_t_3d.scale(ap_hw + 0.5));
+            let base = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+            let nf = [up.x as f32, up.y as f32, up.z as f32];
+            let ccw = a1.sub(a0).cross(a2.sub(a0)).dot(up) >= 0.0;
+            for (p, uv) in [(a0, [-1.0f32, 0.0]), (a1, [1.0, 0.0]), (a2, [1.0, 1.0]), (a3, [-1.0, 1.0])] {
+                self.verts.extend_from_slice(&[
+                    p.x as f32, p.y as f32, p.z as f32,
+                    nf[0], nf[1], nf[2],
+                    uv[0], uv[1], 4.0,
+                ]);
+            }
+            if ccw {
+                self.indices
+                    .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            } else {
+                self.indices
+                    .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+            }
+        }
+
+        // Register exact 3D ParkingBay stalls (`v_lot ~ 0.62` inside the striped bay region!)
+        let bay_v = 0.62;
+        let bay_local_f = half_d * (1.0 - 2.0 * bay_v);
+        let bay_base_h = lot_h_front * (1.0 - bay_v) + lot_h_back * bay_v;
+        for ci in 0..n_cols {
+            let u_mid = ((ci as f64) + 0.5) / (n_cols as f64);
+            let local_r = half_w * (2.0 * u_mid - 1.0);
+            let bx = lot_cx + rx * local_r + fwd_x * bay_local_f;
+            let bz = lot_cz + rz * local_r + fwd_z * bay_local_f;
+            let bd = tangent_to_dir(cell_dir, east, north, bx, bz);
+            let bgh = terrain_height(bd.x, bd.y, bd.z, 5.45);
+            let bh = bay_base_h.max(bgh + 0.08) + 0.04;
+            self.parking_bays.push(ParkingBay {
+                x: bx as f32,
+                z: bz as f32,
+                h: bh as f32,
+                fx: fwd_x as f32,
+                fz: fwd_z as f32,
+                entry_x: street_x as f32,
+                entry_z: street_z as f32,
+                walk_x: walk_x as f32,
+                walk_z: walk_z as f32,
+                kind,
+            });
         }
     }
 
