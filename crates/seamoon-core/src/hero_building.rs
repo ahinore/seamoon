@@ -415,7 +415,17 @@ impl MeshBuilder {
         facade_mode: u8,
     ) {
         let total_h = y1 - y0;
-        if total_h < 1.2 {
+        if total_h <= 0.01 {
+            return;
+        }
+        if total_h < 1.8 {
+            // Short frieze / attic band: emit a solid sealed masonry wall instead of returning empty air -> ZERO floating roofs!
+            self.add_box_faces(
+                -hw, y0, -hd,
+                hw, y1, hd,
+                [wall_mat, wall_mat, 4.0, -1.0, wall_mat, wall_mat],
+                0.86, 0.98,
+            );
             return;
         }
         let recess = if facade_mode == 1 { 0.18 } else { 0.28 };
@@ -910,7 +920,7 @@ pub fn build_hero_building_mesh(
         0 // Classic Masonry / Brick / Stone with 3D sills, lintels & mullions
     };
 
-    if body_top > upper_start + 1.0 {
+    if body_top > upper_start + 1.8 {
         if arch == 0 && height > 28.0 {
             // Arch 0: Matches Voxel 3-tier Stepped Skyscraper (lobby 1.00 -> lower 0.833 -> mid 0.667 -> crown -> spire)!
             let lower_top = (height * 0.50).max(upper_start + 2.0).min(body_top - 2.0);
@@ -952,14 +962,22 @@ pub fn build_hero_building_mesh(
             );
             roof_y = body_top;
         }
-    } else if body_top > upper_start + 0.04 {
-        // Seal any short attic/frieze band (`0.04..1.0m`) between interior ceiling and roof eave -> ZERO floating roofs!
+    } else if body_top > upper_start + 0.01 {
+        // Seal any short attic/frieze band (`0.01..1.8m`) between interior ceiling and roof eave -> ZERO floating roofs!
         b.add_box_faces(
             -hw, upper_start, -hd,
             hw, body_top, hd,
             [ext_wall_mat, ext_wall_mat, 4.0, -1.0, ext_wall_mat, ext_wall_mat],
             0.86, 0.98,
         );
+        // Matching continuous corner pilasters & subtle eave cornice across the frieze band!
+        for &(sx, sz) in &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let x0 = if sx < 0.0 { -hw - 0.04 } else { hw - cw };
+            let x1 = if sx < 0.0 { -hw + cw } else { hw + 0.04 };
+            let z0 = if sz < 0.0 { -hd - 0.04 } else { hd - cw };
+            let z1 = if sz < 0.0 { -hd + cw } else { hd + 0.04 };
+            b.add_box(x0, upper_start, z0, x1, body_top, z1, trim_mat, 0.85, 0.98);
+        }
         roof_y = body_top;
     }
 
@@ -1187,6 +1205,49 @@ mod tests {
             assert!((hy1 - vy1).abs() < 1.2, "arch {arch} height mismatch: voxel={vy1:.2} hero={hy1:.2}");
             assert!((hw - vw).abs() < w * 0.16 + 1.5, "arch {arch} width mismatch: voxel={vw:.2} hero={hw:.2}");
             assert!((hd - vd).abs() < w * 0.16 + 2.8, "arch {arch} depth mismatch: voxel={vd:.2} hero={hd:.2}");
+        }
+    }
+
+    #[test]
+    fn test_zero_floating_roof_gap_across_all_archetypes_and_heights() {
+        use crate::voxel_city::NUM_VOXEL_ARCHETYPES;
+        let up = DVec3::Y;
+        // Sweep every archetype across fine 0.25m height increments including the exact 1.0..1.8m frieze band!
+        for arch in 0..NUM_VOXEL_ARCHETYPES {
+            let zone: u8 = match arch {
+                0 | 1 => 0,
+                2 | 3 | 4 => 1,
+                5 | 6 | 7 | 8 => 2,
+                _ => 3,
+            };
+            for step in 0..64 {
+                let h = 7.5 + (step as f64) * 0.25; // 7.5m .. 23.25m (covers every 1-3 story house/shop!)
+                let w = if zone == 2 { 15.0 } else { 18.0 };
+                let spec = EnterableSpec::from_dims(w, h, zone, arch as u8);
+                let mesh = build_hero_building_mesh(up, w, h, 0.0, 0.5, (zone as f32) * 8.0 + 1.0, arch as u8);
+                // Check every 0.35m vertical slice from `floor_y` to `body_top` is intersected by at least one solid triangle!
+                let mut y = spec.floor_y + 0.2;
+                while y < spec.body_top - 0.15 {
+                    let mut covered = false;
+                    for tri in mesh.opaque_indices.chunks_exact(3) {
+                        let y0 = mesh.opaque_verts[(tri[0] as usize) * HERO_VERTEX_STRIDE + 9] as f64;
+                        let y1 = mesh.opaque_verts[(tri[1] as usize) * HERO_VERTEX_STRIDE + 9] as f64;
+                        let y2 = mesh.opaque_verts[(tri[2] as usize) * HERO_VERTEX_STRIDE + 9] as f64;
+                        let ymin = y0.min(y1).min(y2);
+                        let ymax = y0.max(y1).max(y2);
+                        if ymin <= y && ymax >= y {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        covered,
+                        "floating roof / wall gap detected! arch={arch} height={h:.2} y={y:.2} (interior_top={:.2}, body_top={:.2})",
+                        spec.interior_top, spec.body_top
+                    );
+                    y += 0.35;
+                }
+            }
         }
     }
 }
