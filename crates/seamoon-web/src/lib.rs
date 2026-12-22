@@ -1,6 +1,7 @@
 //! Seamoon WASM Entrypoint (Rust + Raw WebGL2, ZERO Three.js!).
 
 mod atmosphere;
+mod dust;
 mod gl_utils;
 mod gpu_scatter;
 mod gpu_tiles;

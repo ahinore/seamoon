@@ -22,6 +22,7 @@ use web_sys::{
 };
 
 use crate::atmosphere::AtmosphereLuts;
+use crate::dust::DustParticleSystem;
 use crate::gl_utils::{
     bind_ubo_block, create_empty_vao, init_clip_control, link_program, probe_float_caps,
     update_f32_buffer_sub, upload_f32_buffer, upload_u16_buffer, ColorRenderTarget, FloatCaps,
@@ -31,10 +32,10 @@ use crate::gpu_scatter::GpuScatterSystem;
 use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
 use crate::shaders::{
-    actor_fs, actor_vs, bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, earth_fs,
-    earth_vs, grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs, present_sharpen_fs,
-    prop_fs, prop_vs, road_fs, road_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs, tree_fs, tree_vs,
-    voxel_bldg_vs, FULLSCREEN_TRI_VS,
+    actor_fs, actor_vs, bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, dust_fs,
+    dust_vs, earth_fs, earth_vs, grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs,
+    present_sharpen_fs, prop_fs, prop_vs, road_fs, road_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs,
+    tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -187,6 +188,7 @@ pub struct WebGlRenderer {
     road_prog: WebGlProgram,
     prop_prog: WebGlProgram,
     actor_prog: WebGlProgram,
+    dust_prog: WebGlProgram,
     grass_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
     bloom_down_prog: WebGlProgram,
@@ -229,6 +231,7 @@ pub struct WebGlRenderer {
     earth_centers: HashMap<TileKey, DVec3>,
     scatter: GpuScatterSystem,
     grass: GpuGrassField,
+    dust: DustParticleSystem,
 
     moon_fb_vao: WebGlVertexArrayObject,
     _moon_fb_vbo: WebGlBuffer,
@@ -298,6 +301,7 @@ impl WebGlRenderer {
         let road_prog = link_program(&gl, &road_vs(), &road_fs(), "roads")?;
         let prop_prog = link_program(&gl, &prop_vs(), &prop_fs(), "street_props")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
+        let dust_prog = link_program(&gl, &dust_vs(), &dust_fs(), "tire_dust")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
         let bloom_down_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_down_fs(), "bloom_down")?;
@@ -308,12 +312,12 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &actor_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
         for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog] {
@@ -338,6 +342,7 @@ impl WebGlRenderer {
         set_samplers(&road_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&prop_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
         set_samplers(&bloom_down_prog, &[("uSrcTex", 8)]);
@@ -428,6 +433,7 @@ impl WebGlRenderer {
         let moon_gpu = GpuTileLayer::new(&gl, BodyKind::Moon, m_res)?;
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
+        let dust = DustParticleSystem::new(&gl, mobile)?;
 
         let (fb_verts, fb_idx) = build_moon_fallback_mesh(20, 2600.0);
         let moon_fb_vao = gl.create_vertex_array().ok_or("moon_fb vao failed")?;
@@ -494,6 +500,7 @@ impl WebGlRenderer {
             road_prog,
             prop_prog,
             actor_prog,
+            dust_prog,
             grass_prog,
             cloud_prog,
             bloom_down_prog,
@@ -533,6 +540,7 @@ impl WebGlRenderer {
             earth_centers: HashMap::with_capacity(256),
             scatter,
             grass,
+            dust,
             moon_fb_vao,
             _moon_fb_vbo: moon_fb_vbo,
             _moon_fb_ibo: moon_fb_ibo,
@@ -733,9 +741,10 @@ impl WebGlRenderer {
             self.scatter.clear_frame();
             0
         };
-        // Update 1-draw-call 3D wind-animated grass ring + live voxel traffic/trains/pedestrians & 3rd-person player models!
+        // Update 1-draw-call 3D wind-animated grass ring + live voxel traffic/trains/pedestrians & tire dust!
         self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality);
         self.scatter.prepare_actors(gl, sim, earth_alt_km);
+        self.dust.update(gl, sim);
         let scatter_ms = (js_sys::Date::now() - t_sc0) as f32;
         let build_ms = (js_sys::Date::now() - t0) as f32;
         let t_draw0 = js_sys::Date::now();
@@ -1185,6 +1194,19 @@ impl WebGlRenderer {
             gl.bind_vertex_array(Some(&self.moon_fb_vao));
             gl.draw_elements_with_i32(GL::TRIANGLES, self.moon_fb_count, GL::UNSIGNED_SHORT, 0);
             draw_calls += 1;
+        }
+
+        // 4g. Volumetric Buggy Tire Dust, Lunar Regolith Plumes & Drift Tire Smoke (1 instanced draw call!)
+        if self.dust.inst_count > 0 {
+            gl.enable(GL::BLEND);
+            gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            gl.disable(GL::CULL_FACE);
+            gl.use_program(Some(&self.dust_prog));
+            draw_calls += self.dust.draw(gl);
+            gl.enable(GL::CULL_FACE);
+            gl.depth_mask(true);
+            gl.disable(GL::BLEND);
         }
 
         // 5. Low-Res Volumetric Cumulus Cloud Pass (skipped completely when clouds OFF or in space!)

@@ -2687,6 +2687,129 @@ void main() {
     )
 }
 
+/// Volumetric Instanced Tire Dust & Drift Smoke Billboard Vertex Shader!
+pub fn dust_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec2 aCorner;\n\
+         layout(location = 1) in vec4 iPosSize;\n\
+         layout(location = 2) in vec4 iColAlpha;\n\
+         layout(location = 3) in vec4 iRotLifeSeed;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         out vec2 vUv;\nout vec3 vWorld;\nout vec4 vColAlpha;\nout vec3 vLifeSeedSmoke;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  float sz = iPosSize.w;
+  float rot = iRotLifeSeed.x;
+  float cr = cos(rot), sr = sin(rot);
+  vec2 rc = vec2(aCorner.x * cr - aCorner.y * sr, aCorner.x * sr + aCorner.y * cr);
+
+  vec3 camRight = uCamRightAspect.xyz;
+  vec3 camUp = uCamUpPad.xyz;
+  vec3 up = uPlanetUpTime.xyz;
+  // Lift puff center gently above tire patch as it expands so it billows naturally above ground!
+  vec3 center = iPosSize.xyz + up * (sz * 0.34);
+  vec3 wPos = center + (camRight * rc.x + camUp * rc.y) * (sz * 0.55);
+
+  vec3 sunDir = uSunDirInt.xyz;
+  float camAltKm = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(camAltKm, 0.01)) + (center - uCamPosAlt.xyz) * 0.001;
+  float rKm = length(roKm);
+  float sunH = dot(up, sunDir);
+  vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
+  vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
+  float dayAmt = smoothstep(-0.14, 0.14, sunH);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
+
+  vUv = aCorner;
+  vWorld = wPos;
+  vColAlpha = iColAlpha;
+  vLifeSeedSmoke = iRotLifeSeed.yzw;
+  vSunLit = sunIrrad * cloudVis;
+  vAmbSky = max(skyMs * 0.58, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt);
+  gl_Position = uViewProj * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// Volumetric Instanced Tire Dust & Drift Smoke Fragment Shader:
+/// Procedural 3-octave billowing turbulence + hemisphere 3D puff self-shading + CSM shadows + backlit Mie glow!
+pub fn dust_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         in vec2 vUv;\nin vec3 vWorld;\nin vec4 vColAlpha;\nin vec3 vLifeSeedSmoke;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
+         out vec4 fragColor;\n{}",
+        r#"
+float dHash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float dNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(dHash(i), dHash(i + vec2(1.0, 0.0)), u.x),
+    mix(dHash(i + vec2(0.0, 1.0)), dHash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+
+float dFbm(vec2 p) {
+  float v = 0.0;
+  v += 0.54 * dNoise(p);
+  v += 0.30 * dNoise(p * 2.05 + vec2(11.3, 4.7));
+  v += 0.16 * dNoise(p * 4.20 + vec2(3.1, 19.8));
+  return v;
+}
+
+void main() {
+  float r2 = dot(vUv, vUv);
+  if (r2 >= 1.0) discard;
+  float r = sqrt(r2);
+
+  float life = vLifeSeedSmoke.x;
+  float seed = vLifeSeedSmoke.y;
+  float isSmoke = vLifeSeedSmoke.z;
+
+  // Organic swirling billowing cloud mask that curls & erodes cleanly from edges over lifetime!
+  vec2 q = vUv * mix(2.2, 3.1, life) + vec2(seed, seed * 0.71) + vec2(0.0, -life * 0.85);
+  float n = dFbm(q);
+  float radial = smoothstep(1.0, 0.16, r);
+  float erode = mix(0.20, 0.56, life);
+  float billow = smoothstep(erode, erode + 0.52, radial * (0.62 + 0.76 * n));
+  float alpha = billow * vColAlpha.a;
+  if (alpha <= 0.008) discard;
+
+  // Pseudo-3D spherical puff normal for volumetric top/bottom & side sunlight shading!
+  float nz = sqrt(max(0.0, 1.0 - r2));
+  vec3 N = normalize(
+    uCamRightAspect.xyz * (vUv.x * 0.75 + (n - 0.5) * 0.35)
+    + uCamUpPad.xyz * (vUv.y * 0.75 + (n - 0.5) * 0.35)
+    - uCamFwdFov.xyz * nz
+  );
+
+  vec3 sunDir = uSunDirInt.xyz;
+  vec3 V = normalize(uCamPosAlt.xyz - vWorld);
+  float sunVis = sampleSunShadow(vWorld, uPlanetUpTime.xyz, sunDir);
+  // Wrap diffuse + Mie forward-scattering warm backlit halo!
+  float wrapNdl = clamp(dot(N, sunDir) * 0.52 + 0.48, 0.0, 1.0);
+  float fwdScatter = pow(max(dot(-V, sunDir), 0.0), 3.5) * (0.55 + 0.35 * isSmoke);
+  vec3 lit = vSunLit * sunVis * (wrapNdl * 0.92 + fwdScatter * (1.0 - alpha * 0.45)) + vAmbSky * 1.15;
+
+  vec3 col = vColAlpha.rgb * lit;
+  fragColor = vec4(max(col, vec3(0.0)), alpha);
+}
+"#
+    )
+}
+
 /// 1-Draw-Call Batched 3D Streetscape Props Vertex Shader (10-float stride: pos3 + norm3 + colEmis4).
 pub fn prop_vs() -> String {
     format!(
@@ -3551,6 +3674,80 @@ void main() {
 
 pub fn shadow_fs() -> String {
     "#version 300 es\nprecision highp float;\nvoid main() {}\n".to_string()
+}
+
+/// Depth-only vertex shader for Instanced Voxel Actors (Player Buggy, Player Airplane, Cars, Trains, Pedestrians)
+/// in Cascaded Shadow Maps — matches `actor_vs` morph & walking animation 1:1!
+pub fn shadow_actor_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\n\
+         layout(location = 2) in vec4 aColFlag;\n\
+         layout(location = 3) in vec4 iPosScale;\n\
+         layout(location = 4) in vec4 iFwdPhase;\n\
+         layout(location = 5) in vec4 iUpPad;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform mat4 uLightVP;\n{}",
+        r#"
+void main() {
+  vec3 fwd = normalize(iFwdPhase.xyz);
+  vec3 up0 = normalize(iUpPad.xyz);
+  vec3 right = normalize(cross(fwd, up0));
+  vec3 trueUp = normalize(cross(right, fwd));
+
+  vec3 lp = aPos;
+  float flag = aColFlag.a;
+  if (flag < -1.5) {
+    float sgn = (flag < -2.5) ? -1.0 : 1.0;
+    float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * 0.48 * sgn;
+    float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
+    float dy = lp.y - pivotY;
+    float ca = cos(ang), sa = sin(ang);
+    lp.y = pivotY + dy * ca - lp.z * sa;
+    lp.z = dy * sa + lp.z * ca;
+  }
+
+  float morph = iUpPad.w;
+  if (morph > 0.001) {
+    float m = clamp(morph, 0.0, 1.0);
+    float wOpen = smoothstep(0.14, 0.94, m);
+    float tOpen = smoothstep(0.22, 0.98, m);
+    float fOpen = smoothstep(0.0, 0.72, m);
+    if (abs(lp.x) > 0.82 && lp.z > -3.5) {
+      float sx = sign(lp.x);
+      float spanOut = abs(lp.x) - 0.80;
+      lp.x = sx * (0.76 + spanOut * wOpen);
+      lp.z -= (1.0 - wOpen) * spanOut * 0.28;
+      lp.y -= (1.0 - wOpen) * 0.14;
+    } else if (lp.z < -3.5) {
+      lp.x *= mix(0.22, 1.0, tOpen);
+      if (lp.y > 0.45) {
+        lp.y = mix(0.32, lp.y, tOpen);
+      }
+    }
+    lp.z *= mix(0.42, 1.0, fOpen);
+    lp.xy *= mix(0.68, 1.0, fOpen);
+  } else if (morph < -0.001) {
+    float m = clamp(-morph, 0.0, 1.0);
+    float wRetract = smoothstep(0.0, 0.62, m);
+    float sRetract = smoothstep(0.05, 0.55, m);
+    float cShrink = smoothstep(0.24, 1.0, m);
+    if (lp.y < 0.78 && abs(lp.x) > 0.78) {
+      lp.x *= mix(1.0, 0.42, wRetract);
+      lp.y += wRetract * 0.50;
+    } else if (lp.z < -1.75 && lp.y > 0.96) {
+      lp.y = mix(lp.y, 0.96, sRetract);
+    }
+    lp.xy = vec2(lp.x * mix(1.0, 0.44, cShrink), 0.78 + (lp.y - 0.78) * mix(1.0, 0.46, cShrink));
+    lp.z *= mix(1.0, 0.62, cShrink);
+  }
+
+  float sc = iPosScale.w;
+  vec3 wPos = iPosScale.xyz + (right * lp.x + trueUp * lp.y + fwd * lp.z) * sc;
+  gl_Position = uLightVP * vec4(wPos, 1.0);
+}
+"#
+    )
 }
 
 /// FSR2-Inspired Temporal Anti-Aliasing (TAA) Resolve Pass:

@@ -7,7 +7,7 @@
 //! - World-anchored `f64` texel snapping eliminates shadow-edge crawling/swimming while moving!
 //! - Total VRAM: ~6 MB desktop (`1024² × 3` `DEPTH16`), ~1.5 MB mobile (`512² × 3` `DEPTH16`).
 
-use seamoon_core::flight::FlightSim;
+use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::{DVec3, Mat4};
 use seamoon_core::tiles::TileKey;
 use web_sys::{
@@ -18,7 +18,7 @@ use web_sys::{
 use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
 use crate::gpu_scatter::GpuScatterSystem;
 use crate::gpu_tiles::GpuTileLayer;
-use crate::shaders::{hero_shadow_vs, shadow_fs, shadow_inst_vs, shadow_terrain_vs};
+use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_terrain_vs};
 
 pub const CASCADE_COUNT: usize = 3;
 pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
@@ -39,6 +39,8 @@ pub struct ShadowCascades {
     u_inst_vp: Option<WebGlUniformLocation>,
     hero_prog: WebGlProgram,
     u_hero_vp: Option<WebGlUniformLocation>,
+    actor_prog: WebGlProgram,
+    u_actor_vp: Option<WebGlUniformLocation>,
 
     saved_snap_body: [DVec3; CASCADE_COUNT],
     saved_sun: [DVec3; CASCADE_COUNT],
@@ -113,12 +115,15 @@ impl ShadowCascades {
         let inst_prog = link_program(gl, &shadow_inst_vs(), &fs, "shadow_inst")?;
         bind_ubo_block(gl, &inst_prog, "FrameUBO", 0);
         let hero_prog = link_program(gl, &hero_shadow_vs(), &fs, "shadow_hero")?;
+        let actor_prog = link_program(gl, &shadow_actor_vs(), &fs, "shadow_actor")?;
+        bind_ubo_block(gl, &actor_prog, "FrameUBO", 0);
 
         let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
         let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
         let u_terrain_morph = gl.get_uniform_location(&terrain_prog, "uTileMorph");
         let u_inst_vp = gl.get_uniform_location(&inst_prog, "uLightVP");
         let u_hero_vp = gl.get_uniform_location(&hero_prog, "uLightVP");
+        let u_actor_vp = gl.get_uniform_location(&actor_prog, "uLightVP");
 
         Ok(Self {
             size,
@@ -134,6 +139,8 @@ impl ShadowCascades {
             u_inst_vp,
             hero_prog,
             u_hero_vp,
+            actor_prog,
+            u_actor_vp,
             saved_snap_body: [DVec3::ZERO; CASCADE_COUNT],
             saved_sun: [DVec3::Y; CASCADE_COUNT],
             saved_l_right: [DVec3::X; CASCADE_COUNT],
@@ -252,9 +259,11 @@ impl ShadowCascades {
             } else {
                 f64::INFINITY
             };
-            // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero orbital drift!):
+            // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero orbital drift!).
+            // Keep C0 updated every single frame in 3rd-person Buggy/Cruise so player craft shadows glide at 60 FPS!
+            let moving_craft = sim.third_person && (sim.mode == FlightMode::Buggy || sim.mode == FlightMode::Cruise);
             let should_update = match c {
-                0 => sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
+                0 => moving_craft || sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
                 1 => sun_changed || moved_dist > 60.0 || (self.frame % 5) == 2,
                 _ => sun_changed || moved_dist > 280.0 || (self.frame % 12) == 7,
             };
@@ -414,6 +423,28 @@ impl ShadowCascades {
                             gl.enable(GL::CULL_FACE);
                         }
                     }
+                }
+
+                // 3. Cast crisp real-time shadows from Voxel Actors (Player Buggy, Player Airplane,
+                //    Cars, Buses, Trucks, Multi-Car Trains & Pedestrians) on BOTH Earth & Moon!
+                if c <= 1 && scatter.actors.iter().any(|a| a.inst_count > 0) {
+                    gl.disable(GL::CULL_FACE);
+                    gl.use_program(Some(&self.actor_prog));
+                    gl.uniform_matrix4fv_with_f32_array(self.u_actor_vp.as_ref(), false, &l_vp_draw.0);
+                    for actor in &scatter.actors {
+                        if actor.inst_count > 0 {
+                            gl.bind_vertex_array(Some(&actor.vao));
+                            gl.draw_elements_instanced_with_i32(
+                                GL::TRIANGLES,
+                                actor.index_count,
+                                GL::UNSIGNED_SHORT,
+                                0,
+                                actor.inst_count,
+                            );
+                            draw_calls += 1;
+                        }
+                    }
+                    gl.enable(GL::CULL_FACE);
                 }
             }
 

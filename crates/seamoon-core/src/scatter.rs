@@ -127,9 +127,24 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     out.prop_lights.extend(lm.lights);
     let mut lm_footprints = lm.footprints;
 
-    // Build Train Stations, Intra-City / Inter-City Railways, Level Crossings (`踏切`) & Port Freight Rail Spurs!
-    if has_roads || !lm.access_points.is_empty() {
-        let rail = build_cell_rail_network(
+    // Connect drivable asphalt access roads directly to coastal ports, industrial plants & stadiums FIRST
+    // so the Railway Network knows every road and automatically emits flush `踏切` or elevated `高架`!
+    for &(ax, az, is_ind) in &lm.access_points {
+        road_net.connect_access_road(
+            &terrain_cache,
+            cell_center,
+            cd,
+            ax,
+            az,
+            if is_ind { RoadKind::Arterial } else { RoadKind::Local },
+        );
+    }
+    has_roads = !road_net.segments.is_empty();
+
+    // Build Train Stations, Intra-City / Inter-City Railways, Grade-Separated Overpasses (`高架`),
+    // Level Crossings (`踏切`) & Port Freight Rail Spurs!
+    let rail = if has_roads || !lm.access_points.is_empty() {
+        let r = build_cell_rail_network(
             key,
             &terrain_cache,
             &road_net.segments,
@@ -141,31 +156,26 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             r_north,
             mobile,
         );
-        if !rail.indices.is_empty() {
+        if !r.indices.is_empty() {
             let base_v = (out.landmark_verts.len() / crate::street_props::PROP_VERTEX_STRIDE) as u32;
-            out.landmark_verts.extend_from_slice(&rail.verts);
-            out.landmark_indices.extend(rail.indices.iter().map(|&ix| ix + base_v));
+            out.landmark_verts.extend_from_slice(&r.verts);
+            out.landmark_indices.extend(r.indices.iter().map(|&ix| ix + base_v));
         }
-        out.prop_lights.extend(rail.lights);
-        lm_footprints.extend_from_slice(&rail.footprints);
-        out.rail_tracks = rail.tracks;
+        out.prop_lights.extend(r.lights.iter().copied());
+        lm_footprints.extend_from_slice(&r.footprints);
+        out.rail_tracks = r.tracks.clone();
 
-        // Connect drivable asphalt access roads directly to every coastal port, industrial plant, stadium & train station!
-        for &(ax, az, is_ind) in &lm.access_points {
-            road_net.connect_access_road(
-                &terrain_cache,
-                cell_center,
-                cd,
-                ax,
-                az,
-                if is_ind { RoadKind::Arterial } else { RoadKind::Local },
-            );
-        }
-        for &(sx, sz) in &rail.station_points {
-            road_net.connect_access_road(&terrain_cache, cell_center, cd, sx - 16.0, sz, RoadKind::Arterial);
+        for &(fx, fz) in &r.station_points {
+            // Only connect station forecourt access road if the straight spur won't cross onto the rails!
+            if r.is_clear_of_rails(fx, fz, 4.0, 2.0) {
+                road_net.connect_access_road(&terrain_cache, cell_center, cd, fx, fz, RoadKind::Arterial);
+            }
         }
         has_roads = !road_net.segments.is_empty();
-    }
+        r
+    } else {
+        crate::rail_net::CellRailNetwork::default()
+    };
 
     if has_roads {
         let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;
@@ -264,7 +274,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                                     let spread = if in_greenbelt { 20.0 } else { 14.0 };
                                     let t_ox = px0 + (hash3a(lot_i, pi, 11, lot_seed) - 0.5) * spread;
                                     let t_oz = pz0 + (hash3a(lot_i, pi, 19, lot_seed) - 0.5) * spread;
-                                    if !road_net.is_clear_of_roads(t_ox, t_oz, 3.0, 2.5) {
+                                    if !road_net.is_clear_of_roads(t_ox, t_oz, 3.0, 2.5)
+                                        || !rail.is_clear_of_rails(t_ox, t_oz, 3.0, 3.5)
+                                    {
                                         continue;
                                     }
                                     let td = cd.scale(R_EARTH).add(r_east.scale(t_ox)).add(r_north.scale(t_oz)).normalize();
@@ -340,8 +352,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                             continue;
                         }
 
-                        // 1. STRICT ZERO-ROAD-OVERLAP TEST against EVERY road, arterial, highway, bridge, junction & portal!
+                        // 1. STRICT ZERO-ROAD & ZERO-RAILWAY OVERLAP TEST against EVERY road, bridge,
+                        //    junction, portal & railway track corridor!
                         if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 3.2) {
+                            continue;
+                        }
+                        if !rail.is_clear_of_rails(bx, bz, bldg_rad, 5.2) {
                             continue;
                         }
                         // 2. STRICT ZERO-BUILDING-OVERLAP TEST against previously placed buildings!
@@ -471,12 +487,15 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     if th < 18.0 || th > 2800.0 {
                         continue;
                     }
-                    // Keep inter-city expressways, arterial roads & landmark plazas 100% clear of forest trees!
-                    if has_roads || !lm_footprints.is_empty() {
+                    // Keep inter-city expressways, arterial roads, railway tracks & landmark plazas 100% clear of forest trees!
+                    if has_roads || !lm_footprints.is_empty() || !rail.rail_segments.is_empty() {
                         let trel_tmp = td.scale(R_EARTH).sub(cell_center);
                         let tx_r = trel_tmp.dot(r_east);
                         let tz_r = trel_tmp.dot(r_north);
                         if has_roads && !road_net.is_clear_of_roads(tx_r, tz_r, 3.8, 3.5) {
+                            continue;
+                        }
+                        if !rail.is_clear_of_rails(tx_r, tz_r, 3.8, 4.0) {
                             continue;
                         }
                         if lm_footprints.iter().any(|&(lx, lz, lr)| (tx_r - lx).hypot(tz_r - lz) < lr + 4.0) {
