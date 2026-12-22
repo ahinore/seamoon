@@ -2545,8 +2545,29 @@ void main() {
   vec3 ln = aNormal;
   float flag = aColFlag.a;
 
-  // Smooth GPU-animated walking stride for voxel pedestrian arms & legs (`flag = -2 / -3`)!
-  if (flag < -1.5) {
+  // Smooth GPU-animated wheel spin & front-wheel steering for PlayerBuggy (`flag = -4..-7`),
+  // and walking stride for voxel pedestrian arms & legs (`flag = -2 / -3`)!
+  if (flag < -3.5) {
+    float wx = (flag < -4.5 && flag > -5.5) || (flag < -6.5) ? 1.02 : -1.02;
+    float wz = (flag > -5.5) ? 1.38 : -1.38;
+    float wy = 0.38;
+    vec3 rel = lp - vec3(wx, wy, wz);
+    float wheelPack = iTintPad.w;
+    float spinAng = fract(wheelPack) * 6.2831853;
+    float cs = cos(spinAng), sn = sin(spinAng);
+    // 1. Spin wheel smoothly around local axle (+X) so top rolls forward (+Z)!
+    rel = vec3(rel.x, rel.y * cs - rel.z * sn, rel.y * sn + rel.z * cs);
+    ln = vec3(ln.x, ln.y * cs - ln.z * sn, ln.y * sn + ln.z * cs);
+    // 2. Steer Front-Left (-4) & Front-Right (-5) wheels around kingpin (+Y) matching steering angle!
+    if (flag > -5.5) {
+      float steerNorm = floor(wheelPack) / 4095.0;
+      float steerAng = (steerNorm * 2.0 - 1.0) * 0.70;
+      float cy = cos(steerAng), sy = sin(steerAng);
+      rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
+      ln = vec3(ln.x * cy + ln.z * sy, ln.y, -ln.x * sy + ln.z * cy);
+    }
+    lp = vec3(wx, wy, wz) + rel;
+  } else if (flag < -1.5) {
     float sgn = (flag < -2.5) ? -1.0 : 1.0;
     float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * 0.48 * sgn;
     float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
@@ -2609,7 +2630,7 @@ void main() {
   vec3 col = aColFlag.rgb;
   if (flag < -0.5 && flag > -1.5) {
     col *= iTintPad.rgb; // painted car/bus/truck/train/jacket body!
-  } else if (flag < -1.5 && aPos.y > 0.79) {
+  } else if (flag < -1.5 && flag > -3.5 && aPos.y > 0.79) {
     col *= iTintPad.rgb; // painted pedestrian sleeves!
   }
 
@@ -3686,6 +3707,7 @@ pub fn shadow_actor_vs() -> String {
          layout(location = 3) in vec4 iPosScale;\n\
          layout(location = 4) in vec4 iFwdPhase;\n\
          layout(location = 5) in vec4 iUpPad;\n\
+         layout(location = 6) in vec4 iTintPad;\n\
          {FRAME_UBO_GLSL}\n\
          uniform mat4 uLightVP;\n{}",
         r#"
@@ -3697,7 +3719,23 @@ void main() {
 
   vec3 lp = aPos;
   float flag = aColFlag.a;
-  if (flag < -1.5) {
+  if (flag < -3.5) {
+    float wx = (flag < -4.5 && flag > -5.5) || (flag < -6.5) ? 1.02 : -1.02;
+    float wz = (flag > -5.5) ? 1.38 : -1.38;
+    float wy = 0.38;
+    vec3 rel = lp - vec3(wx, wy, wz);
+    float wheelPack = iTintPad.w;
+    float spinAng = fract(wheelPack) * 6.2831853;
+    float cs = cos(spinAng), sn = sin(spinAng);
+    rel = vec3(rel.x, rel.y * cs - rel.z * sn, rel.y * sn + rel.z * cs);
+    if (flag > -5.5) {
+      float steerNorm = floor(wheelPack) / 4095.0;
+      float steerAng = (steerNorm * 2.0 - 1.0) * 0.70;
+      float cy = cos(steerAng), sy = sin(steerAng);
+      rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
+    }
+    lp = vec3(wx, wy, wz) + rel;
+  } else if (flag < -1.5) {
     float sgn = (flag < -2.5) ? -1.0 : 1.0;
     float ang = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * 0.48 * sgn;
     float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;

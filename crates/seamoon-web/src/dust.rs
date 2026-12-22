@@ -146,7 +146,8 @@ impl DustParticleSystem {
 
         let body_center = if sim.on_moon { sim.moon_center } else { DVec3::ZERO };
 
-        // 1. Emit new dust / tire smoke puffs from Buggy rear tires (and landing impact bursts!)
+        // 1. Emit new dust / tire smoke puffs ONLY when tires are actually slipping (drift, handbrake,
+        //    hard launch / turbo wheelspin, hard braking lock-up) or on jump/transform touchdown impact!
         if sim.mode == FlightMode::Buggy && sim.vehicle.pos_abs.len_sq() > 1.0 {
             let v = &sim.vehicle;
             let pos_body = v.pos_abs.sub(body_center);
@@ -155,31 +156,22 @@ impl DustParticleSystem {
             let b_up = v.body_up;
             let right = fwd.cross(b_up).normalize();
             let speed = v.speed_mps;
-            let is_drift = v.is_drifting || (v.handbrake && speed > 4.5);
-            let hard_brake = v.brake > 0.45 && speed > 10.0;
+            let slip_k = v.wheel_slip;
 
-            // Surface-aware base dust/smoke palette
-            let (base_col, is_smoke_val, base_op, emit_rate) = if sim.on_moon {
-                if speed > 1.3 {
-                    let rate = (10.0 + speed * 2.1 + if v.turbo { 18.0 } else { 0.0 }).min(68.0);
-                    ([0.66f32, 0.67, 0.70], 0.0f32, (0.34 + speed * 0.014).min(0.66) as f32, rate)
-                } else {
-                    ([0.66, 0.67, 0.70], 0.0, 0.0, 0.0)
-                }
+            // Surface-aware palette — strictly ZERO emission during steady grip driving (`slip_k <= 0.05`)!
+            let (base_col, is_smoke_val, base_op, emit_rate) = if slip_k <= 0.05 {
+                ([0.58f32, 0.49, 0.35], 0.0f32, 0.0f32, 0.0f64)
+            } else if sim.on_moon {
+                let rate = (18.0 + slip_k * 56.0 + speed * 0.8).min(78.0);
+                let op = (0.34 + slip_k * 0.34).min(0.68) as f32;
+                ([0.66f32, 0.67, 0.70], 0.0f32, op, rate)
             } else if v.on_road {
-                if is_drift || hard_brake {
-                    let slip_k = (v.drift_deg / 32.0).clamp(0.35, 1.0);
-                    let rate = (34.0 + speed * 1.4 + slip_k * 36.0).min(92.0);
-                    ([0.85f32, 0.86, 0.89], 1.0f32, (0.48 + slip_k * 0.28).min(0.76) as f32, rate)
-                } else if speed > 16.0 {
-                    // Subtle high-speed road wake mist
-                    let rate = ((speed - 16.0) * 0.75).min(24.0);
-                    ([0.65f32, 0.64, 0.60], 0.35f32, (0.14 + (speed - 16.0) * 0.003).min(0.24) as f32, rate)
-                } else {
-                    ([0.65, 0.64, 0.60], 0.0, 0.0, 0.0)
-                }
-            } else if speed > 1.6 {
-                // Off-road rally dust (coastal sand vs earthy dirt/grass vs alpine snow!)
+                // Thick curling white-grey tire smoke on asphalt during drift / burnout launch / hard brake!
+                let rate = (26.0 + slip_k * 64.0 + speed * 0.65).min(95.0);
+                let op = (0.40 + slip_k * 0.36).min(0.76) as f32;
+                ([0.85f32, 0.86, 0.89], 1.0f32, op, rate)
+            } else {
+                // Off-road wheelspin / drift dust (coastal sand vs earthy dirt/grass vs alpine snow!)
                 let col = if sim.altitude_m > 1450.0 {
                     [0.88f32, 0.91, 0.95]
                 } else if v.grip_mu < 0.72 {
@@ -187,12 +179,9 @@ impl DustParticleSystem {
                 } else {
                     [0.58f32, 0.49, 0.35]
                 };
-                let boost_add = if v.turbo { 22.0 } else { 0.0 } + if is_drift { 26.0 } else { 0.0 };
-                let rate = (12.0 + speed * 2.15 + boost_add).min(92.0);
-                let op = (0.36 + speed * 0.015 + if is_drift { 0.16 } else { 0.0 }).min(0.74) as f32;
+                let rate = (22.0 + slip_k * 66.0 + speed * 0.8).min(95.0);
+                let op = (0.36 + slip_k * 0.38).min(0.74) as f32;
                 (col, 0.0f32, op, rate)
-            } else {
-                ([0.58, 0.49, 0.35], 0.0, 0.0, 0.0)
             };
 
             // Touchdown impact dust burst when landing from a jump or Airplane -> Buggy drop!

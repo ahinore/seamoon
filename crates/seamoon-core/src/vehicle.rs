@@ -48,6 +48,10 @@ pub struct VehicleState {
     pub yaw_rate: f64,
     /// Current front-wheel steering angle (rad; >0 = steered right).
     pub steer_angle: f64,
+    /// Accumulated rolling wheel rotation angle (rad, `[0, 2π)`) for animated 3D spinning tires!
+    pub wheel_spin_rad: f64,
+    /// Instantaneous tire slip / wheelspin intensity (`0.0` = clean grip cruise, `0.2..1.0` = peeling out / drifting / hard braking)!
+    pub wheel_slip: f64,
 
     // Powertrain & telemetry
     pub throttle: f64,
@@ -96,6 +100,8 @@ impl Default for VehicleState {
             chassis_alt: 0.0,
             yaw_rate: 0.0,
             steer_angle: 0.0,
+            wheel_spin_rad: 0.0,
+            wheel_slip: 0.0,
             throttle: 0.0,
             brake: 0.0,
             handbrake: false,
@@ -666,6 +672,21 @@ impl VehicleState {
             let new_up = pos_base.sub(body_center).normalize();
             pos_base = body_center.add(new_up.scale(planet_r + self.chassis_alt));
 
+            // Advance animated 3D tire spin angle (`omega = v_long / WHEEL_R`, boosted during wheelspin launch,
+            // slowed slightly on locked hard braking / handbrake!)
+            let launch_spin = self.grounded
+                && throttle > 0.72
+                && ((self.turbo && speed < 48.0) || (speed < 18.0 && self.gear <= 2));
+            let spin_mult = if launch_spin {
+                1.55
+            } else if brake > 0.55 && speed > 6.5 {
+                0.35
+            } else {
+                1.0
+            };
+            let wheel_omega = (v_long / WHEEL_R) * spin_mult;
+            self.wheel_spin_rad = (self.wheel_spin_rad + wheel_omega * hdt).rem_euclid(std::f64::consts::TAU);
+
             last_accel_long = ax_local;
             last_accel_lat = ay_local;
         }
@@ -689,6 +710,31 @@ impl VehicleState {
         };
         self.drift_deg = slip_rad.abs().to_degrees();
         self.is_drifting = self.grounded && self.speed_mps > 7.5 && self.drift_deg > 10.0;
+
+        // Compute physical tire slip / wheelspin intensity (`0.0` during normal steady driving!):
+        // Smoke & dust emit ONLY during actual tire slip: drift, handbrake slide, hard launch/turbo peel-out, or hard braking!
+        let mut slip_amt = 0.0f64;
+        if self.grounded {
+            if self.is_drifting {
+                slip_amt = slip_amt.max(((self.drift_deg - 8.0) / 26.0).clamp(0.32, 1.0));
+            }
+            if self.handbrake && self.speed_mps > 3.2 {
+                slip_amt = slip_amt.max((self.speed_mps / 14.0).clamp(0.38, 1.0));
+            }
+            // Hard launch / turbo wheelspin (high throttle + strong forward accel or low-gear peel-out!)
+            if self.throttle > 0.72 && self.speed_mps > 0.6 {
+                if self.turbo && (last_accel_long > 4.2 || self.speed_mps < 26.0) {
+                    slip_amt = slip_amt.max((0.55 + (last_accel_long / 14.0).clamp(0.0, 0.45)).min(1.0));
+                } else if self.gear <= 2 && last_accel_long > 5.0 && self.speed_mps < 16.0 {
+                    slip_amt = slip_amt.max(((last_accel_long - 4.5) / 5.5).clamp(0.28, 0.85));
+                }
+            }
+            // Hard braking tire lock-up
+            if self.brake > 0.55 && self.speed_mps > 6.5 {
+                slip_amt = slip_amt.max(((self.brake - 0.50) * 1.6 * (self.speed_mps / 18.0).min(1.0)).clamp(0.30, 0.92));
+            }
+        }
+        self.wheel_slip = slip_amt;
 
         // Dynamic body pitch (nose up on hard accel, nose dive on hard braking) & outward corner roll
         let target_bp = (last_accel_long * 0.0068).clamp(-0.068, 0.055);

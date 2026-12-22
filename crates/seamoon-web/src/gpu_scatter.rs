@@ -7,8 +7,9 @@ use std::collections::{HashMap, HashSet};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
-    build_all_actor_meshes, populate_cell_living_actors, push_actor_instance_morph, ActorKind,
-    ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
+    build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_living_actors,
+    push_actor_instance_full, push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE,
+    ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
@@ -803,7 +804,11 @@ impl GpuScatterSystem {
                         0.0
                     };
                     let morph_pack = if m > 0.005 { -m } else { 0.0 };
-                    push_actor_instance_morph(
+                    let wheel_pack = pack_buggy_wheel_state(
+                        (sim.vehicle.steer_angle * 1.12).clamp(-0.68, 0.68),
+                        sim.vehicle.wheel_spin_rad,
+                    );
+                    push_actor_instance_full(
                         &mut self.actor_scratch[ActorKind::PlayerBuggy as usize],
                         buggy_pos.sub(sim.origin),
                         1.0,
@@ -812,6 +817,7 @@ impl GpuScatterSystem {
                         up,
                         morph_pack,
                         [0.92, 0.18, 0.16], // vibrant rally crimson-red!
+                        wheel_pack,
                     );
                 }
                 if m > 0.015 {

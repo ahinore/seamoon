@@ -89,6 +89,153 @@ impl VoxelActorBuilder {
         self.push_quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0], col, flag);
     }
 
+    /// Push a quad whose triangle winding is automatically verified outward-facing in `actor_vs` space!
+    #[inline]
+    fn push_quad_auto(&mut self, p: [[f32; 3]; 4], n: [f32; 3], col: [f32; 3], flag: f32) {
+        let base = (self.verts.len() / ACTOR_VERTEX_STRIDE) as u16;
+        for pt in p {
+            self.verts.extend_from_slice(&[
+                pt[0], pt[1], pt[2], n[0], n[1], n[2], col[0], col[1], col[2], flag,
+            ]);
+        }
+        // In local right-handed coords, `actor_vs` reflects with det = -1, so outward CCW in world space
+        // corresponds to `cross(p1-p0, p2-p0).dot(n) < 0` in local coords!
+        let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+        let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+        let cx = e1[1] * e2[2] - e1[2] * e2[1];
+        let cy = e1[2] * e2[0] - e1[0] * e2[2];
+        let cz = e1[0] * e2[1] - e1[1] * e2[0];
+        let dot = cx * n[0] + cy * n[1] + cz * n[2];
+        if dot < 0.0 {
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        } else {
+            self.indices
+                .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
+    }
+
+    /// Add a round 12-sided cylindrical wheel with alternating tread blocks, recessed hub dish &
+    /// 5 bold rotating alloy spokes so wheel spin & front-wheel steering are unmistakably visible!
+    #[allow(clippy::too_many_arguments)]
+    fn add_round_wheel(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        r_tire: f32,
+        r_rim: f32,
+        half_w: f32,
+        outer_sign: f32,
+        rim_col: [f32; 3],
+        flag: f32,
+    ) {
+        const SIDES: usize = 12;
+        let x0 = cx - half_w;
+        let x1 = cx + half_w;
+        let tread_dark = [0.08, 0.09, 0.10];
+        let tread_rib = [0.16, 0.17, 0.19];
+        let sidewall = [0.10, 0.11, 0.12];
+        let dish_col = [0.19, 0.20, 0.23];
+
+        for i in 0..SIDES {
+            let a0 = (i as f32) * std::f32::consts::TAU / (SIDES as f32);
+            let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (SIDES as f32);
+            let am = 0.5 * (a0 + a1);
+            let (s0, c0) = a0.sin_cos();
+            let (s1, c1) = a1.sin_cos();
+            let (sm, cm) = am.sin_cos();
+
+            let ty0 = cy + r_tire * s0;
+            let tz0 = cz + r_tire * c0;
+            let ty1 = cy + r_tire * s1;
+            let tz1 = cz + r_tire * c1;
+
+            let ry0 = cy + r_rim * s0;
+            let rz0 = cz + r_rim * c0;
+            let ry1 = cy + r_rim * s1;
+            let rz1 = cz + r_rim * c1;
+
+            // Outer cylindrical tread facet (alternating dark/ribbed rubber so spin is visible on tread too!)
+            let t_col = if i % 2 == 0 { tread_dark } else { tread_rib };
+            self.push_quad_auto(
+                [[x0, ty0, tz0], [x1, ty0, tz0], [x1, ty1, tz1], [x0, ty1, tz1]],
+                [0.0, sm, cm],
+                t_col,
+                flag,
+            );
+
+            // Both sidewalls (`r_rim .. r_tire`) + inner recessed rim disk (`0 .. r_rim`)
+            for &(xs, nx) in &[(x0, -1.0f32), (x1, 1.0f32)] {
+                self.push_quad_auto(
+                    [[xs, ry0, rz0], [xs, ty0, tz0], [xs, ty1, tz1], [xs, ry1, rz1]],
+                    [nx, 0.0, 0.0],
+                    sidewall,
+                    flag,
+                );
+                let hub_r = r_rim * 0.28;
+                let hy0 = cy + hub_r * s0;
+                let hz0 = cz + hub_r * c0;
+                let hy1 = cy + hub_r * s1;
+                let hz1 = cz + hub_r * c1;
+                self.push_quad_auto(
+                    [[xs, hy0, hz0], [xs, ry0, rz0], [xs, ry1, rz1], [xs, hy1, hz1]],
+                    [nx, 0.0, 0.0],
+                    dish_col,
+                    flag,
+                );
+                // Bright gold/silver outer rim lip ring
+                let lip_r = r_rim * 0.84;
+                let ly0 = cy + lip_r * s0;
+                let lz0 = cz + lip_r * c0;
+                let ly1 = cy + lip_r * s1;
+                let lz1 = cz + lip_r * c1;
+                let xs_lip = xs + nx * 0.012;
+                self.push_quad_auto(
+                    [[xs_lip, ly0, lz0], [xs_lip, ry0, rz0], [xs_lip, ry1, rz1], [xs_lip, ly1, lz1]],
+                    [nx, 0.0, 0.0],
+                    rim_col,
+                    flag,
+                );
+            }
+        }
+
+        // 5 Bold Raised 3D Rotating Spokes + Center Hub Cap on the outer wheel face!
+        let x_face_in = cx + outer_sign * (half_w - 0.01);
+        let x_face_out = cx + outer_sign * (half_w + 0.028);
+        let (sx0, sx1) = if x_face_in < x_face_out {
+            (x_face_in, x_face_out)
+        } else {
+            (x_face_out, x_face_in)
+        };
+        // Center hub cap
+        self.add_box(sx0, sx1, cy - 0.075, cy + 0.075, cz - 0.075, cz + 0.075, rim_col, flag);
+        // 5 radial spokes (`k = 0..5`)
+        for k in 0..5 {
+            let ang = (k as f32) * std::f32::consts::TAU / 5.0;
+            let (sa, ca) = ang.sin_cos();
+            let perp_y = -ca * 0.036;
+            let perp_z = sa * 0.036;
+            let r_in = 0.04;
+            let r_out = r_rim * 0.94;
+            let p0y = cy + r_in * sa - perp_y;
+            let p0z = cz + r_in * ca - perp_z;
+            let p1y = cy + r_in * sa + perp_y;
+            let p1z = cz + r_in * ca + perp_z;
+            let p2y = cy + r_out * sa + perp_y;
+            let p2z = cz + r_out * ca + perp_z;
+            let p3y = cy + r_out * sa - perp_y;
+            let p3z = cz + r_out * ca - perp_z;
+            let xf = if outer_sign > 0.0 { sx1 } else { sx0 };
+            self.push_quad_auto(
+                [[xf, p0y, p0z], [xf, p1y, p1z], [xf, p2y, p2z], [xf, p3y, p3z]],
+                [outer_sign, 0.0, 0.0],
+                rim_col,
+                flag,
+            );
+        }
+    }
+
     fn finish(self) -> (Vec<f32>, Vec<u16>) {
         (self.verts, self.indices)
     }
@@ -291,12 +438,16 @@ fn build_voxel_player_buggy() -> (Vec<f32>, Vec<u16>) {
     b.add_box(0.46, 0.88, 0.58, 0.82, 2.22, 2.32, head, 1.0);
     b.add_box(-0.42, 0.42, 0.44, 0.56, 2.26, 2.34, head, 1.0);
     b.add_box(-0.92, 0.92, 0.64, 0.84, -2.32, -2.22, tail, 2.0);
-    // 4 Chunky Off-Road / Rally Tires with Gold Alloy Rims
-    for &(wx, wz) in &[(-1.02, 1.38), (1.02, 1.38), (-1.02, -1.38), (1.02, -1.38)] {
-        let x0 = if wx < 0.0 { wx - 0.20 } else { wx - 0.22 };
-        let x1 = if wx < 0.0 { wx + 0.22 } else { wx + 0.20 };
-        b.add_box(x0, x1, 0.0, 0.76, wz - 0.38, wz + 0.38, tire, 0.0);
-        b.add_box(x0 - 0.02, x1 + 0.02, 0.20, 0.56, wz - 0.19, wz + 0.19, rim, 0.0);
+    // 4 Round 12-Sided Rally Tires with 5-Spoke Gold Alloy Rims (GPU-animated spin + front-wheel steering!)
+    // Flags: -4 = Front-Left, -5 = Front-Right, -6 = Rear-Left, -7 = Rear-Right
+    let _ = tire;
+    for &(wx, wz, out_sgn, w_flag) in &[
+        (-1.02f32, 1.38f32, -1.0f32, -4.0f32),
+        (1.02f32, 1.38f32, 1.0f32, -5.0f32),
+        (-1.02f32, -1.38f32, -1.0f32, -6.0f32),
+        (1.02f32, -1.38f32, 1.0f32, -7.0f32),
+    ] {
+        b.add_round_wheel(wx, 0.38, wz, 0.39, 0.25, 0.20, out_sgn, rim, w_flag);
     }
     b.finish()
 }
@@ -376,10 +527,18 @@ pub fn push_actor_instance(
     push_actor_instance_morph(out, pos_rel, scale, fwd, phase_or_brake, up, 0.0, tint);
 }
 
-/// Push one 16-float actor instance with an explicit GPU 3D transformation morph parameter (`iUpPad.w`):
-/// - ` 0.0`: normal steady actor
-/// - `+0.001..+1.0`: morphing PlayerAirplane (`0 = folded inside buggy`, `1 = full jet`)
-/// - `-0.001..-1.0`: morphing PlayerBuggy (`0 = full rally car`, `1 = retracted inside jet`)
+/// Pack Buggy `steer_angle` (`-0.70..+0.70 rad`) and `wheel_spin_rad` (`0..2π`) into one `f32` (`iTintPad.w`)
+/// with ~0.01° precision on both angles!
+#[inline]
+pub fn pack_buggy_wheel_state(steer_angle: f64, wheel_spin_rad: f64) -> f32 {
+    let steer_norm = ((steer_angle / 0.70).clamp(-1.0, 1.0) * 0.5 + 0.5).clamp(0.0, 1.0);
+    let steer_q = (steer_norm * 4095.0).round();
+    let spin_frac = (wheel_spin_rad.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU).clamp(0.0, 0.9999);
+    (steer_q + spin_frac) as f32
+}
+
+/// Push one 16-float actor instance with an explicit GPU 3D transformation morph parameter (`iUpPad.w`)
+/// and optional packed wheel state (`iTintPad.w`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn push_actor_instance_morph(
@@ -392,11 +551,27 @@ pub fn push_actor_instance_morph(
     morph_pack: f32,
     tint: [f32; 3],
 ) {
+    push_actor_instance_full(out, pos_rel, scale, fwd, phase_or_brake, up, morph_pack, tint, 0.0);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn push_actor_instance_full(
+    out: &mut Vec<f32>,
+    pos_rel: DVec3,
+    scale: f32,
+    fwd: DVec3,
+    phase_or_brake: f32,
+    up: DVec3,
+    morph_pack: f32,
+    tint: [f32; 3],
+    wheel_pack: f32,
+) {
     out.extend_from_slice(&[
         pos_rel.x as f32, pos_rel.y as f32, pos_rel.z as f32, scale,
         fwd.x as f32, fwd.y as f32, fwd.z as f32, phase_or_brake,
         up.x as f32, up.y as f32, up.z as f32, morph_pack,
-        tint[0], tint[1], tint[2], 0.0,
+        tint[0], tint[1], tint[2], wheel_pack,
     ]);
 }
 
