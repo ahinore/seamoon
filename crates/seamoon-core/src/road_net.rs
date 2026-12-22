@@ -935,19 +935,84 @@ impl CellRoadNetwork {
         tz: f64,
         kind: RoadKind,
     ) {
+        self.connect_access_road_avoiding(cache, cell_center, cell_dir, tx, tz, kind, &[], &[], &[]);
+    }
+
+    /// Connect an access road to `(tx, tz)` while strictly rejecting any straight spur that would
+    /// pierce a Train Station / Landmark footprint (`blocked_circles`), oriented station boxes (`blocked_oboxes`),
+    /// or slice across railway tracks (`rail_segs`)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_access_road_avoiding(
+        &mut self,
+        cache: &CellTerrainCache,
+        cell_center: DVec3,
+        cell_dir: DVec3,
+        tx: f64,
+        tz: f64,
+        kind: RoadKind,
+        blocked_circles: &[(f64, f64, f64)],
+        blocked_oboxes: &[OrientedBoxCollider],
+        rail_segs: &[[f64; 4]],
+    ) {
+        let road_hw = kind.half_width();
+        let seg_clear = |ax: f64, az: f64, bx: f64, bz: f64| -> bool {
+            let dx = bx - ax;
+            let dz = bz - az;
+            let len = dx.hypot(dz).max(1.0);
+            let samples = ((len / 4.5).ceil() as usize).clamp(4, 80);
+            for si in 0..=samples {
+                let t = (si as f64) / (samples as f64);
+                let px = ax + dx * t;
+                let pz = az + dz * t;
+                if blocked_circles.iter().any(|&(ox, oz, orad)| (px - ox).hypot(pz - oz) < orad) {
+                    return false;
+                }
+                for ob in blocked_oboxes {
+                    let rx = px - ob.x as f64;
+                    let rz = pz - ob.z as f64;
+                    let lx = (rx * ob.cos_r as f64 + rz * ob.sin_r as f64).abs();
+                    let lz = (-rx * ob.sin_r as f64 + rz * ob.cos_r as f64).abs();
+                    if lx < (ob.half_w as f64) + road_hw + 2.5 && lz < (ob.half_d as f64) + road_hw + 2.5 {
+                        return false;
+                    }
+                }
+                if !rail_segs.is_empty() {
+                    for r in rail_segs {
+                        let rdx = r[2] - r[0];
+                        let rdz = r[3] - r[1];
+                        let rl2 = rdx * rdx + rdz * rdz;
+                        let u = if rl2 > 1e-6 {
+                            (((px - r[0]) * rdx + (pz - r[1]) * rdz) / rl2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let d = (px - (r[0] + rdx * u)).hypot(pz - (r[1] + rdz * u));
+                        if d < road_hw + 3.5 {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+
         let mut best: Option<(f64, f64, f64)> = None;
         for seg in &self.segments {
-            if seg.is_bridge {
+            if seg.is_bridge || seg.kind == RoadKind::Alley {
                 continue;
             }
             let (cx, cz, d) = seg.closest_point(tx, tz);
-            if d > 16.0 && d < 680.0 && best.map_or(true, |b| d < b.2) {
+            if d > 16.0 && d < 680.0 && best.map_or(true, |b| d < b.2) && seg_clear(cx, cz, tx, tz) {
                 best = Some((cx, cz, d));
             }
         }
         let (ax, az) = if let Some((cx, cz, _)) = best {
             (cx, cz)
         } else {
+            // If blocked obstacles exist (e.g. Train Station forecourt), do NOT blindly spawn a colliding road!
+            if !blocked_circles.is_empty() || !blocked_oboxes.is_empty() || !rail_segs.is_empty() {
+                return;
+            }
             let mut best_in: Option<(f64, f64, f64)> = None;
             for i in 0..8 {
                 let a = (i as f64) * std::f64::consts::FRAC_PI_4;

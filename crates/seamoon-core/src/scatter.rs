@@ -182,9 +182,20 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         out.rail_tracks = r.tracks.clone();
 
         for &(fx, fz) in &r.station_points {
-            // Only connect station forecourt access road if the straight spur won't cross onto the rails!
-            if r.is_clear_of_rails(fx, fz, 4.0, 2.0) {
-                road_net.connect_access_road(&terrain_cache, cell_center, cd, fx, fz, RoadKind::Arterial);
+            // Only connect station forecourt access road if the ENTIRE spur stays clear of
+            // every station platform OBB, headhouse OBB, AND railway track!
+            if r.is_clear_of_rails(fx, fz, 5.0, 3.0) {
+                road_net.connect_access_road_avoiding(
+                    &terrain_cache,
+                    cell_center,
+                    cd,
+                    fx,
+                    fz,
+                    RoadKind::Local,
+                    &[],
+                    &r.oriented_boxes,
+                    &r.rail_segments,
+                );
             }
         }
         has_roads = !road_net.segments.is_empty();

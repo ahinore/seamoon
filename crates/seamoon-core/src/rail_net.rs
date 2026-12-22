@@ -561,6 +561,76 @@ fn sample_rail_elevation_profile(
     (pts_2d, h_rail, is_elevated, on_level_crossing)
 }
 
+/// Build a smooth, tangent-aligned railway polyline between `a` and `b` whose ends run strictly
+/// COAXIAL along each station's platform axis (`±throat_m`) before curving gracefully onto the
+/// mainline via a Cubic Bezier turnout (`分岐曲線`) — ZERO diagonal tracks ever slice across platforms!
+fn build_station_aligned_track(
+    a: (f64, f64),
+    dir_a: Option<(f64, f64)>,
+    b: (f64, f64),
+    dir_b: Option<(f64, f64)>,
+    bow_frac: f64,
+) -> Vec<(f64, f64)> {
+    let dx = b.0 - a.0;
+    let dz = b.1 - a.1;
+    let dist = dx.hypot(dz).max(1.0);
+    let ux = dx / dist;
+    let uz = dz / dist;
+    let throat = (dist * 0.18).clamp(58.0, 76.0);
+
+    let (ta, p1) = if let Some((tx, tz)) = dir_a {
+        let s = if dx * tx + dz * tz >= 0.0 { 1.0 } else { -1.0 };
+        let t = (tx * s, tz * s);
+        (t, (a.0 + t.0 * throat, a.1 + t.1 * throat))
+    } else {
+        ((ux, uz), a)
+    };
+    let (tb, p2) = if let Some((tx, tz)) = dir_b {
+        let s = if (-dx) * tx + (-dz) * tz >= 0.0 { 1.0 } else { -1.0 };
+        let t = (tx * s, tz * s);
+        (t, (b.0 + t.0 * throat, b.1 + t.1 * throat))
+    } else {
+        ((-ux, -uz), b)
+    };
+
+    let mdx = p2.0 - p1.0;
+    let mdz = p2.1 - p1.1;
+    let mid_d = mdx.hypot(mdz).max(1.0);
+    let px = -mdz / mid_d;
+    let pz = mdx / mid_d;
+    let handle = (mid_d * 0.30).clamp(38.0, 260.0);
+    let bow = mid_d * bow_frac;
+    let c1 = (p1.0 + ta.0 * handle + px * bow, p1.1 + ta.1 * handle + pz * bow);
+    let c2 = (p2.0 + tb.0 * handle + px * bow, p2.1 + tb.1 * handle + pz * bow);
+
+    let steps = ((mid_d / 36.0).ceil() as usize).clamp(8, 180);
+    let mut pts = Vec::with_capacity(steps + 6);
+    pts.push(a);
+    if dir_a.is_some() {
+        pts.push((a.0 + ta.0 * (throat * 0.5), a.1 + ta.1 * (throat * 0.5)));
+        pts.push(p1);
+    }
+    for s in 1..steps {
+        let t = (s as f64) / (steps as f64);
+        let omt = 1.0 - t;
+        let x = omt * omt * omt * p1.0
+            + 3.0 * omt * omt * t * c1.0
+            + 3.0 * omt * t * t * c2.0
+            + t * t * t * p2.0;
+        let z = omt * omt * omt * p1.1
+            + 3.0 * omt * omt * t * c1.1
+            + 3.0 * omt * t * t * c2.1
+            + t * t * t * p2.1;
+        pts.push((x, z));
+    }
+    if dir_b.is_some() {
+        pts.push(p2);
+        pts.push((b.0 + tb.0 * (throat * 0.5), b.1 + tb.1 * (throat * 0.5)));
+    }
+    pts.push(b);
+    pts
+}
+
 /// Emit 3D railway track geometry strictly clipped to THIS cell (`clip_m`) so neighboring cells
 /// NEVER draw overlapping rails or duplicate catenary poles!
 /// Automatically separates every road interaction into either:
@@ -572,6 +642,7 @@ fn emit_rail_geometry(
     _cache: &CellTerrainCache,
     road_segments: &[RoadSegment],
     placed_crossings: &mut Vec<(f64, f64)>,
+    skip_centers: &[(f64, f64)],
     cell_dir: DVec3,
     cell_center: DVec3,
     east: DVec3,
@@ -615,6 +686,15 @@ fn emit_rail_geometry(
             acc_dist += seg_l;
             continue;
         }
+        // Skip duplicate coaxial rail/sleeper geometry inside a station throat already drawn by its primary mainline!
+        if skip_centers.iter().any(|&(sx, sz)| (mx - sx).hypot(mz - sz) < 34.0) {
+            acc_dist += seg_l;
+            continue;
+        }
+        let near_any_station = out
+            .footprints
+            .iter()
+            .any(|&(sx, sz, _)| (mx - sx).hypot(mz - sz) < 34.0);
 
         let d0 = tangent_to_dir(cell_dir, east, north, x0, z0);
         let d1 = tangent_to_dir(cell_dir, east, north, x1, z1);
@@ -663,8 +743,8 @@ fn emit_rail_geometry(
             // Concrete railway viaduct safety parapets on BOTH sides!
             rb.add_box(-hw, -hw + 0.30, 0.14, 1.05, -0.15, len3 + 0.15, concrete_col, 0.0);
             rb.add_box(hw - 0.30, hw, 0.14, 1.05, -0.15, len3 + 0.15, concrete_col, 0.0);
-            // Concrete support pier every 2 segments — strictly skipping any pier that would stand on an asphalt road!
-            if i % 2 == 0 {
+            // Concrete support pier every 2 segments — strictly skipping roads & station platforms!
+            if i % 2 == 0 && !near_any_station {
                 let pier_on_road = road_segments.iter().any(|s| s.dist_to_point(mx, mz) < s.half_w + 2.8);
                 if !pier_on_road {
                     rb.add_box(-1.1, 1.1, -18.0, bed_drop, len3 * 0.5 - 0.85, len3 * 0.5 + 0.85, concrete_col, 0.0);
@@ -694,14 +774,15 @@ fn emit_rail_geometry(
             });
         }
 
-        // Skip catenary pole if it would fall inside any crossing asphalt roadway!
+        // Skip catenary pole if it would fall inside any crossing asphalt roadway OR inside a station canopy!
         if acc_dist + len3 >= next_pole && !mobile {
             let local_z = (next_pole - acc_dist).clamp(0.5, len3 - 0.5);
             let frac = local_z / len3;
             let px = x0 + (x1 - x0) * frac;
             let pz = z0 + (z1 - z0) * frac;
             let on_road = road_segments.iter().any(|s| s.dist_to_point(px, pz) < s.half_w + 3.2);
-            if !on_road {
+            let in_station = out.footprints.iter().any(|&(sx, sz, _)| (px - sx).hypot(pz - sz) < 36.0);
+            if !on_road && !in_station {
                 rb.add_box(2.15, 2.42, -0.8, 6.6, local_z - 0.14, local_z + 0.14, pole_col, 0.0);
                 rb.add_box(-1.4, 2.35, 5.85, 6.05, local_z - 0.10, local_z + 0.10, pole_col, 0.0);
                 let rx_2d = right.dot(east);
@@ -719,13 +800,16 @@ fn emit_rail_geometry(
         }
 
         // Detect exact surface intersections with non-bridge roads -> emit Japanese Railroad Level Crossing (`踏切`)!
-        if !bridge && !road_segments.is_empty() {
+        // Never emit level crossings inside station platform throats (`< 36m` from station center)!
+        if !bridge && !near_any_station && !road_segments.is_empty() {
             for rseg in road_segments {
                 if rseg.is_bridge || rseg.kind == RoadKind::Highway {
                     continue;
                 }
                 if let Some((ix, iz, ta, tb)) = intersect_seg_2d(x0, z0, x1, z1, rseg.x0, rseg.z0, rseg.x1, rseg.z1) {
-                    if placed_crossings.iter().any(|&(ox, oz)| (ix - ox).hypot(iz - oz) < 13.0) {
+                    if placed_crossings.iter().any(|&(ox, oz)| (ix - ox).hypot(iz - oz) < 13.0)
+                        || out.footprints.iter().any(|&(sx, sz, _)| (ix - sx).hypot(iz - sz) < 36.0)
+                    {
                         continue;
                     }
                     let rail_h = h_rail[i] + (h_rail[i + 1] - h_rail[i]) * ta;
@@ -874,7 +958,7 @@ pub fn build_cell_rail_network(
     //    - Central Station (`中央駅`) near CBD
     //    - Industrial Freight Station (`貨物駅`) in industrial sector
     //    - Outer / Stadium Station (`公園・スタジアム駅`) on opposite side of town
-    let mut hub_centrals: Vec<(f64, f64, f64, DVec3)> = Vec::new(); // (x, z, urban, hub_dir)
+    let mut hub_centrals: Vec<(f64, f64, (f64, f64), f64, DVec3)> = Vec::new(); // (x, z, track_dir, urban, hub_dir)
 
     for (hi, hub) in city_hubs.iter().enumerate() {
         let h_rel = hub.dir.scale(R_EARTH).sub(cell_center);
@@ -891,7 +975,6 @@ pub fn build_cell_rail_network(
         let c_ang = ind_ang + std::f64::consts::FRAC_PI_2 * (if r0 > 0.5 { 1.0 } else { -1.0 });
         let cx = hx + c_ang.cos() * (145.0 * s_scale);
         let cz = hz + c_ang.sin() * (145.0 * s_scale);
-        hub_centrals.push((cx, cz, hub.urban, hub.dir));
 
         let ix = hx + ind_ang.cos() * (1120.0 * s_scale);
         let iz = hz + ind_ang.sin() * (1120.0 * s_scale);
@@ -899,27 +982,60 @@ pub fn build_cell_rail_network(
         let ox = hx + (ind_ang + std::f64::consts::PI * 1.08).cos() * (640.0 * s_scale);
         let oz = hz + (ind_ang + std::f64::consts::PI * 1.08).sin() * (640.0 * s_scale);
 
+        let c_track_ang = (iz - cz).atan2(ix - cx);
+        let i_track_ang = (cz - iz).atan2(cx - ix);
+        let o_track_ang = (cz - oz).atan2(cx - ox);
+        let c_dir = (c_track_ang.cos(), c_track_ang.sin());
+        let i_dir = (i_track_ang.cos(), i_track_ang.sin());
+        let o_dir = (o_track_ang.cos(), o_track_ang.sin());
+        hub_centrals.push((cx, cz, c_dir, hub.urban, hub.dir));
+
         // Emit Stations strictly owned by THIS L13 cell!
         let station_specs: [(f64, f64, f64, bool, bool); 3] = [
-            (cx, cz, (iz - cz).atan2(ix - cx), true, false),
-            (ix, iz, (cz - iz).atan2(cx - ix), false, true),
-            (ox, oz, (cz - oz).atan2(cx - ox), false, false),
+            (cx, cz, c_track_ang, true, false),
+            (ix, iz, i_track_ang, false, true),
+            (ox, oz, o_track_ang, false, false),
         ];
         for &(sx, sz, track_ang, is_central, is_freight) in &station_specs {
             if sx.abs() > half_cell_m + 60.0 || sz.abs() > half_cell_m + 60.0 {
                 continue;
             }
-            // Ensure station headhouse/platforms never sit on top of an existing road, landmark, or other station!
+            // Ensure the ENTIRE station (both platforms `±4.4m × ±24m` + headhouse `-11.4m`) clears roads, landmarks & other stations!
             let (mut sx, mut sz) = (sx, sz);
+            let (sa0, ca0) = track_ang.sin_cos();
+            let rx0 = sa0;
+            let rz0 = -ca0;
             let station_blocked = |qx: f64, qz: f64| -> bool {
-                road_segments.iter().any(|s| s.dist_to_point(qx, qz) < s.half_w + 10.5)
+                let mut hits_road = false;
+                for &along in &[-24.0f64, -12.0, 0.0, 12.0, 24.0] {
+                    for &across in &[-4.4f64, 4.4] {
+                        let px = qx + ca0 * along + rx0 * across;
+                        let pz = qz + sa0 * along + rz0 * across;
+                        if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(px, pz) < s.half_w + 5.5) {
+                            hits_road = true;
+                            break;
+                        }
+                    }
+                    if hits_road { break; }
+                }
+                if !hits_road {
+                    for &along in &[-12.0f64, 0.0, 12.0] {
+                        let px = qx + ca0 * along - rx0 * 12.0;
+                        let pz = qz + sa0 * along - rz0 * 12.0;
+                        if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(px, pz) < s.half_w + 6.5) {
+                            hits_road = true;
+                            break;
+                        }
+                    }
+                }
+                hits_road
                     || lm_footprints.iter().any(|&(lx, lz, lr)| (qx - lx).hypot(qz - lz) < lr + 24.0)
                     || out.footprints.iter().any(|&(fx, fz, fr)| (qx - fx).hypot(qz - fz) < fr + 30.0)
             };
             if station_blocked(sx, sz) {
-                let (sa0, ca0) = track_ang.sin_cos();
                 let mut nudged = false;
-                for &shift in &[34.0f64, -34.0, 62.0, -62.0] {
+                // Keep any nudge strictly along `track_ang` inside `±18m` so the coaxial `>= 58m` throat stays 100% straight past the entire platform!
+                for &shift in &[18.0f64, -18.0] {
                     let nx = sx + ca0 * shift;
                     let nz = sz + sa0 * shift;
                     if !station_blocked(nx, nz) {
@@ -987,40 +1103,52 @@ pub fn build_cell_rail_network(
                     top_h: (st_h + top_b) as f32,
                 });
             }
-            // Place station forecourt access strictly perpendicular to track on the headhouse side (`-19 * right`)!
-            out.station_points.push((sx - rx_2d * 19.0, sz - rz_2d * 19.0));
+            // Place station forecourt access cleanly outside the headhouse front (`-23.5 * right`, clear of OBB!)
+            out.station_points.push((sx - rx_2d * 23.5, sz - rz_2d * 23.5));
         }
 
         // Emit Intra-City Mainline Track geometry + register SINGLE-OWNER full Station-to-Station train routes!
-        let legs: [((f64, f64), (f64, f64), bool, u64); 2] = [
-            ((ox, oz), (cx, cz), false, 1), // Outer/Stadium Station <-> Central Station (Commuter Express!)
-            ((cx, cz), (ix, iz), true, 2),  // Central Station <-> Industrial Station (Freight!)
+        // Primary Leg 2 (`cx <-> ix`) renders the single clean straight-through platform rails at Central Station (`-44m..+44m`);
+        // Leg 1 (`ox <-> cx`) enters Central Station strictly coaxial along `c_dir` and merges seamlessly at the throat (`skip_centers = [(cx, cz)]`)!
+        let legs: [((f64, f64), (f64, f64), (f64, f64), (f64, f64), bool, u64, bool); 2] = [
+            ((cx, cz), c_dir, (ix, iz), i_dir, true,  2, false), // Central <-> Industrial (Primary Central Platform Track!)
+            ((ox, oz), o_dir, (cx, cz), c_dir, false, 1, true),  // Outer/Stadium <-> Central (Tangent-Aligned Commuter!)
         ];
-        for &(a, b, is_freight, leg_tag) in &legs {
-            if a.0.max(b.0) < -geom_clip || a.0.min(b.0) > geom_clip || a.1.max(b.1) < -geom_clip || a.1.min(b.1) > geom_clip {
+        for &(a, da, b, db, is_freight, leg_tag, skip_b_core) in &legs {
+            let pad_bb = 140.0;
+            if a.0.max(b.0) + pad_bb < -geom_clip || a.0.min(b.0) - pad_bb > geom_clip || a.1.max(b.1) + pad_bb < -geom_clip || a.1.min(b.1) - pad_bb > geom_clip {
                 continue;
             }
-            // Extend rendered track 26m beyond each station center so platforms always sit cleanly on rails!
-            let dl = (b.0 - a.0).hypot(b.1 - a.1).max(1.0);
-            let a_ext = (a.0 - (b.0 - a.0) / dl * 26.0, a.1 - (b.1 - a.1) / dl * 26.0);
-            let b_ext = (b.0 + (b.0 - a.0) / dl * 26.0, b.1 + (b.1 - a.1) / dl * 26.0);
-            emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &[a_ext, b_ext], geom_clip, mobile);
+            let route_pts = build_station_aligned_track(a, Some(da), b, Some(db), 0.0);
+            // Extend rendered track cleanly past outer station ends along exact station axis (`44m` covers nudged platforms!)
+            let mut geom_pts = Vec::with_capacity(route_pts.len() + 2);
+            let a_tail = (a.0 - da.0 * 50.0, a.1 - da.1 * 50.0);
+            let b_tail = (b.0 - db.0 * 50.0, b.1 - db.1 * 50.0);
+            if !skip_b_core {
+                geom_pts.push(a_tail);
+            }
+            geom_pts.extend_from_slice(&route_pts);
+            if !skip_b_core {
+                geom_pts.push(b_tail);
+            }
+            let skip_c: &[(f64, f64)] = if skip_b_core { &[b] } else { &[] };
+            emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, skip_c, cell_dir, cell_center, east, north, &geom_pts, geom_clip, mobile);
 
             // Register the FULL Station-A <-> Station-B route with deterministic global `route_id`!
-            // `populate_cell_living_actors` deduplicates by `route_id` -> STRICTLY 1 train per line, ZERO collisions,
-            // and the train stays alive smoothly across EVERY cell along the entire route!
+            // `populate_cell_living_actors` deduplicates by `route_id` -> STRICTLY 1 train per line, ZERO collisions!
             let rid = hash_route_id(hub.dir, hub.dir, leg_tag);
-            register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &[a, b], is_freight);
+            register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &route_pts, is_freight);
         }
     }
 
-    // 2. Inter-City Trunk Railway (`都市間幹線鉄道`) connecting up to 2 closest neighboring cities/towns!
+    // 2. Inter-City Trunk Railway (`都市間幹線鉄道`) connecting up to 2 closest neighboring cities/towns
+    //    via smooth station-aligned Cubic Bezier turnouts (ZERO diagonal tracks slicing across platforms!)
     if hub_centrals.len() >= 2 {
         for i in 0..hub_centrals.len() {
-            let (ax, az, _, adir) = hub_centrals[i];
+            let (ax, az, adir_2d, _, adir) = hub_centrals[i];
             let mut neighbors: Vec<(usize, f64)> = Vec::new();
             for j in (i + 1)..hub_centrals.len() {
-                let (bx, bz, _, _) = hub_centrals[j];
+                let (bx, bz, _, _, _) = hub_centrals[j];
                 let d = (bx - ax).hypot(bz - az);
                 if d > 1200.0 && d < 28_000.0 {
                     neighbors.push((j, d));
@@ -1028,34 +1156,27 @@ pub fn build_cell_rail_network(
             }
             neighbors.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
             for &(j, dist) in neighbors.iter().take(2) {
-                let (bx, bz, _, bdir) = hub_centrals[j];
+                let (bx, bz, bdir_2d, _, bdir) = hub_centrals[j];
                 // Canonical endpoint order so every cell touching this inter-city route shares the exact same direction!
                 let qa = ((adir.x * 1e4).round() as i64, (adir.y * 1e4).round() as i64, (adir.z * 1e4).round() as i64);
                 let qb = ((bdir.x * 1e4).round() as i64, (bdir.y * 1e4).round() as i64, (bdir.z * 1e4).round() as i64);
-                let (ax, az, bx, bz) = if qa <= qb { (ax, az, bx, bz) } else { (bx, bz, ax, az) };
-                let bow = dist * 0.08;
+                let (ax, az, da, bx, bz, db) = if qa <= qb {
+                    (ax, az, adir_2d, bx, bz, bdir_2d)
+                } else {
+                    (bx, bz, bdir_2d, ax, az, adir_2d)
+                };
+                let bow = dist * 0.14 + 120.0;
                 if ax.max(bx) + bow < -geom_clip || ax.min(bx) - bow > geom_clip || az.max(bz) + bow < -geom_clip || az.min(bz) - bow > geom_clip {
                     continue;
                 }
-                let dx = bx - ax;
-                let dz = bz - az;
-                let px = -dz / dist;
-                let pz = dx / dist;
-                // Choose a quadratic curve bow that strictly clears ALL landmarks (Eiffel Tower, Stadium, etc.)
-                // and intermediate non-endpoint Train Stations!
-                let steps = ((dist / 80.0).ceil() as usize).clamp(12, 180);
+                // Choose a station-aligned Cubic Bezier curve bow that clears ALL landmarks & intermediate stations!
                 let mut best_curve: Vec<(f64, f64)> = Vec::new();
                 let mut hits_cell = false;
-                for &bow_frac in &[0.06f64, -0.06, 0.13, -0.13] {
-                    let ctrl = (0.5 * (ax + bx) + px * (dist * bow_frac), 0.5 * (az + bz) + pz * (dist * bow_frac));
-                    let mut cand: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+                for &bow_frac in &[0.05f64, -0.05, 0.12, -0.12] {
+                    let cand = build_station_aligned_track((ax, az), Some(da), (bx, bz), Some(db), bow_frac);
                     let mut cand_hits = false;
                     let mut collides = false;
-                    for s in 0..=steps {
-                        let t = (s as f64) / (steps as f64);
-                        let omt = 1.0 - t;
-                        let x = omt * omt * ax + 2.0 * omt * t * ctrl.0 + t * t * bx;
-                        let z = omt * omt * az + 2.0 * omt * t * ctrl.1 + t * t * bz;
+                    for &(x, z) in &cand {
                         if x.abs() <= geom_clip && z.abs() <= geom_clip {
                             cand_hits = true;
                             if lm_footprints.iter().any(|&(lx, lz, lr)| (x - lx).hypot(z - lz) < lr + 14.0) {
@@ -1063,12 +1184,11 @@ pub fn build_cell_rail_network(
                             }
                             if (x - ax).hypot(z - az) > 55.0
                                 && (x - bx).hypot(z - bz) > 55.0
-                                && out.footprints.iter().any(|&(fx, fz, fr)| (x - fx).hypot(z - fz) < fr + 12.0)
+                                && out.footprints.iter().any(|&(fx, fz, fr)| (x - fx).hypot(z - fz) < fr + 14.0)
                             {
                                 collides = true;
                             }
                         }
-                        cand.push((x, z));
                     }
                     if best_curve.is_empty() || !collides {
                         best_curve = cand;
@@ -1079,7 +1199,8 @@ pub fn build_cell_rail_network(
                     }
                 }
                 if hits_cell {
-                    emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &best_curve, geom_clip, mobile);
+                    // Merge rendered rails seamlessly into BOTH station throats (`skip_centers = [a, b]`)!
+                    emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, &[(ax, az), (bx, bz)], cell_dir, cell_center, east, north, &best_curve, geom_clip, mobile);
                     let rid = hash_route_id(adir, bdir, 3);
                     register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &best_curve, false);
                 }
@@ -1088,6 +1209,8 @@ pub fn build_cell_rail_network(
     }
 
     // 3. Port & Coastal Industrial Freight Rail Spur (`港湾・工業地帯への貨物引き込み線`)!
+    // Place the Freight Station cleanly beside the port gate (`+34..84m` along track) and strictly clear
+    // of the port's own arterial access road, landmarks & other stations!
     for &(px, pz, is_port) in port_and_ind_points {
         if !is_port {
             continue;
@@ -1095,64 +1218,128 @@ pub fn build_cell_rail_network(
         let target = hub_centrals
             .iter()
             .min_by(|a, b| (a.0 - px).hypot(a.1 - pz).total_cmp(&(b.0 - px).hypot(b.1 - pz)))
-            .map(|h| (h.0, h.1, h.3));
-        let (tx, tz, tdir) = if let Some((cx, cz, cdir)) = target {
+            .map(|h| (h.0, h.1, h.2, h.4));
+        let (tx, tz, t_axis, tdir) = if let Some((cx, cz, c_axis, cdir)) = target {
             let d = (cx - px).hypot(cz - pz).max(1.0);
             if d <= 3800.0 {
-                (cx, cz, cdir)
+                (cx, cz, Some(c_axis), cdir)
             } else {
-                (px * 0.25, pz * 0.25, cell_dir)
+                (px * 0.25, pz * 0.25, None, cell_dir)
             }
         } else {
-            (px * 0.25, pz * 0.25, cell_dir)
+            (px * 0.25, pz * 0.25, None, cell_dir)
         };
-        if (tx - px).hypot(tz - pz) >= 85.0 {
-            let pts = [(px, pz), (0.5 * (px + tx), 0.5 * (pz + tz)), (tx, tz)];
-            emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, cell_dir, cell_center, east, north, &pts, geom_clip, mobile);
-            let pdir = tangent_to_dir(cell_dir, east, north, px, pz);
-            let rid = hash_route_id(pdir, tdir, 4);
-            register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &pts, true);
-
-            let sd = pdir;
-            let sh = terrain_height(sd.x, sd.y, sd.z, 5.45).max(3.2);
-            let origin = sd.scale(R_EARTH + sh + 0.35).sub(cell_center);
-            let up = sd;
-            let ang = (tz - pz).atan2(tx - px);
-            let fwd_raw = east.scale(ang.cos()).add(north.scale(ang.sin()));
-            let fwd = fwd_raw.sub(up.scale(fwd_raw.dot(up))).normalize();
-            let right = fwd.cross(up).normalize();
-            let mut rb = RailBuilder {
-                verts: &mut out.verts,
-                indices: &mut out.indices,
-                lights: &mut out.lights,
-                origin,
-                right,
-                up,
-                fwd,
-            };
-            emit_train_station(&mut rb, false, true);
-            out.footprints.push((px, pz, 24.0));
-            let rx_2d = right.dot(east);
-            let rz_2d = right.dot(north);
-            let st_h = sh + 0.35;
-            for &(ox, hw_b, hd_b, top_b) in &[
-                (-4.38f64, 2.05f64, 18.0f64, 5.6f64),
-                (4.38f64, 2.05f64, 18.0f64, 5.6f64),
-                (-10.9f64, 4.6f64, 12.2f64, 8.4f64),
-            ] {
-                out.oriented_boxes.push(OrientedBoxCollider {
-                    x: (px + rx_2d * ox) as f32,
-                    z: (pz + rz_2d * ox) as f32,
-                    half_w: hw_b as f32,
-                    half_d: hd_b as f32,
-                    cos_r: rx_2d as f32,
-                    sin_r: rz_2d as f32,
-                    base_h: (st_h - 3.5) as f32,
-                    top_h: (st_h + top_b) as f32,
-                });
-            }
-            out.station_points.push((px - rx_2d * 19.0, pz - rz_2d * 19.0));
+        if (tx - px).hypot(tz - pz) < 110.0 {
+            continue;
         }
+        let ang = (tz - pz).atan2(tx - px);
+        let (sa0, ca0) = ang.sin_cos();
+        let rx0 = sa0;
+        let rz0 = -ca0;
+        let mut placed_port_st: Option<(f64, f64)> = None;
+        for &(shift_along, shift_side) in &[
+            (36.0f64, 0.0f64),
+            (36.0, 26.0),
+            (36.0, -26.0),
+            (60.0, 0.0),
+            (60.0, 28.0),
+            (60.0, -28.0),
+            (84.0, 0.0),
+        ] {
+            let qx = px + ca0 * shift_along + rx0 * shift_side;
+            let qz = pz + sa0 * shift_along + rz0 * shift_side;
+            if qx.abs() > half_cell_m + 50.0 || qz.abs() > half_cell_m + 50.0 {
+                continue;
+            }
+            let mut blocked = lm_footprints.iter().any(|&(lx, lz, lr)| (qx - lx).hypot(qz - lz) < lr + 22.0)
+                || out.footprints.iter().any(|&(fx, fz, fr)| (qx - fx).hypot(qz - fz) < fr + 30.0)
+                || !out.is_clear_of_rails(qx, qz, 24.0, 4.0);
+            if !blocked {
+                for &along in &[-20.0f64, -10.0, 0.0, 10.0, 20.0] {
+                    for &across in &[-4.4f64, 4.4] {
+                        let ex = qx + ca0 * along + rx0 * across;
+                        let ez = qz + sa0 * along + rz0 * across;
+                        if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(ex, ez) < s.half_w + 5.5) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if blocked { break; }
+                }
+            }
+            if !blocked {
+                for &along in &[-10.0f64, 0.0, 10.0] {
+                    let ex = qx + ca0 * along - rx0 * 11.5;
+                    let ez = qz + sa0 * along - rz0 * 11.5;
+                    if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(ex, ez) < s.half_w + 6.0) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if !blocked {
+                let sd = tangent_to_dir(cell_dir, east, north, qx, qz);
+                if sphere_dir_to_tile_key(sd, key.level) == key {
+                    let sh = terrain_height(sd.x, sd.y, sd.z, 5.45);
+                    if sh >= 4.0 && sh <= 900.0 {
+                        placed_port_st = Some((qx, qz));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((psx, psz)) = placed_port_st else {
+            continue;
+        };
+        let p_ang = (tz - psz).atan2(tx - psx);
+        let p_dir_2d = (p_ang.cos(), p_ang.sin());
+        let pdir = tangent_to_dir(cell_dir, east, north, psx, psz);
+        let sh = terrain_height(pdir.x, pdir.y, pdir.z, 5.45).max(3.2);
+        let origin = pdir.scale(R_EARTH + sh + 0.35).sub(cell_center);
+        let up = pdir;
+        let fwd_raw = east.scale(p_dir_2d.0).add(north.scale(p_dir_2d.1));
+        let fwd = fwd_raw.sub(up.scale(fwd_raw.dot(up))).normalize();
+        let right = fwd.cross(up).normalize();
+        let mut rb = RailBuilder {
+            verts: &mut out.verts,
+            indices: &mut out.indices,
+            lights: &mut out.lights,
+            origin,
+            right,
+            up,
+            fwd,
+        };
+        emit_train_station(&mut rb, false, true);
+        out.footprints.push((psx, psz, 24.0));
+        let rx_2d = right.dot(east);
+        let rz_2d = right.dot(north);
+        let st_h = sh + 0.35;
+        for &(ox, hw_b, hd_b, top_b) in &[
+            (-4.38f64, 2.05f64, 18.0f64, 5.6f64),
+            (4.38f64, 2.05f64, 18.0f64, 5.6f64),
+            (-10.9f64, 4.6f64, 12.2f64, 8.4f64),
+        ] {
+            out.oriented_boxes.push(OrientedBoxCollider {
+                x: (psx + rx_2d * ox) as f32,
+                z: (psz + rz_2d * ox) as f32,
+                half_w: hw_b as f32,
+                half_d: hd_b as f32,
+                cos_r: rx_2d as f32,
+                sin_r: rz_2d as f32,
+                base_h: (st_h - 3.5) as f32,
+                top_h: (st_h + top_b) as f32,
+            });
+        }
+        out.station_points.push((psx - rx_2d * 23.5, psz - rz_2d * 23.5));
+
+        let pts = build_station_aligned_track((psx, psz), Some(p_dir_2d), (tx, tz), t_axis, 0.0);
+        let mut geom_pts = Vec::with_capacity(pts.len() + 1);
+        geom_pts.push((psx - p_dir_2d.0 * 24.0, psz - p_dir_2d.1 * 24.0));
+        geom_pts.extend_from_slice(&pts);
+        let skip_c: &[(f64, f64)] = if t_axis.is_some() { &[(tx, tz)] } else { &[] };
+        emit_rail_geometry(&mut out, cache, road_segments, &mut placed_crossings, skip_c, cell_dir, cell_center, east, north, &geom_pts, geom_clip, mobile);
+        let rid = hash_route_id(pdir, tdir, 4);
+        register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &pts, true);
     }
 
     out
@@ -1279,5 +1466,80 @@ mod tests {
         }
         assert!(total_bldgs > 50 && total_tracks >= 1, "expected city buildings & rail tracks");
         assert_eq!(rail_overlaps, 0, "found {rail_overlaps} buildings pierced by railway tracks!");
+    }
+
+    #[test]
+    fn test_zero_diagonal_tracks_or_roads_piercing_train_station_platforms() {
+        use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
+        // Test BOTH the main city hub AND the exact coordinates from the user screenshot `(60.0, -171.7)`!
+        let test_coords = [(44.365f64, -120.595f64), (60.0f64, -171.7f64)];
+        let mut checked_stations = 0usize;
+        let mut bad_rail_segs = 0usize;
+        let mut bad_road_segs = 0usize;
+        for &(lat_d, lon_d) in &test_coords {
+            let lat = lat_d.to_radians();
+            let lon = lon_d.to_radians();
+            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
+            let ck = sphere_dir_to_tile_key(dir, SCATTER_LEVEL);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let k = TileKey {
+                        face: ck.face,
+                        level: SCATTER_LEVEL,
+                        ix: (ck.ix as i32 + dx) as u32,
+                        iy: (ck.iy as i32 + dy) as u32,
+                    };
+                    let (_, data) = build_tile_scatter(k, false);
+                    // Pair of platforms at `(±4.38 * right)` identifies each station center & track axis!
+                    for ob in &data.collider.oriented_boxes {
+                        if (ob.half_w - 2.05).abs() > 0.05 {
+                            continue;
+                        }
+                        // Platform axis `fwd` is perpendicular to `right = (cos_r, sin_r)`!
+                        let tx = -ob.sin_r as f64;
+                        let tz = ob.cos_r as f64;
+                        let px = ob.x as f64;
+                        let pz = ob.z as f64;
+                        checked_stations += 1;
+                        // 1. ZERO roads may pierce into the concrete platform box!
+                        for rseg in &data.collider.segments {
+                            if rseg.kind == RoadKind::Alley {
+                                continue;
+                            }
+                            if rseg.dist_to_point(px, pz) < rseg.half_w + 1.5 {
+                                bad_road_segs += 1;
+                            }
+                        }
+                        // 2. Every railway track segment inside `18m` of a platform must be strictly parallel (`|sin| < 0.10`)!
+                        for tr in &data.rail_tracks {
+                            for w in tr.pts.windows(2) {
+                                let x0 = w[0][0] as f64;
+                                let z0 = w[0][1] as f64;
+                                let x1 = w[1][0] as f64;
+                                let z1 = w[1][1] as f64;
+                                let mx = 0.5 * (x0 + x1);
+                                let mz = 0.5 * (z0 + z1);
+                                if (mx - px).hypot(mz - pz) < 18.0 {
+                                    let sl = (x1 - x0).hypot(z1 - z0).max(1e-4);
+                                    let sdx = (x1 - x0) / sl;
+                                    let sdz = (z1 - z0) / sl;
+                                    let sin_ang = (sdx * tz - sdz * tx).abs();
+                                    if sin_ang > 0.10 {
+                                        println!(
+                                            "BAD RAIL at ({lat_d},{lon_d}) cell=({},{}) plat=({px:.1},{pz:.1}) seg=({x0:.1},{z0:.1})->({x1:.1},{z1:.1}) sin={sin_ang:.3}",
+                                            k.ix, k.iy
+                                        );
+                                        bad_rail_segs += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_stations >= 2, "expected train stations across test cities");
+        assert_eq!(bad_road_segs, 0, "found {bad_road_segs} roads piercing train station platforms!");
+        assert_eq!(bad_rail_segs, 0, "found {bad_rail_segs} diagonal tracks slicing across station platforms!");
     }
 }
