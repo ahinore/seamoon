@@ -9,8 +9,8 @@ use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HE
 use seamoon_core::living_city::{
     build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_living_actors,
     populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
-    push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
-    NUM_ACTOR_KINDS,
+    push_actor_instance_morph, ActorKind, PrioritizedActors, ACTOR_INSTANCE_STRIDE,
+    ACTOR_VERTEX_STRIDE, NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
 use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
@@ -508,9 +508,10 @@ pub struct GpuScatterSystem {
     pub props: BatchedPropMesh,
     /// Single-draw-call batched long-range 3D Landmarks, Coastal Ports, Ships, Smokestacks, Stadiums & Towers!
     pub landmarks: BatchedPropMesh,
-    /// 8 instanced living-city & 3rd-person player voxel actor meshes (Sedan, Bus, Truck, Train, Freight, Pedestrian, Buggy, Airplane)!
+    /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
+    actor_cands: PrioritizedActors,
     actors_origin: DVec3,
     has_actors_origin: bool,
     cache: HashMap<TileKey, CachedCell>,
@@ -544,7 +545,7 @@ impl GpuScatterSystem {
         let actor_meshes = build_all_actor_meshes();
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
-            actors.push(BatchedActorMesh::new(gl, av, ai, 192)?);
+            actors.push(BatchedActorMesh::new(gl, av, ai, 384)?);
         }
         Ok(Self {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
@@ -557,7 +558,8 @@ impl GpuScatterSystem {
             props,
             landmarks,
             actors,
-            actor_scratch: std::array::from_fn(|_| Vec::with_capacity(192 * ACTOR_INSTANCE_STRIDE)),
+            actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
+            actor_cands: PrioritizedActors::with_capacity(1024, 1536),
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
             cache: HashMap::with_capacity(320),
@@ -764,13 +766,31 @@ impl GpuScatterSystem {
             } else {
                 sim.cam_abs
             };
+            let cam_fwd = sim.cam_fwd();
+            self.actor_cands.clear();
             let mut seen_routes: HashSet<u64> = HashSet::with_capacity(16);
-            for cell in self.cache.values() {
-                let d_cell = cell.center.dist(sim.cam_abs);
+
+            // Sort cached cells closest-to-camera FIRST so nearby streets, wildlife herds & boats
+            // ALWAYS take priority over distant cells (never arbitrary HashMap order!)
+            let mut sorted_cells: Vec<(f64, &CachedCell)> = self
+                .cache
+                .values()
+                .filter_map(|c| {
+                    let d = c.center.dist(sim.cam_abs);
+                    if d <= 2_400.0 {
+                        Some((d, c))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            sorted_cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+            for &(d_cell, cell) in &sorted_cells {
                 let has_seg = !cell.data.collider.segments.is_empty();
                 let has_rail = !cell.data.rail_tracks.is_empty();
                 if has_seg || has_rail {
-                    let max_cell_d = if has_rail { 2_400.0 } else { 1_350.0 };
+                    let max_cell_d = if has_rail { 2_400.0 } else { 1_450.0 };
                     if d_cell <= max_cell_d {
                         populate_cell_living_actors(
                             cell.center,
@@ -779,10 +799,12 @@ impl GpuScatterSystem {
                             &cell.data.collider.segments,
                             &cell.data.rail_tracks,
                             sim.cam_abs,
+                            cam_fwd,
                             sim.origin,
                             sim.sim_time,
                             self.mobile,
                             &mut seen_routes,
+                            &mut self.actor_cands,
                             &mut self.actor_scratch,
                         );
                     }
@@ -803,6 +825,11 @@ impl GpuScatterSystem {
                     );
                 }
             }
+            // Draw ONLY the closest simulated vehicles & pedestrians near the camera (O(N) selection)!
+            let max_cars = if self.mobile { 110 } else { 340 };
+            let max_peds = if self.mobile { 110 } else { 380 };
+            self.actor_cands
+                .flush_closest_to_buckets(max_cars, max_peds, &mut self.actor_scratch);
         }
         // 3D Reynolds Boids Migratory Bird Flocks with banked turns & GPU wing-flapping!
         if !sim.on_moon && earth_alt_km < 3.0 {
