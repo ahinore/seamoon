@@ -1334,7 +1334,10 @@ impl FlightSim {
             };
         }
 
-        // True AGL near plane (keep 0.18m in Buggy or low Cruise even on elevated viaduct decks!)
+        // True AGL near plane — when flying/driving our 3rd-person Voxel Airplane or Buggy
+        // (~8..22m ahead of chase camera!), cap near_plane <= 1.2m at ALL altitudes so the
+        // player craft is NEVER clipped in high-altitude flight or stratospheric climbs!
+        let has_3p_craft = self.third_person && (self.mode == FlightMode::Cruise || self.mode == FlightMode::Buggy);
         let eff_agl = if self.mode == FlightMode::Buggy {
             (self.altitude_m - self.vehicle.chassis_alt).abs().min(self.agl_m.abs())
         } else if self.mode == FlightMode::Cruise && self.aero.on_ground {
@@ -1342,7 +1345,8 @@ impl FlightSim {
         } else {
             self.agl_m.abs()
         };
-        self.near_plane = (eff_agl * 0.06).clamp(0.12, 50_000.0);
+        let max_near = if has_3p_craft { 1.2 } else { 50_000.0 };
+        self.near_plane = (eff_agl * 0.06).clamp(0.12, max_near);
         self.far_plane = 6.0e8;
     }
 }
@@ -1403,5 +1407,10 @@ mod tests {
         assert_eq!(sim.mode, FlightMode::Buggy);
         assert!(sim.is_transforming());
         assert!((sim.vehicle.speed_mps - v_aero).abs() < 0.15, "airplane->buggy inertia mismatch");
+
+        // High-altitude 3rd-person Cruise (e.g. 20 km stratosphere) MUST keep near_plane <= 1.2m so aircraft is NEVER clipped!
+        sim.cam_abs = DVec3::new(0.0, R_EARTH + 20_000.0, 0.0);
+        sim.enter_cruise();
+        assert!(sim.near_plane <= 1.25, "high-alt 3rd-person Cruise near_plane={} would clip aircraft!", sim.near_plane);
     }
 }
