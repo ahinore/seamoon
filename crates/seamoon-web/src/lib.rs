@@ -14,6 +14,8 @@ mod shadows;
 mod towns;
 mod tree_impostors;
 
+use seamoon_core::cabin::{Carrier, Ride};
+use seamoon_core::living_city::ActorKind;
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
@@ -43,6 +45,12 @@ pub struct SeamoonEngine {
     /// Known towns of the globe, once the list has been opened.
     atlas: Option<Atlas>,
 }
+
+/// Up here nobody needs to know yet what is on the ground.
+const NEAR_GROUND_M: f64 = 900.0;
+/// How close a car must be to get in.
+const REACH_M: f64 = 1.6;
+const TRAIN_REACH_M: f64 = 3.5;
 
 #[wasm_bindgen]
 impl SeamoonEngine {
@@ -233,9 +241,9 @@ impl SeamoonEngine {
         if self.sim.on_moon {
             self.sim.set_mode(FlightMode::Walk);
         } else {
-            self.renderer.ensure_local_collider_cells(self.sim.player_pos(), true);
+            self.renderer.ensure_local_collider_cells(self.sim.player_pos(), self.sim.agl_m < NEAR_GROUND_M);
             let renderer = &self.renderer;
-            self.sim.enter_walk_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
+            self.sim.enter_walk_with_surface(&|p, alt| renderer.query_earth_foothold(p, alt));
         }
         true
     }
@@ -422,23 +430,117 @@ impl SeamoonEngine {
         let t_sim = js_sys::Date::now();
         if matches!(self.sim.mode, FlightMode::Buggy | FlightMode::Cruise | FlightMode::Walk) && !self.sim.on_moon {
             let probe_pos = self.sim.player_pos();
-            self.renderer.ensure_local_collider_cells(probe_pos, self.sim.mode != FlightMode::Cruise);
+            let on_foot = self.sim.mode == FlightMode::Walk;
+            let need = if on_foot { self.sim.agl_m < NEAR_GROUND_M } else { self.sim.mode != FlightMode::Cruise };
+            self.renderer.ensure_local_collider_cells(probe_pos, need);
             let renderer = &self.renderer;
             self.sim.step_with_surface(
                 dt_sec,
                 &self.input,
-                &|p, alt| renderer.query_earth_surface(p, alt),
+                &|p, alt| if on_foot { renderer.query_earth_foothold(p, alt) } else { renderer.query_earth_surface(p, alt) },
                 &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br),
             );
         } else {
             self.sim.step(dt_sec, &self.input);
         }
+        self.ride(dt_sec);
         self.input.look_dx = 0.0;
         self.input.look_dy = 0.0;
         self.last_sim_ms = (js_sys::Date::now() - t_sim) as f32;
 
         self.last_stats = self.renderer.render(&self.sim).map_err(|e| JsValue::from_str(&e))?;
         Ok(())
+    }
+
+    /// Move with the vehicle the player is on, or get on a train through its open doors.
+    fn ride(&mut self, dt: f64) {
+        if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+            self.sim.ride = None;
+            return;
+        }
+        if let Some(r) = self.sim.ride {
+            let c = self.renderer.carrier(&self.sim, r.id);
+            let aboard = c.as_ref().is_some_and(|c| self.sim.ride_along(dt, &self.input, c));
+            if !aboard {
+                let renderer = &self.renderer;
+                self.sim.get_off(c.as_ref(), &|p, alt| renderer.query_earth_foothold(p, alt));
+            }
+            return;
+        }
+        if self.sim.agl_m > 60.0 {
+            return;
+        }
+        let wish = self.sim.walk_wish(&self.input);
+        let (feet, look, pitch) = (self.sim.walker.pos_abs, self.sim.walker.heading, self.sim.walker.pitch);
+        for c in self.renderer.trains_near(feet, 60.0, self.sim.sim_time) {
+            if let Some(r) = Ride::step_in(&c, feet, wish, look, pitch) {
+                self.sim.get_on(r, &c);
+                return;
+            }
+            // Its sides are solid
+            let l = c.local(feet);
+            let side = 1.41 + seamoon_core::walker::BODY_R;
+            if l[0].abs() < side && l[2].abs() < 5.7 && (-1.0..3.4).contains(&l[1]) {
+                self.sim.walker.pos_abs = c.world([side.copysign(l[0]), l[1], l[2]]);
+                return;
+            }
+        }
+    }
+
+    /// The nearest open door of a train within a few steps.
+    fn train_door(&self) -> Option<(Carrier, (f64, f64))> {
+        if self.sim.agl_m > 60.0 {
+            return None;
+        }
+        let feet = self.sim.walker.pos_abs;
+        let cars = self.renderer.trains_near(feet, 60.0, self.sim.sim_time);
+        cars.into_iter()
+            .filter_map(|c| Ride::door_near(&c, feet).map(|d| (d.0, c, d.1)))
+            .filter(|d| d.0 < TRAIN_REACH_M)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|d| (d.1, d.2))
+    }
+
+    /// What the ride button would do now, or nothing.
+    pub fn ride_label(&self) -> String {
+        if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+            return String::new();
+        }
+        if let Some(r) = &self.sim.ride {
+            return r.action().map_or(String::new(), |a| a.0.into());
+        }
+        if self.train_door().is_some() {
+            return "電車に乗る".into();
+        }
+        match self.renderer.towns.lives.vehicle_near(self.sim.walker.pos_abs, REACH_M).map(|c| c.kind) {
+            Some(ActorKind::Bus) => "バスに乗る".into(),
+            Some(ActorKind::Truck) => "トラックに乗る".into(),
+            Some(_) => "車に乗る".into(),
+            None => String::new(),
+        }
+    }
+
+    pub fn ride_button(&mut self) {
+        if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+            return;
+        }
+        if let Some(r) = self.sim.ride {
+            match r.action() {
+                Some((_, true)) => {
+                    let c = self.renderer.carrier(&self.sim, r.id);
+                    let renderer = &self.renderer;
+                    self.sim.get_off(c.as_ref(), &|p, alt| renderer.query_earth_foothold(p, alt));
+                }
+                Some(_) => self.sim.ride.as_mut().unwrap().toggle_seat(),
+                None => {}
+            }
+        } else if let Some((c, door)) = self.train_door() {
+            self.sim.get_on(Ride::board(&c, door, self.sim.walker.pitch), &c);
+        } else if let Some(c) = self.renderer.towns.lives.vehicle_near(self.sim.walker.pos_abs, REACH_M) {
+            if let Some(r) = Ride::climb_in(&c, self.sim.walker.pitch) {
+                self.sim.get_on(r, &c);
+            }
+        }
     }
 
     /// Compact per-frame profile numbers for local-only profiler:
@@ -593,7 +695,12 @@ impl SeamoonEngine {
             FlightMode::Free => "",
             FlightMode::Cruise => "CRUISE",
             FlightMode::Buggy => "BUGGY",
-            FlightMode::Walk => "徒歩",
+            FlightMode::Walk => match self.sim.ride.map(|r| r.kind) {
+                Some(ActorKind::TrainCar) => "電車に乗車中",
+                Some(ActorKind::Bus) => "バスに乗車中",
+                Some(_) => "車に乗車中",
+                None => "徒歩",
+            },
             FlightMode::Voyage | FlightMode::Hop => "自動飛行",
         };
         format!(

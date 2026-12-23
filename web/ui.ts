@@ -43,19 +43,19 @@ const distance = (km: number) => `${km < 100 ? km.toFixed(1) : Math.round(km).to
 
 const HELP: Record<number, [string, string][]> = {
   [MODE.fly]: [['W A S D', '前後左右に移動'], ['E / Q', '上昇・下降'], ['Shift', '加速'], ['ホイール', '速さの倍率'], ['Z / X', '傾ける'], ['クリック', 'マウスで見回す(Escで解除)']],
-  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)']],
+  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ・段差を登る'], ['O', '車やバスに乗る・座る・降りる'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)']],
   [MODE.buggy]: [['W / S', 'アクセル・ブレーキと後退'], ['A / D', 'ハンドル'], ['Space', 'ドリフト'], ['Shift', 'ターボ']],
   [MODE.plane]: [['W / S', '機首を下げる・上げる'], ['A / D', '傾けて旋回'], ['E / Q', '推力を増やす・減らす'], ['Z / X', 'ラダー'], ['Shift', 'アフターバーナー']],
 };
 const TOUCH_HELP: Record<number, [string, string][]> = {
   [MODE.fly]: [['左の円', '前後左右に移動'], ['画面をなぞる', '見回す'], ['右のボタン', '上昇・下降・加速']],
-  [MODE.walk]: [['左の円', '歩く'], ['画面をなぞる', '見回す'], ['右のボタン', 'ジャンプ・走る']],
+  [MODE.walk]: [['左の円', '歩く'], ['画面をなぞる', '見回す'], ['右のボタン', 'ジャンプ・走る'], ['下に出るボタン', '乗る・座る・降りる']],
   [MODE.buggy]: [['左の円', 'アクセルとハンドル'], ['右のボタン', 'ドリフト・ブレーキ・ターボ']],
   [MODE.plane]: [['左の円', '機首の上下と旋回'], ['右のボタン', '推力・アフターバーナー']],
 };
 const HINT: Record<number, string> = {
   [MODE.fly]: 'WASD 移動 ・ E/Q 上昇下降 ・ Shift 加速 ・ クリックで見回す',
-  [MODE.walk]: 'WASD 歩く ・ Shift 走る ・ Space ジャンプ ・ クリックで見回す',
+  [MODE.walk]: 'WASD 歩く ・ Shift 走る ・ Space ジャンプ ・ 電車は開いたドアから乗れます',
   [MODE.buggy]: 'W アクセル ・ S ブレーキ ・ A/D ハンドル ・ Space ドリフト ・ Shift ターボ',
   [MODE.plane]: 'W/S 機首 ・ A/D 旋回 ・ E/Q 推力 ・ Shift アフターバーナー',
 };
@@ -109,6 +109,7 @@ export class Ui {
     // Never move a row away from under a finger
     $('town-list').addEventListener('pointerdown', () => { this.pressed = true; });
     for (const e of ['pointerup', 'pointercancel']) window.addEventListener(e, () => { this.pressed = false; });
+    this.onClick($('ride'), () => this.host.engine.ride_button());
     this.sync();
   }
 
@@ -157,6 +158,7 @@ export class Ui {
       ]],
       ['乗り物', [
         { label: '歩く', key: 'R', code: 'KeyR', choices: [{ label: '歩く', on: () => e.mode_id() === MODE.walk, run: swap(MODE.walk) }] },
+        { label: '車やバスに乗る・降りる', key: 'O', code: 'KeyO', choices: [{ label: '乗る・座る・降りる', run: () => e.ride_button() }] },
         { label: '車', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
         { label: '飛行機', key: 'C', code: 'KeyC', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.plane, run: swap(MODE.plane) }] },
         { label: '車と飛行機を切り替え', key: 'G', code: 'KeyG', choices: [{ label: '変形', run: () => { if (!this.travelling) e.transform_craft(); } }] },
@@ -333,6 +335,9 @@ export class Ui {
     }
     $('banner').hidden = now > this.bannerUntil;
     $('banner-stop').hidden = !this.travelling;
+    const ride = mode === MODE.walk ? engine.ride_label() : '';
+    $('ride').hidden = !ride;
+    if (ride) $('ride-text').textContent = ride;
     if (mode === this.lastMode) return;
     this.lastMode = mode;
     document.body.dataset.mode = String(mode);

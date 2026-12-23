@@ -13,6 +13,8 @@
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::f64::consts::TAU;
 
+use crate::cabin::{Carrier, RideId};
+use crate::station::WAIT_X;
 use crate::city_plan::LotKind;
 use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
 use crate::math::DVec3;
@@ -24,7 +26,7 @@ use crate::terrain::R_EARTH;
 use crate::town_sheet::{lane_offset, sample, walk_offset, TownSheet, NONE};
 use crate::voxel_city::UrbanZone;
 
-type TownId = (u8, i32, i32);
+pub type TownId = (u8, i32, i32);
 type P2 = (f64, f64);
 
 /// The player on the ground: `[x, z, height, radius]`. A radius below 1 is somebody on foot.
@@ -824,8 +826,13 @@ impl TownLife {
 
     /// For every junction the arm to take towards `goal`, and the distance.
     fn ways_to(&mut self, goal: u32) -> &Vec<(u32, f64)> {
+        self.ways_for(goal, false)
+    }
+
+    /// Nobody walks on an expressway.
+    fn ways_for(&mut self, goal: u32, on_foot: bool) -> &Vec<(u32, f64)> {
         let sheet = &self.sheet;
-        self.ways.entry(goal).or_insert_with(|| {
+        self.ways.entry(goal * 2 + on_foot as u32).or_insert_with(|| {
             let mut out = vec![(NONE, f64::INFINITY); sheet.nodes.len()];
             out[goal as usize].1 = 0.0;
             let mut heap = BinaryHeap::from([Wake(0.0, goal)]);
@@ -835,11 +842,11 @@ impl TownLife {
                 }
                 for a in sheet.node_arms(n) {
                     let l = &sheet.links[a.link as usize];
-                    if l.b == NONE {
+                    if l.b == NONE || (on_foot && l.kind == RoadKind::Highway) {
                         continue;
                     }
                     let other = if a.starts { l.b } else { l.a };
-                    let cost = d + l.len / if l.kind == RoadKind::Local { 0.72 } else { 1.0 } + 22.0;
+                    let cost = d + l.len / match l.kind { RoadKind::Local => 0.72, RoadKind::Highway => 1.7, _ => 1.0 } + 22.0;
                     if cost < out[other as usize].1 {
                         // Arm at the far end of this link
                         let far = sheet.nodes[other as usize].first as usize;
@@ -964,7 +971,7 @@ impl TownLife {
             for inn in 0..2 {
                 let (n1, d1) = self.lane_goal((l1 * 2 + inn) ^ 1, s1);
                 if n0 != NONE && n1 != NONE {
-                    let c = d0 + d1 + self.ways_to(n1)[n0 as usize].1;
+                    let c = d0 + d1 + self.ways_for(n1, true)[n0 as usize].1;
                     if c.is_finite() && best.map_or(true, |b| c < b.0) {
                         best = Some((c, out, inn));
                     }
@@ -983,7 +990,7 @@ impl TownLife {
             let (arm_out, want) = if n == goal {
                 (self.lane_start[(l1 * 2 + inn) as usize], Some(side1))
             } else {
-                (self.ways_to(goal)[n as usize].0, None)
+                (self.ways_for(goal, true)[n as usize].0, None)
             };
             if arm_out == NONE {
                 return false;
@@ -1226,19 +1233,15 @@ impl TownLife {
         Some(self.walk_leg(id, path))
     }
 
-    /// From the plaza over the end of the platform to a waiting spot, or back.
+    /// From the street through the station to a waiting spot, or back.
     fn platform_walk(&self, id: u32, station: usize, spot: f64, arriving: bool) -> Leg {
         let s = &self.sheet.stations[station];
         let (d, r) = (s.dir, (s.dir.1, -s.dir.0));
-        let at = |along: f64, across: f64, h: f64| Stop { x: s.x + d.0 * along + r.0 * across, z: s.z + d.1 * along + r.1 * across, h, gate: 0 };
-        let e = s.half_len + 3.5;
-        let mut path = vec![
-            Stop { x: s.plaza[0], z: s.plaza[1], h: s.plaza[2], gate: 0 },
-            at(e * 0.8, -21.5, s.plaza[2]),
-            at(e, -8.0, lerp(s.plaza[2], s.h, 0.3)),
-            at(e - 4.5, -5.2, s.h),
-            at(spot, -4.6, s.h),
-        ];
+        let vias = &self.sheet.vias[s.way.0 as usize..(s.way.0 + s.way.1) as usize];
+        // Not all in one line
+        let aside = spot / 13.0 * 0.42;
+        let mut path: Vec<Stop> = vias.iter().map(|q| Stop { x: q[0] + d.0 * aside, z: q[1] + d.1 * aside, h: q[2], gate: 0 }).collect();
+        path.push(Stop { x: s.x - r.0 * WAIT_X + d.0 * spot, z: s.z - r.1 * WAIT_X + d.1 * spot, h: s.h, gate: 0 });
         if !arriving {
             path.reverse();
         }
@@ -2476,7 +2479,7 @@ impl TownLife {
         trip.crossing = NONE;
         match *state {
             Rail::Waiting => {
-                let (p, out) = side(end, 4.6);
+                let (p, out) = side(end, WAIT_X);
                 trip.pos = p;
                 trip.dir = (-out.0, -out.1);
                 trip.scale = 1.0;
@@ -2487,7 +2490,7 @@ impl TownLife {
             }
             Rail::Boarding(u) => {
                 let u = u + dt / 1.5;
-                trip.pos = side(end, lerp(4.6, 1.5, u.min(1.0))).0;
+                trip.pos = side(end, lerp(WAIT_X, 1.5, u.min(1.0))).0;
                 trip.scale = (4.0 * (1.0 - u)).clamp(0.0, 1.0);
                 trip.idle = false;
                 *state = if u >= 1.0 { Rail::Riding { left: false } } else { Rail::Boarding(u) };
@@ -2507,7 +2510,7 @@ impl TownLife {
             }
             Rail::Alighting(u) => {
                 let u = u + dt / 1.5;
-                let (p, out) = side(1 - end, lerp(1.5, 4.6, u.min(1.0)));
+                let (p, out) = side(1 - end, lerp(1.5, WAIT_X, u.min(1.0)));
                 trip.pos = p;
                 trip.dir = out;
                 trip.scale = (4.0 * u).clamp(0.0, 1.0);
@@ -2773,6 +2776,41 @@ impl TownLife {
         }
     }
 
+    /// The vehicle of somebody of this town, parked or on the way.
+    pub fn vehicle_of(&self, id: u32) -> Option<Carrier> {
+        let me = self.people.get(id as usize)?;
+        let hub = &self.hub;
+        let front = me.trip.as_ref().and_then(|t| t.legs.front().map(|l| (t, l)));
+        let (kind, p, dir, pitch) = match (front, me.car) {
+            (Some((t, Leg::Drive(_) | Leg::Pull { .. })), _) if t.scale > 0.6 => (self.vehicle(id), t.pos, t.dir, t.pitch),
+            (Some((_, Leg::Drive(_) | Leg::Pull { .. })), _) => return None,
+            (_, CarAt::Bay(b)) => {
+                let q = &self.sheet.bays[b as usize];
+                (ActorKind::Sedan, [q.x, q.z, q.h], self.parked_dir(b, id), 0.0)
+            }
+            _ => return None,
+        };
+        let up = tangent_to_dir(hub.dir, hub.east, hub.north, p[0], p[1]);
+        let f = hub.east.scale(dir.0).add(hub.north.scale(dir.1));
+        let fwd = f.sub(up.scale(f.dot(up))).normalize().add(up.scale(pitch)).normalize();
+        Some(Carrier { id: RideId::Car { town: hub.id, person: id }, kind, pos: up.scale(R_EARTH + p[2]), fwd, up, open: 0.0 })
+    }
+
+    /// The vehicle closest to somebody on foot, within `reach` of its body.
+    fn vehicle_near(&self, p: DVec3, reach: f64) -> Option<(f64, Carrier)> {
+        let hub = &self.hub;
+        let (x, z) = crate::city_plan::dir_to_tangent(hub.dir, hub.east, hub.north, p.normalize());
+        let close = |q: (f64, f64)| (q.0 - x).abs() < 9.0 && (q.1 - z).abs() < 9.0;
+        let driving = self.movers.iter().copied().filter(|&m| self.people[m as usize].trip.as_ref().is_some_and(|t| close((t.pos[0], t.pos[1]))));
+        let parked = self.bay_of.iter().enumerate().filter(|(b, id)| **id != NONE && close((self.sheet.bays[*b].x, self.sheet.bays[*b].z))).map(|(_, id)| *id);
+        driving
+            .chain(parked)
+            .filter_map(|id| self.vehicle_of(id))
+            .map(|c| (c.gap(p), c))
+            .filter(|c| c.0 < reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
     /// Cars stand nose in, whoever parks them.
     fn parked_dir(&self, bay: u32, _id: u32) -> P2 {
         let f = self.sheet.lots[self.sheet.bays[bay as usize].lot as usize].fwd;
@@ -2808,6 +2846,7 @@ impl Turn {
 #[derive(Default)]
 pub struct TownLives {
     pub towns: Vec<TownLife>,
+    now: f64,
 }
 
 /// Farther out nobody can be made out any more.
@@ -2850,12 +2889,25 @@ impl TownLives {
         self.towns.iter().min_by(|a, b| a.hub.dir.dist(d).total_cmp(&b.hub.dir.dist(d)))
     }
 
+    pub fn vehicle_of(&self, town: TownId, person: u32) -> Option<Carrier> {
+        self.towns.iter().find(|t| t.hub.id == town)?.vehicle_of(person)
+    }
+
+    pub fn vehicle_near(&self, p: DVec3, reach: f64) -> Option<Carrier> {
+        self.towns.iter().filter_map(|t| t.vehicle_near(p, reach)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
+    }
+
     pub fn has(&self, id: TownId) -> bool {
         self.towns.iter().any(|t| t.hub.id == id)
     }
 
     /// `player`: position and radius of the player on the ground.
     pub fn step(&mut self, cam_abs: DVec3, sim_time: f64, player: Option<(DVec3, f64)>) {
+        // Already done for whoever rides along
+        if sim_time == self.now {
+            return;
+        }
+        self.now = sim_time;
         let d = cam_abs.normalize();
         self.towns.retain(|t| near_enough(&t.hub, &t.sheet, d, 1200.0));
         for t in &mut self.towns {
@@ -2912,8 +2964,8 @@ mod tests {
         let start = t.hour;
         let mut peak = Census::default();
         let mut stuck = 0.0f64;
-        // A day, and time for the night shift to get home
-        while t.hour < start + 27.0 {
+        // A day, and time for the night shift to get home; trains wait for their turn at the stations
+        while t.hour < start + 29.0 {
             now += dt;
             t.step(now, (9000.0, 0.0), None);
             for (i, p) in t.people.iter().enumerate() {
@@ -2939,6 +2991,68 @@ mod tests {
         assert!(b * 100 > workers * 95, "{b} of {workers} came home");
         assert!(rode > 0, "nobody takes the train");
         assert!(stuck < 240.0, "a car stood for {stuck} s");
+    }
+
+    /// Distance to the middle of the nearest street.
+    fn p_near(t: &TownSheet, x: f64, z: f64) -> f64 {
+        (0..t.links.len()).flat_map(|l| t.link_pts(l as u32).windows(2)).map(|w| {
+            let (dx, dz) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+            let u = (((x - w[0][0]) * dx + (z - w[0][1]) * dz) / (dx * dx + dz * dz).max(1e-9)).clamp(0.0, 1.0);
+            (x - w[0][0] - dx * u).hypot(z - w[0][1] - dz * u)
+        }).fold(f64::MAX, f64::min)
+    }
+
+    /// Feet stay on the ground, wherever people go: neither in it nor above it.
+    #[test]
+    fn nobody_wades_through_the_ground() {
+        let spots = [(30.7, -109.9), (44.365, -120.595), (35.0, 139.0), (30.0434, -107.00781)];
+        let all: Vec<_> = std::thread::scope(|s| {
+            let jobs: Vec<_> = spots.iter().map(|&(lat, lon)| s.spawn(move || {
+                let mut out = Vec::new();
+                let c = city_near(lat, lon);
+                let k = crate::tiles::TileKey { face: c.id.0, level: 11, ix: c.id.1 as u32, iy: c.id.2 as u32 };
+                let mut hubs = crate::settlement::settlements_around(k, 3);
+                hubs.sort_by(|a, b| b.population.cmp(&a.population));
+                for hub in hubs.into_iter().take(5) {
+                    let mut t = TownLife::new(hub, TownSheet::draw(&hub), 1000.0, 7.7, false);
+                    t.settle(usize::MAX / 2);
+                    let bed = crate::road_bed::RoadBed::in_plane(hub.dir, hub.east, hub.north, t.sheet.extent, crate::road_bed::FINE_M);
+                    let (mut n, mut bad) = (0, Vec::new());
+                    for k in 0..1200 {
+                        t.step(1000.0 + k as f64 * 0.25, (9000.0, 0.0), None);
+                        if k % 30 != 0 {
+                            continue;
+                        }
+                        for &m in &t.movers {
+                            let trip = t.people[m as usize].trip.as_ref().unwrap();
+                            if !matches!(trip.legs.front(), Some(Leg::Walk { .. })) || trip.scale < 0.9 {
+                                continue;
+                            }
+                            let q = trip.pos;
+                            let d = tangent_to_dir(hub.dir, hub.east, hub.north, q[0], q[1]);
+                            let g = bed.grade(q[0], q[1], crate::terrain::terrain_height(d.x, d.y, d.z, crate::road_bed::FINE_M), crate::road_bed::FINE_M).0;
+                            n += 1;
+                            if q[2] < g - 0.22 {
+                                let Some(Leg::Walk { path, i, .. }) = trip.legs.front() else { continue };
+                                let (u, v) = (path[*i], path[(*i + 1).min(path.len() - 1)]);
+                                let kind = t.sheet.links.get(t.sheet.lots.get(match trip.dest { Place::Lot(l) => l as usize, _ => 0 }).map_or(0, |l| l.link as usize)).map(|l| l.kind);
+                                let st = p_near(&t.sheet, q[0], q[1]);
+                                bad.push((g - q[2], format!("seg {i}/{} long {:.1} h {:.2}->{:.2} g {g:.2} street {st:.1} {kind:?} {:?}->{:?} at {:.0},{:.0} = {:.6},{:.6}", path.len(), (u.x - v.x).hypot(u.z - v.z), u.h, v.h, t.people[m as usize].at, trip.dest, q[0], q[1], d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees())));
+                            }
+                        }
+                    }
+                    bad.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    out.push((hub.name(), n, bad));
+                }
+                out
+            })).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        for (name, n, bad) in &all {
+            println!("WADE {name}: {} of {n} below the ground", bad.len());
+            bad.iter().step_by((bad.len() / 6).max(1)).take(6).for_each(|b| println!("   {:.2} m {}", b.0, b.1));
+        }
+        assert!(all.iter().all(|a| a.2.len() * 5000 <= a.1), "people walk through the ground");
     }
 
     /// Half way between two towns both are alive, and people drive over and come home again.

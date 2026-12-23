@@ -17,7 +17,7 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
 ## Highlights
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~682 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`682 KB` gzipped / ~`1969.4 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~732 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`732 KB` gzipped / ~`2124.7 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -44,11 +44,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `3.64 KB` | `12.25 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `17.56 KB` | `52.88 KB` |
+| `index.html` (HTML + CSS) | `3.75 KB` | `12.91 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `17.75 KB` | `53.63 KB` |
 | `assets/worker-*.js` (background world building) | `5.61 KB` | `17.47 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `654.71 KB` | `1886.77 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~682 KB` (`0.67 MB`)** | **`~1969.4 KB` (`1.92 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `705.10 KB` | `2040.72 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~732 KB` (`0.72 MB`)** | **`~2124.7 KB` (`2.07 MB`)** |
 
 ---
 
@@ -61,7 +61,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | Click canvas | Capture / release pointer-lock mouse look (`Esc` to release) |
 | `W` `A` `S` `D` / Arrow keys | Move / pitch & bank (Cruise) / throttle, brake-reverse & steer (Buggy) |
 | `E` / `Q` | Ascend / descend along local up (Flight) |
-| `Space` | Ascend (Flight) / **Handbrake drift** (Buggy) / jump (Walk) |
+| `Space` | Ascend (Flight) / **Handbrake drift** (Buggy) / jump (Walk: clears ledges of about 1.6 m) |
+| `O` | On foot: board, sit down in, or leave a car, bus, truck or train |
 | `Z` / `X` | Roll left / right (6-DOF space camera) |
 | `Shift` / Mouse wheel | Boost / Turbo (Buggy) / adjust speed multiplier |
 | `Tab` | Open / close the **menu** (everything below is also a button there) |
@@ -97,7 +98,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=voyage` | Start the Earth → Moon automatic voyage immediately |
 | `?mode=cruise` | Start in Cruise flight mode |
 | `?mode=buggy` | Start in Surface Buggy mode |
-| `?mode=walk` | Start on foot |
+| `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
 | `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`45`; add `&mode=cruise` to fly the aircraft) |
@@ -131,7 +132,9 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/road_net.rs` | Organic street networks, inter-city expressways, arched river viaducts, 3–6-way & roundabout prefabs, road/building colliders |
 | `crates/seamoon-core/src/voxel_city.rs` | 6 regional architectural styles & 12 greedy-meshed procedural voxel building archetypes |
 | `crates/seamoon-core/src/neon_city.rs` | Megacity neon signs, giant screens, skybridges, pedestrian decks, sky terraces & cables |
-| `crates/seamoon-core/src/skyway.rs` | Drivable multi-level elevated expressways over each city |
+| `crates/seamoon-core/src/skyway.rs` | Drivable elevated expressways: a ring above two roads across town, slip roads, and ends that join street roundabouts |
+| `crates/seamoon-core/src/station.rs` | Stations one can walk through, from the forecourt to the platform |
+| `crates/seamoon-core/src/cabin.rs` | Interiors of cars, buses, trucks and trains, and riding in them |
 | `crates/seamoon-core/src/jobs.rs` + `web/worker.ts` | Terrain tiles & city cells built on Web Workers (falls back to the main thread; `?workers=0` forces that) |
 | `crates/seamoon-core/src/structures.rs` | Placement, geometry & collision for space stations, the orbital terminal and crater Moon cities |
 | `crates/seamoon-core/src/hero_building.rs` | Full-height enterable 3D Hero Buildings, interiors, glass & slope-grounded entrance ramps/stairs |

@@ -3095,10 +3095,26 @@ bool personPart(float shown, float code) {
 
 // `pose`: 0 walking, -1 standing, 0..1 sitting down, below -2 a stride of its own: reach -pose - 2 at `phase`
 vec3 personPose(vec3 p, inout vec3 n, float flag, float code, float pose, float phase, float time) {
+  float z0 = abs(p.z);
   if (p.y < 1.43) p.xz *= 0.90 + 0.09 * float(personBits(code, 19, 3));
   if (flag > -20.5) return p;
   bool arm = flag > -22.5;
   float sgn = (flag > -21.5 || (flag < -23.5)) ? -1.0 : 1.0;
+  if (pose > 1.5) {
+    // Passenger: knees bent, hands in the lap
+    bool low = arm ? p.y < 1.0 || (p.y < 1.105 && z0 < 0.056) : p.y < 0.2 || (p.y < 0.425 && z0 < 0.08);
+    vec2 top = arm ? vec2(1.34, 0.0) : vec2(0.78, 0.0);
+    float a = arm ? -0.25 : -1.5708, joint = arm ? 1.10 : 0.42;
+    if (low) {
+      top += vec2(cos(a), sin(a)) * (joint - top.x);
+      a = arm ? -1.0 : 0.0;
+    }
+    float c = cos(a), s = sin(a), d = p.y - (low ? joint : top.x);
+    // Down to the floor
+    if (low && !arm) d *= 1.22;
+    n = vec3(n.x, n.y * c - n.z * s, n.y * s + n.z * c);
+    return vec3(p.x, top.x + d * c - p.z * s, top.y + d * s + p.z * c);
+  }
   float sit = clamp(pose, 0.0, 1.0);
   float ang = pose < -1.5 ? sin(phase) * (-pose - 2.0) : pose < -0.5 ? 0.0 : sin(time * 7.2 + phase) * 0.46 * (1.0 - sit);
   ang = ang * sgn * (arm ? 0.8 : 1.0) - (arm ? 0.75 : 1.38) * sit;

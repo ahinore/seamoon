@@ -12,6 +12,10 @@ const WALK: f64 = 2.0;
 const RUN: f64 = 6.2;
 /// Highest step taken without jumping.
 const STEP_M: f64 = 0.62;
+/// Highest edge to climb onto out of a jump.
+const CLIMB_M: f64 = 0.75;
+/// Take-off speed: 1.6 m high on Earth, 3.7 m on the Moon.
+const JUMP: (f64, f64) = (5.6, 3.45);
 const CAM_M: f64 = 3.6;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,7 +80,7 @@ fn footing<F: Fn(DVec3, f64) -> SurfaceHit>(p: DVec3, alt: f64, on_moon: bool, s
 }
 
 impl WalkerState {
-    /// Stand on the ground below `pos`.
+    /// Start with the feet at `pos`; high above the ground that means falling.
     pub fn reset_at<F: Fn(DVec3, f64) -> SurfaceHit>(&mut self, pos: DVec3, fwd: DVec3, on_moon: bool, center: DVec3, surface: &F) {
         let c = if on_moon { center } else { DVec3::ZERO };
         let r = if on_moon { R_MOON } else { R_EARTH };
@@ -86,6 +90,14 @@ impl WalkerState {
             pos_abs: c.add(up.scale(r + hit.height_m)), face: level(fwd, up), heading: level(fwd, up), alt: hit.height_m,
             on_bridge: hit.is_bridge, swimming, ..Default::default()
         };
+        let alt = pos.dist(c) - r;
+        if alt > hit.height_m + 1.0 {
+            self.pos_abs = pos;
+            self.alt = alt;
+            self.grounded = false;
+            self.on_bridge = false;
+            self.swimming = false;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -105,11 +117,11 @@ impl WalkerState {
             wish = wish.normalize();
         }
         let pace = if self.swimming { 1.3 } else if inp.run { RUN } else { WALK };
-        let grip = if self.grounded { 11.0 } else { 1.6 };
+        let grip = if self.grounded { 11.0 } else { 4.0 };
         self.vel = self.vel.sub(up.scale(self.vel.dot(up))).lerp(wish.scale(pace), 1.0 - (-grip * dt).exp());
 
         if inp.jump && !self.jump_held && self.grounded && !self.swimming {
-            self.vel_up = if on_moon { 2.6 } else { 4.4 };
+            self.vel_up = if on_moon { JUMP.1 } else { JUMP.0 };
             self.grounded = false;
         }
         self.jump_held = inp.jump;
@@ -126,7 +138,7 @@ impl WalkerState {
             }
         }
         let (mut hit, mut swimming) = footing(p, self.alt, on_moon, surface);
-        if hit.height_m - self.alt > STEP_M {
+        if hit.height_m - self.alt > if self.grounded { STEP_M } else { CLIMB_M } {
             // A wall or a ledge
             p = self.pos_abs;
             self.vel = DVec3::ZERO;
@@ -144,14 +156,20 @@ impl WalkerState {
             }
         }
         if !self.grounded {
+            let was = self.alt;
             self.vel_up -= if on_moon { 1.62 } else { 9.81 } * dt;
+            if !on_moon {
+                // Air resistance, less of it higher up
+                self.vel_up = self.vel_up.max(-55.0 * (self.alt.max(0.0) / 17_000.0).min(6.0).exp());
+            }
             self.alt += self.vel_up * dt;
             if let Some(top) = hit.ceiling_m.filter(|t| self.alt + 1.8 > *t && self.vel_up > 0.0) {
                 self.alt = (top - 1.8).max(ground);
                 self.vel_up = 0.0;
             }
             if self.alt <= ground {
-                self.alt = ground;
+                // From below an edge: pull up onto it, not in one jerk
+                self.alt = if was < ground { was } else { ground };
                 self.vel_up = 0.0;
                 self.grounded = true;
             }
@@ -215,7 +233,7 @@ mod tests {
         // A kerb at 3 m, a cliff at 8 m
         let g = ground(|x| 50.0 + if x > 3.0 { 0.2 } else { 0.0 } + if x > 8.0 { 3.0 } else { 0.0 });
         let mut w = WalkerState::default();
-        w.reset_at(DVec3::Y.scale(R_EARTH + 60.0), DVec3::X, false, DVec3::ZERO, &g);
+        w.reset_at(DVec3::Y.scale(R_EARTH + 50.5), DVec3::X, false, DVec3::ZERO, &g);
         assert!((w.alt - 50.0).abs() < 1e-6);
         let go = WalkInput { forward: 1.0, ..Default::default() };
         for _ in 0..180 {
@@ -226,13 +244,37 @@ mod tests {
             w.step(1.0 / 60.0, &go, true, false, DVec3::ZERO, &g, &none);
         }
         assert!((7.5..8.01).contains(&w.pos_abs.x), "stopped at {}", w.pos_abs.x);
-        // Jump about 1 m high and land again
+        // Jump about 1.6 m high and land again
         let mut top: f64 = 0.0;
         for k in 0..90 {
             w.step(1.0 / 60.0, &WalkInput { jump: k > 2, ..Default::default() }, true, false, DVec3::ZERO, &g, &none);
             top = top.max(w.alt - 50.2);
         }
-        assert!((0.8..1.1).contains(&top) && w.grounded, "jumped {top} m");
+        assert!((1.45..1.75).contains(&top) && w.grounded, "jumped {top} m");
+        // From the track onto a platform, 1.6 m, only with a jump
+        let g2 = move |p: DVec3, alt: f64| {
+            let top = if p.x > 3.0 && alt > 51.6 - 0.65 { 51.6 } else { 50.0 };
+            SurfaceHit { height_m: top, is_road: true, is_bridge: false, ceiling_m: None, grip_mu: 1.0 }
+        };
+        let wall = |p: DVec3, alt: f64, r: f64, _: bool| (p.x > 3.0 - r && alt < 51.6 - 0.55).then(|| (DVec3::X.scale(3.0 - r - p.x), DVec3::X.scale(-1.0)));
+        for jump in [false, true] {
+            let mut j = WalkerState::default();
+            j.reset_at(DVec3::Y.scale(R_EARTH + 50.0), DVec3::X, false, DVec3::ZERO, &g2);
+            for k in 0..300 {
+                j.step(1.0 / 60.0, &WalkInput { forward: 1.0, jump: jump && k % 80 == 60, ..Default::default() }, true, false, DVec3::ZERO, &g2, &wall);
+            }
+            assert_eq!(j.pos_abs.x > 3.0 && (j.alt - 51.6).abs() < 0.05, jump, "x {} alt {}", j.pos_abs.x, j.alt);
+        }
+        // Let go in the air: fall, faster and faster, and land
+        let mut f = WalkerState::default();
+        f.reset_at(DVec3::Y.scale(R_EARTH + 1050.0), DVec3::X, false, DVec3::ZERO, &g);
+        assert!(!f.grounded && (f.alt - 1050.0).abs() < 1e-3);
+        let mut secs = 0.0;
+        while !f.grounded && secs < 60.0 {
+            f.step(1.0 / 60.0, &WalkInput::default(), true, false, DVec3::ZERO, &g, &none);
+            secs += 1.0 / 60.0;
+        }
+        assert!((f.alt - 50.0).abs() < 1e-6 && (18.0..25.0).contains(&secs), "fell for {secs} s to {}", f.alt);
         let (cam, view, _) = w.camera(1.0, true, false, DVec3::ZERO, &g, &none);
         assert!(cam.x < w.pos_abs.x - 3.0 && view.x > 0.9);
     }

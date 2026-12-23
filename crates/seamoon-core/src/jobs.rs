@@ -191,7 +191,7 @@ pub fn encode_cell(b: &CellBuild) -> Vec<u8> {
     w.slice(&d.prop_lights);
     w.one(d.rail_tracks.len());
     for t in &d.rail_tracks {
-        w.one((t.route_id, t.total_len, t.stop_start_m, t.stop_end_m, t.is_freight));
+        w.one((t.route_id, t.total_len, t.stop_start_m, t.stop_end_m, t.is_freight, t.run));
         w.slice(&t.pts);
     }
     w.one([c.center, c.east, c.north, c.up]);
@@ -222,8 +222,8 @@ pub unsafe fn decode_cell(bytes: &[u8]) -> CellBuild {
     }
     data.prop_lights = r.vec();
     for _ in 0..r.one::<usize>() {
-        let (route_id, total_len, stop_start_m, stop_end_m, is_freight) = r.one();
-        data.rail_tracks.push(RailTrackPath { route_id, total_len, stop_start_m, stop_end_m, is_freight, pts: r.vec() });
+        let (route_id, total_len, stop_start_m, stop_end_m, is_freight, run) = r.one();
+        data.rail_tracks.push(RailTrackPath { route_id, total_len, stop_start_m, stop_end_m, is_freight, run, pts: r.vec() });
     }
     let [c, east, north, up] = r.one::<[DVec3; 4]>();
     data.collider = CellRoadCollider {

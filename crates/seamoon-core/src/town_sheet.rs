@@ -6,6 +6,7 @@
 use crate::city_plan::{gate_trunk, plan_of, ArmTo, LotKind, PARKING_HALF_DEPTH};
 use crate::hero_building::EnterableSpec;
 use crate::living_city::Timetable;
+use crate::station::{way_in, FLOOR_Y, LIFT_M, PLAZA_X, WAIT_X};
 use crate::neon_city::{LotGrid, NeonLot};
 use crate::rail_net::PlannedRoute;
 use crate::road_net::{roundabout_dims, RoadKind};
@@ -117,6 +118,8 @@ pub struct SheetStation {
     pub half_len: f64,
     /// Plaza, and the street it hangs on.
     pub plaza: [f64; 3],
+    /// The way in from the street to the platform: `vias[first..first + count]`.
+    pub way: (u32, u32),
     pub link: u32,
     pub s: f64,
     pub side: f64,
@@ -243,6 +246,14 @@ impl TownSheet {
                     grid.near(x, z, 40.0).all(|(_, o)| (o.x == l.x && o.z == l.z) || !me.overlaps(o, 0.0))
                 });
             let id = t.lots.len() as u32;
+            // Up and down with the ground between the pavement and the door
+            let first_via = t.vias.len() as u32;
+            let steps = ((wx - dx).hypot(wz - dz) / 1.6).ceil() as usize;
+            for i in 1..steps {
+                let f = i as f64 / steps as f64;
+                let (x, z) = (wx + (dx - wx) * f, wz + (dz - wz) * f);
+                t.vias.push([x, z, ground(x, z) + 0.05]);
+            }
             if let LotKind::Parking(bays) = l.kind {
                 // As painted by `add_parking_lot`
                 let g = p.ground_at(l.x, l.z).unwrap_or_default();
@@ -270,7 +281,7 @@ impl TownSheet {
                     t.bays.push(SheetBay { x, z, h: (front * 0.38 + back * 0.62).max(ground(x, z) + 0.08) + 0.04, lot: id });
                 }
             }
-            let mut via = (t.vias.len() as u32, 0);
+            let mut via = (first_via, t.vias.len() as u32 - first_via);
             let mut yard = NONE;
             let mut open = open;
             if let LotKind::Rural(k) = l.kind {
@@ -283,6 +294,7 @@ impl TownSheet {
                 t.yards.push(SheetYard { kind: k, lot: id, h });
                 if let (Rural::Harbour, Some((.., spur))) = (k, p.harbour) {
                     open = true;
+                    t.vias.truncate(first_via as usize);
                     for q in &p.deck(p.spurs[spur].pts.iter().copied(), RoadKind::Local) {
                         t.vias.push([q.x, q.z, q.deck_h + 0.04]);
                     }
@@ -308,8 +320,54 @@ impl TownSheet {
                 let (x, z, _, tx, tz) = t.on_link(link, s);
                 if (fx - x) * -tz + (fz - z) * tx >= 0.0 { 1.0 } else { -1.0 }
             };
+            // From the street along the approach road, up the steps and through the hall
+            let d = p.dir_at(st.x, st.z);
+            let base = terrain_height(d.x, d.y, d.z, FINE_M) + LIFT_M;
+            let first = t.vias.len() as u32;
+            if let Some(s) = p.spurs.iter().find(|s| s.pts.last().is_some_and(|q| (q.0 - fx).hypot(q.1 - fz) < 1.0)) {
+                let deck = p.deck(s.pts.iter().copied(), s.kind);
+                for w in deck.windows(2) {
+                    let l = (w[1].x - w[0].x).hypot(w[1].z - w[0].z).max(1e-6);
+                    // On the pavement
+                    let o = s.kind.half_width() * 0.74;
+                    let (ox, oz) = (-(w[1].z - w[0].z) / l * o, (w[1].x - w[0].x) / l * o);
+                    t.vias.push([w[0].x + ox, w[0].z + oz, w[0].deck_h + 0.04]);
+                }
+            } else if link != NONE {
+                let (x, z, ..) = t.on_link(link, s);
+                let n = ((fx - x).hypot(fz - z) / 4.0).ceil().max(1.0);
+                for i in 1..n as usize {
+                    let u = i as f64 / n;
+                    let (x, z) = (x + (fx - x) * u, z + (fz - z) * u);
+                    t.vias.push([x, z, ground(x, z) + 0.04]);
+                }
+            }
+            let mut x = PLAZA_X;
+            while x < -WAIT_X {
+                let (px, pz) = (st.x + st.dir.1 * x, st.z - st.dir.0 * x);
+                let h = base + way_in(st.is_central, x);
+                t.vias.push([px, pz, if h < base + FLOOR_Y { h.max(ground(px, pz)) } else { h } + 0.02]);
+                // Closer together on the steps
+                x += 0.72;
+            }
+            // Nor through a hump in between
+            let rough = t.vias.split_off(first as usize);
+            for (i, &q) in rough.iter().enumerate() {
+                if i > 0 {
+                    let o = rough[i - 1];
+                    let n = ((q[0] - o[0]).hypot(q[1] - o[1]) / 3.0).ceil().max(1.0) as usize;
+                    for k in 1..n {
+                        let u = k as f64 / n as f64;
+                        let (x, z) = (o[0] + (q[0] - o[0]) * u, o[1] + (q[1] - o[1]) * u);
+                        t.vias.push([x, z, (o[2] + (q[2] - o[2]) * u).max(ground(x, z) + 0.04)]);
+                    }
+                }
+                t.vias.push(q);
+            }
+            let way = (first, t.vias.len() as u32 - first);
             t.stations.push(SheetStation {
-                x: st.x, z: st.z, h: ground(st.x, st.z) + 1.6, dir: st.dir, half_len: if st.is_central { 24.0 } else { 18.0 },
+                way,
+                x: st.x, z: st.z, h: base + FLOOR_Y + 0.02, dir: st.dir, half_len: if st.is_central { 24.0 } else { 18.0 },
                 plaza: [fx, fz, ground(fx, fz) + 0.12], link, s, side,
             });
         }
@@ -319,7 +377,8 @@ impl TownSheet {
                 t.lines.push(SheetLine { timetable: line_timetable(r), ends, calls: r.ends.map(|(id, i)| (id, i as u32)) });
             }
         }
-        for l in &p.skyway {
+        // The roads across are links like any other; round the ring goes through traffic
+        for l in p.skyway.iter().filter(|l| l.closed) {
             let first = t.sky_pts.len() as u32;
             let mut s = 0.0;
             for (d, h, _) in l.pts.iter().chain(l.closed.then(|| &l.pts[0])) {
@@ -376,6 +435,6 @@ pub fn lane_offset(kind: RoadKind) -> f64 {
 
 fn line_timetable(r: &PlannedRoute) -> Timetable {
     let len: f64 = r.pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
-    Timetable::new(r.id, len + 2.0 * crate::rail_net::OVERRUN_M, false)
+    Timetable::new(r.run, len + 2.0 * crate::rail_net::OVERRUN_M, false)
 }
 

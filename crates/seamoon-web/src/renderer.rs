@@ -8,6 +8,7 @@
 //! - Low-res Volumetric Cumulus Cloud Pass + 1-tap toggle
 //! - Hillaire 2020 Atmosphere LUTs + Single-Pass Direct AgX Tonemap
 
+use seamoon_core::cabin::{Carrier, RideId};
 use std::collections::HashMap;
 use seamoon_core::flight::FlightSim;
 use seamoon_core::lod::{LodConfig, QuadTreeLod};
@@ -1491,6 +1492,25 @@ impl WebGlRenderer {
 
     pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {
         self.scatter.query_earth_surface(pos_abs, ref_alt_m)
+    }
+
+    pub fn query_earth_foothold(&self, pos_abs: DVec3, alt: f64) -> SurfaceHit {
+        self.scatter.query_earth_foothold(pos_abs, alt)
+    }
+
+    pub fn trains_near(&self, p: DVec3, reach: f64, sim_time: f64) -> Vec<Carrier> {
+        self.scatter.trains_near(p, reach, sim_time)
+    }
+
+    /// Where the vehicle the player rides on is by now.
+    pub fn carrier(&mut self, sim: &FlightSim, id: RideId) -> Option<Carrier> {
+        match id {
+            RideId::Train { .. } => self.scatter.trains_near(sim.player_pos(), 120.0, sim.sim_time).into_iter().find(|c| c.id == id),
+            RideId::Car { town, person } => {
+                self.towns.lives.step(sim.cam_abs, sim.sim_time, None);
+                self.towns.lives.vehicle_of(town, person)
+            }
+        }
     }
 
     pub fn resolve_earth_obstacles(

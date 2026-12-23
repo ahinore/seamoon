@@ -12,6 +12,7 @@ use crate::settlement::CityHubInfo;
 use crate::structures::{all_structures, StructureKind, StructureWorld, CITY_R};
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::vehicle::{VehicleInput, VehicleState};
+use crate::cabin::{Carrier, Ride, BUGGY_EYE};
 use crate::walker::{WalkInput, WalkerState};
 use std::rc::Rc;
 
@@ -230,6 +231,8 @@ pub struct FlightSim {
     pub cruise_pitch_rad: f64,
     pub vehicle: VehicleState,
     pub walker: WalkerState,
+    /// Aboard a train, bus or car, while walking.
+    pub ride: Option<Ride>,
     pub aero: AeroAircraftState,
     pub third_person: bool,
     /// Smooth Buggy (`0.0`) ⇄ Airplane (`1.0`) 3D mechanical transformation morph factor!
@@ -259,6 +262,13 @@ pub struct FlightSim {
     pub arrived: bool,
 }
 
+fn walk_input(inp: &InputState) -> WalkInput {
+    WalkInput {
+        forward: inp.forward, strafe: inp.strafe, turn: inp.vertical, run: inp.boost, jump: inp.handbrake,
+        look_dx: inp.look_dx, look_dy: inp.look_dy,
+    }
+}
+
 impl FlightSim {
     pub fn new() -> Self {
         let moon_c = moon_position(0.0);
@@ -281,6 +291,7 @@ impl FlightSim {
             cruise_pitch_rad: -0.04,
             vehicle: VehicleState::default(),
             walker: WalkerState::default(),
+            ride: None,
             aero: AeroAircraftState::default(),
             third_person: true,
             transform_morph: 0.0,
@@ -627,11 +638,16 @@ impl FlightSim {
         let up = self.local_up();
         let mut from = self.player_pos();
         let mut fwd = self.cam_fwd();
+        if !matches!(self.mode, FlightMode::Buggy | FlightMode::Cruise) {
+            // The eyes stay where the camera is
+            from = from.sub(up.scale(1.6));
+        }
         if self.mode == FlightMode::Buggy {
             fwd = self.vehicle.fwd;
             from = from.add(fwd.cross(up).normalize().scale(1.9)).add(up.scale(0.4));
         }
         self.mode = FlightMode::Walk;
+        self.ride = None;
         self.voyage = None;
         self.walker.reset_at(from, fwd, on_moon, mc, surface_fn);
         let (pos, view, up) = self.walker.camera(1.0, self.third_person, on_moon, mc, surface_fn, &|_: DVec3, _: f64, _: f64, _: bool| None);
@@ -645,15 +661,74 @@ impl FlightSim {
         FS: Fn(DVec3, f64) -> SurfaceHit,
         FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
     {
-        let w = WalkInput {
-            forward: inp.forward, strafe: inp.strafe, turn: inp.vertical, run: inp.boost, jump: inp.handbrake,
-            look_dx: inp.look_dx, look_dy: inp.look_dy,
-        };
+        if self.ride.is_some() {
+            // `ride_along` follows once the vehicle has moved
+            return;
+        }
+        let w = walk_input(inp);
         let (third, on_moon, mc) = (self.third_person, self.on_moon, self.moon_center);
         self.walker.step(dt, &w, third, on_moon, mc, surface_fn, obstacle_fn);
         let (pos, view, up) = self.walker.camera(dt, third, on_moon, mc, surface_fn, obstacle_fn);
         self.cam_abs = pos;
         self.look_along(view, up);
+    }
+
+    /// Which way somebody on foot wants to go.
+    pub fn walk_wish(&self, inp: &InputState) -> DVec3 {
+        let h = self.walker.heading;
+        h.scale(inp.forward).add(h.cross(self.local_up()).normalize().scale(inp.strafe))
+    }
+
+    pub fn get_on(&mut self, ride: Ride, c: &Carrier) {
+        self.ride = Some(ride);
+        self.ride_along(0.0, &InputState::default(), c);
+    }
+
+    /// Put the player where the vehicle has taken them. False once they have stepped off.
+    pub fn ride_along(&mut self, dt: f64, inp: &InputState, c: &Carrier) -> bool {
+        let Some(mut ride) = self.ride else { return false };
+        let dt = dt.clamp(0.0, 0.05);
+        let off = ride.step(dt, &walk_input(inp), c.open);
+        if dt > 0.0 {
+            ride.speed += (c.pos.dist(ride.last) / dt.max(0.0005) - ride.speed) * (dt * 5.0).min(1.0);
+        }
+        ride.last = c.pos;
+        let (r, _, f) = c.axes();
+        let way = |a: f64| r.scale(a.sin()).add(f.scale(a.cos()));
+        let floor = crate::cabin::cabin(ride.kind).map_or(0.0, |k| k.floor);
+        let w = &mut self.walker;
+        w.pos_abs = c.world([ride.at[0], floor + ride.at[1], ride.at[2]]);
+        w.alt = w.pos_abs.len() - R_EARTH;
+        w.heading = way(ride.yaw);
+        w.face = way(ride.face);
+        w.pitch = ride.pitch;
+        w.vel = DVec3::ZERO;
+        w.vel_up = 0.0;
+        let v = ride.walking();
+        w.stride = (w.stride + v * dt * 3.9).rem_euclid(std::f64::consts::TAU);
+        w.swing += ((v / 1.7).min(1.2) * 0.5 - w.swing) * (1.0 - (-10.0 * dt).exp());
+        let (pos, view, up, back) = ride.camera(c, self.third_person);
+        w.cam_dist = back;
+        self.cam_abs = pos;
+        self.look_along(view, up);
+        self.cur_speed_mps = ride.speed;
+        self.ride = Some(ride);
+        self.refresh_altitude();
+        !off
+    }
+
+    /// Out of the vehicle, which may be gone already.
+    pub fn get_off<F>(&mut self, c: Option<&Carrier>, surface_fn: &F)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        let Some(ride) = self.ride.take() else { return };
+        let from = c.map_or(self.walker.pos_abs, |c| ride.exit(c));
+        let (look, pitch, stride) = (self.walker.heading, self.walker.pitch, self.walker.stride);
+        self.walker.reset_at(from.add(from.normalize().scale(0.15)), look, false, self.moon_center, surface_fn);
+        self.walker.pitch = pitch;
+        self.walker.stride = stride;
+        self.walker.cam_dist = 0.6;
     }
 
     pub fn toggle_mode(&mut self, target: FlightMode) {
@@ -1053,7 +1128,7 @@ impl FlightSim {
         } else if self.mode == FlightMode::Cruise {
             self.aero.airspeed_mps
         } else if self.mode == FlightMode::Walk {
-            self.walker.vel.len()
+            self.ride.map_or(self.walker.vel.len(), |r| r.speed)
         } else {
             self.cam_abs.dist(prev_pos) / dt
         };
@@ -1295,6 +1370,12 @@ impl FlightSim {
         } else {
             self.cam_abs = eye_cam;
             self.quat = eye_q;
+            if self.transform_morph < 0.01 && self.vehicle.pos_abs.len_sq() > 1.0 {
+                // At the wheel, inside the cockpit
+                let (f, u) = (self.vehicle.body_fwd, self.vehicle.body_up);
+                let r = f.cross(u).normalize();
+                self.cam_abs = self.vehicle.pos_abs.add(r.scale(BUGGY_EYE[0])).add(u.scale(BUGGY_EYE[1])).add(f.scale(BUGGY_EYE[2]));
+            }
         }
     }
 

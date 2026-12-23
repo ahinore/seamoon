@@ -7,7 +7,7 @@
 
 use crate::city_plan::{dir_to_tangent, plans_near, trunks_near};
 use crate::math::DVec3;
-use crate::rail_net::plan_routes;
+use crate::rail_net::{plan_routes, stations_of};
 use crate::road_net::{tangent_to_dir, RoadPt};
 use crate::settlement::{collect_nearby_city_hubs, hub_frame};
 use crate::terrain::terrain_height;
@@ -39,7 +39,7 @@ pub struct BedSeg {
 pub struct RoadBed {
     pub segs: Vec<BedSeg>,
     /// `x, z, radius` of junctions. They follow the natural ground, so it is not banked up there.
-    pub pads: Vec<[f32; 3]>,
+    pub pads: Vec<[f32; 4]>,
     grid: HashMap<(i32, i32), (Vec<u32>, Vec<u32>)>,
     pitch: f64,
 }
@@ -87,11 +87,11 @@ impl RoadBed {
                     road(&mut bed, &plan.deck(s.pts.iter().copied(), s.kind), s.kind.half_width());
                 }
             }
-            for n in plan.nodes.iter().filter(|n| close(n.x, n.z)) {
+            for (ni, n) in plan.nodes.iter().enumerate().filter(|(_, n)| close(n.x, n.z)) {
                 let r = n.arms.iter().map(|a| a.setback).fold(0.0, f64::max);
                 if r > 0.0 {
                     let p = here(plan.dir_at(n.x, n.z));
-                    bed.pads.push([p.0 as f32, p.1 as f32, r as f32]);
+                    bed.pads.push([p.0 as f32, p.1 as f32, r as f32, plan.node_height(ni) as f32]);
                 }
             }
         }
@@ -100,6 +100,21 @@ impl RoadBed {
         }
         // Rails keep just above the natural ground along their middle, wherever a cell lets them climb over roads
         let hubs = collect_nearby_city_hubs(sphere_dir_to_tile_key(center, 13));
+        // Nor may the ground come up through the floor of a station
+        for h in &hubs {
+            for st in stations_of(h) {
+                let at = |x: f64, z: f64| {
+                    let (r, f) = ((st.dir.1, -st.dir.0), st.dir);
+                    here(tangent_to_dir(h.dir, h.east, h.north, st.x + r.0 * x + f.0 * z, st.z + r.1 * x + f.1 * z))
+                };
+                let d = tangent_to_dir(h.dir, h.east, h.north, st.x, st.z);
+                let (a, b) = (at(-9.0, -12.0), at(-9.0, 12.0));
+                if near(a) || near(b) {
+                    let deck = (terrain_height(d.x, d.y, d.z, FINE_M) + 0.6) as f32;
+                    bed.segs.push(BedSeg { a: [a.0 as f32, a.1 as f32, deck], b: [b.0 as f32, b.1 as f32, deck], half_w: 8.0, fill: false });
+                }
+            }
+        }
         for route in plan_routes(&hubs, center, east, north, far) {
             let line = route.track();
             for w in line.windows(2) {
@@ -125,7 +140,7 @@ impl RoadBed {
         bed
     }
 
-    pub fn of(segs: Vec<BedSeg>, pads: Vec<[f32; 3]>, spacing: f64) -> RoadBed {
+    pub fn of(segs: Vec<BedSeg>, pads: Vec<[f32; 4]>, spacing: f64) -> RoadBed {
         let mut bed = RoadBed { segs, pads, ..Default::default() };
         bed.index(spacing);
         bed
@@ -182,6 +197,13 @@ impl RoadBed {
             ceil = ceil.min(bed + BANK * (out - cut_verge).max(0.0));
             if s.fill && raw > 1.5 && out < fill_verge + BANK_M {
                 floor = floor.max(bed - BANK * (out - fill_verge).max(0.0));
+            }
+        }
+        // The middle of a junction lies between the ends of its streets
+        for p in pads.iter().map(|&i| &self.pads[i as usize]) {
+            let out = (x - p[0] as f64).hypot(z - p[1] as f64) - p[2] as f64;
+            if out < cut_verge + BANK_M {
+                ceil = ceil.min(p[3] as f64 - below + BANK * (out - cut_verge).max(0.0));
             }
         }
         let mut h = raw.max(floor);

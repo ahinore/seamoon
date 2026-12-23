@@ -5,6 +5,7 @@
 //! `ACTOR_INSTANCE_STRIDE = 16` floats = 4 × `vec4`), enabling hundreds of live vehicles,
 //! articulated trains & walking people in just 8 tiny instanced draw calls at <0.25 ms CPU!
 
+use crate::cabin::{Carrier, RideId, SITTING};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::rail_net::RailTrackPath;
@@ -95,6 +96,20 @@ impl VoxelActorBuilder {
         self.push_quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0.0, -1.0, 0.0], col, flag);
     }
 
+    /// One side of a box only, facing `n`: glass from there, nothing from behind.
+    pub(crate) fn add_pane(&mut self, n: [f32; 3], [x0, x1, y0, y1, z0, z1]: [f32; 6], col: [f32; 3], flag: f32) {
+        let p = if n[0] > 0.5 {
+            [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]]
+        } else if n[0] < -0.5 {
+            [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]
+        } else if n[2] > 0.5 {
+            [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]
+        } else {
+            [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]]
+        };
+        self.push_quad(p, n, col, flag);
+    }
+
     /// Push a quad whose triangle winding is automatically verified outward-facing in `actor_vs` space!
     #[inline]
     fn push_quad_auto(&mut self, p: [[f32; 3]; 4], n: [f32; 3], col: [f32; 3], flag: f32) {
@@ -124,7 +139,7 @@ impl VoxelActorBuilder {
     /// Add a round 12-sided cylindrical wheel with alternating tread blocks, recessed hub dish &
     /// 5 bold rotating alloy spokes so wheel spin & front-wheel steering are unmistakably visible!
     #[allow(clippy::too_many_arguments)]
-    fn add_round_wheel(
+    pub(crate) fn add_round_wheel(
         &mut self,
         cx: f32,
         cy: f32,
@@ -247,252 +262,6 @@ impl VoxelActorBuilder {
     }
 }
 
-/// 0. Voxel Passenger Sedan (`4.4 m` long × `1.85 m` wide × `1.54 m` tall) with
-///    TRUE HOLLOW CABIN INTERIOR (seats, dashboard, steering wheel), round 12-sided wheels,
-///    and an animated HINGED RIGHT-SIDE DOOR (`flag = -10.0`) that swings open 68° for boarding!
-fn build_voxel_sedan() -> (Vec<f32>, Vec<u16>) {
-    let mut b = VoxelActorBuilder::new();
-    let paint = [1.0, 1.0, 1.0];
-    let glass = [0.16, 0.24, 0.34];
-    let interior = [0.15, 0.16, 0.19];
-    let seat_col = [0.28, 0.24, 0.22];
-    let rim = [0.76, 0.78, 0.80];
-    let bumper = [0.22, 0.24, 0.27];
-    let handle = [0.78, 0.80, 0.84];
-    let head = [1.0, 0.96, 0.82];
-    let tail = [1.0, 0.14, 0.10];
-
-    // Solid front engine bay (`z: 0.62..2.15`), rear trunk (`z: -2.15..-1.02`), floorpan (`y: 0.32..0.46`) & bumpers
-    b.add_box(-0.92, 0.92, 0.34, 0.94, 0.62, 2.15, paint, -1.0);
-    b.add_box(-0.92, 0.92, 0.34, 0.94, -2.15, -1.02, paint, -1.0);
-    b.add_box(-0.92, 0.92, 0.32, 0.46, -1.02, 0.62, interior, 0.0);
-    b.add_box(-0.94, 0.94, 0.28, 0.46, 2.05, 2.24, bumper, 0.0);
-    b.add_box(-0.94, 0.94, 0.28, 0.46, -2.24, -2.05, bumper, 0.0);
-
-    // Left body flank (`-X`, closed solid side) + Right rear panel (`z: -1.02..-0.30`) leaving
-    // RIGHT DRIVER DOORWAY (`x: +0.76..+0.92, y: 0.46..1.44, z: -0.30..+0.62`) COMPLETELY OPEN!
-    b.add_box(-0.92, -0.78, 0.46, 0.94, -1.02, 0.62, paint, -1.0);
-    b.add_box(0.78, 0.92, 0.46, 0.94, -1.02, -0.30, paint, -1.0);
-    // Right rocker sill under open doorway
-    b.add_box(0.78, 0.92, 0.34, 0.48, -0.30, 0.62, paint, -1.0);
-
-    // Interior Cabin Details visible through the open door & windshield:
-    // Dashboard, steering wheel (right-hand drive Japan!), twin front bucket seats & rear bench!
-    b.add_box(-0.78, 0.78, 0.56, 0.92, 0.42, 0.64, interior, 0.0);
-    b.add_box(0.24, 0.52, 0.78, 1.02, 0.28, 0.40, bumper, 0.0); // steering wheel
-    // Driver (+X) & Passenger (-X) bucket seats
-    for &sx in &[-0.38f32, 0.38f32] {
-        b.add_box(sx - 0.24, sx + 0.24, 0.46, 0.64, -0.20, 0.24, seat_col, 0.0);
-        b.add_box(sx - 0.24, sx + 0.24, 0.62, 1.08, -0.26, -0.10, seat_col, 0.0);
-    }
-    // Rear passenger bench
-    b.add_box(-0.74, 0.74, 0.46, 0.64, -0.96, -0.46, seat_col, 0.0);
-    b.add_box(-0.74, 0.74, 0.64, 1.08, -1.02, -0.84, seat_col, 0.0);
-
-    // Greenhouse Roof Panel (`y: 1.42..1.52`), A/B/C Pillars, Windshield, Rear Window & Left Side Glass!
-    b.add_box(-0.82, 0.82, 1.42, 1.52, -1.06, 0.64, paint, -1.0);
-    // Corner A-pillars & C-pillars + Left B-pillar
-    for &(px0, px1, pz0, pz1) in &[
-        (-0.84f32, -0.74f32, 0.54f32, 0.66f32),
-        (0.74, 0.84, 0.54, 0.66),
-        (-0.84, -0.74, -1.06, -0.92),
-        (0.74, 0.84, -1.06, -0.92),
-        (-0.84, -0.74, -0.34, -0.24),
-        (0.74, 0.84, -0.34, -0.24),
-    ] {
-        b.add_box(px0, px1, 0.94, 1.44, pz0, pz1, paint, -1.0);
-    }
-    // Front windshield, rear glass, left window & right-rear fixed window
-    b.add_box(-0.74, 0.74, 0.96, 1.40, 0.58, 0.66, glass, 0.0);
-    b.add_box(-0.74, 0.74, 0.96, 1.40, -1.06, -0.98, glass, 0.0);
-    b.add_box(-0.85, -0.78, 0.96, 1.40, -0.94, 0.54, glass, 0.0);
-    b.add_box(0.78, 0.85, 0.96, 1.40, -0.94, -0.34, glass, 0.0);
-
-    // Animated HINGED RIGHT-SIDE DOOR (`flag = -10.0`, front hinge at `(0.90, 0.72, 0.62)`)!
-    // Swings smoothly outward 0°..68° in `actor_vs` when `iTintPad.w > 0`!
-    b.add_box(0.81, 0.93, 0.46, 0.95, -0.28, 0.62, paint, -10.0);  // painted lower door body
-    b.add_box(0.80, 0.88, 0.95, 1.40, -0.26, 0.56, glass, -10.0);  // door window glass
-    b.add_box(0.80, 0.89, 1.38, 1.44, -0.28, 0.60, bumper, -10.0); // upper door frame
-    b.add_box(0.92, 0.98, 0.80, 0.87, -0.18, 0.04, handle, -10.0); // chrome door handle
-    b.add_box(0.92, 1.06, 0.94, 1.06, 0.42, 0.56, bumper, -10.0);  // side mirror
-
-    // Twin HDR Headlights (+Z) & Red Taillights (-Z)
-    b.add_box(-0.78, -0.44, 0.56, 0.78, 2.12, 2.21, head, 1.0);
-    b.add_box(0.44, 0.78, 0.56, 0.78, 2.12, 2.21, head, 1.0);
-    b.add_box(-0.78, -0.44, 0.58, 0.78, -2.21, -2.12, tail, 2.0);
-    b.add_box(0.44, 0.78, 0.58, 0.78, -2.21, -2.12, tail, 2.0);
-    // 4 Round 12-Sided Voxel Wheels with Silver Alloy Rims
-    for &(wx, wz, out_sgn) in &[
-        (-0.92f32, 1.32f32, -1.0f32),
-        (0.92f32, 1.32f32, 1.0f32),
-        (-0.92f32, -1.32f32, -1.0f32),
-        (0.92f32, -1.32f32, 1.0f32),
-    ] {
-        b.add_round_wheel(wx, 0.34, wz, 0.34, 0.21, 0.16, out_sgn, rim, 0.0);
-    }
-    b.finish()
-}
-
-/// 1. Voxel City Transit Bus (`9.4 m` long × `2.4 m` wide × `3.1 m` tall) with hollow boarding vestibule,
-///    glowing cabin windows, and animated sliding boarding door (`flag = -11.0`)!
-fn build_voxel_bus() -> (Vec<f32>, Vec<u16>) {
-    let mut b = VoxelActorBuilder::new();
-    let paint = [1.0, 1.0, 1.0];
-    let cream = [0.92, 0.93, 0.90];
-    let win_lit = [1.0, 0.90, 0.66];
-    let interior = [0.24, 0.26, 0.30];
-    let rim = [0.76, 0.78, 0.80];
-
-    // Main bus body behind front entry vestibule (`z: -4.65..2.35`) + floor & roof across full length
-    b.add_box(-1.20, 1.20, 0.42, 1.42, -4.65, 2.35, paint, -1.0);
-    b.add_box(-1.20, 1.20, 1.42, 2.95, -4.65, 2.35, cream, 0.0);
-    // Hollow front boarding vestibule (`z: 2.35..4.65`, OPEN on +X right side `z: 2.45..3.85`!)
-    b.add_box(-1.20, 1.20, 0.42, 0.62, 2.35, 4.65, interior, 0.0);
-    b.add_box(-1.20, -0.95, 0.62, 2.95, 2.35, 4.65, cream, 0.0);
-    b.add_box(-1.20, 1.20, 0.42, 1.42, 3.85, 4.65, paint, -1.0);
-    b.add_box(-1.20, 1.20, 2.55, 2.95, 2.35, 4.65, cream, 0.0);
-    b.add_box(-0.78, 0.78, 2.95, 3.22, -1.8, 1.8, [0.74, 0.76, 0.78], 0.0);
-    // Illuminated vestibule interior ceiling & driver seat
-    b.add_box(-0.85, 0.85, 2.46, 2.56, 2.50, 3.80, win_lit, 1.0);
-    b.add_box(-0.85, -0.25, 0.62, 1.48, 3.15, 3.85, [0.22, 0.30, 0.44], 0.0);
-    // Animated Sliding Passenger Boarding Door (`flag = -11.0`, slides `-Z` when opening!)
-    b.add_box(1.10, 1.22, 0.56, 1.42, 2.45, 3.85, paint, -11.0);
-    b.add_box(1.10, 1.22, 1.42, 2.52, 2.45, 3.85, [0.22, 0.34, 0.46], -11.0);
-    // Panoramic illuminated side windows & front windshield + amber destination LED
-    b.add_box(-1.23, 1.23, 1.54, 2.48, -4.15, 2.20, win_lit, 1.0);
-    b.add_box(-1.05, 1.05, 1.40, 2.52, 4.62, 4.70, [0.22, 0.34, 0.46], 0.0);
-    b.add_box(-0.75, 0.75, 2.56, 2.86, 4.64, 4.72, [1.0, 0.72, 0.18], 1.0);
-    // Headlights & Taillights
-    b.add_box(-1.02, -0.62, 0.62, 0.92, 4.64, 4.72, [1.0, 0.96, 0.82], 1.0);
-    b.add_box(0.62, 1.02, 0.62, 0.92, 4.64, 4.72, [1.0, 0.96, 0.82], 1.0);
-    b.add_box(-1.02, -0.66, 0.68, 1.05, -4.72, -4.64, [1.0, 0.14, 0.10], 2.0);
-    b.add_box(0.66, 1.02, 0.68, 1.05, -4.72, -4.64, [1.0, 0.14, 0.10], 2.0);
-    // 4 Round Heavy Bus Wheels
-    for &(wx, wz, os) in &[(-1.16, 2.95, -1.0), (1.16, 2.95, 1.0), (-1.16, -2.85, -1.0), (1.16, -2.85, 1.0)] {
-        b.add_round_wheel(wx, 0.44, wz, 0.44, 0.25, 0.18, os, rim, 0.0);
-    }
-    b.finish()
-}
-
-/// 2. Voxel Freight Cargo Truck (`8.2 m` long) — painted cab-over tractor + white/colored cargo box!
-fn build_voxel_truck() -> (Vec<f32>, Vec<u16>) {
-    let mut b = VoxelActorBuilder::new();
-    let paint = [1.0, 1.0, 1.0];
-    let box_col = [0.92, 0.93, 0.94];
-    let chassis = [0.20, 0.22, 0.25];
-    let tire = [0.10, 0.11, 0.12];
-
-    // Chassis frame rails
-    b.add_box(-0.98, 0.98, 0.45, 0.82, -4.05, 3.85, chassis, 0.0);
-    // Cab-over tractor (+Z: `1.65..3.95m`)
-    b.add_box(-1.16, 1.16, 0.80, 2.75, 1.65, 3.95, paint, -1.0);
-    b.add_box(-1.05, 1.05, 1.65, 2.45, 3.88, 4.00, [0.18, 0.28, 0.38], 0.0);
-    b.add_box(-1.18, 1.18, 1.68, 2.42, 2.25, 3.65, [0.18, 0.28, 0.38], 0.0);
-    // Large Freight Container Box (`-4.05..1.45m`) with colored livery stripe
-    b.add_box(-1.24, 1.24, 0.86, 3.35, -4.05, 1.45, box_col, 0.0);
-    b.add_box(-1.26, 1.26, 1.85, 2.35, -4.02, 1.42, paint, -1.0);
-    // Headlights & Taillights
-    b.add_box(-1.02, -0.62, 0.92, 1.18, 3.92, 4.01, [1.0, 0.96, 0.82], 1.0);
-    b.add_box(0.62, 1.02, 0.92, 1.18, 3.92, 4.01, [1.0, 0.96, 0.82], 1.0);
-    b.add_box(-1.05, -0.65, 0.72, 0.98, -4.10, -4.02, [1.0, 0.14, 0.10], 2.0);
-    b.add_box(0.65, 1.05, 0.72, 0.98, -4.10, -4.02, [1.0, 0.14, 0.10], 2.0);
-    // 6 Heavy Truck Wheels (front axle + dual rear axles)
-    for &(wx, wz) in &[(-1.14, 2.75), (1.14, 2.75), (-1.14, -1.85), (1.14, -1.85), (-1.14, -3.05), (1.14, -3.05)] {
-        b.add_box(wx - 0.18, wx + 0.18, 0.0, 0.92, wz - 0.45, wz + 0.45, tire, 0.0);
-    }
-    b.finish()
-}
-
-/// 3. Voxel Commuter / Express Passenger Train Car (`11.0 m` long × `2.8 m` wide × `3.68 m` tall)
-///    with TRUE HOLLOW ILLUMINATED CABIN, longitudinal blue commuter benches, silver handrails,
-///    and 4 pairs of animated BI-PARTING SLIDING DOORS (`flag = -11.0 / -12.0`) that slide wide open at stations!
-fn build_voxel_train_car() -> (Vec<f32>, Vec<u16>) {
-    let mut b = VoxelActorBuilder::new();
-    let body = [0.92, 0.94, 0.96];
-    let paint = [1.0, 1.0, 1.0];
-    let roof = [0.64, 0.68, 0.72];
-    let bogie = [0.18, 0.20, 0.23];
-    let floor_col = [0.74, 0.75, 0.78];
-    let seat_blue = [0.18, 0.36, 0.68];
-    let pole_col = [0.80, 0.82, 0.85];
-    let win_lit = [1.0, 0.91, 0.68];
-    let door_glass = [0.22, 0.34, 0.46];
-
-    // Underframe, twin rail bogies & continuous interior cabin floor (`y: 0.82..1.02`)
-    b.add_box(-1.18, 1.18, 0.18, 0.86, -5.1, 5.1, bogie, 0.0);
-    b.add_box(-1.38, 1.38, 0.86, 1.04, -5.35, 5.35, floor_col, 0.0);
-    // Front & rear driver cabs (`z: -5.35..-3.95` and `3.95..5.35`)
-    b.add_box(-1.38, 1.38, 1.04, 3.42, -5.35, -3.95, body, 0.0);
-    b.add_box(-1.38, 1.38, 1.04, 3.42, 3.95, 5.35, body, 0.0);
-    b.add_box(-1.41, 1.41, 1.25, 1.72, -5.36, -3.95, paint, -1.0);
-    b.add_box(-1.41, 1.41, 1.25, 1.72, 3.95, 5.36, paint, -1.0);
-
-    // Roof ceiling, illuminated interior LED strip & rooftop HVAC pods
-    b.add_box(-1.38, 1.38, 3.16, 3.44, -3.95, 3.95, body, 0.0);
-    b.add_box(-0.62, 0.62, 3.06, 3.16, -3.80, 3.80, win_lit, 1.0); // warm lit cabin ceiling!
-    b.add_box(-1.26, 1.26, 3.42, 3.68, -5.25, 5.25, roof, 0.0);
-    b.add_box(-0.78, 0.78, 3.68, 3.92, -2.4, 2.4, [0.76, 0.78, 0.80], 0.0);
-
-    // Side Wall Panels BETWEEN the 2 wide open bi-parting doorway bays (`z: -3.15..-1.65` and `1.65..3.15`)!
-    // Solid panels at: `[-3.95..-3.15]`, `[-1.65..+1.65]` (center window bay!), and `[+3.15..+3.95]`
-    for &(z0, z1, has_win) in &[(-3.95f32, -3.15f32, false), (-1.65, 1.65, true), (3.15, 3.95, false)] {
-        for &sx in &[-1.0f32, 1.0f32] {
-            let x0 = if sx < 0.0 { -1.38 } else { 1.22 };
-            let x1 = if sx < 0.0 { -1.22 } else { 1.38 };
-            b.add_box(x0, x1, 1.04, 3.16, z0, z1, body, 0.0);
-            let st0 = if sx < 0.0 { -1.41 } else { 1.36 };
-            let st1 = if sx < 0.0 { -1.36 } else { 1.41 };
-            b.add_box(st0, st1, 1.25, 1.72, z0, z1, paint, -1.0);
-            if has_win {
-                let wx0 = if sx < 0.0 { -1.42 } else { 1.20 };
-                let wx1 = if sx < 0.0 { -1.20 } else { 1.42 };
-                b.add_box(wx0, wx1, 1.92, 2.86, z0 + 0.25, z1 - 0.25, win_lit, 1.0);
-            }
-        }
-    }
-    // Interior Longitudinal Commuter Bench Seats & Vertical Grab Poles visible right inside open doors!
-    for &sx in &[-1.0f32, 1.0f32] {
-        let bx0 = if sx < 0.0 { -1.20 } else { 0.72 };
-        let bx1 = if sx < 0.0 { -0.72 } else { 1.20 };
-        b.add_box(bx0, bx1, 1.04, 1.48, -1.55, 1.55, seat_blue, 0.0);
-        let back0 = if sx < 0.0 { -1.20 } else { 1.08 };
-        let back1 = if sx < 0.0 { -1.08 } else { 1.20 };
-        b.add_box(back0, back1, 1.48, 2.02, -1.55, 1.55, seat_blue, 0.0);
-    }
-    for &pz in &[-1.55f32, 0.0, 1.55] {
-        b.add_box(-0.04, 0.04, 1.04, 3.12, pz - 0.04, pz + 0.04, pole_col, 0.0);
-    }
-
-    // 4 Pairs of Animated BI-PARTING SLIDING DOORS (`flag = -11.0` rear leaf, `-12.0` front leaf)
-    // across BOTH doorway cutouts (`z: -3.15..-1.65` and `1.65..3.15`) on BOTH sides (`±X`)!
-    for &dz_center in &[-2.40f32, 2.40f32] {
-        for &sx in &[-1.0f32, 1.0f32] {
-            let x0 = if sx < 0.0 { -1.36 } else { 1.24 };
-            let x1 = if sx < 0.0 { -1.24 } else { 1.36 };
-            // Rear door leaf (`flag = -11.0` slides `-Z`)
-            b.add_box(x0, x1, 1.04, 1.25, dz_center - 0.74, dz_center - 0.02, body, -11.0);
-            b.add_box(x0, x1, 1.25, 1.72, dz_center - 0.74, dz_center - 0.02, paint, -11.0);
-            b.add_box(x0, x1, 1.72, 1.94, dz_center - 0.74, dz_center - 0.02, body, -11.0);
-            b.add_box(x0, x1, 1.94, 2.84, dz_center - 0.68, dz_center - 0.06, door_glass, -11.0);
-            b.add_box(x0, x1, 2.84, 3.14, dz_center - 0.74, dz_center - 0.02, body, -11.0);
-            // Front door leaf (`flag = -12.0` slides `+Z`)
-            b.add_box(x0, x1, 1.04, 1.25, dz_center + 0.02, dz_center + 0.74, body, -12.0);
-            b.add_box(x0, x1, 1.25, 1.72, dz_center + 0.02, dz_center + 0.74, paint, -12.0);
-            b.add_box(x0, x1, 1.72, 1.94, dz_center + 0.02, dz_center + 0.74, body, -12.0);
-            b.add_box(x0, x1, 1.94, 2.84, dz_center + 0.06, dz_center + 0.68, door_glass, -12.0);
-            b.add_box(x0, x1, 2.84, 3.14, dz_center + 0.02, dz_center + 0.74, body, -12.0);
-        }
-    }
-
-    // Front cab window + twin warm headlights & red marker lights
-    b.add_box(-1.05, 1.05, 1.92, 2.95, 5.32, 5.42, [0.16, 0.26, 0.36], 0.0);
-    b.add_box(-1.05, -0.68, 1.22, 1.54, 5.34, 5.44, [1.0, 0.96, 0.82], 1.0);
-    b.add_box(0.68, 1.05, 1.22, 1.54, 5.34, 5.44, [1.0, 0.96, 0.82], 1.0);
-    b.add_box(-1.05, -0.74, 1.22, 1.52, -5.44, -5.34, [1.0, 0.14, 0.10], 2.0);
-    b.add_box(0.74, 1.05, 1.22, 1.52, -5.44, -5.34, [1.0, 0.14, 0.10], 2.0);
-    b.finish()
-}
-
 /// 4. Voxel Freight Container Railcar (`11.0 m` long) carrying colorful shipping containers to/from Ports!
 fn build_voxel_freight_car() -> (Vec<f32>, Vec<u16>) {
     let mut b = VoxelActorBuilder::new();
@@ -520,7 +289,7 @@ fn build_voxel_player_buggy() -> (Vec<f32>, Vec<u16>) {
     let tail = [1.0, 0.12, 0.08];
 
     // Wide sculpted rally body + front splitter & rear diffuser
-    b.add_box(-1.02, 1.02, 0.36, 0.98, -2.25, 2.25, paint, -1.0);
+    crate::cabin::buggy_cockpit(&mut b);
     b.add_box(-1.08, 1.08, 0.26, 0.42, 2.10, 2.40, carbon, 0.0);
     b.add_box(-1.06, 1.06, 0.28, 0.46, -2.38, -2.12, carbon, 0.0);
     // Flared rally wheel arches
@@ -530,12 +299,10 @@ fn build_voxel_player_buggy() -> (Vec<f32>, Vec<u16>) {
     }
     // Hood air intake scoop + white twin racing stripes
     b.add_box(-0.34, 0.34, 0.98, 1.10, 0.85, 1.65, carbon, 0.0);
-    b.add_box(-0.22, -0.06, 0.985, 1.01, -2.20, 2.20, [0.96, 0.97, 0.98], 0.0);
-    b.add_box(0.06, 0.22, 0.985, 1.01, -2.20, 2.20, [0.96, 0.97, 0.98], 0.0);
-    // Aerodynamic cabin + tinted wraparound cockpit windshield
-    b.add_box(-0.82, 0.82, 0.98, 1.54, -1.18, 0.62, paint, -1.0);
-    b.add_box(-0.85, 0.85, 1.04, 1.46, -1.04, 0.48, glass, 0.0);
-    b.add_box(-0.74, 0.74, 1.04, 1.46, -1.21, 0.66, glass, 0.0);
+    for (z0, z1) in [(0.66, 2.20), (-2.20, -1.22)] {
+        b.add_box(-0.22, -0.06, 0.985, 1.01, z0, z1, [0.96, 0.97, 0.98], 0.0);
+        b.add_box(0.06, 0.22, 0.985, 1.01, z0, z1, [0.96, 0.97, 0.98], 0.0);
+    }
     // Iconic Elevated GT Rear Wing Spoiler (`z = -2.18 .. -1.85m, y = 1.42 .. 1.52m`)!
     b.add_box(-0.78, -0.68, 0.98, 1.44, -2.10, -1.94, carbon, 0.0);
     b.add_box(0.68, 0.78, 0.98, 1.44, -2.10, -1.94, carbon, 0.0);
@@ -728,10 +495,10 @@ fn build_voxel_sailboat() -> (Vec<f32>, Vec<u16>) {
 /// Build all voxel actor unit meshes once at startup.
 pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
     vec![
-        build_voxel_sedan(),
-        build_voxel_bus(),
-        build_voxel_truck(),
-        build_voxel_train_car(),
+        crate::cabin::build_sedan(),
+        crate::cabin::build_bus(),
+        crate::cabin::build_truck(),
+        crate::cabin::build_train_car(),
         build_voxel_freight_car(),
         crate::person::build_person(),
         build_voxel_player_buggy(),
@@ -840,160 +607,165 @@ fn sample_rail_path(
     (d.scale(R_EARTH + last[2] as f64 + 0.16), east, d)
 }
 
+/// The round trip of one train, repeated for ever: it stands at station A from `start` on, runs to B, stands
+/// there and runs back. All seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrainRun {
+    pub start: f32,
+    pub stand_a: f32,
+    pub to_b: f32,
+    pub stand_b: f32,
+    pub to_a: f32,
+}
+
+/// When a train may stand at a station it shares with other lines: `at` seconds into every `every` seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slot {
+    pub at: f64,
+    pub every: f64,
+}
+
+/// Shortest stop.
+pub const DWELL_S: f64 = 7.0;
+
+/// `(cruising speed, acceleration)`
+fn train_pace(is_freight: bool) -> (f64, f64) {
+    if is_freight { (14.0, 1.1) } else { (22.0, 1.65) }
+}
+
+/// Seconds to run `d` meters from a standstill to the next stop.
+fn quickest(d: f64, (v, a): (f64, f64)) -> f64 {
+    if d > v * v / a { d / v + v / a } else { 2.0 * (d / a).sqrt() }
+}
+
+/// Seconds a passenger train takes to get `d` meters away from a stop.
+pub fn seconds_to_clear(d: f64) -> f64 {
+    let (v, a) = train_pace(false);
+    if d < 0.5 * v * v / a { (2.0 * d / a).sqrt() } else { 0.5 * v / a + d / v }
+}
+
+impl TrainRun {
+    /// Round trip over `dist` meters that keeps the slots at either end. Spare time is spent standing at a
+    /// station of its own, or else by running slower out in the country.
+    pub fn new(dist: f64, is_freight: bool, slots: [Option<Slot>; 2], phase: f64) -> Self {
+        let leg = quickest(dist, train_pace(is_freight)) + 1.0;
+        let round = |x: f64, every: f64| (x / every - 1e-6).ceil() * every;
+        let (start, stand_a, to_b, stand_b, to_a) = match slots {
+            [None, None] => (phase, DWELL_S, leg, DWELL_S, leg),
+            [Some(s), None] => (s.at, DWELL_S, leg, round(2.0 * (leg + DWELL_S), s.every) - 2.0 * leg - DWELL_S, leg),
+            [None, Some(s)] => {
+                let stand = round(2.0 * (leg + DWELL_S), s.every) - 2.0 * leg - DWELL_S;
+                (s.at - leg - stand, stand, leg, DWELL_S, leg)
+            }
+            [Some(a), Some(b)] => {
+                // Arrive in the first slot that can be reached
+                let e = a.every.max(b.every);
+                let run = |from: f64, to: f64| to - from - DWELL_S + round(leg + DWELL_S - (to - from), e);
+                (a.at, DWELL_S, run(a.at, b.at), DWELL_S, run(b.at, a.at))
+            }
+        };
+        Self { start: start as f32, stand_a: stand_a as f32, to_b: to_b as f32, stand_b: stand_b as f32, to_a: to_a as f32 }
+    }
+}
+
 /// When the train of a line is where. Shared by the trains and the people taking them.
 #[derive(Clone, Copy, Debug)]
 pub struct Timetable {
     pub start_s: f64,
     pub end_s: f64,
-    speed: f64,
-    accel: f64,
-    phase: f64,
+    pace: (f64, f64),
+    run: TrainRun,
 }
-
-const DWELL_S: f64 = 7.0;
 
 impl Timetable {
     /// `len` includes the overrun tails past both stations.
-    pub fn new(route_id: u64, len: f64, is_freight: bool) -> Self {
+    pub fn new(run: TrainRun, len: f64, is_freight: bool) -> Self {
         let tail = crate::rail_net::OVERRUN_M;
-        Self {
-            start_s: tail,
-            end_s: len - tail,
-            speed: if is_freight { 14.0 } else { 22.0 },
-            accel: if is_freight { 1.1 } else { 1.65 },
-            phase: hash3a((route_id & 0xffff) as i32, ((route_id >> 16) & 0xffff) as i32, 19, 9973) * 120.0,
+        Self { start_s: tail, end_s: len - tail, pace: train_pace(is_freight), run }
+    }
+
+    /// Seconds after which everything repeats.
+    pub fn cycle(&self) -> f64 {
+        let r = &self.run;
+        r.stand_a as f64 + r.to_b as f64 + r.stand_b as f64 + r.to_a as f64
+    }
+
+    /// `(end it is standing at or coming from, seconds since it arrived there or left, standing)`
+    fn phase(&self, t: f64) -> (usize, f64, bool) {
+        let r = &self.run;
+        let mut u = (t - r.start as f64).rem_euclid(self.cycle());
+        for (end, stand, leg) in [(0, r.stand_a as f64, r.to_b as f64), (1, r.stand_b as f64, r.to_a as f64)] {
+            if u < stand {
+                return (end, u, true);
+            }
+            u -= stand;
+            if u < leg || end == 1 {
+                return (end, u, false);
+            }
+            u -= leg;
         }
+        unreachable!()
+    }
+
+    /// Meters covered `u` seconds into a run of `leg` seconds.
+    fn covered(&self, u: f64, leg: f64) -> f64 {
+        const RAMP: f64 = 12.0;
+        let d = (self.end_s - self.start_s).max(1.0);
+        let (v, a) = self.pace;
+        let u = u.clamp(0.0, leg);
+        // Both halves mirror each other
+        let (w, back) = if u > leg * 0.5 { (leg - u, true) } else { (u, false) };
+        let ends = 400.0;
+        let x = if leg - quickest(d, self.pace) > 5.0 && d > 2.0 * ends + 2.0 * v * RAMP {
+            // Brisk near the stations, whose rails others are waiting for, slower in between
+            let t_end = v / a + (ends - 0.5 * v * v / a) / v;
+            let mid = leg - 2.0 * t_end;
+            let slow = (d - 2.0 * ends - v * RAMP) / (mid - RAMP);
+            if w < v / a {
+                0.5 * a * w * w
+            } else if w < t_end {
+                0.5 * v * v / a + v * (w - v / a)
+            } else {
+                let q = w - t_end;
+                let r = q.min(RAMP);
+                ends + v * r + 0.5 * (slow - v) * r * r / RAMP + slow * (q - r)
+            }
+        } else {
+            let v = 0.5 * (a * leg - ((a * leg).powi(2) - 4.0 * a * d).max(0.0).sqrt());
+            let t_acc = v / a;
+            if w < t_acc { 0.5 * a * w * w } else { 0.5 * v * t_acc + v * (w - t_acc) }
+        };
+        let x = x.min(d * 0.5);
+        if back { d - x } else { x }
     }
 
     /// `(position of the middle of the train, direction, stopped)`
     pub fn at(&self, t: f64) -> (f64, f64, bool) {
-        eval_station_to_station_schedule(t, self.phase, self.start_s, self.end_s, self.speed, self.accel, DWELL_S)
+        match self.phase(t) {
+            (0, _, true) => (self.start_s, 1.0, true),
+            (_, _, true) => (self.end_s, -1.0, true),
+            (0, u, _) => (self.start_s + self.covered(u, self.run.to_b as f64), 1.0, false),
+            (_, u, _) => (self.end_s - self.covered(u, self.run.to_a as f64), -1.0, false),
+        }
     }
 
+    /// How far the doors are open: they glide open on stopping and shut before the train leaves.
     pub fn door(&self, t: f64) -> f32 {
-        eval_train_door_open(t, self.phase, self.start_s, self.end_s, self.speed, self.accel, DWELL_S)
+        const GLIDE: f64 = 0.65;
+        let (_, Some(_), left) = self.stop(t) else { return 0.0 };
+        let c = (self.phase(t).1 / GLIDE).min((left - 0.15) / GLIDE).clamp(0.0, 1.0);
+        (c * c * (3.0 - 2.0 * c)) as f32
     }
 
     /// `(position, end it is standing at, seconds until it leaves)`
     pub fn stop(&self, t: f64) -> (f64, Option<usize>, f64) {
-        let (s, dir, stopped) = self.at(t);
-        if !stopped {
-            return (s, None, 0.0);
+        let (end, u, standing) = self.phase(t);
+        if !standing {
+            return (self.at(t).0, None, 0.0);
         }
-        let left = (1..=(DWELL_S * 4.0) as i32).map(|i| i as f64 * 0.25).find(|d| !self.at(t + d).2).unwrap_or(DWELL_S);
-        (s, Some((dir < 0.0) as usize), left)
+        let stand = if end == 0 { self.run.stand_a } else { self.run.stand_b };
+        ([self.start_s, self.end_s][end], Some(end), stand as f64 - u)
     }
-}
-
-/// Smooth trapezoidal velocity timetable between two terminal stations (`start_s` and `end_s`)
-/// with realistic braking into each station platform, a full `dwell_s` passenger/cargo stop,
-/// and smooth acceleration on departure!
-/// Returns `(center_dist_m, travel_dir_sign, is_stopped_at_station)`.
-pub fn eval_station_to_station_schedule(
-    sim_time: f64,
-    phase_offset_s: f64,
-    start_s: f64,
-    end_s: f64,
-    cruise_speed: f64,
-    accel: f64,
-    dwell_s: f64,
-) -> (f64, f64, bool) {
-    let run_dist = (end_s - start_s).max(1.0);
-    // Triangular vs trapezoidal kinematic profile
-    let t_acc_full = cruise_speed / accel;
-    let d_acc_full = 0.5 * accel * t_acc_full * t_acc_full;
-    let (t_acc, t_cruise, v_peak) = if 2.0 * d_acc_full <= run_dist {
-        let d_cr = run_dist - 2.0 * d_acc_full;
-        (t_acc_full, d_cr / cruise_speed, cruise_speed)
-    } else {
-        let t_half = (run_dist / accel).sqrt();
-        (t_half, 0.0, accel * t_half)
-    };
-    let t_leg = 2.0 * t_acc + t_cruise;
-    let t_half_cycle = dwell_s + t_leg;
-    let t_cycle = 2.0 * t_half_cycle;
-    let t = (sim_time + phase_offset_s).rem_euclid(t_cycle);
-
-    let eval_leg_progress = |u: f64| -> f64 {
-        if u <= 0.0 {
-            0.0
-        } else if u < t_acc {
-            0.5 * accel * u * u
-        } else if u < t_acc + t_cruise {
-            0.5 * accel * t_acc * t_acc + v_peak * (u - t_acc)
-        } else if u < t_leg {
-            let rem = t_leg - u;
-            run_dist - 0.5 * accel * rem * rem
-        } else {
-            run_dist
-        }
-    };
-
-    if t < dwell_s {
-        // Stopped at Station A platform waiting for passengers/cargo!
-        (start_s, 1.0, true)
-    } else if t < t_half_cycle {
-        // Departing Station A -> cruising -> braking smoothly into Station B!
-        let prog = eval_leg_progress(t - dwell_s);
-        (start_s + prog, 1.0, false)
-    } else if t < t_half_cycle + dwell_s {
-        // Stopped at Station B platform!
-        (end_s, -1.0, true)
-    } else {
-        // Departing Station B -> cruising -> braking smoothly back into Station A!
-        let prog = eval_leg_progress(t - (t_half_cycle + dwell_s));
-        (end_s - prog, -1.0, false)
-    }
-}
-
-/// Evaluate exact smooth bi-parting train sliding-door opening `[0.0 .. 1.0]` during station dwells!
-/// Doors smoothly glide open over `0.65 s` upon stopping, stay wide open for boarding/alighting,
-/// and smoothly glide shut `0.65 s` BEFORE the train departs!
-pub fn eval_train_door_open(
-    sim_time: f64,
-    phase_offset_s: f64,
-    start_s: f64,
-    end_s: f64,
-    cruise_speed: f64,
-    accel: f64,
-    dwell_s: f64,
-) -> f32 {
-    let run_dist = (end_s - start_s).max(1.0);
-    let t_acc_full = cruise_speed / accel;
-    let d_acc_full = 0.5 * accel * t_acc_full * t_acc_full;
-    let (t_acc, t_cruise) = if 2.0 * d_acc_full <= run_dist {
-        (t_acc_full, (run_dist - 2.0 * d_acc_full) / cruise_speed)
-    } else {
-        ((run_dist / accel).sqrt(), 0.0)
-    };
-    let t_leg = 2.0 * t_acc + t_cruise;
-    let t_half_cycle = dwell_s + t_leg;
-    let t_cycle = 2.0 * t_half_cycle;
-    let t = (sim_time + phase_offset_s).rem_euclid(t_cycle);
-
-    let dwell_u = if t < dwell_s {
-        Some(t)
-    } else if t >= t_half_cycle && t < t_half_cycle + dwell_s {
-        Some(t - t_half_cycle)
-    } else {
-        None
-    };
-    let Some(u) = dwell_u else {
-        return 0.0;
-    };
-    let ramp = 0.65;
-    let close_start = (dwell_s - ramp - 0.15).max(ramp);
-    let raw = if u < ramp {
-        u / ramp
-    } else if u < close_start {
-        1.0
-    } else if u < close_start + ramp {
-        1.0 - (u - close_start) / ramp
-    } else {
-        0.0
-    };
-    let c = raw.clamp(0.0, 1.0);
-    (c * c * (3.0 - 2.0 * c)) as f32
 }
 
 /// Rails of one loaded cell.
@@ -1004,6 +776,58 @@ pub struct TrainCell<'a> {
     pub north: DVec3,
     pub tracks: &'a [RailTrackPath],
 }
+
+/// One car of a train: whether it stands, carries goods, and the way it is going (`-1` backwards).
+pub struct TrainPiece {
+    pub body: Carrier,
+    pub stopped: bool,
+    pub freight: bool,
+    pub dir: f64,
+}
+
+/// Every car of the trains around `near` that stands or runs in a loaded cell.
+pub fn train_cars(cells: &[TrainCell<'_>], near: DVec3, reach: f64, sim_time: f64) -> Vec<TrainPiece> {
+    let at = |c: &TrainCell, t: &RailTrackPath, s: f64| sample_rail_path(t, s, c.center.normalize(), c.east, c.north);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (cell, track) in cells.iter().flat_map(|c| c.tracks.iter().map(move |t| (c, t))) {
+        if track.total_len < 65.0 || track.pts.len() < 2 || !seen.insert(track.route_id) {
+            continue;
+        }
+        let len = track.total_len as f64;
+        let table = Timetable::new(track.run, len, track.is_freight);
+        let (center_s, dir_sgn, is_stopped) = table.at(sim_time);
+        if at(cell, track, center_s).0.dist(near) > reach {
+            continue;
+        }
+        let open = if track.is_freight { 0.0 } else { table.door(sim_time) as f64 };
+        for car in 0..TRAIN_CARS {
+            // Symmetric around `center_s`, so a stopped train sits dead-centre between the platforms. Cars keep
+            // their number and their front when the train turns round.
+            let s = (center_s - (car as f64 - 0.5 * (TRAIN_CARS - 1) as f64) * CAR_PITCH_M).clamp(0.5, (len - 0.5).max(0.5));
+            let here = sphere_dir_to_tile_key(at(cell, track, s).0.normalize(), cell.key.level);
+            let Some((c, t)) = cells
+                .iter()
+                .find(|c| c.key == here)
+                .and_then(|c| Some((c, c.tracks.iter().find(|t| t.route_id == track.route_id)?)))
+            else {
+                continue;
+            };
+            let (pos, fwd, up) = at(c, t, s);
+            let front = if dir_sgn > 0.0 { car == 0 } else { car == TRAIN_CARS - 1 };
+            let kind = if track.is_freight && !front { ActorKind::FreightCar } else { ActorKind::TrainCar };
+            out.push(TrainPiece {
+                body: Carrier { id: RideId::Train { line: track.route_id, car }, kind, pos, fwd, up, open },
+                stopped: is_stopped, freight: track.is_freight, dir: dir_sgn,
+            });
+        }
+    }
+    out
+}
+
+/// Cars of 11.4 m; three fit inside both the 36 m and the 48 m platforms.
+const TRAIN_CARS: usize = 3;
+const CAR_PITCH_M: f64 = 11.4;
 
 /// Emit one 3-car train per route, gliding station to station in step with the commuters of `town_life`.
 ///
@@ -1018,60 +842,32 @@ pub fn populate_trains(
     out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
 ) {
     let train_max_d = if mobile { 950.0 } else { 1500.0 };
-    let at = |c: &TrainCell, t: &RailTrackPath, s: f64| sample_rail_path(t, s, c.center.normalize(), c.east, c.north);
-    let mut seen = std::collections::HashSet::new();
-    for (cell, track) in cells.iter().flat_map(|c| c.tracks.iter().map(move |t| (c, t))) {
-        if track.total_len < 65.0 || track.pts.len() < 2 || !seen.insert(track.route_id) {
-            continue;
-        }
-        let len_f = track.total_len as f64;
-        let car_count: usize = 3; // 3 cars x 11.4 m fit inside both the 36 m and the 48 m platforms
-        let car_pitch = 11.4;
-        let table = Timetable::new(track.route_id, len_f, track.is_freight);
-        let (center_s, dir_sgn, is_stopped) = table.at(sim_time);
-        if at(cell, track, center_s).0.dist(cam_abs) > train_max_d {
-            continue;
-        }
-
-        let train_tint = if track.is_freight {
+    for TrainPiece { body: c, stopped, freight, dir } in train_cars(cells, cam_abs, train_max_d, sim_time) {
+        let RideId::Train { line, car } = c.id else { continue };
+        let tint = if freight {
             [0.82, 0.22, 0.16]
-        } else if track.route_id % 2 == 0 {
-            [0.14, 0.52, 0.88] // Express Blue stripe
+        } else if line % 2 == 0 {
+            [0.14, 0.52, 0.88]
         } else {
-            [0.18, 0.72, 0.34] // Commuter Emerald stripe
+            [0.18, 0.72, 0.34]
         };
-        let brake_light = if is_stopped { 1.0 } else { 0.0 };
-        let door_open = if track.is_freight {
-            0.0
-        } else {
-            table.door(sim_time)
-        };
-
-        for ci in 0..car_count {
-            // Symmetric around `center_s`, so a stopped train sits dead-centre between the platforms
-            let offset_from_center = ((ci as f64) - 0.5 * ((car_count - 1) as f64)) * car_pitch;
-            let s = (center_s - dir_sgn * offset_from_center).clamp(0.5, (len_f - 0.5).max(0.5));
-            let here = sphere_dir_to_tile_key(at(cell, track, s).0.normalize(), cell.key.level);
-            let Some((c, t)) = cells
-                .iter()
-                .find(|c| c.key == here)
-                .and_then(|c| Some((c, c.tracks.iter().find(|t| t.route_id == track.route_id)?)))
-            else {
-                continue;
-            };
-            let (pos, fwd_raw, up) = at(c, t, s);
-            let kind = if track.is_freight && ci > 0 { ActorKind::FreightCar } else { ActorKind::TrainCar };
-            push_actor_instance_full(
-                &mut out_buckets[kind as usize],
-                pos.sub(origin),
-                1.0,
-                fwd_raw.scale(dir_sgn),
-                brake_light,
-                up,
-                0.0,
-                train_tint,
-                door_open,
-            );
+        push_actor_instance_full(
+            &mut out_buckets[c.kind as usize], c.pos.sub(origin), 1.0, c.fwd.scale(dir), stopped as u32 as f32, c.up, 0.0, tint, c.open as f32,
+        );
+        // Passengers on the seats
+        if !freight && c.pos.dist(cam_abs) < if mobile { 45.0 } else { 90.0 } {
+            let (r, _, f) = c.axes();
+            for (i, s) in crate::cabin::cabin(c.kind).unwrap().seats.iter().enumerate() {
+                if crate::cabin::seat_taken(line, car, i) {
+                    let look = crate::person::dress((line as u32).wrapping_mul(31).wrapping_add((car * 64 + i) as u32).wrapping_mul(0x9e37_79b1), i % 3 != 0, false);
+                    let tall = look.height.min(1.0);
+                    let face = r.scale(s.face.0).add(f.scale(s.face.1));
+                    push_actor_instance_full(
+                        &mut out_buckets[ActorKind::Pedestrian as usize], c.world([s.at[0], s.at[1] + SITTING.0 - SITTING.1 * tall as f64, s.at[2]]).sub(origin),
+                        tall, face, 0.0, c.up, look.code, look.top, 2.0,
+                    );
+                }
+            }
         }
     }
 }
@@ -1345,25 +1141,37 @@ mod tests {
     }
 
     #[test]
-    fn test_train_smoothly_stops_at_both_stations_and_departs() {
-        let start_s = 25.0;
-        let end_s = 625.0;
-        let (s0, d0, stop0) = eval_station_to_station_schedule(1.0, 0.0, start_s, end_s, 20.0, 1.5, 5.5);
-        assert!(stop0 && (s0 - start_s).abs() < 1e-6 && d0 > 0.0, "must dwell stopped at Station A");
-        let (s_mid, d_mid, stop_mid) = eval_station_to_station_schedule(22.0, 0.0, start_s, end_s, 20.0, 1.5, 5.5);
-        assert!(!stop_mid && s_mid > start_s + 50.0 && s_mid < end_s - 50.0 && d_mid > 0.0, "must cruise mid-route");
-        // Verify smooth arrival & 5.5s stop at Station B
-        let mut stopped_at_b = false;
-        let mut prev_s = s0;
-        for step in 0..900 {
-            let t = (step as f64) * 0.1;
-            let (s, _, st) = eval_station_to_station_schedule(t, 0.0, start_s, end_s, 20.0, 1.5, 5.5);
-            assert!((s - prev_s).abs() < 3.0, "train must never teleport/jump! ds={}", (s - prev_s).abs());
-            if st && (s - end_s).abs() < 1e-6 {
-                stopped_at_b = true;
+    fn trains_run_smoothly_and_keep_their_slots() {
+        let slot = |at: f64, every: f64| Some(Slot { at, every });
+        for (d, freight, slots) in [
+            (600.0, false, [None, None]),
+            (480.0, false, [slot(34.0, 136.0), None]),
+            (1110.0, false, [slot(68.0, 136.0), None]),
+            (700.0, true, [None, slot(238.0, 544.0)]),
+            (2323.0, false, [slot(0.0, 272.0), slot(204.0, 272.0)]),
+            (3500.0, false, [slot(170.0, 272.0), slot(170.0, 272.0)]),
+            (16000.0, false, [slot(34.0, 272.0), slot(0.0, 272.0)]),
+        ] {
+            let len = d + 2.0 * crate::rail_net::OVERRUN_M;
+            let tt = Timetable::new(TrainRun::new(d, freight, slots, 11.0), len, freight);
+            let (mut prev, mut seen) = (tt.at(0.0).0, [false; 2]);
+            for i in 1..(tt.cycle() * 10.0) as usize + 20 {
+                let t = i as f64 * 0.1;
+                let (s, _, still) = tt.at(t);
+                assert!((s - prev).abs() < 2.4, "{d}: jumps {} at {t}", s - prev);
+                assert!(!still || s == prev || (s - prev).abs() < 0.2, "{d}: hard stop");
+                prev = s;
+                let (_, end, left) = tt.stop(t);
+                assert_eq!(end.is_some(), still);
+                let Some(e) = end else { continue };
+                seen[e] = true;
+                assert!(left > 0.0);
+                if let Some(sl) = slots[e] {
+                    let u = (t - sl.at).rem_euclid(sl.every);
+                    assert!(u < DWELL_S + 0.01 || u > sl.every - 0.01, "{d}: stands at {e} out of its slot, {u}");
+                }
             }
-            prev_s = s;
+            assert!(seen[0] && seen[1]);
         }
-        assert!(stopped_at_b, "train must smoothly arrive and stop at Station B");
     }
 }

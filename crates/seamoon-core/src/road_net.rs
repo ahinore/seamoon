@@ -252,7 +252,61 @@ pub fn guardrail_push<'a>(
         .map(|(over, n)| (n.scale(over), n))
 }
 
+/// Whoever is smaller than this goes on foot: climbs onto things and walks over rails, unlike cars.
+const ON_FOOT_R: f64 = 0.6;
+/// Edges up to this height are no obstacle for them.
+const CLIMB_M: f64 = 0.55;
+
 impl CellRoadCollider {
+    /// For somebody on foot with their feet at `alt`: the highest floor, roof, box or track they can stand on,
+    /// and the lowest ceiling above.
+    pub fn foothold(&self, pos_abs: DVec3, alt: f64) -> (Option<f64>, Option<f64>) {
+        let rel = pos_abs.sub(self.center);
+        let (px, pz) = (rel.dot(self.east), rel.dot(self.north));
+        let (mut floor, mut ceil) = (f64::MIN, f64::MAX);
+        let mut slab = |base: f64, top: f64| {
+            if top <= alt + CLIMB_M + 0.1 {
+                floor = floor.max(top);
+            } else if base >= alt + 1.2 {
+                ceil = ceil.min(base);
+            }
+        };
+        for b in &self.oriented_boxes {
+            let (dx, dz) = (px - b.x as f64, pz - b.z as f64);
+            let (cs, sn) = (b.cos_r as f64, b.sin_r as f64);
+            if (dx * cs + dz * sn).abs() <= b.half_w as f64 && (dz * cs - dx * sn).abs() <= b.half_d as f64 {
+                slab(b.base_h as f64, b.top_h as f64);
+            }
+        }
+        for b in &self.buildings {
+            let (dx, dz) = (px - b.x as f64, pz - b.z as f64);
+            if dx.abs().max(dz.abs()) > b.width as f64 {
+                continue;
+            }
+            let (sn, cs) = (b.rot as f64).sin_cos();
+            let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone, b.arch);
+            if (dx * cs - dz * sn).abs() <= spec.half_w && (dx * sn + dz * cs).abs() <= spec.half_d {
+                let roof = b.base_h as f64 + spec.body_top;
+                if roof <= alt + CLIMB_M + 0.1 {
+                    slab(roof, roof);
+                }
+            }
+        }
+        for r in &self.rail_barriers {
+            let (vx, vz) = ((r.x1 - r.x0) as f64, (r.z1 - r.z0) as f64);
+            let (dx, dz) = (px - r.x0 as f64, pz - r.z0 as f64);
+            if dx * dx + dz * dz > (vx.abs() + vz.abs() + 3.0).powi(2) {
+                continue;
+            }
+            let u = ((dx * vx + dz * vz) / (vx * vx + vz * vz).max(1e-6)).clamp(0.0, 1.0);
+            if (dx - vx * u).hypot(dz - vz * u) <= r.half_w as f64 {
+                let h = r.h0 as f64 + (r.h1 - r.h0) as f64 * u;
+                slab(if r.is_elevated { h - 1.35 } else { h }, h);
+            }
+        }
+        ((floor > f64::MIN).then_some(floor), (ceil < f64::MAX).then_some(ceil))
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
@@ -500,6 +554,10 @@ impl CellRoadCollider {
         let mut hit_nrm = DVec3::ZERO;
         let mut any_hit = false;
 
+        let on_foot = car_radius < ON_FOOT_R;
+        let over = |margin: f64| if on_foot { -CLIMB_M } else { margin };
+        let tall = if on_foot { 1.75 } else { 2.0 };
+
         // 1. Hollow-Wall Enterable Building Collisions (real open front doorway cutout on `+local_z`!)
         for b in &self.buildings {
             if car_alt_m < (b.base_h as f64) - 2.0 || car_alt_m > (b.top_h as f64) + 1.5 {
@@ -519,6 +577,9 @@ impl CellRoadCollider {
             let hd = spec.half_d;
             let wt = spec.wall_t;
             let base_h = b.base_h as f64;
+            if on_foot && car_alt_m > base_h + spec.body_top - CLIMB_M {
+                continue;
+            }
 
             let mut loc_px = 0.0f64;
             let mut loc_pz = 0.0f64;
@@ -580,7 +641,7 @@ impl CellRoadCollider {
 
         // 3. Solid Cylinder Obstacles (Forest & Park Tree Trunks, Landmarks, Railway Piers, Catenary Poles, Street Props!)
         for cyl in &self.cylinders {
-            if car_alt_m + 2.0 < (cyl.base_h as f64) || car_alt_m > (cyl.top_h as f64) + 0.5 {
+            if car_alt_m + tall < (cyl.base_h as f64) || car_alt_m > (cyl.top_h as f64) + over(0.5) {
                 continue;
             }
             let min_d = (cyl.radius as f64) + car_radius;
@@ -600,7 +661,7 @@ impl CellRoadCollider {
 
         // 4. Solid Oriented-Box Obstacles (Train Station Platforms & Headhouse Buildings!)
         for ob in &self.oriented_boxes {
-            if car_alt_m + 2.0 < (ob.base_h as f64) || car_alt_m > (ob.top_h as f64) + 0.5 {
+            if car_alt_m + tall < (ob.base_h as f64) || car_alt_m > (ob.top_h as f64) + over(0.5) {
                 continue;
             }
             let dx = px - (ob.x as f64);
@@ -636,6 +697,9 @@ impl CellRoadCollider {
 
         // 5. Railway Track Ballast & Elevated Viaduct Barriers (open at `踏切` crossings & passable under viaducts!)
         for rb in &self.rail_barriers {
+            if on_foot && !rb.is_elevated {
+                continue;
+            }
             let min_d = (rb.half_w as f64) + car_radius;
             if px < (rb.x0.min(rb.x1) as f64) - min_d || px > (rb.x0.max(rb.x1) as f64) + min_d
                 || pz < (rb.z0.min(rb.z1) as f64) - min_d || pz > (rb.z0.max(rb.z1) as f64) + min_d
@@ -661,7 +725,7 @@ impl CellRoadCollider {
             let rail_h = rb.h0 as f64 + (rb.h1 - rb.h0) as f64 * t;
             let vertical_hit = if rb.is_elevated {
                 // Pass freely underneath elevated bridge girder (`car_alt + 2.2 < rail_h - 1.35`)!
-                car_alt_m + 2.2 >= rail_h - 1.35 && car_alt_m <= rail_h + 2.2
+                car_alt_m + 2.2 >= rail_h - 1.35 && car_alt_m <= rail_h + over(2.2)
             } else {
                 // Ground track ballast/rails: blocks cars on ground, jumpable if airborne > rail_h + 1.1m!
                 car_alt_m + 1.8 >= rail_h - 1.5 && car_alt_m <= rail_h + 1.05
@@ -2529,7 +2593,8 @@ pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3
             }
         }
         let (cx, cz) = plan.local(cell_dir);
-        for (ei, e) in plan.edges.iter().enumerate() {
+        // Expressways have a mesh of their own
+        for (ei, e) in plan.edges.iter().enumerate().filter(|e| e.1.kind != RoadKind::Highway) {
             let near = |i: usize| (e.pts[i][0] - cx).hypot(e.pts[i][1] - cz) < reach + 30.0;
             if near(0) || near(e.pts.len() / 2) || near(e.pts.len() - 1) {
                 emit_ribbon(&mut net, cell_center, plan.profile(ei), e.kind, &here, &mine);

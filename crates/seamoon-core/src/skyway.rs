@@ -1,110 +1,91 @@
-//! Elevated expressways over a city core: one ring plus two crossing diameters stacked at different
-//! heights, each running down to street level outside the ring. Every deck is drivable.
+//! Elevated expressways over a city core: two roads across town stacked over each other, and a ring on top of
+//! both, so nothing meets at the same height. Slip roads join the ring. Either end of a road across town comes
+//! down to a roundabout of the street network, where the townspeople drive on and off.
 //!
-//! Geometry depends only on the city hub, so all cells that share a hub agree on it exactly;
-//! each cell emits just the pieces whose midpoint it owns.
+//! The plan of the town draws the lines (`CityPlan::skyway`), so all cells agree on them exactly; each cell
+//! emits just the pieces whose midpoint it owns.
 
 use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
 use crate::road_net::{CellRoadNetwork, CylinderCollider, RoadKind, RoadSegment};
-use crate::settlement::CityHubInfo;
-use crate::terrain::{terrain_height, R_EARTH};
+use crate::terrain::R_EARTH;
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
 
-const HALF_W: f64 = 7.0;
-const STEP: f64 = 16.0;
-const SLOPE: f64 = 0.075;
-/// Clear height of the lower decks above ground, and of the upper diameter above the lower one.
-const LIFT: f64 = 11.0;
-const STACK: f64 = 10.0;
-const RAMP: f64 = 260.0;
+pub const HALF_W: f64 = 7.0;
+/// Half width of a slip road.
+pub const SLIP_W: f64 = 4.0;
+/// Clear height of the lower decks above ground.
+pub const LIFT: f64 = 11.0;
+/// From deck to deck where one passes over another, and from a street to a deck above it.
+pub const OVER_DECK: f64 = 7.5;
+pub const OVER_STREET: f64 = 6.8;
 
 pub struct SkyLine {
     /// `(unit direction, deck height, ground height)`
     pub pts: Vec<(DVec3, f64, f64)>,
+    pub half_w: Vec<f64>,
     pub closed: bool,
+    /// Joins two of the others.
+    pub slip: bool,
 }
 
-/// Raise `h` to the lowest profile that satisfies every point's need within the maximum grade.
-fn grade_limit(h: &mut [f64], closed: bool) {
+type P2 = (f64, f64);
+
+/// Raise `h` to the lowest profile that satisfies every point's need within the grade. `d[i]` is the way from
+/// point `i` to the next.
+pub fn grade_limit(h: &mut [f64], d: &[f64], slope: f64, closed: bool) {
     let n = h.len();
     let laps = if closed { 2 } else { 1 };
     for k in 1..n * laps {
         let (a, b) = ((k - 1) % n, k % n);
-        h[b] = h[b].max(h[a] - SLOPE * STEP);
+        h[b] = h[b].max(h[a] - slope * d[a]);
     }
     for k in (1..n * laps).rev() {
         let (a, b) = ((k - 1) % n, k % n);
-        h[a] = h[a].max(h[b] - SLOPE * STEP);
+        h[a] = h[a].max(h[b] - slope * d[a]);
     }
 }
 
-pub fn skyway_lines(hub: &CityHubInfo) -> Vec<SkyLine> {
-    if !hub.is_neon() {
-        return Vec::new();
-    }
-    let r = hub.radius * 0.43;
-    let a0 = hub.industrial_angle + 0.62;
-    let at = |x: f64, z: f64| {
-        let d = hub.dir.scale(R_EARTH).add(hub.east.scale(x)).add(hub.north.scale(z)).normalize();
-        (d, terrain_height(d.x, d.y, d.z, 5.45))
-    };
-    let quarter = (r * std::f64::consts::FRAC_PI_2 / STEP).round() as usize;
-    let ring: Vec<(DVec3, f64)> = (0..quarter * 4)
-        .map(|i| {
-            let a = a0 + i as f64 / quarter as f64 * std::f64::consts::FRAC_PI_2;
-            at(r * a.cos(), r * a.sin())
-        })
-        .collect();
-    let (inner, ramp) = ((r / STEP).round() as usize, (RAMP / STEP) as usize);
-    let total = 2 * (inner + ramp);
-    let diameter = |a: f64| -> Vec<(DVec3, f64)> {
-        (0..=total)
-            .map(|i| {
-                let k = i as f64 - (inner + ramp) as f64;
-                let s = if k.abs() <= inner as f64 { k * r / inner as f64 } else { k.signum() * (r + (k.abs() - inner as f64) * STEP) };
-                at(s * a.cos(), s * a.sin())
-            })
-            .collect()
-    };
-    let lines = [diameter(a0), diameter(a0 + std::f64::consts::FRAC_PI_2)];
-    if ring.iter().chain(lines.iter().flatten()).any(|p| p.1 < -20.0) {
-        return Vec::new();
-    }
-
-    let on_ramp = |i: usize| i < ramp || i > total - ramp;
-    let mut h_ring: Vec<f64> = ring.iter().map(|p| p.1 + LIFT).collect();
-    let mut h_line = [0, 1].map(|l: usize| -> Vec<f64> {
-        lines[l].iter().enumerate().map(|(i, p)| p.1 + if on_ramp(i) { 0.12 } else { LIFT }).collect()
-    });
-    let mid = total / 2;
-    // Junctions share one height; the grade limit then spreads any raise along all three decks
-    for _ in 0..6 {
-        grade_limit(&mut h_ring, true);
-        h_line.iter_mut().for_each(|h| grade_limit(h, false));
-        h_line[0][mid] = h_line[0][mid].max(h_line[1][mid] + STACK);
-        for l in 0..2 {
-            for (ri, li) in [(l * quarter, total - ramp), ((l + 2) * quarter, ramp)] {
-                let h = h_ring[ri].max(h_line[l][li]);
-                h_ring[ri] = h;
-                h_line[l][li] = h;
+/// Lift the needs of the line `top` where it crosses `low`.
+pub fn pass_over(top: &[P2], need: &mut [f64], closed: bool, low: &[P2], h_low: &[f64], low_closed: bool, room: f64) {
+    let (n, m) = (top.len(), low.len());
+    for i in 0..if closed { n } else { n - 1 } {
+        let (a, b) = (top[i], top[(i + 1) % n]);
+        for k in 0..if low_closed { m } else { m - 1 } {
+            let (c, d) = (low[k], low[(k + 1) % m]);
+            if (a.0 - c.0).abs() > 60.0 || (a.1 - c.1).abs() > 60.0 {
+                continue;
+            }
+            if let Some((_, u)) = crate::city_plan::cross_at(a, b, c, d) {
+                let h = h_low[k] + (h_low[(k + 1) % m] - h_low[k]) * u + room;
+                // Decks are wide: the next points too
+                for j in [i + n - 1, i, i + 1, i + 2] {
+                    if closed || (n..2 * n).contains(&(j + if j < n { n } else { 0 })) {
+                        need[j % n] = need[j % n].max(h);
+                    }
+                }
             }
         }
     }
-    grade_limit(&mut h_ring, true);
-    h_line.iter_mut().for_each(|h| grade_limit(h, false));
+}
 
-    let join = |p: &[(DVec3, f64)], h: &[f64]| p.iter().zip(h).map(|(p, &h)| (p.0, h, p.1)).collect::<Vec<_>>();
-    let mut out = vec![SkyLine { pts: join(&ring, &h_ring), closed: true }];
-    for l in 0..2 {
-        let pts = join(&lines[l], &h_line[l]);
-        let landed = |i: usize| pts[i].1 - pts[i].2 < 0.4 && pts[i].2 > 22.0;
-        // End each ramp where it first meets the ground; if it never does, stop at the ring
-        let lo = (0..ramp).rev().find(|&i| landed(i)).unwrap_or(ramp);
-        let hi = (total - ramp + 1..=total).find(|&i| landed(i)).unwrap_or(total - ramp);
-        out.push(SkyLine { pts: pts[lo..=hi].to_vec(), closed: false });
+/// Distance on the level from a point to a line, and the height of the line there.
+fn beside(l: &SkyLine, p: DVec3) -> (f64, f64, f64) {
+    let n = l.pts.len();
+    let mut best = (f64::MAX, 0.0, 0.0);
+    for i in 0..if l.closed { n } else { n - 1 } {
+        let (a, b) = (l.pts[i], l.pts[(i + 1) % n]);
+        let (v, w) = (b.0.sub(a.0), p.sub(a.0));
+        if w.len() * R_EARTH > 60.0 {
+            continue;
+        }
+        let t = (w.dot(v) / v.len_sq().max(1e-20)).clamp(0.0, 1.0);
+        let d = w.sub(v.scale(t)).len() * R_EARTH;
+        if d < best.0 {
+            best = (d, a.1 + (b.1 - a.1) * t, l.half_w[i] + (l.half_w[(i + 1) % n] - l.half_w[i]) * t);
+        }
     }
-    out
+    best
 }
 
 /// Add this cell's share of the decks to the road network (collision + asphalt) and to the
@@ -131,7 +112,7 @@ pub fn add_to_cell(
     for (li, line) in lines.iter().enumerate() {
         let n = line.pts.len();
         let count = if line.closed { n } else { n - 1 };
-        let glow = [[0.05, 0.78, 1.0], [1.0, 0.08, 0.52], [1.0, 0.46, 0.07]][li % 3];
+        let glow = [[0.05, 0.78, 1.0], [1.0, 0.08, 0.52], [1.0, 0.46, 0.07], [0.55, 0.95, 0.35]][li.min(3)];
         // Mitred cross-section at a point; uses neighbours along the whole line, so cells match exactly
         let section = |i: usize| {
             let p = |k: usize| line.pts[k % n].0;
@@ -141,13 +122,15 @@ pub fn add_to_cell(
                 (p((i % n).saturating_sub(1)), line.pts[(i + 1).min(n - 1)].0)
             };
             let (d, h, _) = line.pts[i % n];
-            let side = c.sub(a).cross(d).normalize().scale(HALF_W);
-            // A hair apart, so overlapping junction decks do not z-fight
-            let o = d.scale(R_EARTH + h + 0.03 * li as f64).sub(cell_center);
+            let side = c.sub(a).cross(d).normalize().scale(line.half_w[i % n]);
+            let o = d.scale(R_EARTH + h).sub(cell_center);
             (o.sub(side), o.add(side), d, side)
         };
+        let mut along = 0.0;
         for i in 0..count {
             let (p0, p1) = (line.pts[i], line.pts[(i + 1) % n]);
+            let s0 = along;
+            along += p0.0.dist(p1.0) * R_EARTH;
             if sphere_dir_to_tile_key(p0.0.add(p1.0).normalize(), key.level) != key {
                 continue;
             }
@@ -155,19 +138,22 @@ pub fn add_to_cell(
             let nrm = r0.sub(l0).cross(l1.sub(l0)).normalize();
             let nrm = if nrm.dot(d0) < 0.0 { nrm.neg() } else { nrm };
             let base = (net.verts.len() / crate::road_net::ROAD_VERTEX_STRIDE) as u32;
-            let (v0, v1) = ((i as f64 * STEP) as f32, ((i + 1) as f64 * STEP) as f32);
-            for (p, u, v) in [(l0, -1.0, v0), (r0, 1.0, v0), (r1, 1.0, v1), (l1, -1.0, v1)] {
+            // A slip road is painted like one side of the expressway
+            let ul = if line.slip { 0.03 } else { -1.0 };
+            for (p, u, v) in [(l0, ul, s0), (r0, 1.0, s0), (r1, 1.0, along), (l1, ul, along)] {
                 net.verts.extend_from_slice(&[
                     p.x as f32, p.y as f32, p.z as f32, nrm.x as f32, nrm.y as f32, nrm.z as f32,
-                    u, v, RoadKind::Highway.shader_id(),
+                    u, v as f32, RoadKind::Highway.shader_id(),
                 ]);
             }
             net.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
+            let clear = p0.1 - p0.2;
+            let raised = clear > 1.0 && p1.1 - p1.2 > 1.0;
             let ((x0, z0), (x1, z1)) = (flat(p0.0), flat(p1.0));
             segments.push(RoadSegment {
                 x0, z0, x1, z1, h0: p0.1, h1: p1.1,
-                half_w: HALF_W, kind: RoadKind::Highway, is_bridge: true,
+                half_w: 0.5 * (line.half_w[i] + line.half_w[(i + 1) % n]), kind: RoadKind::Highway, is_bridge: raised,
             });
 
             let out = side.normalize();
@@ -177,32 +163,48 @@ pub fn add_to_cell(
                     let s = o.scale(off);
                     b.push_quad(e0.add(d0.scale(y0)).add(s), e1.add(d1.scale(y0)).add(s), e1.add(d1.scale(y1)).add(s), e0.add(d0.scale(y1)).add(s), n, col, emis);
                 };
-                // No parapet where another deck joins at the same level
+                // No parapet where a slip road runs alongside
                 let m = e0.add(e1).scale(0.5).add(cell_center);
                 let (md, mh) = (m.normalize(), m.len() - R_EARTH);
-                let joins = lines.iter().enumerate().filter(|(k, _)| *k != li).any(|(_, l)| {
-                    l.pts.iter().any(|p| (p.1 - mh).abs() < 3.0 && p.0.dist(md) * R_EARTH < HALF_W + STEP * 0.75)
+                let joins = lines.iter().enumerate().filter(|(k, l)| *k != li && (l.slip || line.slip)).any(|(_, l)| {
+                    let (d, h, w) = beside(l, md);
+                    d < w + 1.0 && (h - mh).abs() < 1.0
                 });
-                let top = if joins { -0.05 } else { 1.1 };
-                quad(&mut b, -1.3, top, 0.0, o, steel, 0.0);
-                quad(&mut b, -0.75, -0.45, 0.06, o, glow, 9.0);
-                if !joins {
+                let wall = raised && !joins;
+                quad(&mut b, -1.3, if wall { 1.1 } else { -0.05 }, 0.0, o, steel, 0.0);
+                if raised {
+                    quad(&mut b, -0.75, -0.45, 0.06, o, glow, 9.0);
+                }
+                if wall {
                     quad(&mut b, 0.0, 1.1, 0.0, o.neg(), steel, 0.0);
                 }
             }
+            // Slip roads begin and end in the air
+            if line.slip && (i == 0 || i + 1 == count) {
+                let (l, r, d) = if i == 0 { (l0, r0, d0) } else { (l1, r1, d1) };
+                let n = if i == 0 { l0.sub(l1) } else { l1.sub(l0) }.normalize();
+                b.push_quad(l.sub(d.scale(1.3)), r.sub(d.scale(1.3)), r, l, n, steel, 0.0);
+            }
 
-            let clear = p0.1 - p0.2;
-            if i % 2 == 0 && clear > 4.0 {
+            const PIER_M: f64 = 32.0;
+            if (s0 / PIER_M).floor() != (along / PIER_M).floor() && clear > 4.0 {
                 let across = out;
-                let along = across.cross(d0).normalize();
-                for s in [-4.6, 4.6] {
+                let fwd = across.cross(d0).normalize();
+                let w = line.half_w[i];
+                let feet: &[f64] = if w < 5.0 { &[0.0] } else { &[-4.6, 4.6] };
+                for &s in feet {
                     let c = d0.scale(R_EARTH + p0.1 - 1.2).sub(cell_center).add(across.scale(s));
                     let (px, pz) = (c.dot(east), c.dot(north));
-                    // Never plant a column in a street
-                    if !net.is_clear_of_roads(px, pz, 0.8, 0.3) {
+                    let cd = c.add(cell_center).normalize();
+                    // Never plant a column in a street or through a deck below
+                    let through = lines.iter().enumerate().any(|(k, l)| {
+                        let (d, h, w) = beside(l, cd);
+                        k != li && d < w + 1.6 && h < p0.1
+                    });
+                    if through || !net.is_clear_of_roads(px, pz, 0.8, 0.3) {
                         continue;
                     }
-                    let mut col = LmBuilder { verts: b.verts, indices: b.indices, lights: b.lights, origin: c, right: across, up: d0, fwd: along };
+                    let mut col = LmBuilder { verts: b.verts, indices: b.indices, lights: b.lights, origin: c, right: across, up: d0, fwd };
                     col.add_box(-0.75, 0.75, -clear - 3.0, 0.0, -0.75, 0.75, steel, 0.0);
                     col.add_box(-0.8, 0.8, -clear * 0.5, -clear * 0.5 + 0.22, -0.8, 0.8, glow, 9.0);
                     piers.push(CylinderCollider {
@@ -211,7 +213,7 @@ pub fn add_to_cell(
                     });
                 }
             }
-            if i % 4 == 0 && clear > 6.0 {
+            if (s0 / 64.0).floor() != (along / 64.0).floor() && clear > 6.0 {
                 let c = d0.scale(R_EARTH + p0.1 - 2.2).sub(cell_center);
                 b.lights.push([c.x as f32, c.y as f32, c.z as f32, 3.0 + [1.0, 4.0, 2.0][li % 3]]);
             }
@@ -223,38 +225,29 @@ pub fn add_to_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settlement::collect_nearby_city_hubs;
+    use crate::city_plan::plan_of;
+    use crate::settlement::settlements_around;
 
     #[test]
     fn skyways_are_connected_gentle_and_stacked() {
-        let (la, lo) = (44.365f64.to_radians(), (-120.595f64).to_radians());
-        let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
-        let k0 = sphere_dir_to_tile_key(d, 11);
-        let mut cities = 0;
-        for (dx, dy) in (-4..=4).flat_map(|x| [(x * 3, -3), (x * 3, 3)]) {
-            let k = TileKey { ix: (k0.ix as i32 + dx) as u32, iy: (k0.iy as i32 + dy) as u32, ..k0 };
-            for hub in collect_nearby_city_hubs(k) {
-                let lines = skyway_lines(&hub);
-                if lines.is_empty() {
-                    continue;
-                }
+        let (mut cities, mut roads, mut slips) = (0, 0, 0);
+        for (lat, lon) in [(44.365, -120.595), (30.7, -109.9)] {
+            let k = crate::settlement::city_cell_near(lat, lon);
+            for hub in settlements_around(k, 6).into_iter().filter(|h| h.is_neon()) {
                 cities += 1;
-                for l in &lines {
-                    for w in l.pts.windows(2) {
-                        assert!((w[1].1 - w[0].1).abs() / (w[1].0.dist(w[0].0) * R_EARTH) < 0.085, "too steep");
-                    }
-                    assert!(l.pts.iter().all(|p| p.1 > p.2));
+                let p = plan_of(&hub);
+                for l in &p.skyway {
+                    let steep = l.pts.windows(2).map(|w| (w[1].1 - w[0].1).abs() / (w[1].0.dist(w[0].0) * R_EARTH)).fold(0.0, f64::max);
+                    assert!(steep < 0.105, "{} climbs at {steep:.3}, slip {}", hub.name(), l.slip);
+                    assert!(l.pts.iter().all(|p| p.1 > p.2 - 0.2), "{} runs underground", hub.name());
                 }
-                let height_at = |l: &SkyLine, d: DVec3| l.pts.iter().min_by(|a, b| a.0.dist(d).total_cmp(&b.0.dist(d))).unwrap().1;
-                let gap = height_at(&lines[1], hub.dir) - height_at(&lines[2], hub.dir);
-                assert!(gap >= STACK - 0.01, "decks collide at the centre: {gap}");
-                for l in &lines[1..] {
-                    let hits = l.pts.iter().filter(|p| lines[0].pts.iter().any(|q| q.0.dist(p.0) * R_EARTH < 0.5 && (q.1 - p.1).abs() < 0.01)).count();
-                    assert_eq!(hits, 2, "diameter must join the ring twice, level");
-                }
+                roads += p.skyway.iter().filter(|l| !l.slip && !l.closed).count();
+                slips += p.skyway.iter().filter(|l| l.slip).count();
+                assert!(p.skyway.is_empty() || p.skyway.iter().any(|l| l.slip), "no way onto the ring of {}", hub.name());
             }
         }
-        assert!(cities > 0, "no city with skyways found");
+        println!("SKY {cities} cities, {roads} roads across, {slips} slip roads");
+        assert!(cities > 4 && roads * 10 > cities * 12, "{roads} roads across {cities} cities");
     }
 
     /// The buggy laps the ring without meeting an invisible wall where one cell's deck ends and the next begins.
@@ -264,7 +257,8 @@ mod tests {
         let (la, lo) = (44.365f64.to_radians(), (-120.595f64).to_radians());
         let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
         let hub = crate::settlement::nearest_city(d, &[]).unwrap();
-        let ring = &skyway_lines(&hub)[0];
+        let plan = plan_of(&hub);
+        let ring = &plan.skyway[0];
         let mut keys: Vec<TileKey> = ring.pts.iter().map(|p| sphere_dir_to_tile_key(p.0, crate::scatter::SCATTER_LEVEL)).collect();
         keys.sort_by_key(|k| (k.face as u32, k.ix, k.iy));
         keys.dedup();

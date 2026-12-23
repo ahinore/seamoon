@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
-    build_all_actor_meshes, pack_buggy_wheel_state, populate_trains, TrainCell,
+    build_all_actor_meshes, pack_buggy_wheel_state, populate_trains, train_cars, TrainCell,
     populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
     push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
     NUM_ACTOR_KINDS,
@@ -505,6 +505,8 @@ pub struct GpuScatterSystem {
     hero_pending: bool,
 }
 
+use seamoon_core::cabin::{Carrier, SITTING};
+
 impl GpuScatterSystem {
     pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
         let (cv, ci) = build_conifer_unit_mesh();
@@ -755,6 +757,40 @@ impl GpuScatterSystem {
         }
     }
 
+    fn train_cells(&self, sea: DVec3) -> Vec<TrainCell<'_>> {
+        let mut near: Vec<_> = self.cache.iter().map(|(&k, c)| (c.center.dist(sea), k, c)).filter(|c| c.0 <= 2_400.0).collect();
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        near.into_iter()
+            .map(|(_, key, c)| TrainCell { key, center: c.center, east: c.data.collider.east, north: c.data.collider.north, tracks: &c.data.rail_tracks })
+            .collect()
+    }
+
+    /// Train cars around somebody, at this very moment.
+    pub fn trains_near(&self, p: DVec3, reach: f64, sim_time: f64) -> Vec<Carrier> {
+        let cells = self.train_cells(p.normalize().scale(R_EARTH));
+        train_cars(&cells, p, reach, sim_time).into_iter().filter(|c| !c.freight).map(|c| c.body).collect()
+    }
+
+    /// The same for somebody on foot, who also stands on platforms, stairs, roofs and tracks.
+    pub fn query_earth_foothold(&self, pos_abs: DVec3, alt: f64) -> SurfaceHit {
+        let mut hit = self.query_earth_surface(pos_abs, alt);
+        for cell in self.cache.values().filter(|c| c.center.dist(pos_abs) < 9000.0) {
+            let c = &cell.data.collider;
+            let rel = pos_abs.sub(c.center);
+            if rel.dot(c.east).abs().max(rel.dot(c.north).abs()) > 760.0 {
+                continue;
+            }
+            let (floor, ceil) = c.foothold(pos_abs, alt);
+            if let Some(f) = floor.filter(|f| *f > hit.height_m) {
+                hit = SurfaceHit { height_m: f, is_road: true, is_bridge: false, ..hit };
+            }
+            if let Some(h) = ceil {
+                hit.ceiling_m = Some(hit.ceiling_m.map_or(h, |c| c.min(h)));
+            }
+        }
+        hit
+    }
+
     /// Update live moving voxel traffic (cars, buses, cargo trucks, articulated 4-car trains, walking pedestrians)
     /// AND the 3rd-person Voxel Player Buggy / Voxel Player Airplane every frame (<0.25 ms CPU)!
     pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives) {
@@ -787,7 +823,7 @@ impl GpuScatterSystem {
             // 1. The people of the towns around, on their way to work, to the shops and home
             let player = match sim.mode {
                 FlightMode::Buggy | FlightMode::Cruise => Some((craft_abs, 1.9)),
-                FlightMode::Walk => Some((craft_abs, seamoon_core::walker::BODY_R)),
+                FlightMode::Walk if sim.ride.is_none() => Some((craft_abs, seamoon_core::walker::BODY_R)),
                 _ => None,
             };
             if self.frame >= self.posts_due || self.posts_at.dist(sim.cam_abs) > 25.0 {
@@ -817,17 +853,9 @@ impl GpuScatterSystem {
             }
 
             // 2. Trains, one per route, station to station
-            let train_cells: Vec<TrainCell<'_>> = sorted_cells
-                .iter()
-                .map(|&(_, key, c)| TrainCell {
-                    key,
-                    center: c.center,
-                    east: c.data.collider.east,
-                    north: c.data.collider.north,
-                    tracks: &c.data.rail_tracks,
-                })
-                .collect();
-            populate_trains(&train_cells, sim.cam_abs, sim.origin, sim.sim_time, self.mobile, &mut self.actor_scratch);
+            let mut out = std::mem::take(&mut self.actor_scratch);
+            populate_trains(&self.train_cells(cam_sea), sim.cam_abs, sim.origin, sim.sim_time, self.mobile, &mut out);
+            self.actor_scratch = out;
 
             for &(d_cell, _, cell) in &sorted_cells {
                 // 3. Forest/Meadow Deer herds, Open Plains Wild Horse herds & Offshore Ocean Sailboats!
@@ -866,18 +894,20 @@ impl GpuScatterSystem {
             }
         }
         self.player_ped = None;
-        if sim.third_person && sim.mode == FlightMode::Walk && sim.walker.cam_dist > 0.7 {
+        let seat = sim.ride.and_then(|r| r.seat);
+        let in_car = sim.ride.is_some_and(|r| !seamoon_core::cabin::cabin(r.kind).unwrap().roomy);
+        if sim.third_person && sim.mode == FlightMode::Walk && sim.walker.cam_dist > 0.7 && !in_car {
             let (w, l) = (&sim.walker, seamoon_core::person::player_look());
             let buf = &mut self.actor_scratch[ActorKind::Pedestrian as usize];
             self.player_ped = Some(buf.len() / ACTOR_INSTANCE_STRIDE);
             let up = sim.local_up();
-            let sink = if w.swimming { 0.15 } else { 0.0 };
+            let sink = if seat.is_some() { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else { 0.0 };
             push_actor_instance_full(
-                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code, l.top, -2.0 - w.swing as f32,
+                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code, l.top, if seat.is_some() { 2.0 } else { -2.0 - w.swing as f32 },
             );
         }
         // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)
-        if sim.third_person && (sim.mode == FlightMode::Buggy || sim.mode == FlightMode::Cruise) {
+        if sim.mode == FlightMode::Buggy || sim.third_person && sim.mode == FlightMode::Cruise {
             let (valid, buggy_pos, aero_pos, fwd, up) = if sim.mode == FlightMode::Buggy {
                 let valid = sim.vehicle.pos_abs.len_sq() > 1.0;
                 let bp = sim.vehicle.pos_abs;

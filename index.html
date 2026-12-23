@@ -47,6 +47,10 @@
       border-radius: 10px; padding: 6px 14px; font-size: 12px; color: var(--soft); white-space: nowrap;
     }
     #hint:empty, body.show-pad #hint { display: none; }
+    #ride { position: fixed; left: 50%; bottom: calc(64px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 21; padding: 10px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--glass); color: inherit; font: inherit; font-weight: 600; cursor: pointer; backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+    #ride[hidden] { display: none; }
+    #ride kbd { margin-right: 8px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+    body.show-pad #ride kbd { display: none; }
     #banner {
       position: fixed; top: calc(var(--t) + 62px); left: 50%; transform: translateX(-50%); z-index: 24; border-radius: 12px;
       display: flex; align-items: center; gap: 14px; padding: 10px 16px; font-size: 15px; font-weight: 600; white-space: nowrap;
@@ -149,6 +153,7 @@
       <button type="button" data-mode="1">飛行機</button>
     </div>
   </nav>
+  <button id="ride" type="button" hidden><kbd>O</kbd><span id="ride-text"></span></button>
   <section id="menu" class="panel" aria-label="メニュー" hidden>
     <header><h2>メニュー</h2><button class="close" type="button">閉じる</button></header>
     <div id="menu-body" class="scroll"></div>
