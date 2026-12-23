@@ -7,7 +7,10 @@ use crate::math::DVec3;
 use crate::rail_net::RailTrackPath;
 use crate::road_net::CellRoadCollider;
 use crate::scatter::{build_tile_scatter, TileScatter};
+use crate::settlement::settlement;
 use crate::street_props::PROP_VERTEX_STRIDE;
+use crate::town_sheet::TownSheet;
+use crate::road_bed::{RoadBed, FINE_M};
 use crate::tiles::{build_body_tile, build_sea_tile, BodyKind, BuiltTileData, TileKey};
 
 /// Index range of one ~200 m block of a mesh with its cell-relative bounding sphere.
@@ -198,8 +201,8 @@ pub fn encode_cell(b: &CellBuild) -> Vec<u8> {
     w.slice(&c.cylinders);
     w.slice(&c.oriented_boxes);
     w.slice(&c.rail_barriers);
-    w.slice(&c.parking_bays);
-    w.slice(&c.pois);
+    w.slice(&c.bed.segs);
+    w.slice(&c.bed.pads);
     for m in &b.meshes {
         w.slice(&m.verts);
         w.slice(&m.indices);
@@ -234,9 +237,9 @@ pub unsafe fn decode_cell(bytes: &[u8]) -> CellBuild {
         cylinders: r.vec(),
         oriented_boxes: r.vec(),
         rail_barriers: r.vec(),
-        parking_bays: r.vec(),
-        pois: r.vec(),
+        bed: RoadBed::of(r.vec(), r.vec(), FINE_M),
     };
+
     let mut meshes: [PackedMesh; 4] = Default::default();
     for m in &mut meshes {
         *m = PackedMesh { verts: r.vec(), indices: r.vec(), chunks: r.vec() };
@@ -245,14 +248,72 @@ pub unsafe fn decode_cell(bytes: &[u8]) -> CellBuild {
     CellBuild { center, data, meshes, is_city }
 }
 
+/// The sheet of the settlement whose L11 tile is `key`, if there is one.
+pub fn build_town(key: TileKey) -> Option<TownSheet> {
+    settlement((key.face, key.ix as i32, key.iy as i32)).map(|h| TownSheet::draw(&h))
+}
+
+pub fn encode_town(t: &TownSheet) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.one((t.id, t.extent));
+    w.slice(&t.nodes);
+    w.slice(&t.arms);
+    w.slice(&t.links);
+    w.slice(&t.pts);
+    w.slice(&t.lots);
+    w.slice(&t.vias);
+    w.slice(&t.yards);
+    w.slice(&t.bays);
+    w.slice(&t.stations);
+    w.slice(&t.lines);
+    w.slice(&t.sky_pts);
+    w.slice(&t.sky);
+    w.slice(&t.picture);
+    w.0
+}
+
+/// # Safety
+/// `bytes` must come from [`encode_town`] in this same binary.
+pub unsafe fn decode_town(bytes: &[u8]) -> TownSheet {
+    let mut r = Reader(bytes);
+    let (id, extent) = r.one();
+    TownSheet {
+        id,
+        extent,
+        nodes: r.vec(),
+        arms: r.vec(),
+        links: r.vec(),
+        pts: r.vec(),
+        lots: r.vec(),
+        vias: r.vec(),
+        yards: r.vec(),
+        bays: r.vec(),
+        stations: r.vec(),
+        lines: r.vec(),
+        sky_pts: r.vec(),
+        sky: r.vec(),
+        picture: r.vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn town_sheet_survives_the_worker_round_trip() {
+        let hub = crate::settlement::city_near(30.7, -109.9);
+        let a = build_town(TileKey { face: hub.id.0, level: 11, ix: hub.id.1 as u32, iy: hub.id.2 as u32 }).unwrap();
+        // SAFETY: encoded just now by the same binary
+        let b = unsafe { decode_town(&encode_town(&a)) };
+        assert!(a.id == hub.id && a.lots.len() > 200 && !a.lines.is_empty());
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    }
+
+    #[test]
     fn city_cell_survives_the_worker_round_trip() {
         // The centre of this one is dominated by an expressway interchange; it must still be built up
-        let key = crate::road_net::city_cell_near(44.2108, -120.416);
+        let key = crate::settlement::city_cell_near(44.2108, -120.416);
         let a = build_cell(key, false);
         // SAFETY: encoded just now by the same binary
         let b = unsafe { decode_cell(&encode_cell(&a)) };
@@ -263,7 +324,6 @@ mod tests {
         let (c, d) = (&a.data.collider, &b.data.collider);
         assert_eq!(c.segments.len(), d.segments.len());
         assert!(c.segments.iter().zip(&d.segments).all(|(p, q)| p.kind == q.kind && p.is_bridge == q.is_bridge && p.h1 == q.h1));
-        assert_eq!(c.pois.len(), d.pois.len());
         for (m, n) in a.meshes.iter().zip(&b.meshes) {
             assert_eq!(m.indices, n.indices);
             // Chunks cover every index exactly once

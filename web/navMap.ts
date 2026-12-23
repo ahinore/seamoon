@@ -1,7 +1,18 @@
 import type { SeamoonEngine } from './pkg/seamoon_web.js';
+import { MODE } from './ui';
 
-/** Radar entries at least this urban are neon cities, the rest are towns (`road_net::CITY_URBAN`). */
-const CITY_URBAN = 0.439;
+/** Numbers per settlement in `radar_towns` and per map in `town_charts`. */
+const TOWN = 7;
+const CHART = 8;
+/** Edge length of a town picture. */
+const PICTURE = 512;
+const TIER_CITY = 2;
+
+const people = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)}万人` : `${Math.round(n).toLocaleString()}人`);
+const clock = (h: number) => {
+  const m = Math.floor(h * 60) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+};
 
 /**
  * Ultra-thin 2D Surface Topographic / Earth-Moon Space Map rendered from Rust WASM samples.
@@ -12,54 +23,96 @@ export class NavMapOverlay {
   private offscreen: HTMLCanvasElement;
   private offCtx: CanvasRenderingContext2D;
   private imgData: ImageData;
-  private visible = true;
+  /** 0 = hidden, 1 = corner map, 2 = large map with names. */
+  private size = 1;
+  private w = 154;
+  private h = 178;
+  private readonly touch: boolean;
+  private readonly names = new Map<number, string>();
+  private readonly plans = new Map<number, HTMLCanvasElement>();
+  private nearestKm = Infinity;
   private lastSampleLat = 999;
   private lastSampleLon = 999;
   private lastSampleRadiusM = 12000;
   private curRadiusM = 12000;
   private lastSampleMs = 0;
-  private readonly grid: number;
+  private grid = 44;
 
   constructor(canvas: HTMLCanvasElement, isMobile = false) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
-    this.grid = isMobile ? 32 : 44;
+    this.touch = isMobile;
     this.offscreen = document.createElement('canvas');
-    this.offscreen.width = this.grid;
-    this.offscreen.height = this.grid;
     this.offCtx = this.offscreen.getContext('2d')!;
-    this.imgData = this.offCtx.createImageData(this.grid, this.grid);
+    this.imgData = this.offCtx.createImageData(1, 1);
+    this.setSize(1);
   }
 
-  /** Compute altitude-adaptive surface map radius: ~10 km near ground -> ~180 km at 10 km alt -> ~1,800 km at 150+ km alt! */
+  mapSize(): number {
+    return this.size;
+  }
+
+  setSize(size: number) {
+    this.size = size;
+    this.canvas.style.display = size ? 'block' : 'none';
+    if (!size) return;
+    const large = Math.min(460, window.innerWidth - 20, window.innerHeight - 130);
+    [this.w, this.h] = size === 2 ? [large, large + 24] : [154, 178];
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    this.canvas.width = Math.round(this.w * dpr);
+    this.canvas.height = Math.round(this.h * dpr);
+    const css = this.touch && size === 1 ? 0.8 : 1;
+    this.canvas.style.width = `${this.w * css}px`;
+    this.canvas.style.height = `${this.h * css}px`;
+    this.ctx.setTransform(this.canvas.width / this.w, 0, 0, this.canvas.height / this.h, 0, 0);
+    this.grid = (this.touch ? 32 : 44) * size;
+    this.offscreen.width = this.grid;
+    this.offscreen.height = this.grid;
+    this.imgData = this.offCtx.createImageData(this.grid, this.grid);
+    this.lastSampleMs = 0;
+  }
+
+  /** Altitude-adaptive radius: the streets around the player in a town, ~10 km in the country, ~1,800 km at 150+ km. */
   private computeTargetRadiusM(altM: number): number {
     const a = Math.max(0, altM);
     const r = 10_000 + Math.pow(a, 0.88) * 52;
-    return Math.max(10_000, Math.min(1_800_000, r));
+    const wide = Math.max(10_000, Math.min(1_800_000, r));
+    return this.nearestKm < 3 + a * 0.002 ? Math.min(wide, 1_500 + a * 6) : wide;
   }
 
-  setVisible(v: boolean) {
-    this.visible = v;
-    this.canvas.style.display = v ? 'block' : 'none';
+  /** Corner map -> large map -> off. */
+  toggle() {
+    this.setSize((this.size + 1) % 3);
   }
 
-  toggle(): boolean {
-    this.setVisible(!this.visible);
-    return this.visible;
-  }
-
-  isVisible(): boolean {
-    return this.visible;
+  /** The painted plan of a town, fetched once. */
+  private plan(engine: SeamoonEngine, id: number): HTMLCanvasElement | undefined {
+    let c = this.plans.get(id);
+    if (!c) {
+      const px = engine.town_picture(id);
+      if (!px.length) return undefined;
+      // Alpha says how brightly a spot is lit at night; on the map anything built is opaque
+      for (let i = 3; i < px.length; i += 4) px[i] = px[i] >= 64 ? 255 : 0;
+      c = document.createElement('canvas');
+      c.width = c.height = PICTURE;
+      const g = c.getContext('2d')!;
+      const img = g.createImageData(PICTURE, PICTURE);
+      img.data.set(px);
+      g.putImageData(img, 0, 0);
+      if (this.plans.size >= 8) this.plans.delete(this.plans.keys().next().value!);
+      this.plans.set(id, c);
+    }
+    return c;
   }
 
   update(engine: SeamoonEngine, nowMs: number) {
-    if (!this.visible) return;
+    if (!this.size) return;
     const st = engine.nav_state();
     const lat = st[0], lon = st[1], hdg = st[2], altM = st[3], onMoon = st[4] > 0.5;
-    const moonX = st[8], moonZ = st[9], camX = st[10], camZ = st[11];
+    const moonX = st[5], moonZ = st[6], camX = st[7], camZ = st[8];
 
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const w = this.w;
+    const h = this.h;
     const ctx = this.ctx;
     ctx.clearRect(0, 0, w, h);
 
@@ -73,10 +126,10 @@ export class NavMapOverlay {
     ctx.stroke();
 
     const cx = w * 0.5;
-    const cy = h * 0.52;
-    const r = Math.min(w, h) * 0.38;
+    const cy = this.size === 2 ? h * 0.5 : 80;
+    const r = this.size === 2 ? w * 0.5 - 24 : 58;
 
-    const inVoyage = engine.mode_id() === 3;
+    const inVoyage = engine.mode_id() === MODE.voyage;
     const isSpace = altM > 200_000 || inVoyage;
     if (!isSpace && !onMoon) {
       const targetRadiusM = this.computeTargetRadiusM(altM);
@@ -101,10 +154,17 @@ export class NavMapOverlay {
         this.lastSampleMs = nowMs;
       }
 
-      // Query LIVE deterministic world-fixed multi-city list (O(1) cached in Rust WASM -> zero flicker & live tracking!)
-      const cities = engine.radar_cities(this.curRadiusM);
-      const cityCount = Math.floor(cities.length / 4);
-      const cDist = cityCount > 0 ? cities[2] : -1;
+      // Settlements are fixed to the ground and worked out once, so this is cheap and never flickers
+      const towns = engine.radar_towns(this.curRadiusM);
+      const townCount = towns.length / TOWN;
+      // Distance to the edge of town counts, so a big city is not outdone by the hamlet next to it
+      const edge = (i: number) => towns[i * TOWN + 3] - towns[i * TOWN + 6];
+      let nearest = -1;
+      for (let i = 0; i < townCount; i++) {
+        if (nearest < 0 || edge(i) < edge(nearest)) nearest = i;
+        if (!this.names.has(towns[i * TOWN])) this.names.set(towns[i * TOWN], engine.town_name(i));
+      }
+      this.nearestKm = nearest < 0 ? Infinity : towns[nearest * TOWN + 3];
       const zoomScale = Math.max(0.65, Math.min(1.55, this.lastSampleRadiusM / Math.max(1, this.curRadiusM)));
       const radiusKm = this.curRadiusM * 0.001;
 
@@ -130,81 +190,66 @@ export class NavMapOverlay {
       const drawR = r * zoomScale;
       ctx.drawImage(this.offscreen, -drawR + shiftPxX, -drawR + shiftPxY, drawR * 2, drawR * 2);
 
-      // Draw ALL discovered nearby cities (towns and other cities first, nearest neon city on top!)
-      for (let ci = cityCount - 1; ci >= 0; ci--) {
-        const dxKm = cities[ci * 4];
-        const dzKm = cities[ci * 4 + 1];
-        const urban = cities[ci * 4 + 3];
-        const rawX = (dxKm / radiusKm) * r;
-        const rawY = -(dzKm / radiusKm) * r;
-        const dPix = Math.hypot(rawX, rawY);
-        const isPrimary = ci === 0 && urban >= CITY_URBAN;
+      // The very plans the towns are built from
+      const charts = engine.town_charts();
+      const kmToPx = r / radiusKm;
+      ctx.imageSmoothingEnabled = true;
+      for (let i = 0; i < charts.length; i += CHART) {
+        const [id, half, cxKm, czKm, ex, ez, nx, nz] = charts.subarray(i, i + CHART);
+        if (half * kmToPx < 4 || Math.hypot(cxKm, czKm) > radiusKm + half * 1.5) continue;
+        const img = this.plan(engine, id);
+        if (!img) continue;
+        const k = ((2 * half) / PICTURE) * kmToPx;
+        ctx.save();
+        ctx.transform(
+          k * ex, -k * ez, k * nx, -k * nz,
+          (cxKm - half * (ex + nx)) * kmToPx, -(czKm - half * (ez + nz)) * kmToPx,
+        );
+        ctx.drawImage(img, 0, 0);
+        ctx.restore();
+      }
 
-        if (!isPrimary) {
-          // Secondary city inside radar circle
-          if (dPix > r - 4) continue;
-          const isMajor = urban >= CITY_URBAN;
-          const sz = isMajor ? 3.8 : 2.9;
-          if (isMajor) {
-            ctx.strokeStyle = 'rgba(255, 196, 88, 0.42)';
-            ctx.lineWidth = 1.1;
-            ctx.beginPath();
-            ctx.arc(rawX, rawY, 5.4, 0, Math.PI * 2);
-            ctx.stroke();
-          }
-          ctx.fillStyle = isMajor ? '#ffb74d' : '#ffe082';
-          ctx.strokeStyle = '#1b1200';
-          ctx.lineWidth = 1.1;
+      // Settlements as diamonds sized by tier, unless their plan already fills that part of the map
+      const diamond = (x: number, y: number, s: number, fill: string) => {
+        ctx.fillStyle = fill;
+        ctx.strokeStyle = '#1b1200';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(x, y - s);
+        ctx.lineTo(x + s, y);
+        ctx.lineTo(x, y + s);
+        ctx.lineTo(x - s, y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      };
+      const labels: [string, number, number][] = [];
+      const [sinH, cosH] = [Math.sin((-hdg * Math.PI) / 180), Math.cos((-hdg * Math.PI) / 180)];
+      for (let i = townCount - 1; i >= 0; i--) {
+        const [id, dx, dz, , tier] = towns.subarray(i * TOWN, i * TOWN + TOWN);
+        const x = dx * kmToPx;
+        const y = -dz * kmToPx;
+        const d = Math.hypot(x, y);
+        const city = tier >= TIER_CITY;
+        if (d > r - 5) {
+          // The closest city outside the map: an arrow on the rim
+          if (i !== 0 || !city) continue;
+          ctx.save();
+          ctx.rotate(Math.atan2(y, x));
+          ctx.translate(r - 6.5, 0);
+          ctx.fillStyle = '#ffd54f';
           ctx.beginPath();
-          ctx.moveTo(rawX, rawY - sz);
-          ctx.lineTo(rawX + sz, rawY);
-          ctx.lineTo(rawX, rawY + sz);
-          ctx.lineTo(rawX - sz, rawY);
+          ctx.moveTo(5.2, 0);
+          ctx.lineTo(-3.6, -4);
+          ctx.lineTo(-1.8, 0);
+          ctx.lineTo(-3.6, 4);
           ctx.closePath();
           ctx.fill();
-          ctx.stroke();
-        } else {
-          // Nearest primary city: glowing gold diamond inside radar, or crisp directional rim chevron if outside!
-          const clamped = dPix > r - 7;
-          if (clamped) {
-            const ang = Math.atan2(rawY, rawX);
-            const mx = (rawX / dPix) * (r - 6.5);
-            const my = (rawY / dPix) * (r - 6.5);
-            ctx.save();
-            ctx.translate(mx, my);
-            ctx.rotate(ang);
-            ctx.fillStyle = '#ffd54f';
-            ctx.strokeStyle = '#1b1400';
-            ctx.lineWidth = 1.2;
-            ctx.beginPath();
-            ctx.moveTo(5.2, 0);
-            ctx.lineTo(-3.6, -4.0);
-            ctx.lineTo(-1.8, 0);
-            ctx.lineTo(-3.6, 4.0);
-            ctx.closePath();
-            ctx.fill();
-            ctx.stroke();
-            ctx.restore();
-          } else {
-            ctx.strokeStyle = 'rgba(255, 224, 102, 0.65)';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.arc(rawX, rawY, 7.5, 0, Math.PI * 2);
-            ctx.stroke();
-
-            ctx.fillStyle = '#ffd54f';
-            ctx.strokeStyle = '#1b1400';
-            ctx.lineWidth = 1.4;
-            ctx.beginPath();
-            ctx.moveTo(rawX, rawY - 5.0);
-            ctx.lineTo(rawX + 5.0, rawY);
-            ctx.lineTo(rawX, rawY + 5.0);
-            ctx.lineTo(rawX - 5.0, rawY);
-            ctx.closePath();
-            ctx.fill();
-            ctx.stroke();
-          }
+          ctx.restore();
+          continue;
         }
+        if (radiusKm > 5) diamond(x, y, 2.2 + tier * 0.9, city ? '#ffb74d' : '#ffe082');
+        labels.push([this.names.get(id)!, x * cosH - y * sinH, x * sinH + y * cosH]);
       }
       ctx.restore();
 
@@ -230,30 +275,54 @@ export class NavMapOverlay {
       ctx.closePath();
       ctx.fill();
 
-      // Labels: title, current altitude-driven map radius, heading, lat/lon & nearest city distance + count
-      const rangeStr = radiusKm >= 100 ? `R:${Math.round(radiusKm)}km` : `R:${radiusKm.toFixed(0)}km`;
+      if (this.size === 2) {
+        // Heading-up map, upright names; cities win over villages where they would overlap
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(6, 12, 24, 0.85)';
+        ctx.fillStyle = '#fff3cf';
+        const taken: [number, number][] = [];
+        for (const [name, x, y] of labels.reverse()) {
+          if (taken.some(([a, b]) => Math.abs(a - x) < 78 && Math.abs(b - y) < 14)) continue;
+          taken.push([x, y]);
+          ctx.strokeText(name, cx + x, cy + y - 9);
+          ctx.fillText(name, cx + x, cy + y - 9);
+        }
+        ctx.textAlign = 'left';
+      }
+
+      // Title, map radius and heading; below, the nearest settlement with its population and clock
+      const rangeStr = `R:${radiusKm >= 10 ? Math.round(radiusKm) : radiusKm.toFixed(1)}km`;
       ctx.fillStyle = '#dceaff';
       ctx.font = 'bold 10px system-ui, sans-serif';
       ctx.fillText(`地表マップ ${rangeStr}`, 8, 14);
       ctx.fillStyle = '#9ec2f0';
       ctx.font = '10px ui-monospace, monospace';
       ctx.fillText(`${Math.round(hdg)}°`, w - 30, 14);
-      ctx.font = '9.5px ui-monospace, monospace';
-      ctx.fillText(`${lat.toFixed(1)},${lon.toFixed(1)}`, 7, h - 7);
-      let neon = 0;
-      while (neon < cityCount && cities[neon * 4 + 3] >= CITY_URBAN) neon++;
-      const label = neon > 0 ? '都市' : '町';
-      const extraCnt = neon > 1 ? `(+${neon - 1})` : '';
-      const cityTxt =
-        cDist >= 0
-          ? cDist >= 100
-            ? `${label}${Math.round(cDist)}km${extraCnt}`
-            : `${label}${cDist.toFixed(1)}km${extraCnt}`
-          : '上昇で探索';
-      ctx.fillStyle = cDist >= 0 ? '#ffd54f' : '#8aa2c2';
+      if (nearest < 0) {
+        ctx.fillStyle = '#8aa2c2';
+        ctx.fillText(`${lat.toFixed(1)},${lon.toFixed(1)}  上昇で探索`, 8, h - 8);
+        return;
+      }
+      const at = nearest * TOWN;
+      const life = engine.town_life();
+      const alive = life.length > 0 && life[0] === towns[at];
+      const dKm = towns[at + 3];
+      ctx.fillStyle = '#ffd54f';
+      ctx.font = 'bold 10.5px system-ui, sans-serif';
+      ctx.fillText(this.names.get(towns[at])!, 8, h - 20, w - 62);
       ctx.textAlign = 'right';
-      ctx.fillText(cityTxt, w - 6, h - 7);
+      ctx.fillText(`${dKm < 100 ? dKm.toFixed(1) : Math.round(dKm)}km`, w - 7, h - 20);
       ctx.textAlign = 'left';
+      ctx.fillStyle = '#c9d8ee';
+      ctx.font = '10px system-ui, sans-serif';
+      const facts = `${engine.town_tier_label(nearest)} 人口${people(towns[at + 5])}`;
+      const share = alive ? towns[at + 5] / Math.max(1, life[2]) : 0;
+      const now = !alive ? '' : this.size === 2
+        ? `  ${clock(life[1])}  勤務中 ${people(life[7] * share)}・在宅 ${people(life[6] * share)}・移動中 ${people((life[3] + life[4] + life[5]) * share)}`
+        : `  ${clock(life[1])}`;
+      ctx.fillText(facts + now, 8, h - 7, w - 14);
     } else {
       // 2D Earth-Moon Orbital Space Map
       ctx.fillStyle = '#dceaff';

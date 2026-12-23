@@ -11,12 +11,13 @@ mod jobs;
 mod renderer;
 mod shaders;
 mod shadows;
+mod towns;
 mod tree_impostors;
 
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
-use seamoon_core::road_net::{discover_radar_cities, nearest_city};
+use seamoon_core::settlement::{discover_radar_towns, nearest_city, settlement_by_number, Atlas, CityHubInfo};
 use seamoon_core::scatter::sample_surface_map_rgba;
 use seamoon_core::structures::{all_structures, StructureKind};
 use seamoon_core::terrain::R_EARTH;
@@ -34,10 +35,13 @@ pub struct SeamoonEngine {
     last_stats: RenderStats,
     last_sim_ms: f32,
     fps_ema: f32,
-    last_city_info: [f32; 3], // [dx_km, dz_km, dist_km]
+    /// Settlements on the radar, in the order of the last `radar_towns`.
+    radar: Vec<CityHubInfo>,
     last_structure: usize,
     /// City centres already toured with `goto_next_city`, oldest first.
     visited_cities: Vec<DVec3>,
+    /// Known towns of the globe, once the list has been opened.
+    atlas: Option<Atlas>,
 }
 
 #[wasm_bindgen]
@@ -98,9 +102,10 @@ impl SeamoonEngine {
             last_stats,
             last_sim_ms: 0.0,
             fps_ema: 60.0,
-            last_city_info: [0.0, 0.0, -1.0],
+            radar: Vec::new(),
             last_structure: all_structures().len() - 1,
             visited_cities: Vec::new(),
+            atlas: None,
         })
     }
 
@@ -165,8 +170,18 @@ impl SeamoonEngine {
         self.sim.set_local_sun_elev(deg);
     }
 
+    /// 0 morning, 1 noon, 2 evening, 3 night.
+    pub fn set_day_part(&mut self, i: usize) {
+        let (azimuth, elev) = [(120.0, 14.0), (165.0, 56.0), (265.0, 7.5), (300.0, -14.0)][i % 4];
+        self.sim.sun_azimuth_deg = azimuth;
+        self.set_sun_elev(elev);
+        self.renderer.towns.lives.towns.clear();
+    }
+
     pub fn cycle_sun_time(&mut self) {
         self.sim.cycle_sun_time();
+        // A new hour for the towns as well
+        self.renderer.towns.lives.towns.clear();
     }
 
     pub fn toggle_cruise(&mut self) -> bool {
@@ -209,14 +224,26 @@ impl SeamoonEngine {
         }
     }
 
+    /// Get out and walk, or take off again.
+    pub fn toggle_walk(&mut self) -> bool {
+        if self.sim.mode == FlightMode::Walk {
+            self.sim.set_mode(FlightMode::Free);
+            return false;
+        }
+        if self.sim.on_moon {
+            self.sim.set_mode(FlightMode::Walk);
+        } else {
+            self.renderer.ensure_local_collider_cells(self.sim.player_pos(), true);
+            let renderer = &self.renderer;
+            self.sim.enter_walk_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
+        }
+        true
+    }
+
     /// Mutually transform Buggy <-> Airplane preserving exact 3D inertial velocity & spring camera!
     pub fn transform_craft(&mut self) -> u8 {
         if !self.sim.on_moon {
-            let probe_pos = match self.sim.mode {
-                FlightMode::Buggy if self.sim.vehicle.pos_abs.len_sq() > 1.0 => self.sim.vehicle.pos_abs,
-                FlightMode::Cruise if self.sim.aero.pos_abs.len_sq() > 1.0 => self.sim.aero.pos_abs,
-                _ => self.sim.cam_abs,
-            };
+            let probe_pos = self.sim.player_pos();
             self.renderer.ensure_local_collider_cells(probe_pos, true);
             let renderer = &self.renderer;
             self.sim.transform_craft(&|p, alt| renderer.query_earth_surface(p, alt)) as u8
@@ -295,13 +322,68 @@ impl SeamoonEngine {
         let here = self.sim.cam_abs.normalize();
         let mut skip = self.visited_cities.clone();
         skip.push(here);
-        let Some((c, _)) = nearest_city(here, &skip) else { return false };
+        let Some(c) = nearest_city(here, &skip).map(|h| h.dir) else { return false };
         self.visited_cities.push(c);
         if self.visited_cities.len() > 64 {
             self.visited_cities.remove(0);
         }
         self.sim.goto_city(c);
         true
+    }
+
+    /// Look for more cities around the globe. Returns the share of it that is known, 1 when done.
+    pub fn explore_atlas(&mut self, budget: u32) -> f64 {
+        let from = self.sim.cam_abs.normalize();
+        let a = self.atlas.get_or_insert_with(|| Atlas::new(from));
+        if a.explore(budget) { a.progress().min(0.999) } else { 1.0 }
+    }
+
+    /// Towns to fly to, nearest first: `[number, tier, population, distance_km]*`.
+    pub fn atlas_towns(&mut self) -> Vec<f64> {
+        let from = self.sim.cam_abs;
+        let list = self.atlas.get_or_insert_with(|| Atlas::new(from.normalize())).list(from);
+        list.iter().flat_map(|(h, d)| [h.number() as f64, h.tier as u8 as f64, h.population as f64, d * 1e-3]).collect()
+    }
+
+    pub fn town_name_of(&self, number: u32) -> String {
+        settlement_by_number(number).map_or(String::new(), |h| h.name())
+    }
+
+    /// Rise into the sky and come down at a town.
+    pub fn fly_to_town(&mut self, number: u32) -> bool {
+        let Some(h) = settlement_by_number(number) else { return false };
+        self.sim.fly_to(h);
+        true
+    }
+
+    /// The same to the closest city not toured yet.
+    pub fn fly_to_next_city(&mut self) -> bool {
+        let here = self.sim.cam_abs.normalize();
+        let mut skip = self.visited_cities.clone();
+        skip.push(here);
+        let Some(h) = nearest_city(here, &skip) else { return false };
+        self.visited_cities.push(h.dir);
+        if self.visited_cities.len() > 64 {
+            self.visited_cities.remove(0);
+        }
+        self.sim.fly_to(h);
+        true
+    }
+
+    /// Where the automatic flight is, or nothing.
+    pub fn travel_label(&self) -> String {
+        self.sim.hop_label().unwrap_or_else(|| self.sim.voyage_stage_label().into())
+    }
+
+    /// Did the last automatic flight reach its end?
+    pub fn travel_arrived(&self) -> bool {
+        self.sim.arrived
+    }
+
+    pub fn stop_travel(&mut self) {
+        if matches!(self.sim.mode, FlightMode::Hop | FlightMode::Voyage) {
+            self.sim.set_mode(FlightMode::Free);
+        }
     }
 
     fn goto_structure(&mut self, i: usize) -> String {
@@ -338,15 +420,9 @@ impl SeamoonEngine {
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
         let t_sim = js_sys::Date::now();
-        if (self.sim.mode == FlightMode::Buggy || self.sim.mode == FlightMode::Cruise) && !self.sim.on_moon {
-            let probe_pos = if self.sim.mode == FlightMode::Buggy && self.sim.vehicle.pos_abs.len_sq() > 1.0 {
-                self.sim.vehicle.pos_abs
-            } else if self.sim.mode == FlightMode::Cruise && self.sim.aero.pos_abs.len_sq() > 1.0 {
-                self.sim.aero.pos_abs
-            } else {
-                self.sim.cam_abs
-            };
-            self.renderer.ensure_local_collider_cells(probe_pos, self.sim.mode == FlightMode::Buggy);
+        if matches!(self.sim.mode, FlightMode::Buggy | FlightMode::Cruise | FlightMode::Walk) && !self.sim.on_moon {
+            let probe_pos = self.sim.player_pos();
+            self.renderer.ensure_local_collider_cells(probe_pos, self.sim.mode != FlightMode::Cruise);
             let renderer = &self.renderer;
             self.sim.step_with_surface(
                 dt_sec,
@@ -393,33 +469,53 @@ impl SeamoonEngine {
 
     /// Sample a `grid x grid` RGBA surface topographic map in Rust WASM (<2 ms!).
     pub fn sample_surface_map(&mut self, radius_m: f64, grid: usize) -> Vec<u8> {
-        let (rgba, dx_km, dz_km, dist_km) = sample_surface_map_rgba(self.sim.cam_abs, radius_m, grid);
-        self.last_city_info = [dx_km, dz_km, dist_km];
-        rgba
+        sample_surface_map_rgba(self.sim.cam_abs, radius_m, grid, &self.radar)
     }
 
-    /// Return up to 14 deterministic world-fixed cities visible on the radar around current `cam_abs`,
-    /// projected LIVE into current `(east, north)` great-circle coordinates!
-    /// Flat `Vec<f32>` with 4 floats per city: `[dx_km, dz_km, dist_km, urban_strength]`.
-    pub fn radar_cities(&mut self, radius_m: f64) -> Vec<f32> {
+    /// Up to 14 settlements around the player, cities first, each by distance:
+    /// `[number, dx_km, dz_km, dist_km, tier (0 village .. 3 metropolis), population, radius_km]*`.
+    pub fn radar_towns(&mut self, radius_m: f64) -> Vec<f64> {
         if self.sim.on_moon {
+            self.radar.clear();
             return Vec::new();
         }
-        let cities = discover_radar_cities(self.sim.cam_abs, radius_m, 14);
-        if let Some(c0) = cities.first() {
-            self.last_city_info = [c0[0], c0[1], c0[2]];
-        } else {
-            self.last_city_info = [0.0, 0.0, -1.0];
-        }
-        let mut flat = Vec::with_capacity(cities.len() * 4);
-        for c in cities {
-            flat.extend_from_slice(&c);
-        }
-        flat
+        let towns = discover_radar_towns(self.sim.cam_abs, radius_m, 14);
+        self.radar = towns.iter().map(|t| t.hub).collect();
+        towns
+            .iter()
+            .flat_map(|t| [t.hub.number() as f64, t.dx_km as f64, t.dz_km as f64, t.dist_km as f64, t.hub.tier as u8 as f64, t.hub.population as f64, t.hub.radius * 1e-3])
+            .collect()
+    }
+
+    /// Name of the `i`-th settlement of the last `radar_towns`.
+    pub fn town_name(&self, i: usize) -> String {
+        self.radar.get(i).map_or(String::new(), |h| h.name())
+    }
+
+    pub fn town_tier_label(&self, i: usize) -> String {
+        self.radar.get(i).map_or("", |h| h.tier_label()).into()
+    }
+
+    /// Town maps on hand (`Towns::charts`), and the 512 x 512 RGBA picture of one of them, first row south.
+    pub fn town_charts(&self) -> Vec<f64> {
+        self.renderer.towns.charts(self.sim.cam_abs)
+    }
+
+    pub fn town_picture(&self, number: u32) -> Vec<u8> {
+        self.renderer.towns.picture(number)
+    }
+
+    /// Life in the town around the player: `[town number, hour, simulated people, walking, driving, on trains,
+    /// at home, at work]`, or nothing out in the country.
+    pub fn town_life(&self) -> Vec<f64> {
+        let Some(t) = self.renderer.towns.lives.here(self.sim.cam_abs) else { return Vec::new() };
+        let c = t.census();
+        let n = |v: usize| v as f64;
+        vec![t.hub.number() as f64, t.day_hour(), n(c.residents), n(c.walking), n(c.driving), n(c.on_train), n(c.at_home), n(c.at_work)]
     }
 
     /// Compact navigation state for the 2D Surface / Space Map overlay:
-    /// [latDeg, lonDeg, hdgDeg, altM, onMoon(0/1), cityDxKm, cityDzKm, cityDistKm, moonX_Mm, moonZ_Mm, camX_Mm, camZ_Mm]
+    /// [latDeg, lonDeg, hdgDeg, altM, onMoon(0/1), moonX_Mm, moonZ_Mm, camX_Mm, camZ_Mm]
     pub fn nav_state(&self) -> Vec<f32> {
         let dir = self.sim.cam_abs.normalize();
         let lat = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
@@ -438,9 +534,6 @@ impl SeamoonEngine {
             hdg as f32,
             self.sim.altitude_m as f32,
             if self.sim.on_moon { 1.0 } else { 0.0 },
-            self.last_city_info[0],
-            self.last_city_info[1],
-            self.last_city_info[2],
             (self.sim.moon_center.x * 1e-6) as f32,
             (self.sim.moon_center.z * 1e-6) as f32,
             (self.sim.cam_abs.x * 1e-6) as f32,
@@ -449,15 +542,10 @@ impl SeamoonEngine {
     }
 
     pub fn hud_summary(&self) -> String {
-        let body = if self.sim.on_moon { "moon" } else { "earth" };
-        let qname = match self.renderer.quality {
-            0 => "Fast",
-            1 => "Balanced",
-            _ => "High",
-        };
+        let body = if self.sim.on_moon { "月面から" } else { "高度" };
         let alt = self.sim.altitude_m;
         let alt_str = if alt.abs() >= 1_000_000.0 {
-            format!("{:.1} Mm", alt * 1e-6)
+            format!("{:.0} km", alt * 1e-3)
         } else if alt.abs() >= 10_000.0 {
             format!("{:.1} km", alt * 1e-3)
         } else {
@@ -468,12 +556,9 @@ impl SeamoonEngine {
         } else {
             format!("{:.0} km/h", self.sim.cur_speed_mps * 3.6)
         };
-        let voyage = self.sim.voyage_stage_label();
         if self.sim.mode == FlightMode::Buggy {
             let v = &self.sim.vehicle;
             let surf = v.surface_label(self.sim.on_moon);
-            let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
-            let tf_tag = if self.sim.is_transforming() { " [TRANSFORM]" } else { "" };
             let drift_tag = if v.is_drifting {
                 format!(" | DRIFT {:.0}°", v.drift_deg)
             } else if v.handbrake {
@@ -484,39 +569,37 @@ impl SeamoonEngine {
                 String::new()
             };
             return format!(
-                "{:.0}fps | BUGGY {:.0} km/h G:{} {:.0}rpm | {surf} | {cam_tag}{tf_tag}{drift_tag}",
-                self.fps_ema,
+                "車 {:.0} km/h ・ {}速 {:.0}rpm ・ {surf} ・ {:.0}fps{drift_tag}",
                 v.speed_mps * 3.6,
                 v.gear_label(),
                 v.rpm,
+                self.fps_ema,
             );
         }
         if self.sim.mode == FlightMode::Cruise {
             let a = &self.sim.aero;
-            let cam_tag = if self.sim.third_person { "3人称(F)" } else { "1人称(F)" };
-            let tf_tag = if self.sim.is_transforming() { " [TRANSFORM]" } else { "" };
             let gnd_tag = if a.on_ground { " [滑走]" } else { "" };
             let ab_tag = if a.afterburner { " [AB]" } else { "" };
             let stall_tag = if a.is_stalling { " [STALL!]" } else { "" };
             return format!(
-                "{:.0}fps | AERO {:.0} km/h | THR {:.0}%{ab_tag} | AoA {:.1}° | V/S {:+.1} m/s | {cam_tag}{tf_tag}{gnd_tag}{stall_tag}",
-                self.fps_ema,
+                "飛行機 {:.0} km/h ・ 高度 {alt_str} ・ 推力 {:.0}%{ab_tag} ・ 昇降 {:+.1} m/s ・ {:.0}fps{gnd_tag}{stall_tag}",
                 a.airspeed_mps * 3.6,
                 a.throttle * 100.0,
-                a.aoa_deg,
                 a.vertical_speed_mps,
+                self.fps_ema,
             );
         }
         let mode_tag = match self.sim.mode {
             FlightMode::Free => "",
             FlightMode::Cruise => "CRUISE",
             FlightMode::Buggy => "BUGGY",
-            FlightMode::Voyage => voyage,
+            FlightMode::Walk => "徒歩",
+            FlightMode::Voyage | FlightMode::Hop => "自動飛行",
         };
         format!(
-            "{:.0}fps | alt {alt_str} ({body}) | {spd_str} | {qname} | Rust+WASM{}",
-            self.fps_ema,
-            if mode_tag.is_empty() { String::new() } else { format!(" | {mode_tag}") }
+            "{}{body} {alt_str} ・ {spd_str} ・ {:.0}fps",
+            if mode_tag.is_empty() { String::new() } else { format!("{mode_tag} ・ ") },
+            self.fps_ema
         )
     }
 

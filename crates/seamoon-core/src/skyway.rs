@@ -6,7 +6,8 @@
 
 use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
-use crate::road_net::{CellRoadNetwork, CityHubInfo, CylinderCollider, RoadKind, RoadSegment, SettlementTier};
+use crate::road_net::{CellRoadNetwork, CylinderCollider, RoadKind, RoadSegment};
+use crate::settlement::CityHubInfo;
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
 
@@ -17,15 +18,6 @@ const SLOPE: f64 = 0.075;
 const LIFT: f64 = 11.0;
 const STACK: f64 = 10.0;
 const RAMP: f64 = 260.0;
-
-/// Radius (m) at which a neon city ends and countryside begins; 0 for towns and villages.
-pub fn city_edge(tier: SettlementTier) -> f64 {
-    match tier {
-        SettlementTier::Metropolis => 1180.0,
-        SettlementTier::City => 960.0,
-        _ => 0.0,
-    }
-}
 
 pub struct SkyLine {
     /// `(unit direction, deck height, ground height)`
@@ -48,11 +40,10 @@ fn grade_limit(h: &mut [f64], closed: bool) {
 }
 
 pub fn skyway_lines(hub: &CityHubInfo) -> Vec<SkyLine> {
-    let edge = city_edge(hub.tier);
-    if edge == 0.0 {
+    if !hub.is_neon() {
         return Vec::new();
     }
-    let r = edge * 0.44;
+    let r = hub.radius * 0.43;
     let a0 = hub.industrial_angle + 0.62;
     let at = |x: f64, z: f64| {
         let d = hub.dir.scale(R_EARTH).add(hub.east.scale(x)).add(hub.north.scale(z)).normalize();
@@ -232,7 +223,7 @@ pub fn add_to_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::road_net::collect_nearby_city_hubs;
+    use crate::settlement::collect_nearby_city_hubs;
 
     #[test]
     fn skyways_are_connected_gentle_and_stacked() {
@@ -264,5 +255,35 @@ mod tests {
             }
         }
         assert!(cities > 0, "no city with skyways found");
+    }
+
+    /// The buggy laps the ring without meeting an invisible wall where one cell's deck ends and the next begins.
+    #[test]
+    fn nothing_blocks_the_ring_at_cell_borders() {
+        use crate::road_net::guardrail_push;
+        let (la, lo) = (44.365f64.to_radians(), (-120.595f64).to_radians());
+        let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
+        let hub = crate::settlement::nearest_city(d, &[]).unwrap();
+        let ring = &skyway_lines(&hub)[0];
+        let mut keys: Vec<TileKey> = ring.pts.iter().map(|p| sphere_dir_to_tile_key(p.0, crate::scatter::SCATTER_LEVEL)).collect();
+        keys.sort_by_key(|k| (k.face as u32, k.ix, k.iy));
+        keys.dedup();
+        assert!(keys.len() > 1, "the ring must cross a cell border");
+        let cells: Vec<_> = keys.iter().map(|&k| crate::scatter::build_tile_scatter(k, false).1).collect();
+        let n = ring.pts.len();
+        for i in 0..n {
+            let (a, b) = (ring.pts[i], ring.pts[(i + 1) % n]);
+            for t in [0.0, 0.25, 0.5, 0.75] {
+                let (c, h) = (a.0.scale(1.0 - t).add(b.0.scale(t)).normalize(), a.1 + (b.1 - a.1) * t);
+                let side = b.0.sub(a.0).cross(c).normalize();
+                for off in [-HALF_W * 0.6, 0.0, HALF_W * 0.6] {
+                    let p = c.scale(R_EARTH + h).add(side.scale(off));
+                    let hit = guardrail_push(cells.iter().map(|c| &c.collider), p, h, 1.45);
+                    assert!(hit.is_none(), "blocked at point {i}+{t}, {off} m off the centre");
+                    let post = cells.iter().any(|c| c.collider.resolve_obstacles(p, h, 1.45, false).is_some());
+                    assert!(!post, "something stands on the deck at point {i}+{t}, {off} m off the centre");
+                }
+            }
+        }
     }
 }

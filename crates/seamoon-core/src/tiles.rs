@@ -1,7 +1,7 @@
 //! CubeSphere tile geometry builder producing compact interleaved vertex buffers
 //! + shared static 16-bit index buffers (zero JS allocations, single VBO per tile!).
 
-use crate::city_map::sample_planetary_city_density;
+use crate::settlement::Urbanity;
 use crate::math::DVec3;
 use crate::moon::{moon_color, moon_height, MOON_MAX_ELEV, R_MOON};
 use crate::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, river_mouth, MAX_ELEV, R_EARTH};
@@ -157,6 +157,22 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
     let one_level = (edge * edge) / (2.0 * ((n - 1) as f64) * ((n - 1) as f64) * radius);
     let skirt_depth = one_level * 20.0 + max_elev.min((spacing * 14.0).max(120.0));
 
+    let urbanity = Urbanity::of_tile(key, center_dir, if kind == BodyKind::Moon { f64::MAX } else { spacing });
+    let bed = if kind == BodyKind::Earth && spacing * 0.9 < crate::road_bed::COARSEST_M {
+        crate::road_bed::RoadBed::near(center_dir, edge * 0.75, spacing * 2.0)
+    } else {
+        Default::default()
+    };
+    let (bed_e, bed_n) = crate::settlement::hub_frame(center_dir);
+    // Natural ground, shaped by the roads and railways crossing it
+    let earth_height = |d: DVec3, spacing: f64| {
+        let raw = terrain_height(d.x, d.y, d.z, spacing);
+        if bed.is_empty() || spacing > crate::road_bed::COARSEST_M {
+            return raw;
+        }
+        let (x, z) = crate::city_plan::dir_to_tangent(center_dir, bed_e, bed_n, d);
+        bed.grade(x, z, raw, spacing).0
+    };
     let n_lat = n + 2;
     let mut h_lat = vec![0.0f64; n_lat * n_lat];
     let mut dir_lat = vec![DVec3::ZERO; n_lat * n_lat];
@@ -171,7 +187,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             let k = jj_i * n_lat + ii_i;
             h_lat[k] = match kind {
                 BodyKind::Moon => moon_height(d.x, d.y, d.z, spacing),
-                _ => terrain_height(d.x, d.y, d.z, spacing),
+                _ => earth_height(d, spacing),
             };
             dir_lat[k] = d;
         }
@@ -201,7 +217,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 let pk = pj_i * p_lat + pi_i;
                 ph_lat[pk] = match kind {
                     BodyKind::Moon => moon_height(d.x, d.y, d.z, p_spacing),
-                    _ => terrain_height(d.x, d.y, d.z, p_spacing),
+                    _ => earth_height(d, p_spacing),
                 };
                 pd_lat[pk] = d;
             }
@@ -328,17 +344,14 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                     let f = if !skirt && h > 0.5 {
                         if feat_w > 0.005 {
                             let tf = terrain_features(d.x, d.y, d.z, h, slope, m);
-                            let orb_u = sample_planetary_city_density(d, h, slope, m, spacing);
-                            let u_blend = (tf.urban as f32) * feat_w + (orb_u as f32) * (1.0 - feat_w);
                             [
                                 tf.river as f32 * feat_w,
                                 tf.canyon as f32 * feat_w,
-                                u_blend,
+                                urbanity.at(d, h, slope, m) as f32,
                                 tf.forest as f32 * feat_w,
                             ]
                         } else {
-                            let orb_u = sample_planetary_city_density(d, h, slope, m, spacing) as f32;
-                            [0.0f32, 0.0, orb_u, 0.0]
+                            [0.0f32, 0.0, urbanity.at(d, h, slope, m) as f32, 0.0]
                         }
                     } else if !skirt && feat_w > 0.005 {
                         [river_mouth(d.x, d.y, d.z, h) as f32 * feat_w, 0.0, 0.0, 0.0]

@@ -1,7 +1,7 @@
 //! Procedural Batched Scatter Generator (Forest-only 3D Trees & 3D Procedural Cities)
 //! + 2D Surface Topographic / Nearest-City Map Sampler in pure Rust.
 
-use crate::city_map::{CellCityMap, MapZone};
+use crate::city_plan::{dir_to_tangent, LotKind, PARKING_HALF_DEPTH};
 use crate::neon_city::{build_neon_megastructures, LotGrid, NeonLot};
 use crate::hero_building::{compute_entry_ramp, EnterableSpec};
 use crate::landmarks::{build_cell_landmarks, emit_kowloon_yokocho_quarter, emit_shopping_mall_at};
@@ -9,16 +9,15 @@ use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::rail_net::{build_cell_rail_network, RailTrackPath};
 use crate::road_net::{
-    build_cell_road_network, classify_settlement_tier, collect_nearby_city_hubs,
-    query_nearest_city_hub, BuildingCollider, CellRoadCollider, CylinderCollider,
-    OrientedBoxCollider, PoiKind, RoadKind, SettlementTier, WorldPoi,
+    build_cell_road_network, BuildingCollider, CellRoadCollider, CylinderCollider, OrientedBoxCollider, RoadKind,
+    SettlementTier,
 };
+use crate::settlement::{collect_nearby_city_hubs, density_from_afar, regional_prior, CityHubInfo};
 use crate::street_props::build_cell_street_props;
+use crate::road_bed::{RoadBed, FINE_M};
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
-use crate::voxel_city::{
-    classify_region_style, pick_cyber_building, pick_voxel_building, RegionStyle, UrbanZone, NUM_VOXEL_ARCHETYPES,
-};
+use crate::voxel_city::{NUM_VOXEL_ARCHETYPES};
 
 /// Per-instance GPU payload: 8 floats (32 bytes)
 /// [local_x, local_y, local_z, scale_xz, scale_y, rot_y, seed, kind]
@@ -93,7 +92,7 @@ impl Default for TileScatter {
 
 /// Height factor across a city: a main peak at the centre, three secondary high-rise districts where the ring
 /// expressway passes, and low blocks at the limits. `angle` is measured from the industrial sector.
-fn skyline_factor(ring: f64, angle: f64) -> f64 {
+pub(crate) fn skyline_factor(ring: f64, angle: f64) -> f64 {
     let t = (ring / 1.05).clamp(0.0, 1.0);
     let main = 1.35 - 0.85 * t * t * (3.0 - 2.0 * t);
     let peak = [1.25f64, 2.9, 4.7]
@@ -107,7 +106,7 @@ fn skyline_factor(ring: f64, angle: f64) -> f64 {
 }
 
 /// Apply the skyline to one building: shops and halls stay low, one tenement in eight becomes a slender tower.
-fn skyline_height(arch: usize, width: f64, height: f64, factor: f64, r: f64) -> f64 {
+pub(crate) fn skyline_height(arch: usize, width: f64, height: f64, factor: f64, r: f64) -> f64 {
     if matches!(arch, 2 | 3) {
         return height * factor.min(1.2);
     }
@@ -115,27 +114,59 @@ fn skyline_height(arch: usize, width: f64, height: f64, factor: f64, r: f64) -> 
     (height * factor * slim).min(width * 10.0)
 }
 
-/// Exact clearance for a wall-to-wall cyberpunk lot: roads and rails against the real square footprint
-/// (centre, corners, edge midpoints), then every circular prop and every placed tower.
-fn cyber_lot_clear(
-    lot: &NeonLot,
-    roads: &crate::road_net::CellRoadNetwork,
-    rail: &crate::rail_net::CellRailNetwork,
-    circles: &[(f64, f64, f64)],
-    lots: &LotGrid,
-) -> bool {
-    if lots.near(lot.x, lot.z, 56.0).any(|(_, o)| lot.overlaps(o, 0.9)) || circles.iter().any(|&(x, z, r)| lot.hits_circle(x, z, r + 0.2)) {
-        return false;
+/// The nearest drivable street as seen from a plot.
+#[derive(Clone, Copy)]
+struct Kerb {
+    /// Point on the centreline, its height, and the unit normal towards the plot.
+    x: f64,
+    z: f64,
+    h: f64,
+    nx: f64,
+    nz: f64,
+    /// Street direction and grade.
+    tx: f64,
+    tz: f64,
+    slope: f64,
+    half_w: f64,
+    asphalt: f64,
+    dist: f64,
+}
+
+impl Kerb {
+    fn near(roads: &crate::road_net::CellRoadNetwork, x: f64, z: f64, reach: f64) -> Option<Kerb> {
+        let mut best: Option<Kerb> = None;
+        for s in &roads.segments {
+            let len = s.len();
+            if s.is_bridge || matches!(s.kind, RoadKind::Highway | RoadKind::Alley) || len < 0.5 {
+                continue;
+            }
+            let (cx, cz, dist, t) = s.closest_point_t(x, z);
+            if dist - s.half_w > reach || best.is_some_and(|b| b.dist - b.half_w <= dist - s.half_w) {
+                continue;
+            }
+            let (tx, tz) = ((s.x1 - s.x0) / len, (s.z1 - s.z0) / len);
+            let side = if (x - cx) * tz - (z - cz) * tx < 0.0 { -1.0 } else { 1.0 };
+            best = Some(Kerb {
+                x: cx, z: cz, h: s.h0 + (s.h1 - s.h0) * t, nx: tz * side, nz: -tx * side, tx, tz,
+                slope: (s.h1 - s.h0) / len, half_w: s.half_w, asphalt: s.kind.asphalt_frac(), dist,
+            });
+        }
+        best
     }
-    let c = lot.corners(0.0);
-    let half = lot.width * 0.5;
-    roads.is_clear_of_roads(lot.x, lot.z, half, 0.9)
-        && rail.is_clear_of_rails(lot.x, lot.z, half, 5.2)
-        && (0..4).all(|i| {
-            let (a, b) = (c[i], c[(i + 1) & 3]);
-            let m = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
-            [a, m].iter().all(|p| roads.is_clear_of_roads(p.0, p.1, 0.0, 0.9) && rail.is_clear_of_rails(p.0, p.1, 0.0, 5.0))
-        })
+
+    fn off(&self, r: f64) -> (f64, f64) {
+        (self.x + self.nx * r, self.z + self.nz * r)
+    }
+
+    /// Edge of the carriageway.
+    fn lane(&self) -> (f64, f64) {
+        self.off(self.half_w * self.asphalt)
+    }
+
+    /// On the pavement.
+    fn walk(&self) -> (f64, f64) {
+        self.off(self.half_w * (self.asphalt + 0.14))
+    }
 }
 
 /// Canonical CubeSphere level for world-locked tree & building scatter (~1.22 km cells).
@@ -168,10 +199,11 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     // =========================================================================
     // PHASE 1: GENERATE CONNECTED ORGANIC ROAD NETWORK, EXPRESSWAYS & BRIDGES + 18x18 CACHE!
     // =========================================================================
-    let (mut road_net, terrain_cache) = build_cell_road_network(key, cd, cell_center, mobile);
+    let (mut road_net, terrain_cache) = build_cell_road_network(key, cd, cell_center);
     let r_east = road_net.east;
     let r_north = road_net.north;
-    let mut has_roads = !road_net.segments.is_empty();
+    let half_cell_m = std::f64::consts::FRAC_PI_2 * R_EARTH / (1u64 << key.level) as f64 * 0.56;
+    road_net.bed = RoadBed::in_plane(cd, r_east, r_north, half_cell_m, FINE_M);
 
     // =========================================================================
     // PHASE 1.5: ICONIC URBAN LANDMARKS, COASTAL PORTS, SHIPS, SMOKESTACKS,
@@ -181,15 +213,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let mut bldg_colliders: Vec<BuildingCollider> = Vec::new();
     let mut cyl_colliders: Vec<CylinderCollider> = Vec::with_capacity(128);
     let mut extra_oboxes: Vec<OrientedBoxCollider> = Vec::new();
-    let mut cell_pois: Vec<WorldPoi> = Vec::with_capacity(160);
     let city_hubs = collect_nearby_city_hubs(key);
 
     // Elevated expressways come first: landmarks, rails and towers then keep clear of them
     let mut sky = (Vec::new(), Vec::new());
-    for hub in &city_hubs {
-        if hub.dir.dist(cd) * R_EARTH < crate::skyway::city_edge(hub.tier) + 900.0 {
-            let lines = crate::skyway::skyway_lines(hub);
-            crate::skyway::add_to_cell(&lines, key, &mut road_net, cell_center, &mut sky.0, &mut sky.1, &mut out.prop_lights, &mut cyl_colliders);
+    for plan in terrain_cache.plans.clone() {
+        if !plan.skyway.is_empty() {
+            crate::skyway::add_to_cell(&plan.skyway, key, &mut road_net, cell_center, &mut sky.0, &mut sky.1, &mut out.prop_lights, &mut cyl_colliders);
         }
     }
 
@@ -234,7 +264,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             if is_ind { RoadKind::Arterial } else { RoadKind::Local },
         );
     }
-    has_roads = !road_net.segments.is_empty();
+    let has_roads = !road_net.segments.is_empty();
 
     // Build Train Stations, Intra-City / Inter-City Railways, Grade-Separated Overpasses (`高架`),
     // Level Crossings (`踏切`) & Port Freight Rail Spurs!
@@ -242,7 +272,6 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let rail = if has_roads || !lm.access_points.is_empty() || !city_hubs.is_empty() {
         let r = build_cell_rail_network(
             key,
-            &terrain_cache,
             &road_net.segments,
             &city_hubs,
             &lm.access_points,
@@ -262,1077 +291,274 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         lm_footprints.extend_from_slice(&r.footprints);
         out.rail_tracks = r.tracks.clone();
 
-        for &(fx, fz) in &r.station_points {
-            // Only connect station forecourt access road if the ENTIRE spur stays clear of
-            // every station platform OBB, headhouse OBB, AND railway track!
-            if r.is_clear_of_rails(fx, fz, 5.0, 3.0) {
-                road_net.connect_access_road_avoiding(
-                    &terrain_cache,
-                    cell_center,
-                    cd,
-                    fx,
-                    fz,
-                    RoadKind::Local,
-                    &[],
-                    &r.oriented_boxes,
-                    &r.rail_segments,
-                );
-            }
-        }
-        has_roads = !road_net.segments.is_empty();
         r
     } else {
         crate::rail_net::CellRailNetwork::default()
     };
 
-    if has_roads {
-        let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;
-        let city_map = CellCityMap::build(
-            cd,
-            r_east,
-            r_north,
-            half_cell_m + 60.0,
-            &terrain_cache,
-            &city_hubs,
-            &road_net,
-        );
-        let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(480 + lm_footprints.len());
-        placed_footprints.extend_from_slice(&lm_footprints);
-        // Classify this cell's dominant Settlement Tier (Village / Town / City / Metropolis)
-        // Beyond a city's edge the same hub only governs ordinary suburbs
-        let cell_tier = query_nearest_city_hub(&city_hubs, cd)
-            .map(|(d, _, _, hu)| (d, classify_settlement_tier(hu)))
-            .map_or(SettlementTier::Town, |(d, t)| {
-                let edge = crate::skyway::city_edge(t);
-                if edge > 0.0 && d > edge + 500.0 { SettlementTier::Town } else { t }
-            });
-        let edge_m = crate::skyway::city_edge(cell_tier);
-        // Distance from the centre as a fraction of the city radius
-        let ring_at = |x: f64, z: f64| {
-            let p = crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
-            query_nearest_city_hub(&city_hubs, p).map_or(9.0, |h| h.0 / edge_m.max(1.0))
-        };
-        let skyline_at = |x: f64, z: f64| {
-            let p = crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
-            query_nearest_city_hub(&city_hubs, p).map_or(1.0, |h| skyline_factor(h.0 / edge_m.max(1.0), h.1 - h.2))
-        };
-        // Cities & metropolises grow as cyberpunk megacities; towns and villages keep regional architecture
-        let cyber = matches!(cell_tier, SettlementTier::City | SettlementTier::Metropolis);
-        let mut neon_lots = LotGrid::default();
-        let max_cell_bldgs: usize = match (mobile, cell_tier) {
-            (true, SettlementTier::Metropolis) => 260,
-            (true, _) => 130,
-            (false, SettlementTier::Metropolis) => 850,
-            (false, SettlementTier::City) => 650,
-            (false, SettlementTier::Town) => 260,
-            (false, SettlementTier::Village) => 120,
-        };
-        bldg_colliders.reserve(max_cell_bldgs);
-        let mut pending_alleys: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = Vec::with_capacity(128);
-        let max_alleys: usize = if mobile { 48 } else { 140 };
-        let mut bldg_lots_placed: usize = 0;
-        let max_bldg_lots: usize = if mobile { 14 } else { 36 };
-
-        // ---------------------------------------------------------------------
-        // PHASE 2.0a: KOWLOON-STYLE NEON YOKOCHO / IZAKAYA / YATAI DOWNTOWN QUARTER!
-        // Placed right in the downtown heart of Metropolises, Cities & Towns (NOT Villages!)
-        // with walkable back-alleys wired straight into the city street & citizen graph!
-        // ---------------------------------------------------------------------
-        if cell_tier != SettlementTier::Village {
-            let mut yokocho_placed = false;
-            for seg_idx in 0..road_net.lot_edges.len() {
-                if yokocho_placed {
-                    break;
-                }
-                let seg = road_net.lot_edges[seg_idx];
-                if seg.is_bridge || seg.kind == RoadKind::Highway {
-                    continue;
-                }
-                let seg_len = seg.len();
-                if seg_len < 34.0 {
-                    continue;
-                }
-                let dx = (seg.x1 - seg.x0) / seg_len;
-                let dz = (seg.z1 - seg.z0) / seg_len;
-                let nx = -dz;
-                let nz = dx;
-                let mid_s = seg_len * 0.5;
-                for &side in &[1.0f64, -1.0f64] {
-                    if yokocho_placed {
-                        break;
-                    }
-                    let out_x = nx * side;
-                    let out_z = nz * side;
-                    let yk_cx = seg.x0 + dx * mid_s + out_x * (seg.half_w + 15.5);
-                    let yk_cz = seg.z0 + dz * mid_s + out_z * (seg.half_w + 15.5);
-                    let y_gs = terrain_cache.sample(yk_cx, yk_cz);
-                    let y_mp = city_map.sample(yk_cx, yk_cz);
-                    let in_downtown = matches!(y_mp.zone, MapZone::CommercialCore | MapZone::CommercialStrip);
-                    if !in_downtown || y_gs.h < 18.0 || y_gs.river > 0.05 || y_gs.slope > 0.15 {
-                        continue;
-                    }
-                    let clear = road_net.is_clear_of_roads(yk_cx, yk_cz, 16.5, 1.0)
-                        && rail.is_clear_of_rails(yk_cx, yk_cz, 18.0, 3.0)
-                        && placed_footprints.iter().all(|&(ox, oz, orad)| (yk_cx - ox).hypot(yk_cz - oz) >= 19.5 + orad);
-                    if !clear {
-                        continue;
-                    }
-                    // Find exact adjacent street elevation for flush yokocho back-alley mouth!
-                    let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
-                    for rseg in &road_net.segments {
-                        if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
-                            continue;
+    // =========================================================================
+    // PHASE 2: BUILD THE TOWN PLAN'S LOTS THAT STAND IN THIS CELL
+    // =========================================================================
+    let dir_of = |x: f64, z: f64| crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
+    let bed = road_net.bed.clone();
+    let ground = |d: DVec3| {
+        let (x, z) = dir_to_tangent(cd, r_east, r_north, d);
+        bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
+    };
+    let in_cell = |d: DVec3| sphere_dir_to_tile_key(d, SCATTER_LEVEL) == key;
+    let plans = terrain_cache.plans.clone();
+    let mut neon_lots = LotGrid::default();
+    let mut placed_footprints = lm_footprints.clone();
+    // `(door x, z, parent street)`
+    let mut pending_alleys: Vec<(f64, f64, Kerb)> = Vec::new();
+    let max_alleys: usize = if mobile { 48 } else { 140 };
+    for plan in &plans {
+        let neon = plan.hub.is_neon();
+        for l in &plan.lots().list {
+            let bd = plan.dir_at(l.x, l.z);
+            if !in_cell(bd) || (mobile && l.row > (plan.hub.tier == SettlementTier::Metropolis) as u8) {
+                continue;
+            }
+            let (bx, bz) = dir_to_tangent(cd, r_east, r_north, bd);
+            // Into this cell's plane: the street side of the plot
+            let (sn, cs) = l.rot.sin_cos();
+            let (fwd_x, fwd_z) = (-sn, -cs);
+            let (width, height, arch) = (l.width, l.height, l.arch as usize);
+            match l.kind {
+                LotKind::Building => {}
+                LotKind::Rural(kind) => {
+                    let (rx, rz) = (fwd_z, -fwd_x);
+                    let h0 = if kind == crate::rural::Rural::Harbour { 0.0 } else { ground(bd) };
+                    let up = bd;
+                    let flat = |x: f64, z: f64| {
+                        let v = r_east.scale(x).add(r_north.scale(z));
+                        v.sub(up.scale(v.dot(up))).normalize()
+                    };
+                    let mut b = crate::landmarks::LmBuilder {
+                        verts: &mut out.landmark_verts,
+                        indices: &mut out.landmark_indices,
+                        lights: &mut out.prop_lights,
+                        origin: bd.scale(R_EARTH + h0).sub(cell_center),
+                        right: flat(rx, rz),
+                        up,
+                        fwd: flat(fwd_x, fwd_z),
+                    };
+                    let at = |r: f64, f: f64| (bx + rx * r + fwd_x * f, bz + rz * r + fwd_z * f);
+                    let level = |r: f64, f: f64| {
+                        if f.is_infinite() {
+                            return -h0;
                         }
-                        let rdx = rseg.x1 - rseg.x0;
-                        let rdz = rseg.z1 - rseg.z0;
-                        let rl2 = rdx * rdx + rdz * rdz;
-                        if rl2 < 0.25 {
-                            continue;
-                        }
-                        let u = (((yk_cx - rseg.x0) * rdx + (yk_cz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
-                        let cx = rseg.x0 + rdx * u;
-                        let cz = rseg.z0 + rdz * u;
-                        let d = (yk_cx - cx).hypot(yk_cz - cz);
-                        if d < 32.0 && best_st.map_or(true, |b| d < b.6) {
-                            let rl = rl2.sqrt();
-                            let st_tx = rdx / rl;
-                            let st_tz = rdz / rl;
-                            let st_sl = (rseg.h1 - rseg.h0) / rl;
-                            let mut snx = st_tz;
-                            let mut snz = -st_tx;
-                            if (yk_cx - cx) * snx + (yk_cz - cz) * snz < 0.0 {
-                                snx = -snx;
-                                snz = -snz;
-                            }
-                            let sx = cx + snx * (rseg.half_w * (rseg.kind.asphalt_frac() + 0.14));
-                            let sz = cz + snz * (rseg.half_w * (rseg.kind.asphalt_frac() + 0.14));
-                            let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
-                            best_st = Some((sx, sz, sh, st_tx, st_tz, st_sl, d));
-                        }
-                    }
-                    if let Some((sx, sz, sh, st_tx, st_tz, st_sl, _)) = best_st {
-                        let yd = crate::road_net::tangent_to_dir(cd, r_east, r_north, yk_cx, yk_cz);
-                        let mut yh = terrain_height(yd.x, yd.y, yd.z, 5.45);
-                        // Sample 4 corners of the 24m yokocho block so stone alley floor sits cleanly above sloped grass!
-                        for &(ox, oz) in &[(-11.0, -9.0), (11.0, -9.0), (-11.0, 9.0), (11.0, 9.0)] {
-                            let cd_k = crate::road_net::tangent_to_dir(cd, r_east, r_north, yk_cx + ox, yk_cz + oz);
-                            yh = yh.max(terrain_height(cd_k.x, cd_k.y, cd_k.z, 5.45));
-                        }
-                        let fwd_x = -out_x;
-                        let fwd_z = -out_z;
-                        emit_kowloon_yokocho_quarter(
-                            cell_center,
-                            cd,
-                            r_east,
-                            r_north,
-                            yk_cx,
-                            yk_cz,
-                            yh,
-                            fwd_x,
-                            fwd_z,
-                            cell_tier == SettlementTier::Metropolis,
-                            &mut out.landmark_verts,
-                            &mut out.landmark_indices,
-                            &mut out.prop_lights,
-                        );
-                        // Wire the central lantern-lit back-alley directly into the city sidewalk
-                        // so autonomous citizens stroll right through the izakaya & yatai quarter!
-                        let back_x = yk_cx - fwd_x * 9.5;
-                        let back_z = yk_cz - fwd_z * 9.5;
-                        road_net.add_building_alley(
-                            &terrain_cache,
-                            cell_center,
-                            cd,
-                            back_x,
-                            back_z,
-                            sx,
-                            sz,
-                            sh,
-                            st_tx,
-                            st_tz,
-                            st_sl,
-                        );
-                        cell_pois.push(WorldPoi {
-                            x: yk_cx as f32,
-                            z: yk_cz as f32,
-                            h: (yh + 0.15) as f32,
-                            kind: PoiKind::Commercial,
+                        let (x, z) = at(r, f);
+                        ground(dir_of(x, z)) - h0
+                    };
+                    crate::rural::emit(&mut b, kind, (l.x * 3.0) as i32 ^ (l.z * 5.0) as i32, &level, mobile);
+                    for &(r, f, hr, hf, h) in crate::rural::buildings(kind) {
+                        let (x, z) = at(r, f);
+                        let y = h0 + level(r, f);
+                        extra_oboxes.push(OrientedBoxCollider {
+                            x: x as f32, z: z as f32, half_w: hr as f32, half_d: hf as f32, cos_r: fwd_z as f32, sin_r: fwd_x as f32,
+                            base_h: (y - 3.0) as f32, top_h: (y + h) as f32,
                         });
-                        cell_pois.push(WorldPoi {
-                            x: back_x as f32,
-                            z: back_z as f32,
-                            h: (yh + 0.15) as f32,
-                            kind: PoiKind::Commercial,
-                        });
-                        // Solid OBB colliders for the 4 flanking micro-tenements (leaving the central 3m alley OPEN & WALKABLE!)
-                        let cos_r = fwd_z;
-                        let sin_r = fwd_x;
-                        let rx = fwd_z;
-                        let rz = -fwd_x;
-                        for &(lx, lz) in &[(-8.2f64, 6.4f64), (8.2, 6.4), (-8.2, -6.4), (8.2, -6.4)] {
-                            extra_oboxes.push(OrientedBoxCollider {
-                                x: (yk_cx + rx * lx + fwd_x * lz) as f32,
-                                z: (yk_cz + rz * lx + fwd_z * lz) as f32,
-                                half_w: 6.4,
-                                half_d: 4.8,
-                                cos_r: cos_r as f32,
-                                sin_r: sin_r as f32,
-                                base_h: (yh - 3.0) as f32,
-                                top_h: (yh + 24.0) as f32,
+                    }
+                    if kind == crate::rural::Rural::Orchard {
+                        for i in 0..if mobile { 9 } else { 16 } {
+                            let n = if mobile { 3 } else { 4 };
+                            let q = 26.0 / (n - 1) as f64;
+                            let (x, z) = at((i % n) as f64 * q - 13.0, (i / n) as f64 * q - 13.0);
+                            let d = dir_of(x, z);
+                            let th = ground(d);
+                            let p = d.scale(R_EARTH + th - 0.2).sub(cell_center);
+                            let v = hash3a(i, l.x as i32, l.z as i32, 71);
+                            out.trees.extend_from_slice(&[
+                                p.x as f32, p.y as f32, p.z as f32, (4.6 + v) as f32, (4.8 + v) as f32, (v * 6.28) as f32, v as f32, 0.0,
+                            ]);
+                            out.tree_count += 1;
+                            cyl_colliders.push(CylinderCollider {
+                                x: x as f32, z: z as f32, radius: 0.3, base_h: (th - 1.5) as f32, top_h: (th + 4.0) as f32,
                             });
                         }
-                        placed_footprints.push((yk_cx, yk_cz, 19.5));
-                        lm_footprints.push((yk_cx, yk_cz, 19.5));
-                        yokocho_placed = true;
                     }
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // PHASE 2.0: REGIONAL SHOPPING MALL (`ショッピングモール`) + 8-BAY STRIPED PARKING LOT!
-        // Placed FIRST on a clear urban arterial/local parcel so it gets a grand storefront & parking!
-        // ---------------------------------------------------------------------
-        let mut mall_placed = false;
-        for seg_idx in 0..road_net.lot_edges.len() {
-            let seg = road_net.lot_edges[seg_idx];
-            if mall_placed {
-                break;
-            }
-            if seg.is_bridge || seg.kind == RoadKind::Highway {
-                continue;
-            }
-            let seg_len = seg.len();
-            if seg_len < 36.0 {
-                continue;
-            }
-            let dx = (seg.x1 - seg.x0) / seg_len;
-            let dz = (seg.z1 - seg.z0) / seg_len;
-            let nx = -dz;
-            let nz = dx;
-            let mid_s = seg_len * 0.5;
-            for &side in &[-1.0f64, 1.0f64] {
-                if mall_placed {
-                    break;
-                }
-                let out_x = nx * side;
-                let out_z = nz * side;
-                // Parking lot sits directly beside street (`half_w + 9.5m`), Mall sits right behind lot (`+17m`)!
-                let lot_cx = seg.x0 + dx * mid_s + out_x * (seg.half_w + 9.5);
-                let lot_cz = seg.z0 + dz * mid_s + out_z * (seg.half_w + 9.5);
-                let mall_cx = seg.x0 + dx * mid_s + out_x * (seg.half_w + 26.5);
-                let mall_cz = seg.z0 + dz * mid_s + out_z * (seg.half_w + 26.5);
-
-                let m_gs = terrain_cache.sample(mall_cx, mall_cz);
-                let l_gs = terrain_cache.sample(lot_cx, lot_cz);
-                if m_gs.h < 18.0 || m_gs.river > 0.05 || m_gs.slope > 0.16 || l_gs.slope > 0.16 || m_gs.urban < 0.14 {
+                    let r = width * 0.62;
+                    placed_footprints.push((bx, bz, r));
+                    lm_footprints.push((bx, bz, r));
                     continue;
                 }
-                let mall_clear = road_net.is_clear_of_roads(mall_cx, mall_cz, 20.0, 2.0)
-                    && rail.is_clear_of_rails(mall_cx, mall_cz, 20.0, 4.0)
-                    && road_net.is_clear_of_roads(lot_cx, lot_cz, 6.2, 0.5)
-                    && rail.is_clear_of_rails(lot_cx, lot_cz, 12.0, 3.0)
-                    && placed_footprints.iter().all(|&(ox, oz, orad)| {
-                        (mall_cx - ox).hypot(mall_cz - oz) >= 21.0 + orad
-                            && (lot_cx - ox).hypot(lot_cz - oz) >= 13.5 + orad
-                    });
-                if !mall_clear {
-                    continue;
-                }
-                // Find exact adjacent road segment height & tangent for flush driveway connection!
-                let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
-                for rseg in &road_net.segments {
-                    if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
-                        continue;
-                    }
-                    let rdx = rseg.x1 - rseg.x0;
-                    let rdz = rseg.z1 - rseg.z0;
-                    let rl2 = rdx * rdx + rdz * rdz;
-                    if rl2 < 0.25 {
-                        continue;
-                    }
-                    let u = (((lot_cx - rseg.x0) * rdx + (lot_cz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
-                    let cx = rseg.x0 + rdx * u;
-                    let cz = rseg.z0 + rdz * u;
-                    let d = (lot_cx - cx).hypot(lot_cz - cz);
-                    if d < 28.0 && best_st.map_or(true, |b| d < b.6) {
-                        let rl = rl2.sqrt();
-                        let st_tx = rdx / rl;
-                        let st_tz = rdz / rl;
-                        let st_sl = (rseg.h1 - rseg.h0) / rl;
-                        let mut snx = st_tz;
-                        let mut snz = -st_tx;
-                        if (lot_cx - cx) * snx + (lot_cz - cz) * snz < 0.0 {
-                            snx = -snx;
-                            snz = -snz;
-                        }
-                        let sx = cx + snx * (rseg.half_w * rseg.kind.asphalt_frac());
-                        let sz = cz + snz * (rseg.half_w * rseg.kind.asphalt_frac());
-                        let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
-                        best_st = Some((sx, sz, sh, st_tx, st_tz, st_sl, d));
-                    }
-                }
-                if let Some((sx, sz, sh, st_tx, st_tz, st_sl, _)) = best_st {
-                    let md = crate::road_net::tangent_to_dir(cd, r_east, r_north, mall_cx, mall_cz);
-                    let mh = terrain_height(md.x, md.y, md.z, 5.45);
-                    // Mall faces `-out` (directly toward its front parking lot & arterial road!)
-                    let fwd_x = -out_x;
-                    let fwd_z = -out_z;
-                    emit_shopping_mall_at(
-                        cell_center,
-                        cd,
-                        r_east,
-                        r_north,
-                        mall_cx,
-                        mall_cz,
-                        mh,
-                        fwd_x,
-                        fwd_z,
-                        &mut out.landmark_verts,
-                        &mut out.landmark_indices,
-                        &mut out.prop_lights,
-                    );
-                    let door_x = mall_cx + fwd_x * 11.2;
-                    let door_z = mall_cz + fwd_z * 11.2;
-                    road_net.add_parking_lot(
-                        &terrain_cache,
-                        cell_center,
-                        cd,
-                        lot_cx,
-                        lot_cz,
-                        13.0,
-                        6.8,
-                        fwd_x,
-                        fwd_z,
-                        sx,
-                        sz,
-                        sh,
-                        st_tx,
-                        st_tz,
-                        st_sl,
-                        8,
-                        door_x,
-                        door_z,
-                        PoiKind::ShoppingMall,
-                    );
-                    cell_pois.push(WorldPoi {
-                        x: door_x as f32,
-                        z: door_z as f32,
-                        h: (mh + 0.25) as f32,
-                        kind: PoiKind::ShoppingMall,
-                    });
-                    // Solid OBB collision for the Shopping Mall structure
-                    let cos_r = fwd_z;
-                    let sin_r = fwd_x;
-                    extra_oboxes.push(OrientedBoxCollider {
-                        x: mall_cx as f32,
-                        z: mall_cz as f32,
-                        half_w: 17.3,
-                        half_d: 9.3,
-                        cos_r: cos_r as f32,
-                        sin_r: sin_r as f32,
-                        base_h: (mh - 3.0) as f32,
-                        top_h: (mh + 13.5) as f32,
-                    });
-                    placed_footprints.push((mall_cx, mall_cz, 20.5));
-                    placed_footprints.push((lot_cx, lot_cz, 13.5));
-                    lm_footprints.push((mall_cx, mall_cz, 20.5));
-                    lm_footprints.push((lot_cx, lot_cz, 13.5));
-                    mall_placed = true;
-                    let _ = seg_idx;
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // PHASE 2.1: STATION FORECOURT POIs & 4-BAY KISS-AND-RIDE PARKING LOTS!
-        // ---------------------------------------------------------------------
-        for &(fx, fz) in &rail.station_points {
-            let sd = crate::road_net::tangent_to_dir(cd, r_east, r_north, fx, fz);
-            let sh_g = terrain_height(sd.x, sd.y, sd.z, 5.45);
-            cell_pois.push(WorldPoi {
-                x: fx as f32,
-                z: fz as f32,
-                h: (sh_g + 0.12) as f32,
-                kind: PoiKind::Station,
-            });
-            // Place a neat 4-bay station drop-off parking lot beside the nearest street if space permits
-            let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64, f64, f64)> = None;
-            for rseg in &road_net.segments {
-                if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
-                    continue;
-                }
-                let rdx = rseg.x1 - rseg.x0;
-                let rdz = rseg.z1 - rseg.z0;
-                let rl2 = rdx * rdx + rdz * rdz;
-                if rl2 < 0.25 {
-                    continue;
-                }
-                let u = (((fx - rseg.x0) * rdx + (fz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
-                let cx = rseg.x0 + rdx * u;
-                let cz = rseg.z0 + rdz * u;
-                let d = (fx - cx).hypot(fz - cz);
-                if d > rseg.half_w + 6.0 && d < 46.0 && best_st.map_or(true, |b| d < b.8) {
-                    let rl = rl2.sqrt();
-                    let st_tx = rdx / rl;
-                    let st_tz = rdz / rl;
-                    let st_sl = (rseg.h1 - rseg.h0) / rl;
-                    let mut snx = st_tz;
-                    let mut snz = -st_tx;
-                    if (fx - cx) * snx + (fz - cz) * snz < 0.0 {
-                        snx = -snx;
-                        snz = -snz;
-                    }
-                    let sx = cx + snx * (rseg.half_w * rseg.kind.asphalt_frac());
-                    let sz = cz + snz * (rseg.half_w * rseg.kind.asphalt_frac());
-                    let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
-                    best_st = Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, d));
-                }
-            }
-            if let Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, _)) = best_st {
-                let lx = sx + snx * 7.2;
-                let lz = sz + snz * 7.2;
-                if road_net.is_clear_of_roads(lx, lz, 4.2, 0.2)
-                    && rail.is_clear_of_rails(lx, lz, 6.5, 2.0)
-                    && placed_footprints.iter().all(|&(ox, oz, orad)| (lx - ox).hypot(lz - oz) >= 7.0 + orad)
-                {
-                    road_net.add_parking_lot(
-                        &terrain_cache,
-                        cell_center,
-                        cd,
-                        lx,
-                        lz,
-                        6.4,
-                        4.8,
-                        -snx,
-                        -snz,
-                        sx,
-                        sz,
-                        sh,
-                        st_tx,
-                        st_tz,
-                        st_sl,
-                        4,
-                        fx,
-                        fz,
-                        PoiKind::Station,
-                    );
-                    placed_footprints.push((lx, lz, 7.2));
-                    lm_footprints.push((lx, lz, 7.2));
-                }
-            }
-        }
-
-        let max_rows: usize = match (mobile, cell_tier) {
-            (true, SettlementTier::Metropolis) => 2,
-            (true, _) => 1,
-            (false, SettlementTier::Metropolis) => 5,
-            (false, SettlementTier::Village) => 2,
-            (false, _) => 3,
-        };
-        for row in 0..max_rows {
-            for seg_idx in 0..road_net.lot_edges.len() {
-                let seg = road_net.lot_edges[seg_idx];
-                if out.building_count >= max_cell_bldgs {
-                    break;
-                }
-                if seg.is_bridge || (seg.kind == RoadKind::Highway && !cyber) {
-                    continue;
-                }
-                let seg_len = seg.len();
-                if seg_len < 16.0 {
-                    continue;
-                }
-                let dx = (seg.x1 - seg.x0) / seg_len;
-                let dz = (seg.z1 - seg.z0) / seg_len;
-                let road_ang = dz.atan2(dx);
-                let nx = -dz;
-                let nz = dx;
-
-                for &side in &[-1.0f64, 1.0f64] {
-                    let mut dist_along = match row {
-                        0 => 7.0,
-                        1 => 13.0,
-                        _ => 18.0,
-                    };
-                    let mut lot_i = 0i32;
-                    while dist_along < seg_len - 5.5 && out.building_count < max_cell_bldgs {
-                        lot_i += 1;
-                        let lot_seed = seed_base.wrapping_add(
-                            (seg_idx as i32) * 1997 + lot_i * 313 + (row as i32) * 4099 + if side > 0.0 { 17 } else { 89 },
-                        );
-                        let r_type = hash3a(seg_idx as i32, lot_i, 1 + (row as i32) * 10, lot_seed);
-                        let r_size = hash3a(seg_idx as i32, lot_i, 2 + (row as i32) * 10, lot_seed);
-                        let r_park = hash3a(seg_idx as i32, lot_i, 3 + (row as i32) * 10, lot_seed);
-
-                        let row_depth = match (row, cell_tier) {
-                            (0, _) => 0.0,
-                            _ if cyber => 25.0 * (row as f64) + 4.0 * r_park,
-                            (1, SettlementTier::Metropolis) => 17.5 + 4.5 * r_park,
-                            (2, SettlementTier::Metropolis) => 36.0 + 5.5 * r_park,
-                            (_, SettlementTier::Metropolis) => 55.0 + 6.0 * r_park,
-                            (1, _) => 23.0 + 7.0 * r_park,
-                            _ => 48.0 + 8.0 * r_park,
-                        };
-                        let probe_off = seg.half_w + 14.0 + row_depth;
-                        let px0 = seg.x0 + dx * dist_along + nx * side * probe_off;
-                        let pz0 = seg.z0 + dz * dist_along + nz * side * probe_off;
-
-                        // Fast O(1) bilinear terrain/urban/river/slope screening + 2D City Master Map lookup!
-                        let gs = terrain_cache.sample(px0, pz0);
-                        if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.12 || gs.river > 0.08 || gs.canyon > 0.12 {
-                            dist_along += 20.0;
-                            continue;
-                        }
-                        let ring = if cyber { ring_at(px0, pz0) } else { 0.0 };
-                        if ring > 1.0 && r_size < (ring - 1.0) * 2.6 {
-                            dist_along += 24.0;
-                            continue;
-                        }
-                        let map_px = city_map.sample(px0, pz0);
-                        let in_greenbelt = map_px.zone == MapZone::GreenbeltPark;
-                        let is_inner_res = map_px.zone == MapZone::InnerResidential;
-                        let zone = if let Some(uz) = map_px.zone.to_urban_zone() {
-                            uz
-                        } else if in_greenbelt {
-                            UrbanZone::Residential
-                        } else {
-                            dist_along += 20.0;
-                            continue;
-                        };
-                        let pd = cd.scale(R_EARTH).add(r_east.scale(px0)).add(r_north.scale(pz0)).normalize();
-
-                        // Greenbelt park belt separating Industrial Park from Residential + neighborhood pocket parks!
-                        let make_park = in_greenbelt
-                            || (zone == UrbanZone::Residential && r_park > if cyber { 0.96 } else { 0.90 })
-                            || (zone == UrbanZone::CommercialCore && r_park > 0.95)
-                            || (zone == UrbanZone::CommercialStrip && r_park > 0.96);
-                        if make_park {
-                            if road_net.is_clear_of_roads(px0, pz0, 4.5, 2.5) {
-                                let pt_n = if in_greenbelt {
-                                    if mobile { 3 } else { 5 }
-                                } else if mobile {
-                                    2
-                                } else {
-                                    3
-                                };
-                                for pi in 0..pt_n {
-                                    let spread = if in_greenbelt { 20.0 } else { 14.0 };
-                                    let t_ox = px0 + (hash3a(lot_i, pi, 11, lot_seed) - 0.5) * spread;
-                                    let t_oz = pz0 + (hash3a(lot_i, pi, 19, lot_seed) - 0.5) * spread;
-                                    if !road_net.is_clear_of_roads(t_ox, t_oz, 5.2, 4.2)
-                                        || !rail.is_clear_of_rails(t_ox, t_oz, 4.8, 4.2)
-                                        || placed_footprints.iter().any(|&(ox, oz, orad)| (t_ox - ox).hypot(t_oz - oz) < orad + 4.8)
-                                    {
-                                        continue;
-                                    }
-                                    let td = cd.scale(R_EARTH).add(r_east.scale(t_ox)).add(r_north.scale(t_oz)).normalize();
-                                    if sphere_dir_to_tile_key(td, SCATTER_LEVEL) != key {
-                                        continue;
-                                    }
-                                    let th = terrain_height(td.x, td.y, td.z, 5.45);
-                                    if th < 22.0 || th > 900.0 {
-                                        continue;
-                                    }
-                                    let sz_r = hash3a(lot_i, pi, 29, lot_seed);
-                                    let t_rot = hash3a(lot_i, pi, 37, lot_seed) * std::f64::consts::TAU;
-                                    let trunk_h = 11.5 + 9.0 * sz_r;
-                                    let crown_w = trunk_h * 0.82;
-                                    let trel = td.scale(R_EARTH + th - 0.30).sub(cell_center);
-                                    out.trees.extend_from_slice(&[
-                                        trel.x as f32, trel.y as f32, trel.z as f32,
-                                        crown_w as f32, trunk_h as f32, t_rot as f32,
-                                        sz_r as f32, if sz_r < 0.30 { 1.0 } else { 0.0 },
-                                    ]);
-                                    out.tree_count += 1;
-                                    placed_footprints.push((t_ox, t_oz, 4.2));
-                                    cyl_colliders.push(CylinderCollider {
-                                        x: t_ox as f32,
-                                        z: t_oz as f32,
-                                        radius: (crown_w * 0.10).clamp(0.45, 1.05) as f32,
-                                        base_h: (th - 1.5) as f32,
-                                        top_h: (th + trunk_h) as f32,
-                                    });
-                                }
-                            }
-                            dist_along += if in_greenbelt { 28.0 } else { 22.0 };
-                            continue;
-                        }
-
-                        let lat_deg = pd.y.clamp(-1.0, 1.0).asin().to_degrees();
-                        let lon_deg = pd.z.atan2(pd.x).to_degrees();
-                        let style = if cyber {
-                            RegionStyle::CyberNeon
-                        } else {
-                            classify_region_style(lat_deg, lon_deg, gs.h, gs.moist)
-                        };
-                        // Tier-aware architecture sizing:
-                        // - Metropolis: taller, denser Kowloon-style vertical towers!
-                        // - Village: cozy 1–2 story family homes only (zero skyscrapers)!
-                        let (arch, width, height) = if cyber {
-                            let (a, w, h) = pick_cyber_building(zone, is_inner_res, cell_tier == SettlementTier::Metropolis, gs.urban, r_type, r_size);
-                            (a, w, skyline_height(a, w, h, skyline_at(px0, pz0), r_size))
-                        } else if cell_tier == SettlementTier::Village {
-                            let v_arch = if r_type < 0.45 { 5 } else if r_type < 0.78 { 8 } else { 6 };
-                            (v_arch, 11.0 + 4.5 * r_size, 7.8 + 4.2 * r_size)
-                        } else if zone == UrbanZone::Residential && is_inner_res && r_type > 0.45 {
-                            (7, 16.5 + 7.5 * r_size, 15.5 + 12.0 * r_size)
-                        } else {
-                            pick_voxel_building(zone, style, gs.urban, r_type, r_size)
-                        };
-
-                        // True circumscribed radius for square footprint (`0.707 * width` + small margin)
-                        // (cyber lots use the half-width plus exact oriented-box tests below, so towers can touch the street wall)
-                        let bldg_rad = width * if cyber { 0.50 } else { 0.74 };
-                        let curb_gap = match (zone, cell_tier) {
-                            _ if cyber => 1.6 + 1.8 * r_park,
-                            (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, _) => 2.4,
-                            (UrbanZone::Residential, SettlementTier::Village) => 5.5,
-                            (UrbanZone::Residential, _) => 3.0,
-                            (UrbanZone::Industrial, _) => 3.2,
-                        };
-                        let setback = seg.half_w + bldg_rad + curb_gap + row_depth;
-                        let bx = seg.x0 + dx * dist_along + nx * side * setback;
-                        let bz = seg.z0 + dz * dist_along + nz * side * setback;
-
-                        let lot_gap = match (zone, cell_tier) {
-                            // Mostly 1-2 m gaps, with an occasional walkable alley mouth
-                            _ if cyber => 1.0 + 1.2 * r_type + if r_park < 0.14 { 4.5 } else { 0.0 },
-                            (_, SettlementTier::Village) => 7.5 + 8.0 * r_park,
-                            (UrbanZone::CommercialCore, _) => 1.8 + 2.0 * r_park,
-                            (UrbanZone::CommercialStrip, _) => 1.8 + 2.2 * r_park,
-                            (UrbanZone::Residential, _) => 2.4 + 2.8 * r_park,
-                            (UrbanZone::Industrial, _) => 3.0 + 3.4 * r_park,
-                        };
-                        dist_along += width + lot_gap;
-
-                        // 0. STRICT CELL-BORDER OWNERSHIP & INSET CHECK:
-                        // Guarantee NO building footprint (plus 16m cross-cell road buffer) EVER crosses into
-                        // an adjacent L13 cell! Eliminates ALL cross-cell buildings blocking neighbor streets!
-                        let border_pad = bldg_rad + 16.0;
-                        let q_rot = -road_ang + if side > 0.0 { 0.0 } else { std::f64::consts::PI };
-                        let mut lot = NeonLot { x: bx, z: bz, width, height, rot: q_rot, base_h: 0.0, arch: arch as u8 };
-                        let inside_cell = [
-                            (bx - border_pad, bz - border_pad),
-                            (bx + border_pad, bz - border_pad),
-                            (bx - border_pad, bz + border_pad),
-                            (bx + border_pad, bz + border_pad),
-                        ]
-                        .iter()
-                        .all(|&(cx, cz)| {
-                            let cd_c = cd.scale(R_EARTH).add(r_east.scale(cx)).add(r_north.scale(cz)).normalize();
-                            sphere_dir_to_tile_key(cd_c, SCATTER_LEVEL) == key
-                        });
-                        if !inside_cell {
-                            continue;
-                        }
-
-                        // 1. STRICT ZERO-ROAD & ZERO-RAILWAY OVERLAP TEST against EVERY road, bridge,
-                        //    junction, portal & railway track corridor!
-                        if cyber {
-                            if !cyber_lot_clear(&lot, &road_net, &rail, &placed_footprints, &neon_lots) {
-                                continue;
-                            }
-                        } else if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 3.2)
-                            || !rail.is_clear_of_rails(bx, bz, bldg_rad, 5.2)
+                LotKind::Park => {
+                    for pi in 0..if mobile { 2 } else { 4 } {
+                        let rnd = |k: i32| hash3a((l.x * 7.0) as i32, (l.z * 7.0) as i32, pi * 16 + k, seed_base);
+                        let (x, z) = (bx + (rnd(0) - 0.5) * 15.0, bz + (rnd(1) - 0.5) * 15.0);
+                        let d = dir_of(x, z);
+                        let th = ground(d);
+                        if th < 22.0
+                            || !road_net.is_clear_of_roads(x, z, 4.0, 3.0)
+                            || !rail.is_clear_of_rails(x, z, 4.8, 4.2)
+                            || placed_footprints.iter().any(|f| (x - f.0).hypot(z - f.1) < f.2 + 4.2)
                         {
                             continue;
                         }
-                        // 2. STRICT ZERO-BUILDING-OVERLAP TEST against previously placed buildings!
-                        let bldg_pad = 1.6;
-                        let mut overlaps_bldg = false;
-                        for &(ox, oz, orad) in placed_footprints.iter().filter(|_| !cyber) {
-                            let min_d = orad + bldg_rad + bldg_pad;
-                            let ddx = bx - ox;
-                            let ddz = bz - oz;
-                            if ddx * ddx + ddz * ddz < min_d * min_d {
-                                overlaps_bldg = true;
-                                break;
-                            }
-                        }
-                        if overlaps_bldg {
-                            continue;
-                        }
-
-                        // 3. Exact 4-corner grounding & beach/slope exclusion so interior floors sit 100% ABOVE terrain!
-                        let bd = cd.scale(R_EARTH).add(r_east.scale(bx)).add(r_north.scale(bz)).normalize();
-                        let bh = terrain_height(bd.x, bd.y, bd.z, 5.45);
-                        if bh < 22.5 {
-                            continue;
-                        }
-                        let hw_ang = (width * 0.52) / R_EARTH;
-                        let c0 = bd.add(r_east.scale(hw_ang)).add(r_north.scale(hw_ang)).normalize();
-                        let c1 = bd.add(r_east.scale(-hw_ang)).add(r_north.scale(-hw_ang)).normalize();
-                        let c2 = bd.add(r_east.scale(hw_ang)).add(r_north.scale(-hw_ang)).normalize();
-                        let c3 = bd.add(r_east.scale(-hw_ang)).add(r_north.scale(hw_ang)).normalize();
-                        let h0 = terrain_height(c0.x, c0.y, c0.z, 5.45);
-                        let h1 = terrain_height(c1.x, c1.y, c1.z, 5.45);
-                        let h2 = terrain_height(c2.x, c2.y, c2.z, 5.45);
-                        let h3 = terrain_height(c3.x, c3.y, c3.z, 5.45);
-                        let min_h = bh.min(h0).min(h1).min(h2).min(h3);
-                        let max_h = bh.max(h0).max(h1).max(h2).max(h3);
-                        if min_h < 22.0 || (max_h - min_h) > if cyber { 4.0 } else { 2.6 } {
-                            continue;
-                        }
-
-                        // Anchor building base at `max_h + 0.06` (stone plinth drops `-4.8m` underground on downhill side!)
-                        // and compute exact grounded entrance ramp to actual terrain at the front doorway!
-                        let anchor_h = max_h + 0.06;
-                        let bwp = bd.scale(R_EARTH + anchor_h);
-                        let spec = EnterableSpec::from_dims(width, height, zone as u8, arch as u8);
-                        let (entry_drop, ramp_len) = compute_entry_ramp(bwp, q_rot, spec.half_d, spec.floor_y);
-                        let brel = bwp.sub(cell_center);
-                        let packed_style_zone = (style as u8) as f32 + ((zone as u8) as f32) * 8.0;
-                        out.voxel_buildings[arch].extend_from_slice(&[
-                            brel.x as f32, brel.y as f32, brel.z as f32,
-                            width as f32, height as f32, q_rot as f32,
-                            r_size as f32, packed_style_zone,
+                        let sz = rnd(2);
+                        let trunk_h = 11.5 + 9.0 * sz;
+                        let crown_w = trunk_h * 0.82;
+                        let p = d.scale(R_EARTH + th - 0.30).sub(cell_center);
+                        out.trees.extend_from_slice(&[
+                            p.x as f32, p.y as f32, p.z as f32, crown_w as f32, trunk_h as f32,
+                            (rnd(3) * std::f64::consts::TAU) as f32, sz as f32, if sz < 0.30 { 1.0 } else { 0.0 },
                         ]);
-                        out.building_count += 1;
-                        placed_footprints.push((bx, bz, bldg_rad));
-                        if cyber {
-                            lot.base_h = anchor_h;
-                            neon_lots.push(lot);
-                        }
-                        bldg_colliders.push(BuildingCollider {
-                            x: bx as f32,
-                            z: bz as f32,
-                            width: width as f32,
-                            rot: q_rot as f32,
-                            base_h: anchor_h as f32,
-                            top_h: (anchor_h + height) as f32,
-                            zone: zone as u8,
-                            arch: arch as u8,
-                            entry_drop: entry_drop as f32,
-                            ramp_len: ramp_len as f32,
+                        out.tree_count += 1;
+                        placed_footprints.push((x, z, 4.2));
+                        cyl_colliders.push(CylinderCollider {
+                            x: x as f32, z: z as f32, radius: (crown_w * 0.10).clamp(0.45, 1.05) as f32,
+                            base_h: (th - 1.5) as f32, top_h: (th + trunk_h) as f32,
                         });
-
-                        // Connect EVERY set-back house, shop & 2nd/3rd-row building flush onto the nearest
-                        // street sidewalk via a stone-paved Alley (`路地`) at exact parent street elevation!
-                        if pending_alleys.len() < max_alleys {
-                            let (sn_r, cs_r) = q_rot.sin_cos();
-                            // Front entrance (+local_z) world offset: tuck stone alley 15cm under bottom ramp tread -> ZERO grass gap!
-                            let door_off = spec.half_d + 1.15 + ramp_len - 0.15;
-                            let door_x = bx - sn_r * door_off;
-                            let door_z = bz - cs_r * door_off;
-                            // `(sx, sz, street_h, st_tx, st_tz, st_slope, edge_d)`
-                            let mut best_st: Option<(f64, f64, f64, f64, f64, f64, f64)> = None;
-                            for rseg in &road_net.segments {
-                                if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
-                                    continue;
-                                }
-                                let rdx = rseg.x1 - rseg.x0;
-                                let rdz = rseg.z1 - rseg.z0;
-                                let rl2 = rdx * rdx + rdz * rdz;
-                                if rl2 < 0.25 {
-                                    continue;
-                                }
-                                let u = (((door_x - rseg.x0) * rdx + (door_z - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
-                                let cx = rseg.x0 + rdx * u;
-                                let cz = rseg.z0 + rdz * u;
-                                let d = (door_x - cx).hypot(door_z - cz);
-                                let edge_d = d - rseg.half_w;
-                                if edge_d > 1.8 && edge_d < 66.0 && best_st.map_or(true, |b| edge_d < b.6) {
-                                    let rl = rl2.sqrt();
-                                    let st_tx = rdx / rl;
-                                    let st_tz = rdz / rl;
-                                    let st_slope = (rseg.h1 - rseg.h0) / rl;
-                                    // True perpendicular normal pointing from street centerline toward the building!
-                                    let mut nx = st_tz;
-                                    let mut nz = -st_tx;
-                                    if (door_x - cx) * nx + (door_z - cz) * nz < 0.0 {
-                                        nx = -nx;
-                                        nz = -nz;
-                                    }
-                                    // Tuck alley apron cleanly INTO the concrete sidewalk (`asphalt_frac + 0.14 .. 0.96`),
-                                    // strictly outside the asphalt road lane and strictly inside the sidewalk outer edge!
-                                    let sw_r = rseg.half_w * (rseg.kind.asphalt_frac() + 0.14);
-                                    let sx = cx + nx * sw_r;
-                                    let sz = cz + nz * sw_r;
-                                    let street_h = rseg.h0 + (rseg.h1 - rseg.h0) * u;
-                                    best_st = Some((sx, sz, street_h, st_tx, st_tz, st_slope, edge_d));
-                                }
-                            }
-                            if let Some((sx, sz, street_h, st_tx, st_tz, st_slope, _)) = best_st {
-                                pending_alleys.push((door_x, door_z, sx, sz, street_h, st_tx, st_tz, st_slope));
-                            }
-                            let poi_kind = match zone {
-                                UrbanZone::CommercialCore | UrbanZone::CommercialStrip => PoiKind::Commercial,
-                                UrbanZone::Industrial => PoiKind::Industrial,
-                                UrbanZone::Residential => PoiKind::Home,
-                            };
-                            let door_d = crate::road_net::tangent_to_dir(cd, r_east, r_north, door_x, door_z);
-                            let door_gh = terrain_height(door_d.x, door_d.y, door_d.z, 5.45);
-                            cell_pois.push(WorldPoi {
-                                x: door_x as f32,
-                                z: door_z as f32,
-                                h: (door_gh + 0.06) as f32,
-                                kind: poi_kind,
-                            });
-
-                            // Add a dedicated 2-bay or 3-bay striped Parking Pad (`駐車場`) beside houses,
-                            // apartments, shops & offices along street frontages!
-                            if row == 0 && bldg_lots_placed < max_bldg_lots {
-                                let is_big = matches!(
-                                    zone,
-                                    UrbanZone::CommercialCore | UrbanZone::CommercialStrip | UrbanZone::Industrial
-                                );
-                                let lot_hw = if is_big { 4.6 } else { 3.3 };
-                                let lot_hd = 3.8;
-                                let lot_cols = if is_big { 3 } else { 2 };
-                                let side_off = bldg_rad + lot_hw + 1.4;
-                                let lpx = bx + dx * side_off;
-                                let lpz = bz + dz * side_off;
-                                let l_gs = terrain_cache.sample(lpx, lpz);
-                                if l_gs.h >= 18.0
-                                    && l_gs.river < 0.05
-                                    && l_gs.slope < 0.18
-                                    && road_net.is_clear_of_roads(lpx, lpz, lot_hd - 0.5, 0.5)
-                                    && rail.is_clear_of_rails(lpx, lpz, lot_hw + 1.5, 2.0)
-                                    && placed_footprints.iter().all(|&(ox, oz, orad)| {
-                                        (lpx - ox).hypot(lpz - oz) >= (lot_hw.max(lot_hd) + 0.6) + orad
-                                    })
-                                {
-                                    // Connect parking pad directly onto the adjacent street segment!
-                                    let mut best_p: Option<(f64, f64, f64, f64, f64, f64, f64, f64, f64)> = None;
-                                    for rseg in &road_net.segments {
-                                        if rseg.is_bridge || rseg.kind == RoadKind::Highway || rseg.kind == RoadKind::Alley {
-                                            continue;
-                                        }
-                                        let rdx = rseg.x1 - rseg.x0;
-                                        let rdz = rseg.z1 - rseg.z0;
-                                        let rl2 = rdx * rdx + rdz * rdz;
-                                        if rl2 < 0.25 {
-                                            continue;
-                                        }
-                                        let u = (((lpx - rseg.x0) * rdx + (lpz - rseg.z0) * rdz) / rl2).clamp(0.0, 1.0);
-                                        let cx = rseg.x0 + rdx * u;
-                                        let cz = rseg.z0 + rdz * u;
-                                        let d = (lpx - cx).hypot(lpz - cz);
-                                        if d > rseg.half_w + lot_hd * 0.6
-                                            && d < rseg.half_w + 22.0
-                                            && best_p.map_or(true, |b| d < b.8)
-                                        {
-                                            let rl = rl2.sqrt();
-                                            let st_tx = rdx / rl;
-                                            let st_tz = rdz / rl;
-                                            let st_sl = (rseg.h1 - rseg.h0) / rl;
-                                            let mut snx = st_tz;
-                                            let mut snz = -st_tx;
-                                            if (lpx - cx) * snx + (lpz - cz) * snz < 0.0 {
-                                                snx = -snx;
-                                                snz = -snz;
-                                            }
-                                            let sx = cx + snx * (rseg.half_w * rseg.kind.asphalt_frac());
-                                            let sz = cz + snz * (rseg.half_w * rseg.kind.asphalt_frac());
-                                            let sh = rseg.h0 + (rseg.h1 - rseg.h0) * u;
-                                            best_p = Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, d));
-                                        }
-                                    }
-                                    if let Some((sx, sz, sh, st_tx, st_tz, st_sl, snx, snz, _)) = best_p {
-                                        road_net.add_parking_lot(
-                                            &terrain_cache,
-                                            cell_center,
-                                            cd,
-                                            lpx,
-                                            lpz,
-                                            lot_hw,
-                                            lot_hd,
-                                            -snx,
-                                            -snz,
-                                            sx,
-                                            sz,
-                                            sh,
-                                            st_tx,
-                                            st_tz,
-                                            st_sl,
-                                            lot_cols,
-                                            door_x,
-                                            door_z,
-                                            poi_kind,
-                                        );
-                                        placed_footprints.push((lpx, lpz, lot_hw.max(lot_hd) + 0.6));
-                                        lm_footprints.push((lpx, lpz, lot_hw.max(lot_hd) + 0.6));
-                                        bldg_lots_placed += 1;
-                                    }
-                                }
-                            }
-                        }
                     }
+                    continue;
                 }
-            }
-        }
-
-        // Megacity infill: pack the block interiors that street-aligned rows cannot reach with slender
-        // tenements, leaving metre-wide gaps to explore between them.
-        if cyber && !mobile {
-            let step = 15.0;
-            let n = (half_cell_m / step) as i32;
-            // Fill outwards from the tallest tower so the budget goes to the core, not to a cell corner
-            let core = neon_lots
-                .lots
-                .iter()
-                .max_by(|a, b| a.height.total_cmp(&b.height))
-                .map_or((0.0, 0.0), |l| (l.x / step, l.z / step));
-            let mut slots: Vec<(i32, i32)> = (-n..=n).flat_map(|gz| (-n..=n).map(move |gx| (gx, gz))).collect();
-            slots.sort_by(|a, b| {
-                let d = |p: &(i32, i32)| (p.0 as f64 - core.0).powi(2) + (p.1 as f64 - core.1).powi(2);
-                d(a).total_cmp(&d(b))
-            });
-            {
-                for (gx, gz) in slots {
-                    if out.building_count >= max_cell_bldgs {
-                        break;
+                LotKind::Parking(n) => {
+                    if let Some(k) = Kerb::near(&road_net, bx, bz, 40.0) {
+                        let (sx, sz) = k.lane();
+                        road_net.add_parking_lot(
+                            &terrain_cache, cell_center, cd, bx, bz, width * 0.5, PARKING_HALF_DEPTH, fwd_x, fwd_z,
+                            sx, sz, k.h, k.tx, k.tz, k.slope, n as usize,
+                        );
+                        placed_footprints.push((bx, bz, width * 0.5 + 0.6));
+                        lm_footprints.push((bx, bz, width * 0.5 + 0.6));
                     }
-                    let rnd = |k: i32| hash3a(gx, gz, 700 + k, seed_base);
-                    let x = gx as f64 * step + (rnd(0) - 0.5) * 7.0;
-                    let z = gz as f64 * step + (rnd(1) - 0.5) * 7.0;
-                    let ring = ring_at(x, z);
-                    if ring > 1.0 {
-                        continue;
+                    continue;
+                }
+                LotKind::Yokocho => {
+                    let Some(k) = Kerb::near(&road_net, bx, bz, 40.0) else { continue };
+                    let yh = [(0.0, 0.0), (-11.0, -9.0), (11.0, -9.0), (-11.0, 9.0), (11.0, 9.0)]
+                        .iter()
+                        .map(|o| ground(dir_of(bx + o.0, bz + o.1)))
+                        .fold(f64::MIN, f64::max);
+                    emit_kowloon_yokocho_quarter(
+                        cell_center, cd, r_east, r_north, bx, bz, yh, fwd_x, fwd_z, plan.hub.tier == SettlementTier::Metropolis,
+                        &mut out.landmark_verts, &mut out.landmark_indices, &mut out.prop_lights,
+                    );
+                    let (back_x, back_z) = (bx - fwd_x * 9.5, bz - fwd_z * 9.5);
+                    let (sx, sz) = k.walk();
+                    road_net.add_building_alley(&terrain_cache, cell_center, cd, back_x, back_z, sx, sz, k.h, k.tx, k.tz, k.slope);
+                    // The lane between the four blocks stays open
+                    let (rx, rz) = (fwd_z, -fwd_x);
+                    for (lx, lz) in [(-8.2f64, 6.4f64), (8.2, 6.4), (-8.2, -6.4), (8.2, -6.4)] {
+                        extra_oboxes.push(OrientedBoxCollider {
+                            x: (bx + rx * lx + fwd_x * lz) as f32,
+                            z: (bz + rz * lx + fwd_z * lz) as f32,
+                            half_w: 6.4, half_d: 4.8, cos_r: fwd_z as f32, sin_r: fwd_x as f32,
+                            base_h: (yh - 3.0) as f32, top_h: (yh + 24.0) as f32,
+                        });
                     }
-                    let gs = terrain_cache.sample(x, z);
-                    if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.12 || gs.river > 0.08 || gs.canyon > 0.12 {
-                        continue;
-                    }
-                    let map_px = city_map.sample(x, z);
-                    let zone = match map_px.zone.to_urban_zone() {
-                        Some(z) if z != UrbanZone::Industrial => z,
-                        _ => continue,
-                    };
-                    // Align with the nearest tower so blocks keep a coherent (but not gridded) grain
-                    let near = neon_lots
-                        .near(x, z, 70.0)
-                        .map(|(_, l)| ((l.x - x).powi(2) + (l.z - z).powi(2), l.rot))
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    let Some((d2, rot)) = near else { continue };
-                    if d2 > 70.0 * 70.0 {
-                        continue;
-                    }
-                    let (r_t, r_s) = (rnd(2), rnd(3));
-                    let boost = if zone == UrbanZone::CommercialCore { 1.7 } else { 1.0 };
-                    let (arch, width, height) = if r_t < 0.78 {
-                        let w = 10.5 + 5.0 * r_s;
-                        (13usize, w, skyline_height(13, w, (20.0 + 30.0 * r_s) * boost, skyline_at(x, z), r_s))
-                    } else {
-                        (3usize, 10.5 + 3.5 * r_s, 10.0 + 6.0 * r_s)
-                    };
-                    let turn = (rnd(4) * 4.0).floor() * std::f64::consts::FRAC_PI_2;
-                    let mut lot = NeonLot { x, z, width, height, rot: rot + turn, base_h: 0.0, arch: arch as u8 };
-                    let dir_of = |px: f64, pz: f64| crate::road_net::tangent_to_dir(cd, r_east, r_north, px, pz);
-                    if !lot.corners(16.0).iter().all(|&(px, pz)| sphere_dir_to_tile_key(dir_of(px, pz), SCATTER_LEVEL) == key)
-                        || !cyber_lot_clear(&lot, &road_net, &rail, &placed_footprints, &neon_lots)
-                    {
-                        continue;
-                    }
-                    let bd = dir_of(x, z);
-                    let ground = |d: DVec3| terrain_height(d.x, d.y, d.z, 5.45);
-                    let (mut lo, mut hi) = (ground(bd), ground(bd));
-                    for (px, pz) in lot.corners(0.3) {
-                        let h = ground(dir_of(px, pz));
-                        lo = lo.min(h);
-                        hi = hi.max(h);
-                    }
-                    if lo < 22.5 || hi - lo > 4.0 {
-                        continue;
-                    }
-                    lot.base_h = hi + 0.06;
-                    let bwp = bd.scale(R_EARTH + lot.base_h);
-                    let spec = EnterableSpec::from_dims(width, height, zone as u8, arch as u8);
-                    let (entry_drop, ramp_len) = compute_entry_ramp(bwp, lot.rot, spec.half_d, spec.floor_y);
-                    let brel = bwp.sub(cell_center);
-                    out.voxel_buildings[arch].extend_from_slice(&[
-                        brel.x as f32, brel.y as f32, brel.z as f32,
-                        width as f32, height as f32, lot.rot as f32,
-                        r_s as f32, (RegionStyle::CyberNeon as u8) as f32 + ((zone as u8) as f32) * 8.0,
-                    ]);
-                    out.building_count += 1;
-                    placed_footprints.push((x, z, width * 0.5));
-                    bldg_colliders.push(BuildingCollider {
-                        x: x as f32,
-                        z: z as f32,
-                        width: width as f32,
-                        rot: lot.rot as f32,
-                        base_h: lot.base_h as f32,
-                        top_h: (lot.base_h + height) as f32,
-                        zone: zone as u8,
-                        arch: arch as u8,
-                        entry_drop: entry_drop as f32,
-                        ramp_len: ramp_len as f32,
+                    placed_footprints.push((bx, bz, 17.0));
+                    lm_footprints.push((bx, bz, 17.0));
+                    continue;
+                }
+                LotKind::Mall => {
+                    // The car park takes the front of the plot, the mall the back
+                    let (px, pz) = (bx + fwd_x * 10.3, bz + fwd_z * 10.3);
+                    let (mx, mz) = (bx - fwd_x * 6.7, bz - fwd_z * 6.7);
+                    let Some(k) = Kerb::near(&road_net, px, pz, 40.0) else { continue };
+                    let mh = ground(dir_of(mx, mz));
+                    emit_shopping_mall_at(
+                        cell_center, cd, r_east, r_north, mx, mz, mh, fwd_x, fwd_z,
+                        &mut out.landmark_verts, &mut out.landmark_indices, &mut out.prop_lights,
+                    );
+                    let (sx, sz) = k.lane();
+                    road_net.add_parking_lot(
+                        &terrain_cache, cell_center, cd, px, pz, 13.0, 6.8, fwd_x, fwd_z, sx, sz, k.h, k.tx, k.tz, k.slope, 8,
+                    );
+                    extra_oboxes.push(OrientedBoxCollider {
+                        x: mx as f32, z: mz as f32, half_w: 17.3, half_d: 9.3, cos_r: fwd_z as f32, sin_r: fwd_x as f32,
+                        base_h: (mh - 3.0) as f32, top_h: (mh + 13.5) as f32,
                     });
-                    neon_lots.push(lot);
-                }
-            }
-        }
-        if cyber {
-            // Raised pedestrian decks above the pavements of the busiest streets
-            for (i, e) in road_net.lot_edges.iter().enumerate() {
-                let len = e.len();
-                let (mx, mz) = ((e.x0 + e.x1) * 0.5, (e.z0 + e.z1) * 0.5);
-                if e.is_bridge || len < 24.0 || matches!(e.kind, RoadKind::Highway | RoadKind::Alley) || ring_at(mx, mz) > 0.62 {
+                    for f in [(mx, mz, 19.0), (px, pz, 13.5)] {
+                        placed_footprints.push(f);
+                        lm_footprints.push(f);
+                    }
                     continue;
                 }
-                let under_skyway = road_net.segments.iter().filter(|s| s.is_bridge).any(|s| {
-                    [0.0, 0.25, 0.5, 0.75, 1.0].iter().any(|t| {
-                        s.dist_to_point(e.x0 + (e.x1 - e.x0) * t, e.z0 + (e.z1 - e.z0) * t) < s.half_w + e.half_w + 2.5
-                    })
-                });
-                if under_skyway || hash3a(i as i32, 3, 17, seed_base) > 0.88 {
-                    continue;
-                }
-                let h = |x: f64, z: f64| {
-                    let d = crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
-                    terrain_height(d.x, d.y, d.z, 5.45)
-                };
-                neon_lots.walks.push(crate::neon_city::WalkDeck {
-                    a: [e.x0, e.z0, h(e.x0, e.z0)],
-                    b: [e.x1, e.z1, h(e.x1, e.z1)],
-                    off: e.half_w - 0.5,
-                    crossing: hash3a(i as i32, 4, 19, seed_base) < 0.4,
-                });
             }
-            out.neon_lots = neon_lots;
-            out.neon_seed = seed_base;
-        }
-
-        // Emit validated paved residential Alleys (`路地`) — skipping any alley that would pierce a building or rail track!
-        for (ax0, az0, ax1, az1, street_h, st_tx, st_tz, st_slope) in pending_alleys {
-            let adx = ax1 - ax0;
-            let adz = az1 - az0;
-            let alen = adx.hypot(adz);
-            if alen < 2.6 {
+            // Stand on the highest corner; the plinth reaches down on the others
+            let mut lot = NeonLot { x: bx, z: bz, width, height, rot: l.rot, base_h: 0.0, arch: l.arch };
+            let (mut lo, mut hi) = (ground(bd), ground(bd));
+            for (x, z) in lot.corners(0.3) {
+                let h = ground(dir_of(x, z));
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+            if lo < 21.0 || hi - lo > 4.6 {
                 continue;
             }
-            let samples = ((alen / 5.0).ceil() as usize).clamp(2, 14);
-            let mut blocked = false;
-            for si in 1..samples {
-                let t = (si as f64) / (samples as f64);
-                let px = ax0 + adx * t;
-                let pz = az0 + adz * t;
-                if !rail.is_clear_of_rails(px, pz, 1.8, 2.5) {
-                    blocked = true;
-                    break;
-                }
-                if placed_footprints.iter().any(|&(ox, oz, orad)| (px - ox).hypot(pz - oz) < orad + 0.6) {
-                    blocked = true;
-                    break;
+            let anchor_h = hi + 0.06;
+            let bwp = bd.scale(R_EARTH + anchor_h);
+            let spec = EnterableSpec::from_dims(width, height, l.zone as u8, l.arch);
+            let (entry_drop, ramp_len) = compute_entry_ramp(bwp, l.rot, spec.half_d, spec.floor_y);
+            let brel = bwp.sub(cell_center);
+            out.voxel_buildings[arch].extend_from_slice(&[
+                brel.x as f32, brel.y as f32, brel.z as f32, width as f32, height as f32, l.rot as f32,
+                l.r_size as f32, (l.style as u8) as f32 + ((l.zone as u8) as f32) * 8.0,
+            ]);
+            out.building_count += 1;
+            placed_footprints.push((bx, bz, width * if neon { 0.5 } else { 0.70 }));
+            if neon {
+                lot.base_h = anchor_h;
+                neon_lots.push(lot);
+            }
+            bldg_colliders.push(BuildingCollider {
+                x: bx as f32, z: bz as f32, width: width as f32, rot: l.rot as f32, base_h: anchor_h as f32,
+                top_h: (anchor_h + height) as f32, zone: l.zone as u8, arch: l.arch, entry_drop: entry_drop as f32, ramp_len: ramp_len as f32,
+            });
+            // Path from the doorstep to the pavement
+            let door_off = spec.half_d + 1.15 + ramp_len - 0.15;
+            let (door_x, door_z) = (bx + fwd_x * door_off, bz + fwd_z * door_off);
+            if l.row < 9 && pending_alleys.len() < max_alleys {
+                if let Some(k) = Kerb::near(&road_net, door_x, door_z, 66.0).filter(|k| k.dist - k.half_w > 1.8) {
+                    pending_alleys.push((door_x, door_z, k));
                 }
             }
-            if !blocked {
-                road_net.add_building_alley(
-                    &terrain_cache,
-                    cell_center,
-                    cd,
-                    ax0,
-                    az0,
-                    ax1,
-                    az1,
-                    street_h,
-                    st_tx,
-                    st_tz,
-                    st_slope,
-                );
+        }
+    }
+
+    if !neon_lots.lots.is_empty() {
+        // Raised pedestrian decks above the pavements of the busiest streets
+        for (i, e) in road_net.lot_edges.iter().enumerate() {
+            let len = e.len();
+            let (mx, mz) = ((e.x0 + e.x1) * 0.5, (e.z0 + e.z1) * 0.5);
+            if e.is_bridge || len < 24.0 || matches!(e.kind, RoadKind::Highway | RoadKind::Alley) || terrain_cache.town(dir_of(mx, mz)).1 > 0.55 {
+                continue;
             }
+            let under_skyway = road_net.segments.iter().filter(|s| s.is_bridge).any(|s| {
+                [0.0, 0.25, 0.5, 0.75, 1.0].iter().any(|t| {
+                    s.dist_to_point(e.x0 + (e.x1 - e.x0) * t, e.z0 + (e.z1 - e.z0) * t) < s.half_w + e.half_w + 2.5
+                })
+            });
+            if under_skyway || hash3a(i as i32, 3, 17, seed_base) > 0.88 {
+                continue;
+            }
+            neon_lots.walks.push(crate::neon_city::WalkDeck {
+                a: [e.x0, e.z0, ground(dir_of(e.x0, e.z0))],
+                b: [e.x1, e.z1, ground(dir_of(e.x1, e.z1))],
+                off: e.half_w - 0.5,
+                crossing: hash3a(i as i32, 4, 19, seed_base) < 0.4,
+            });
+        }
+        out.neon_lots = neon_lots;
+        out.neon_seed = seed_base;
+    }
+
+    for (x0, z0, k) in pending_alleys {
+        let (x1, z1) = k.walk();
+        let len = (x1 - x0).hypot(z1 - z0);
+        if len < 2.6 {
+            continue;
+        }
+        let n = ((len / 5.0).ceil() as usize).clamp(2, 14);
+        let blocked = (1..n).any(|i| {
+            let t = i as f64 / n as f64;
+            let (x, z) = (x0 + (x1 - x0) * t, z0 + (z1 - z0) * t);
+            !rail.is_clear_of_rails(x, z, 1.8, 2.5) || placed_footprints.iter().any(|f| (x - f.0).hypot(z - f.1) < f.2 + 0.6)
+        });
+        if !blocked {
+            road_net.add_building_alley(&terrain_cache, cell_center, cd, x0, z0, x1, z1, k.h, k.tx, k.tz, k.slope);
         }
     }
 
@@ -1352,7 +578,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let gz_m = rel_g.dot(r_north);
             // O(1) bilinear terrain/forest/urban screening (skips 100% of non-forest spots with ZERO noise calls!)
             let gsc = terrain_cache.sample(gx_m, gz_m);
-            if gsc.h < 18.0 || gsc.h > 2900.0 || gsc.forest <= 0.16 || gsc.urban >= 0.14 {
+            if gsc.h < 18.0 || gsc.h > 2900.0 || gsc.forest <= 0.16 || terrain_cache.town(d).1 < 1.08 {
                 continue;
             }
             let h_pick = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 37);
@@ -1389,7 +615,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         d.add(off).normalize()
                     };
                     // Sample at L16 terrain spacing (5.45m) so trees sit flush on slopes with ZERO floating!
-                    let th = terrain_height(td.x, td.y, td.z, 5.45);
+                    let th = ground(td);
                     if th < 18.0 || th > 2800.0 {
                         continue;
                     }
@@ -1468,7 +694,6 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let (pv, pi, pl, p_cols) = build_cell_street_props(
             &road_net,
             &terrain_cache,
-            &city_hubs,
             cd,
             cell_center,
             seed_base,
@@ -1498,8 +723,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         cylinders: cyl_colliders,
         oriented_boxes: oboxes,
         rail_barriers: rail.rail_barriers,
-        parking_bays: road_net.parking_bays,
-        pois: cell_pois,
+        bed,
     };
 
     (cell_center, out)
@@ -1764,14 +988,15 @@ pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
 /// Fast lightweight 2D surface topographic map sampler around `cam_abs` (for thin TS 2D NavMap overlay).
 /// Supports seamless altitude-adaptive zoom from local city scale (`10 km`) up to continental scale (`1,800 km`)
 /// using exact spherical great-circle projection and wide-area peak urban detection so cities remain clearly visible!
-pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (Vec<u8>, f32, f32, f32) {
-    use crate::city_map::sample_planetary_city_density;
-    use crate::road_net::discover_radar_cities;
+pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize, towns: &[CityHubInfo]) -> Vec<u8> {
+    let prior = crate::math::smoothstep(38_000.0, 160_000.0, radius_m);
 
     let up = cam_abs.normalize();
     let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
     let east = ref_a.cross(up).normalize();
     let north = up.cross(east).normalize();
+    // Up close the plans of the towns are drawn on top
+    let outline = crate::math::smoothstep(150.0, 450.0, radius_m * 2.0 / grid.max(1) as f64);
 
     let mut rgba = vec![0u8; grid * grid * 4];
     let map_spacing = (radius_m * 2.0) / (grid.max(1) as f64);
@@ -1817,7 +1042,7 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
                 let h_d = heights[(py + 1).min(grid - 1) * grid + px];
                 let sl = ((h_r - h_l).abs().max((h_u - h_d).abs())) / (2.0 * map_spacing).max(1.0);
                 // Smooth unified planetary city footprint (zero coarse-grid flicker!)
-                let urb = sample_planetary_city_density(d, h, sl, m, map_spacing);
+                let urb = (density_from_afar(towns, d, map_spacing) * outline).max(prior * regional_prior(d, h, sl, m, map_spacing));
 
                 let base: (f32, f32, f32) = if h > 2200.0 {
                     (0.86, 0.88, 0.92)
@@ -1849,11 +1074,5 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize) -> (V
         }
     }
 
-    // Use deterministic world-fixed city hubs for exact nearest-city telemetry!
-    let cities = discover_radar_cities(cam_abs, radius_m, 1);
-    if let Some(c0) = cities.first() {
-        (rgba, c0[0], c0[1], c0[2])
-    } else {
-        (rgba, 0.0, 0.0, -1.0)
-    }
+    rgba
 }

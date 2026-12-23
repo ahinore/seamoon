@@ -13,7 +13,7 @@
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_net::{
-    query_nearest_city_hub, tangent_to_dir, CellRoadNetwork, CellTerrainCache, CityHubInfo,
+    tangent_to_dir, CellRoadNetwork, CellTerrainCache,
     CylinderCollider, RoadKind,
 };
 use crate::terrain::{terrain_height, R_EARTH};
@@ -343,35 +343,10 @@ fn emit_hydrant_or_postbox(b: &mut PropBuilder<'_>, is_postbox: bool) {
     }
 }
 
-/// Classify local urban zone cheaply from `city_hubs` for tailoring street props
-/// (Commercial gets dense neon signs & guardrails; Residential gets stop signs & benches; Industrial gets tall lamps).
-fn classify_prop_zone(
-    cell_dir: DVec3,
-    east: DVec3,
-    north: DVec3,
-    city_hubs: &[CityHubInfo],
-    x: f64,
-    z: f64,
-) -> UrbanZone {
-    let pd = tangent_to_dir(cell_dir, east, north, x, z);
-    if let Some((dist_m, sector_ang, ind_ang, hub_u)) = query_nearest_city_hub(city_hubs, pd) {
-        let s = (0.68 + 0.58 * hub_u).clamp(0.76, 1.26);
-        let mut ang_diff = (sector_ang - ind_ang).rem_euclid(std::f64::consts::TAU);
-        if ang_diff > std::f64::consts::PI {
-            ang_diff = std::f64::consts::TAU - ang_diff;
-        }
-        if dist_m < 340.0 * s {
-            UrbanZone::CommercialCore
-        } else if dist_m < 720.0 * s {
-            UrbanZone::CommercialStrip
-        } else if ang_diff < 0.68 && dist_m >= 1260.0 * s {
-            UrbanZone::Industrial
-        } else {
-            UrbanZone::Residential
-        }
-    } else {
-        UrbanZone::Residential
-    }
+/// Land use at a point of the cell, `None` outside towns.
+fn prop_zone(cache: &CellTerrainCache, d: DVec3) -> Option<UrbanZone> {
+    let (zone, ring, _) = cache.town(d);
+    (ring < 1.1).then(|| zone.to_urban_zone().unwrap_or(UrbanZone::Residential))
 }
 
 /// Generate all batched 3D streetscape props AND 3D dynamic night light emitters for a canonical L13 cell!
@@ -385,7 +360,6 @@ fn classify_prop_zone(
 pub fn build_cell_street_props(
     road_net: &CellRoadNetwork,
     cache: &CellTerrainCache,
-    city_hubs: &[CityHubInfo],
     cell_dir: DVec3,
     cell_center: DVec3,
     seed_base: i32,
@@ -415,7 +389,6 @@ pub fn build_cell_street_props(
         let px = arm.sx + app_rx * curb_off + arm.dx * 0.65;
         let pz = arm.sz + app_rz * curb_off + arm.dz * 0.65;
 
-        let zone = classify_prop_zone(cell_dir, east, north, city_hubs, px, pz);
         let Some((origin, right, up, fwd, _)) = make_prop_frame(
             cell_dir, cell_center, east, north, cache, px, pz, arm.dx, arm.dz,
         ) else {
@@ -465,15 +438,11 @@ pub fn build_cell_street_props(
             continue;
         }
 
-        // Major intersections (`Arterial`, 5/6-way hubs, or Commercial districts) get full live Traffic Lights!
-        let use_traffic_light = arm.kind == RoadKind::Arterial
-            || arm.arm_count >= 5
-            || matches!(zone, UrbanZone::CommercialCore | UrbanZone::CommercialStrip);
-
-        if use_traffic_light {
+        // The plan says which junctions have traffic lights
+        if let Some(phase) = arm.signal {
             let lp = pb.pt(-2.5, 4.72, 0.28);
             lights.push([lp.x as f32, lp.y as f32, lp.z as f32, 2.0]);
-            emit_traffic_light(&mut pb, arm.phase_group);
+            emit_traffic_light(&mut pb, phase);
 
             // Corner pedestrian guardrail behind the signal along the sidewalk (`+dx, +dz`)
             if !mobile {
@@ -491,6 +460,16 @@ pub fn build_cell_street_props(
                         fwd: gf,
                     };
                     emit_guardrail(&mut gpb, 5.2);
+                    for k in 0..8 {
+                        let s = 0.1 + k as f64 * 5.0 / 7.0;
+                        colliders.push(CylinderCollider {
+                            x: (gx + arm.dx * s) as f32,
+                            z: (gz + arm.dz * s) as f32,
+                            radius: 0.12,
+                            base_h: (ph0 - 1.5) as f32,
+                            top_h: (ph0 + 1.0) as f32,
+                        });
+                    }
                 }
             }
 
@@ -571,8 +550,7 @@ pub fn build_cell_street_props(
                 .any(|jp| (px - jp[0]).hypot(pz - jp[1]) < jp[2] + 3.0);
             if !in_junc {
                 let gs = cache.sample(px, pz);
-                if gs.urban >= 0.12 && gs.river < 0.07 {
-                    let zone = classify_prop_zone(cell_dir, east, north, city_hubs, px, pz);
+                if let Some(zone) = prop_zone(cache, tangent_to_dir(cell_dir, east, north, px, pz)) {
                     if let Some((origin, right, up, fwd, _)) = make_prop_frame(
                         cell_dir, cell_center, east, north, cache, px, pz, fx, fz,
                     ) {
@@ -714,24 +692,20 @@ pub fn build_cell_street_props(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::road_net::{build_cell_road_network, collect_nearby_city_hubs};
-    use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key};
+    use crate::road_net::build_cell_road_network;
+    use crate::tiles::cube_to_sphere_dir;
 
     #[test]
     fn test_street_props_generation_and_bounds() {
-        let lat = 44.365f64.to_radians();
-        let lon = (-120.595f64).to_radians();
-        let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
-        let ck = sphere_dir_to_tile_key(dir, 13);
+        let ck = crate::settlement::city_cell_near(44.365, -120.595);
         let scale = 2.0 / ((1u64 << 13) as f64);
         let u0 = -1.0 + (ck.ix as f64) * scale;
         let v0 = -1.0 + (ck.iy as f64) * scale;
         let cd = cube_to_sphere_dir(ck.face, u0 + scale * 0.5, v0 + scale * 0.5);
         let cc = cd.scale(R_EARTH);
 
-        let (rnet, cache) = build_cell_road_network(ck, cd, cc, false);
-        let hubs = collect_nearby_city_hubs(ck);
-        let (verts, indices, lights, colliders) = build_cell_street_props(&rnet, &cache, &hubs, cd, cc, 42, false);
+        let (rnet, cache) = build_cell_road_network(ck, cd, cc);
+        let (verts, indices, lights, colliders) = build_cell_street_props(&rnet, &cache, cd, cc, 42, false);
         let v_cnt = (verts.len() / PROP_VERTEX_STRIDE) as u32;
         assert!(v_cnt > 200, "expected rich street props in urban cell, got {v_cnt} verts");
         assert!(!lights.is_empty(), "expected 3D streetlamp/neon light emitters in urban cell");

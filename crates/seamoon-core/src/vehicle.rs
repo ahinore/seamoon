@@ -660,10 +660,10 @@ impl VehicleState {
                 pos_base = pos_base.add(push_vec);
                 let vn = self.vel_horiz.dot(hit_nrm);
                 if vn < 0.0 {
-                    // Slide cleanly along guardrail or building facade with mild restitution & scrape damping
+                    // Slide along the wall: mild bounce, and friction in proportion to how hard the car hits it
                     let v_norm = hit_nrm.scale(vn);
                     let v_tang = self.vel_horiz.sub(v_norm);
-                    self.vel_horiz = v_tang.scale(0.92).sub(v_norm.scale(0.24));
+                    self.vel_horiz = v_tang.scale(1.0 - (0.35 * -vn / v_tang.len().max(1e-6)).min(0.5)).sub(v_norm.scale(0.24));
                     self.yaw_rate *= 0.65;
                 }
             }
@@ -921,6 +921,16 @@ mod tests {
         assert!(v.speed_mps > 20.0, "expected >20 m/s after 3.5s accel, got {}", v.speed_mps);
         assert!(v.gear >= 2, "expected upshift to gear >= 2, got {}", v.gear);
         assert!((v.chassis_alt - 45.0).abs() < 0.25, "must stay on viaduct deck, got {}", v.chassis_alt);
+
+        // 2b. Leaning on the parapet at a shallow angle scrapes along it instead of sticking to it
+        let side = v.fwd.cross(cam.normalize()).normalize();
+        v.fwd = v.fwd.scale(0.95).add(side.scale(0.31)).normalize();
+        v.vel_horiz = v.fwd.scale(0.5);
+        for _ in 0..90 {
+            let (c, _) = v.step(1.0 / 60.0, cam, false, DVec3::ZERO, &gas, &surf, &obs);
+            cam = c;
+        }
+        assert!(v.speed_mps > 4.0, "stuck to the parapet at {} m/s", v.speed_mps);
 
         // 3. Initiate Handbrake Drift (steer right + handbrake on flat open asphalt)
         let flat_asphalt = |_p: DVec3, _alt: f64| SurfaceHit {

@@ -29,6 +29,18 @@ layout(std140) uniform FrameUBO {
 const vec3 NIGHT_AMB = vec3(0.0040, 0.0068, 0.0140);
 "#;
 
+/// Distant terrain is coarser than the ground that roads and rails were laid on and would bury
+/// them. Slides a point along its line of sight, so that only its depth changes. Roads, rails and
+/// the traffic on them must share this, or the traffic would sink into the road.
+const OVER_GROUND_GLSL: &str = r#"
+vec3 overCoarseGround(vec3 p) {
+  vec3 toCam = uCamPosAlt.xyz - p;
+  float d = length(toCam);
+  float steep = smoothstep(0.04, 0.35, dot(toCam, uPlanetUpTime.xyz) / max(d, 1.0));
+  return p + toCam * (0.014 * steep * smoothstep(350.0, 1400.0, d));
+}
+"#;
+
 /// 3-Cascade World-Anchored Sun Shadow Map Sampling (Hardware PCF + Grazing Lift + Smooth Cascade Fade).
 const SHADOW_COMMON_GLSL: &str = r#"
 layout(std140) uniform ShadowUBO {
@@ -720,6 +732,32 @@ pub fn earth_fs() -> String {
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{RIVER_WATER_GLSL}\n{}",
         r#"
+// Painted plans of the nearest towns (`CityPlan::picture`): what is left of a town once its houses are too small
+uniform highp sampler2DArray uTownMap;
+uniform vec4 uTownPos[6];   // xyz = centre, w = 1 / edge length, 0 = unused layer
+uniform vec4 uTownEast[6];  // w = fade-in
+uniform vec4 uTownNorth[6];
+
+// rgb = colour, a = night light (0..1); `w` = how much of it to show
+vec4 townPlan(vec3 p, out float w) {
+  vec3 px = dFdx(p), py = dFdy(p);
+  w = 0.0;
+  for (int i = 0; i < 6; i++) {
+    vec3 r = p - uTownPos[i].xyz;
+    float s = uTownPos[i].w;
+    if (s <= 0.0 || dot(r, r) > 1e8) continue;
+    vec3 e = uTownEast[i].xyz * s, n = uTownNorth[i].xyz * s;
+    vec2 uv = vec2(dot(r, e), dot(r, n));
+    if (max(abs(uv.x), abs(uv.y)) > 0.5) continue;
+    vec4 t = textureGrad(uTownMap, vec3(uv + 0.5, float(i)), vec2(dot(px, e), dot(px, n)), vec2(dot(py, e), dot(py, n)));
+    if (t.a < 0.02) continue;
+    float built = smoothstep(0.0, 0.24, t.a);
+    w = built * uTownEast[i].w;
+    return vec4(t.rgb / max(built, 0.25), clamp((t.a - 0.25) / 0.75, 0.0, 1.0));
+  }
+  return vec4(0.0);
+}
+
 void main() {
   vec3 N0 = normalize(vNormal);
   vec3 N = N0;
@@ -750,6 +788,10 @@ void main() {
   float urbanPlanetary = vFeature.z; // Continuous planetary 2D city master map across L0..L16!
   float urbanW  = urbanPlanetary * featDistW;
   float forestW = vFeature.w * featDistW;
+
+  float planW = 0.0;
+  vec4 plan = (dist > 450.0 && camAltKm < 60.0 && elev > 0.0) ? townPlan(vWorld, planW) : vec4(0.0);
+  float farW = smoothstep(500.0, 1400.0, dist);
 
   // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic max-axis grazing anti-aliasing!
   vec3 detailP = vWorld + uOriginModMobile.xyz;
@@ -1040,11 +1082,15 @@ void main() {
         vec3 resAerial = mix(vec3(0.38, 0.37, 0.34), vec3(0.26, 0.30, 0.23), 0.35);
         vec3 mapCol = mix(resAerial, cbdAerial, smoothstep(0.32, 0.72, urbanPlanetary));
         mapCol *= (0.82 + 0.34 * cGrid) * mix(0.72, 1.06, streetLine);
-        float mapAlpha = clamp(smoothstep(0.06, 0.34, urbanPlanetary) * aerialCityW * 0.90, 0.0, 0.92);
+        float mapAlpha = clamp(smoothstep(0.06, 0.34, urbanPlanetary) * aerialCityW * 0.90, 0.0, 0.92) * (1.0 - planW);
         albedo = mix(albedo, mapCol, mapAlpha);
       }
       rough = mix(rough, 0.82, urbanPlanetary * 0.85);
       normalGain = mix(normalGain, 0.62, urbanW);
+    }
+    if (planW > 0.004) {
+      albedo = mix(albedo, plan.rgb * plan.rgb * 0.92, planW * farW * 0.94);
+      normalGain *= 1.0 - planW * farW * 0.8;
     }
 
     // Global multi-scale albedo crispness for remaining blended terrain
@@ -1149,7 +1195,18 @@ void main() {
       vec3 district = (cMid < 0.46) ? vec3(0.10, 0.46, 0.90) : ((cMid < 0.60) ? vec3(0.85, 0.10, 0.48) : vec3(1.00, 0.56, 0.18));
       lightCol = mix(district, lightCol, smoothstep(12.0, 90.0, camAltKm));
       float altGain = mix(0.16, 2.05, smoothstep(2.0, 65.0, camAltKm));
-      col += lightCol * pattern * nightMask * farCityLightW * altGain;
+      col += lightCol * pattern * nightMask * farCityLightW * altGain * (1.0 - planW);
+    }
+  }
+
+  // Nearby towns: their own streets and windows
+  if (planW > 0.004) {
+    float nightP = smoothstep(0.08, -0.10, sunH) * planW * farW;
+    if (nightP > 0.004) {
+      float glow = plan.a * plan.a;
+      float street = smoothstep(0.42, 0.24, max(plan.r, max(plan.g, plan.b)));
+      vec3 lamp = mix(mix(vec3(0.42, 0.58, 0.95), vec3(1.00, 0.36, 0.62), smoothstep(-0.03, 0.12, plan.r - plan.b)), vec3(1.00, 0.62, 0.26), street);
+      col += lamp * glow * nightP * mix(0.20, 0.75, smoothstep(1.5, 25.0, camAltKm));
     }
   }
 
@@ -2760,7 +2817,7 @@ pub fn road_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vUvKind;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vFarAlpha;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{OVER_GROUND_GLSL}\n{}",
         r#"
 void main() {
   vec3 wPos = aPos + uCellOffset;
@@ -2784,7 +2841,7 @@ void main() {
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
   vFarAlpha = farAlpha;
-  gl_Position = uViewProj * vec4(wPos, 1.0);
+  gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
 "#
     )
@@ -2968,7 +3025,8 @@ void main() {
       float poolPeriod = (kind == 1 || kind == 2) ? 34.0 : 44.0;
       float phase = abs(fract(vM / poolPeriod) - 0.5) * 2.0;
       float pool = pow(1.0 - smoothstep(0.0, 0.90, phase), 1.8);
-      float farBoost = mix(0.14, 1.10, smoothstep(95.0, 320.0, camDist));
+      // From afar the lamps merge into glowing lines
+      float farBoost = mix(0.14, 1.10, smoothstep(95.0, 320.0, camDist)) + 3.4 * smoothstep(400.0, 1500.0, camDist);
       vec3 lampTint = (kind == 1 || kind == 2 || kind == 6) ? vec3(1.00, 0.82, 0.52) : vec3(1.00, 0.68, 0.30);
       col += (albedo * 1.10 + vec3(0.03, 0.022, 0.01)) * lampTint * (0.18 + 0.82 * pool) * night * farBoost;
 
@@ -3023,6 +3081,52 @@ void main() {
     )
 }
 
+/// People (`seamoon_core::person`): which parts of the mesh somebody wears, how their limbs swing, and colours.
+const PERSON_GLSL: &str = r#"
+int personBits(float code, int at, int mask) { return (int(code + 0.5) >> at) & mask; }
+
+bool personPart(float shown, float code) {
+  if (shown < 0.5) return true;
+  int s = int(shown + 0.5);
+  int f = s >> 5;
+  int v = f == 1 ? personBits(code, 6, 7) : f == 2 ? personBits(code, 12, 3) : f == 3 ? personBits(code, 14, 3) : personBits(code, 16, 3);
+  return ((s >> v) & 1) == 1;
+}
+
+// `pose`: 0 walking, -1 standing, 0..1 sitting down, below -2 a stride of its own: reach -pose - 2 at `phase`
+vec3 personPose(vec3 p, inout vec3 n, float flag, float code, float pose, float phase, float time) {
+  if (p.y < 1.43) p.xz *= 0.90 + 0.09 * float(personBits(code, 19, 3));
+  if (flag > -20.5) return p;
+  bool arm = flag > -22.5;
+  float sgn = (flag > -21.5 || (flag < -23.5)) ? -1.0 : 1.0;
+  float sit = clamp(pose, 0.0, 1.0);
+  float ang = pose < -1.5 ? sin(phase) * (-pose - 2.0) : pose < -0.5 ? 0.0 : sin(time * 7.2 + phase) * 0.46 * (1.0 - sit);
+  ang = ang * sgn * (arm ? 0.8 : 1.0) - (arm ? 0.75 : 1.38) * sit;
+  float py = arm ? 1.34 : 0.78;
+  float ca = cos(ang), sa = sin(ang), dy = p.y - py;
+  n = vec3(n.x, n.y * ca - n.z * sa, n.y * sa + n.z * ca);
+  return vec3(p.x, py + dy * ca - p.z * sa, dy * sa + p.z * ca);
+}
+
+vec3 personColour(vec3 enc, float code, vec3 top) {
+  const vec3 SKINS[6] = vec3[6](vec3(0.90, 0.72, 0.60), vec3(0.85, 0.65, 0.51), vec3(0.74, 0.53, 0.38), vec3(0.56, 0.37, 0.25), vec3(0.38, 0.24, 0.16), vec3(0.25, 0.16, 0.11));
+  const vec3 HAIRS[8] = vec3[8](vec3(0.045, 0.04, 0.045), vec3(0.12, 0.075, 0.05), vec3(0.26, 0.15, 0.08), vec3(0.68, 0.50, 0.24), vec3(0.46, 0.15, 0.06), vec3(0.42, 0.42, 0.43), vec3(0.78, 0.78, 0.77), vec3(0.72, 0.20, 0.50));
+  const vec3 LEGS[8] = vec3[8](vec3(0.08, 0.11, 0.22), vec3(0.05, 0.05, 0.065), vec3(0.17, 0.29, 0.50), vec3(0.32, 0.33, 0.36), vec3(0.55, 0.45, 0.29), vec3(0.28, 0.18, 0.11), vec3(0.80, 0.79, 0.75), vec3(0.38, 0.09, 0.14));
+  const vec3 EXTRA[8] = vec3[8](vec3(0.30, 0.17, 0.09), vec3(0.09, 0.10, 0.12), vec3(0.62, 0.12, 0.12), vec3(0.12, 0.27, 0.52), vec3(0.72, 0.58, 0.36), vec3(0.13, 0.36, 0.23), vec3(0.76, 0.74, 0.69), vec3(0.85, 0.52, 0.10));
+  int m = int(enc.b + 0.5);
+  bool bare = (m == 7 && personBits(code, 12, 3) != 0) || (m == 8 && personBits(code, 18, 1) == 1);
+  vec3 bottom = LEGS[personBits(code, 9, 7)];
+  vec3 c = (m == 0 || bare) ? SKINS[min(personBits(code, 0, 7), 5)]
+    : m == 1 ? HAIRS[personBits(code, 3, 7)]
+    : (m == 2 || m == 8) ? top
+    : (m == 3 || m == 7) ? bottom
+    : m == 4 ? vec3(0.09, 0.075, 0.07)
+    : m == 5 ? EXTRA[(personBits(code, 9, 7) * 3 + personBits(code, 3, 7) + personBits(code, 0, 7)) & 7]
+    : vec3(0.03);
+  return c * enc.r;
+}
+"#;
+
 /// Instanced Living-City & 3rd-Person Voxel Actor Vertex Shader (Cars, Buses, Trucks, Trains, Pedestrians, Player Buggy & Airplane).
 pub fn actor_vs() -> String {
     format!(
@@ -3038,7 +3142,7 @@ pub fn actor_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColFlag;\nout float vPhase;\nout float vMorphGlow;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PERSON_GLSL}\n{OVER_GROUND_GLSL}\n{}",
         r#"
 void main() {
   vec3 fwd = normalize(iFwdPhase.xyz);
@@ -3049,11 +3153,18 @@ void main() {
   vec3 lp = aPos;
   vec3 ln = aNormal;
   float flag = aColFlag.a;
+  bool person = flag < -19.5;
+  if (person && !personPart(aColFlag.g, iUpPad.w)) {
+    gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+    return;
+  }
 
   // Smooth GPU-animated bi-parting train/bus sliding doors (`flag = -11 / -12`),
   // hinged swinging car doors (`flag = -10`), Boids bird wings (`flag = -8 / -9`),
   // PlayerBuggy spinning/steering wheels (`flag = -4..-7`), and walking/sitting citizens (`flag = -2 / -3`)!
-  if (flag < -10.5) {
+  if (person) {
+    lp = personPose(lp, ln, flag, iUpPad.w, iTintPad.w, iFwdPhase.w, uPlanetUpTime.w);
+  } else if (flag < -10.5) {
     float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
     float slideDir = (flag < -11.5) ? 1.0 : -1.0;
     lp.z += slideDir * doorOpen * 0.68;
@@ -3095,24 +3206,10 @@ void main() {
       ln = vec3(ln.x * cy + ln.z * sy, ln.y, -ln.x * sy + ln.z * cy);
     }
     lp = vec3(wx, wy, wz) + rel;
-  } else if (flag < -1.5) {
-    float sgn = (flag < -2.5) ? -1.0 : 1.0;
-    float sitAmt = clamp(iTintPad.w, 0.0, 1.0);
-    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : (0.48 * (1.0 - sitAmt));
-    float walkAng = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
-    float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
-    // Seated / boarding pose bends legs forward onto car floor & arms toward steering wheel!
-    float sitAng = (lp.y > 0.79) ? (-0.75 * sitAmt) : (-1.38 * sitAmt);
-    float ang = walkAng + sitAng;
-    float dy = lp.y - pivotY;
-    float ca = cos(ang), sa = sin(ang);
-    lp.y = pivotY + dy * ca - lp.z * sa;
-    lp.z = dy * sa + lp.z * ca;
-    ln = vec3(ln.x, ln.y * ca - ln.z * sa, ln.y * sa + ln.z * ca);
   }
 
   // Smooth GPU-animated 3D Buggy <-> Airplane mechanical transformation (`iUpPad.w`)!
-  float morph = iUpPad.w;
+  float morph = flag < -19.5 ? 0.0 : iUpPad.w;
   float morphGlow = 0.0;
   if (morph > 0.001) {
     // PlayerAirplane unfolding from Buggy hull (`m = 0 -> folded`, `m = 1 -> full swept jet`)
@@ -3161,10 +3258,10 @@ void main() {
   vec3 wNorm = normalize(right * ln.x + trueUp * ln.y + fwd * ln.z);
 
   vec3 col = aColFlag.rgb;
-  if (flag < -0.5 && flag > -1.5) {
+  if (person) {
+    col = personColour(aColFlag.rgb, iUpPad.w, iTintPad.rgb);
+  } else if (flag < -0.5 && flag > -1.5) {
     col *= iTintPad.rgb; // painted car/bus/truck/train/jacket/animal/hull body!
-  } else if (flag < -1.5 && flag > -3.5 && aPos.y > 0.79) {
-    col *= iTintPad.rgb; // painted pedestrian sleeves!
   } else if (flag < -7.5 && flag > -9.5 && abs(aPos.x) < 0.85) {
     col *= iTintPad.rgb; // bird inner-wing plumage tint (dark wingtips stay crisp)!
   } else if (flag < -9.5 && flag > -10.5 && aPos.y < 0.96) {
@@ -3191,7 +3288,7 @@ void main() {
   vMorphGlow = morphGlow;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
-  gl_Position = uViewProj * vec4(wPos, 1.0);
+  gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
 "#
     )
@@ -3588,7 +3685,7 @@ void main() {
   } else if (emisFlag > 1.5) {
     // Live 16-second orthogonal Traffic Light cycle (`2/3/4` = Phase-0 R/Y/G, `5/6/7` = Phase-1 R/Y/G)!
     int sigId = int(floor(emisFlag + 0.5));
-    float cyc = fract(uPlanetUpTime.w / 16.0);
+    float cyc = fract(uPlanetUpTime.w / 32.0);
     bool isLit = false;
     if (sigId == 4) {
       isLit = cyc < 0.42;
@@ -4742,9 +4839,13 @@ pub fn shadow_actor_vs() -> String {
          layout(location = 5) in vec4 iUpPad;\n\
          layout(location = 6) in vec4 iTintPad;\n\
          {FRAME_UBO_GLSL}\n\
-         uniform mat4 uLightVP;\n{}",
+         uniform mat4 uLightVP;\n{PERSON_GLSL}\n{}",
         r#"
 void main() {
+  if (aColFlag.a < -19.5 && !personPart(aColFlag.g, iUpPad.w)) {
+    gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+    return;
+  }
   vec3 fwd = normalize(iFwdPhase.xyz);
   vec3 up0 = normalize(iUpPad.xyz);
   vec3 right = normalize(cross(fwd, up0));
@@ -4752,7 +4853,10 @@ void main() {
 
   vec3 lp = aPos;
   float flag = aColFlag.a;
-  if (flag < -10.5) {
+  if (flag < -19.5) {
+    vec3 ln = vec3(0.0);
+    lp = personPose(lp, ln, flag, iUpPad.w, iTintPad.w, iFwdPhase.w, uPlanetUpTime.w);
+  } else if (flag < -10.5) {
     float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
     float slideDir = (flag < -11.5) ? 1.0 : -1.0;
     lp.z += slideDir * doorOpen * 0.68;
@@ -4788,21 +4892,9 @@ void main() {
       rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
     }
     lp = vec3(wx, wy, wz) + rel;
-  } else if (flag < -1.5) {
-    float sgn = (flag < -2.5) ? -1.0 : 1.0;
-    float sitAmt = clamp(iTintPad.w, 0.0, 1.0);
-    float strideAmp = (iTintPad.w < -0.5) ? 0.0 : (0.48 * (1.0 - sitAmt));
-    float walkAng = sin(uPlanetUpTime.w * 7.2 + iFwdPhase.w) * strideAmp * sgn;
-    float pivotY = (lp.y > 0.79) ? 1.32 : 0.78;
-    float sitAng = (lp.y > 0.79) ? (-0.75 * sitAmt) : (-1.38 * sitAmt);
-    float ang = walkAng + sitAng;
-    float dy = lp.y - pivotY;
-    float ca = cos(ang), sa = sin(ang);
-    lp.y = pivotY + dy * ca - lp.z * sa;
-    lp.z = dy * sa + lp.z * ca;
   }
 
-  float morph = iUpPad.w;
+  float morph = flag < -19.5 ? 0.0 : iUpPad.w;
   if (morph > 0.001) {
     float m = clamp(morph, 0.0, 1.0);
     float wOpen = smoothstep(0.14, 0.94, m);

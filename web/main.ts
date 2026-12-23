@@ -1,5 +1,6 @@
 import init, { SeamoonEngine } from './pkg/seamoon_web.js';
 import { NavMapOverlay } from './navMap';
+import { MODE, Ui } from './ui';
 
 const params = new URLSearchParams(location.search);
 const isLocalHost =
@@ -21,16 +22,8 @@ if (isTouchDevice) {
 
 const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement;
 const hudEl = document.getElementById('hud') as HTMLDivElement;
-const helpBarEl = document.getElementById('help-bar') as HTMLDivElement;
 const reticleEl = document.getElementById('reticle') as SVGElement;
 const errBanner = document.getElementById('err-banner') as HTMLDivElement;
-const FLIGHT_HELP_TEXT =
-  'クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / N: 宇宙ステーション / K: 月面都市 / U: 次の都市 / T: 時間 / V: 画質 / M: 地図 / H: 詳細';
-const CRUISE_HELP_TEXT =
-  'W/S: 機首上下 / A・D: ロール旋回 / Z・X: ラダー / E・Q: スロットル / Shift: AB / G・B: バギーへ変形 / F: 視点切替 / C: 解除 / T: 時間 / M: 地図';
-const BUGGY_HELP_TEXT =
-  'W: アクセル / S: ブレーキ・後退 / A・D: ステア / Space: ドリフト / Shift: ターボ / G・C: 飛行機へ変形 / F: 視点切替 / B: 解除 / T: 時間 / M: 地図';
-
 function showError(err: unknown) {
   errBanner.style.display = 'block';
   errBanner.textContent = `Seamoon WebGL2/WASM Error:\n${String(err)}`;
@@ -79,7 +72,7 @@ async function boot() {
   applyCanvasSize();
 
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
-  // One worker for terrain tiles, one for the much slower city cells. If either fails, build in place as before.
+  // One worker for terrain tiles, one for the much slower city cells and town plans. If either fails, build in place as before.
   const workers: Worker[] = [];
   const stopWorkers = (why: unknown) => {
     console.warn('Background world building disabled:', why);
@@ -112,7 +105,7 @@ async function boot() {
   function postJobs() {
     const jobs = engine.take_jobs();
     for (let i = 0; i < jobs.length && workers.length; i += 6) {
-      workers[jobs[i] === 3 ? 1 : 0].postMessage({ job: jobs.slice(i, i + 6), mobile: isTouchDevice });
+      workers[jobs[i] >= 3 ? 1 : 0].postMessage({ job: jobs.slice(i, i + 6), mobile: isTouchDevice });
     }
   }
 
@@ -142,47 +135,44 @@ async function boot() {
   }
   if (params.get('mode') === 'cruise') engine.toggle_cruise();
   else if (params.get('mode') === 'buggy') engine.toggle_buggy();
+  else if (params.get('mode') === 'walk') engine.toggle_walk();
   else if (params.get('mode') === 'voyage') engine.toggle_voyage();
 
   window.addEventListener('resize', () => applyCanvasSize(engine));
 
   // ---- Input State ----
   const keys = new Set<string>();
-  let showDetails = !isTouchDevice;
+  let showDetails = params.get('details') === '1';
   let stickX = 0;
   let stickY = 0;
   let touchUp = false;
   let touchDown = false;
   let touchBoost = false;
+  let touchRoll = 0;
+
+  const ui = new Ui({
+    engine, navMap, touch: isTouchDevice,
+    quality: () => quality,
+    setQuality: (q) => { quality = q; engine.set_quality(q); applyCanvasSize(engine); },
+    details: () => showDetails,
+    setDetails: (on) => { showDetails = on; },
+  });
 
   // Desktop keyboard & pointer lock
+  const typing = (e: Event) => e.target instanceof HTMLInputElement;
+  const inPanel = (e: Event) => e.target instanceof Element && e.target.closest('.panel') !== null;
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Space' || e.code.startsWith('Arrow')) {
-      e.preventDefault();
-    }
-    if (e.repeat) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (typing(e) && e.code !== 'Escape') return;
+    // Inside a panel Tab, Enter, Space and the arrows belong to its buttons
+    if (inPanel(e) && ['Tab', 'Enter', 'Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) return;
+    if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
+    if (e.repeat || ui.key(e.code)) return;
     keys.add(e.code);
-    switch (e.code) {
-      case 'KeyC': engine.toggle_cruise(); syncButtons(); break;
-      case 'KeyB': engine.toggle_buggy(); syncButtons(); break;
-      case 'KeyG': engine.transform_craft(); syncButtons(); break;
-      case 'KeyF': engine.toggle_third_person(); syncButtons(); break;
-      case 'KeyP': engine.toggle_voyage(); syncButtons(); break;
-      case 'KeyL': engine.toggle_auto_level(); syncButtons(); break;
-      case 'KeyN': engine.goto_next_structure(false); syncButtons(); break;
-      case 'KeyK': engine.goto_next_structure(true); syncButtons(); break;
-      case 'KeyU': engine.goto_next_city(); syncButtons(); break;
-      case 'KeyT': engine.cycle_sun_time(); break;
-      case 'KeyV':
-        quality = engine.cycle_quality();
-        applyCanvasSize(engine);
-        break;
-      case 'KeyH': showDetails = !showDetails; break;
-      case 'KeyM': navMap.toggle(); syncButtons(); break;
-      case 'BracketLeft': engine.set_sun_elev(6.0); break;
-      case 'BracketRight': engine.set_sun_elev(38.0); break;
-    }
+    if (e.code === 'BracketLeft') engine.set_sun_elev(6.0);
+    else if (e.code === 'BracketRight') engine.set_sun_elev(38.0);
   });
+  window.addEventListener('blur', () => keys.clear());
   window.addEventListener('keyup', (e) => keys.delete(e.code));
 
   canvas.addEventListener('click', () => {
@@ -198,68 +188,9 @@ async function boot() {
   });
 
   window.addEventListener('wheel', (e) => {
+    if (inPanel(e)) return;
     engine.adjust_speed_mult(e.deltaY < 0 ? 1.25 : 0.8);
   }, { passive: true });
-
-  // ---- Mobile Dual-Thumb Touch UI ----
-  const btnVoyage = document.getElementById('btn-voyage')!;
-  const btnStation = document.getElementById('btn-station')!;
-  const btnMoonCity = document.getElementById('btn-mooncity')!;
-  const btnCity = document.getElementById('btn-city')!;
-  const btnCruise = document.getElementById('btn-cruise')!;
-  const btnBuggy = document.getElementById('btn-buggy')!;
-  const btnTransform = document.getElementById('btn-transform')!;
-  const btnCam = document.getElementById('btn-cam')!;
-  const btnClouds = document.getElementById('btn-clouds')!;
-  const btnLevel = document.getElementById('btn-level')!;
-  const btnTime = document.getElementById('btn-time')!;
-  const btnQuality = document.getElementById('btn-quality')!;
-  const btnMap = document.getElementById('btn-map')!;
-  const btnDetails = document.getElementById('btn-details')!;
-  const actUpEl = document.getElementById('act-up')!;
-  const actDownEl = document.getElementById('act-down')!;
-  const actBoostEl = document.getElementById('act-boost')!;
-
-  const syncButtons = () => {
-    const mode = engine.mode_id();
-    const isCruise = mode === 1;
-    const isBuggy = mode === 2;
-    btnCruise.classList.toggle('active', isCruise);
-    btnBuggy.classList.toggle('active', isBuggy);
-    btnTransform.classList.toggle('active', isCruise || isBuggy);
-    btnTransform.textContent = isBuggy ? '✈ 変形' : isCruise ? '🚗 変形' : '変形';
-    btnVoyage.classList.toggle('active', mode === 3);
-    btnCam.classList.toggle('active', engine.third_person());
-    btnCam.textContent = engine.third_person() ? '3人称' : '1人称';
-    btnClouds.classList.toggle('active', engine.clouds_enabled());
-    btnLevel.classList.toggle('active', engine.auto_level_active());
-    btnMap.classList.toggle('active', navMap.isVisible());
-    btnDetails.classList.toggle('active', showDetails);
-    reticleEl.classList.toggle('show', isCruise && !engine.third_person());
-    helpBarEl.textContent = isBuggy ? BUGGY_HELP_TEXT : isCruise ? CRUISE_HELP_TEXT : FLIGHT_HELP_TEXT;
-    actUpEl.textContent = isBuggy ? '🔥 ドリフト' : isCruise ? '⬆ 推力+' : '↑ 上昇';
-    actDownEl.textContent = isBuggy ? '🛑 ブレーキ' : isCruise ? '⬇ 推力-' : '↓ 下降';
-    actBoostEl.textContent = isBuggy ? '⚡ ターボ' : isCruise ? '🔥 AB' : '⚡ 加速';
-  };
-  syncButtons();
-
-  btnVoyage.addEventListener('click', () => { engine.toggle_voyage(); syncButtons(); });
-  btnStation.addEventListener('click', () => { engine.goto_next_structure(false); syncButtons(); });
-  btnMoonCity.addEventListener('click', () => { engine.goto_next_structure(true); syncButtons(); });
-  btnCity.addEventListener('click', () => { engine.goto_next_city(); syncButtons(); });
-  btnCruise.addEventListener('click', () => { engine.toggle_cruise(); syncButtons(); });
-  btnBuggy.addEventListener('click', () => { engine.toggle_buggy(); syncButtons(); });
-  btnTransform.addEventListener('click', () => { engine.transform_craft(); syncButtons(); });
-  btnCam.addEventListener('click', () => { engine.toggle_third_person(); syncButtons(); });
-  btnClouds.addEventListener('click', () => { engine.toggle_clouds(); syncButtons(); });
-  btnLevel.addEventListener('click', () => { engine.toggle_auto_level(); syncButtons(); });
-  btnTime.addEventListener('click', () => { engine.cycle_sun_time(); });
-  btnQuality.addEventListener('click', () => {
-    quality = engine.cycle_quality();
-    applyCanvasSize(engine);
-  });
-  btnMap.addEventListener('click', () => { navMap.toggle(); syncButtons(); });
-  btnDetails.addEventListener('click', () => { showDetails = !showDetails; syncButtons(); });
 
   // Left Analog Stick
   const stickZone = document.getElementById('stick-zone')!;
@@ -339,6 +270,8 @@ async function boot() {
   bindHold('act-up', (v) => { touchUp = v; });
   bindHold('act-down', (v) => { touchDown = v; });
   bindHold('act-boost', (v) => { touchBoost = v; });
+  bindHold('act-roll-l', (v) => { touchRoll = v ? -1 : 0; });
+  bindHold('act-roll-r', (v) => { touchRoll = v ? 1 : 0; });
   document.getElementById('act-speed')!.addEventListener('click', () => engine.adjust_speed_mult(2.0));
 
   // Floating label over the closest station / lunar city
@@ -480,15 +413,16 @@ async function boot() {
     const tFrame0 = performance.now();
 
     const mode = engine.mode_id();
-    const isBuggy = mode === 2;
+    const isBuggy = mode === MODE.buggy;
+    const isWalk = mode === MODE.walk;
     let kf = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
     if (isBuggy && touchDown) kf = -1;
     const ks = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    const kv = (keys.has('KeyE') || (!isBuggy && keys.has('Space')) ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
-             + (!isBuggy && touchUp ? 1 : 0) - (!isBuggy && touchDown ? 1 : 0);
-    const kr = (keys.has('KeyZ') ? -1 : 0) + (keys.has('KeyX') ? 1 : 0);
+    const kv = (keys.has('KeyE') || (!isBuggy && !isWalk && keys.has('Space')) ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
+             + (!isBuggy && !isWalk && touchUp ? 1 : 0) - (!isBuggy && !isWalk && touchDown ? 1 : 0);
+    const kr = (keys.has('KeyZ') ? -1 : 0) + (keys.has('KeyX') ? 1 : 0) + touchRoll;
     const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || touchBoost;
-    const handbrake = keys.has('Space') || (isBuggy && touchUp);
+    const handbrake = keys.has('Space') || ((isBuggy || isWalk) && touchUp);
 
     engine.set_move_input(
       Math.max(-1, Math.min(1, kf + stickY)),
@@ -508,6 +442,7 @@ async function boot() {
 
     postJobs();
     updateMarker();
+    ui.update(now);
 
     let navMs = 0;
     hudTick++;
@@ -516,7 +451,8 @@ async function boot() {
       const tNav0 = performance.now();
       navMap.update(engine, now);
       navMs = performance.now() - tNav0;
-      syncButtons();
+      ui.sync();
+      reticleEl.classList.toggle('show', mode === MODE.plane && !engine.third_person());
     }
 
     if (enableLocalProfiler) {

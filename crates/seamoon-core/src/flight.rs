@@ -7,9 +7,12 @@ use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::moon_orbit::moon_position;
 use crate::road_net::SurfaceHit;
+use crate::hop::Hop;
+use crate::settlement::CityHubInfo;
 use crate::structures::{all_structures, StructureKind, StructureWorld, CITY_R};
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::vehicle::{VehicleInput, VehicleState};
+use crate::walker::{WalkInput, WalkerState};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +21,9 @@ pub enum FlightMode {
     Cruise = 1,
     Buggy = 2,
     Voyage = 3,
+    Walk = 4,
+    /// On the way to a town.
+    Hop = 5,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,6 +47,8 @@ struct VoyageState {
     target_pos: DVec3,
     target_dir: DVec3,
     coast_dir: DVec3,
+    /// Town to go on to once back on Earth.
+    then: Option<CityHubInfo>,
 }
 
 /// 2nd-Order Spring-Damper 3rd-Person Chase Camera shared seamlessly across Buggy, Airplane,
@@ -221,6 +229,7 @@ pub struct FlightSim {
     pub cruise_yaw_rate: f64,
     pub cruise_pitch_rad: f64,
     pub vehicle: VehicleState,
+    pub walker: WalkerState,
     pub aero: AeroAircraftState,
     pub third_person: bool,
     /// Smooth Buggy (`0.0`) ⇄ Airplane (`1.0`) 3D mechanical transformation morph factor!
@@ -245,6 +254,9 @@ pub struct FlightSim {
     turn_axis_vel: DVec3,
 
     voyage: Option<VoyageState>,
+    hop: Option<Hop>,
+    /// The last automatic flight reached its end.
+    pub arrived: bool,
 }
 
 impl FlightSim {
@@ -268,6 +280,7 @@ impl FlightSim {
             cruise_yaw_rate: 0.0,
             cruise_pitch_rad: -0.04,
             vehicle: VehicleState::default(),
+            walker: WalkerState::default(),
             aero: AeroAircraftState::default(),
             third_person: true,
             transform_morph: 0.0,
@@ -285,6 +298,8 @@ impl FlightSim {
             prev_fwd: DVec3::new(0.0, 0.0, -1.0),
             turn_axis_vel: DVec3::ZERO,
             voyage: None,
+            hop: None,
+            arrived: false,
         };
         // Default spawn: Earth forested coastal ridge (lat 61.70, lon 190.65) looking up at the Moon!
         s.spawn_earth_looking_at_moon(61.70, 190.65, 360.0);
@@ -542,8 +557,103 @@ impl FlightSim {
             FlightMode::Voyage => {
                 self.start_voyage();
             }
-            FlightMode::Free => {}
+            FlightMode::Walk => {
+                let (on_moon, mc) = (self.on_moon, self.moon_center);
+                self.enter_walk_with_surface(&|p: DVec3, _alt: f64| Self::default_surface_hit(p, on_moon, mc));
+            }
+            FlightMode::Free | FlightMode::Hop => {}
         }
+    }
+
+    /// Rise, fly over to a town and hover in front of it. From the Moon, back to Earth first.
+    pub fn fly_to(&mut self, hub: CityHubInfo) {
+        if self.on_moon || self.cam_abs.len() > R_EARTH * 6.0 {
+            self.set_mode(FlightMode::Free);
+            self.on_moon = true;
+            self.start_voyage();
+            if let Some(v) = &mut self.voyage {
+                v.then = Some(hub);
+            }
+            return;
+        }
+        // The hour of the day comes along
+        let up = self.local_up();
+        let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
+        let sun = self.sun_dir_world;
+        self.sun_elev_deg = sun.dot(up).clamp(-1.0, 1.0).asin().to_degrees();
+        self.sun_azimuth_deg = sun.dot(east).atan2(sun.dot(up.cross(east))).to_degrees().rem_euclid(360.0);
+        self.voyage = None;
+        self.mode = FlightMode::Hop;
+        self.hop = Some(Hop::new(self.cam_abs, self.quat, hub));
+    }
+
+    fn step_hop(&mut self, dt: f64) {
+        let Some(hop) = &mut self.hop else {
+            self.mode = FlightMode::Free;
+            return;
+        };
+        let (pos, q, done) = hop.step(dt);
+        self.cam_abs = pos;
+        self.quat = q;
+        self.sync_world_sun_from_local();
+        self.arrived = done;
+        if done {
+            self.hop = None;
+            self.mode = FlightMode::Free;
+        }
+    }
+
+    pub fn hop_label(&self) -> Option<String> {
+        self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop).map(|h| h.label())
+    }
+
+    /// Where the player is: the vehicle, the walker or the camera itself.
+    pub fn player_pos(&self) -> DVec3 {
+        match self.mode {
+            FlightMode::Buggy if self.vehicle.pos_abs.len_sq() > 1.0 => self.vehicle.pos_abs,
+            FlightMode::Cruise if self.aero.pos_abs.len_sq() > 1.0 => self.aero.pos_abs,
+            FlightMode::Walk => self.walker.pos_abs,
+            _ => self.cam_abs,
+        }
+    }
+
+    /// Go on foot from here; out of the buggy by the door on the right.
+    pub fn enter_walk_with_surface<F>(&mut self, surface_fn: &F)
+    where
+        F: Fn(DVec3, f64) -> SurfaceHit,
+    {
+        let (world, on_moon, mc) = (self.load_structures(), self.on_moon, self.moon_center);
+        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
+        let up = self.local_up();
+        let mut from = self.player_pos();
+        let mut fwd = self.cam_fwd();
+        if self.mode == FlightMode::Buggy {
+            fwd = self.vehicle.fwd;
+            from = from.add(fwd.cross(up).normalize().scale(1.9)).add(up.scale(0.4));
+        }
+        self.mode = FlightMode::Walk;
+        self.voyage = None;
+        self.walker.reset_at(from, fwd, on_moon, mc, surface_fn);
+        let (pos, view, up) = self.walker.camera(1.0, self.third_person, on_moon, mc, surface_fn, &|_: DVec3, _: f64, _: f64, _: bool| None);
+        self.cam_abs = pos;
+        self.look_along(view, up);
+        self.refresh_altitude();
+    }
+
+    fn step_walk<FS, FO>(&mut self, dt: f64, inp: &InputState, surface_fn: &FS, obstacle_fn: &FO)
+    where
+        FS: Fn(DVec3, f64) -> SurfaceHit,
+        FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
+    {
+        let w = WalkInput {
+            forward: inp.forward, strafe: inp.strafe, turn: inp.vertical, run: inp.boost, jump: inp.handbrake,
+            look_dx: inp.look_dx, look_dy: inp.look_dy,
+        };
+        let (third, on_moon, mc) = (self.third_person, self.on_moon, self.moon_center);
+        self.walker.step(dt, &w, third, on_moon, mc, surface_fn, obstacle_fn);
+        let (pos, view, up) = self.walker.camera(dt, third, on_moon, mc, surface_fn, obstacle_fn);
+        self.cam_abs = pos;
+        self.look_along(view, up);
     }
 
     pub fn toggle_mode(&mut self, target: FlightMode) {
@@ -576,6 +686,7 @@ impl FlightSim {
         };
 
         self.mode = FlightMode::Voyage;
+        self.arrived = false;
         self.voyage = Some(VoyageState {
             to_moon,
             stage: 0,
@@ -584,6 +695,7 @@ impl FlightSim {
             target_pos,
             target_dir,
             coast_dir: coast,
+            then: None,
         });
     }
 
@@ -662,6 +774,10 @@ impl FlightSim {
     {
         let (world, on_moon, mc) = (self.load_structures(), self.on_moon, self.moon_center);
         let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
+        if self.mode == FlightMode::Walk {
+            self.cam_abs = self.walker.pos_abs.add(self.local_up().scale(0.5));
+            self.look_along(self.walker.heading, self.local_up());
+        }
         self.mode = FlightMode::Buggy;
         self.voyage = None;
         self.transform_morph = 0.0;
@@ -909,6 +1025,7 @@ impl FlightSim {
             self.cam_abs = self.cam_abs.add(shift);
             self.origin = self.origin.add(shift);
             self.vehicle.pos_abs = self.vehicle.pos_abs.add(shift);
+            self.walker.pos_abs = self.walker.pos_abs.add(shift);
             self.aero.pos_abs = self.aero.pos_abs.add(shift);
             self.chase_spring.shift_origin(shift);
         }
@@ -927,12 +1044,16 @@ impl FlightSim {
             FlightMode::Cruise => self.step_cruise(dt, inp, surface_fn),
             FlightMode::Buggy => self.step_buggy(dt, inp, surface_fn, obstacle_fn),
             FlightMode::Voyage => self.step_voyage(dt),
+            FlightMode::Hop => self.step_hop(dt),
+            FlightMode::Walk => self.step_walk(dt, inp, surface_fn, obstacle_fn),
         }
 
         self.cur_speed_mps = if self.mode == FlightMode::Buggy {
             self.vehicle.speed_mps
         } else if self.mode == FlightMode::Cruise {
             self.aero.airspeed_mps
+        } else if self.mode == FlightMode::Walk {
+            self.walker.vel.len()
         } else {
             self.cam_abs.dist(prev_pos) / dt
         };
@@ -959,11 +1080,7 @@ impl FlightSim {
         self.refresh_altitude();
 
         // Advance real-time 3D Boids migratory bird flocks in Earth's sky (< 0.04 ms!)
-        let craft_pos = match self.mode {
-            FlightMode::Buggy if self.vehicle.pos_abs.len_sq() > 1.0 => self.vehicle.pos_abs,
-            FlightMode::Cruise if self.aero.pos_abs.len_sq() > 1.0 => self.aero.pos_abs,
-            _ => self.cam_abs,
-        };
+        let craft_pos = self.player_pos();
         self.boids.step(dt, self.cam_abs, self.cam_fwd(), craft_pos, self.on_moon);
     }
 
@@ -1337,7 +1454,11 @@ impl FlightSim {
                     self.look_along(look_dir, local_up);
                     self.mode = FlightMode::Free;
                     self.voyage = None;
+                    self.arrived = true;
                     self.refresh_altitude();
+                    if let Some(hub) = v.then {
+                        self.fly_to(hub);
+                    }
                     return;
                 }
             }
@@ -1444,10 +1565,10 @@ impl FlightSim {
         // True AGL near plane — when flying/driving our 3rd-person Voxel Airplane or Buggy
         // (~8..22m ahead of chase camera!), cap near_plane <= 1.2m at ALL altitudes so the
         // player craft is NEVER clipped in high-altitude flight or stratospheric climbs!
-        let has_3p_craft = self.third_person && (self.mode == FlightMode::Cruise || self.mode == FlightMode::Buggy);
+        let has_3p_craft = self.third_person && matches!(self.mode, FlightMode::Cruise | FlightMode::Buggy | FlightMode::Walk);
         let eff_agl = if self.mode == FlightMode::Buggy {
             (self.altitude_m - self.vehicle.chassis_alt).abs().min(self.agl_m.abs())
-        } else if self.mode == FlightMode::Cruise && self.aero.on_ground {
+        } else if self.mode == FlightMode::Walk || self.mode == FlightMode::Cruise && self.aero.on_ground {
             2.0
         } else {
             // Station hulls count as ground too, or they would vanish behind a kilometre-scale near plane

@@ -24,7 +24,8 @@
 
 use crate::math::DVec3;
 use crate::noise::hash3a;
-use crate::road_net::{tangent_to_dir, CellRoadNetwork, CellTerrainCache, CityHubInfo};
+use crate::road_net::{tangent_to_dir, CellRoadNetwork, CellTerrainCache};
+use crate::settlement::CityHubInfo;
 use crate::street_props::PROP_VERTEX_STRIDE;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
@@ -1126,7 +1127,7 @@ pub fn build_cell_landmarks(
 
     // Railway lines are planned first and cannot dodge a landmark, so landmarks keep clear of them
     let half_cell_m = std::f64::consts::FRAC_PI_4 * R_EARTH / (1u64 << key.level) as f64;
-    let rails = crate::rail_net::plan_routes(city_hubs, cell_center, east, north, half_cell_m * 1.5);
+    let rails = crate::rail_net::plan_routes(city_hubs, cell_dir, east, north, half_cell_m * 1.5);
     // Strict inter-landmark separation: NEVER place two landmarks right next to each other in one city!
     let is_clear_fp = |x: f64, z: f64, rad: f64, min_gap: f64, fps: &[(f64, f64, f64)]| -> bool {
         fps.iter().all(|&(ox, oz, orad)| (x - ox).hypot(z - oz) >= (rad + orad + min_gap))
@@ -1134,98 +1135,20 @@ pub fn build_cell_landmarks(
     };
 
     // -------------------------------------------------------------------------
-    // 1. CITY-HUB ANCHORED TOURIST, CIVIC & INDUSTRIAL LANDMARKS
-    //    Spaced wide apart (`>= 450m` between major landmarks):
-    //    - ONLY ONE iconic tourist centerpiece per city hub (Tower OR Ferris Wheel OR Cathedral/Pagoda OR Arch/Clock)!
-    //    - One Stadium far across town on the opposite quadrant (`680..950m` away)!
-    //    - One heavy Industrial complex strictly in the distant industrial district (`1,180..1,600m`)!
-    //    - One outer infrastructure facility (`1,050..1,450m` orthogonal)!
+    // 1. The sights and works of the town plans standing in this cell
     // -------------------------------------------------------------------------
-    for hub in city_hubs {
-        if verts.len() / PROP_VERTEX_STRIDE >= max_verts {
-            break;
-        }
-        let h_seed = ((hub.dir.x * 1e5) as i32)
-            .wrapping_mul(73856093)
-            ^ ((hub.dir.z * 1e5) as i32).wrapping_mul(19349663);
-        let s_scale = (0.76 + 0.50 * hub.urban).clamp(0.82, 1.26);
-        let h_ref = if hub.dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
-        let h_east = h_ref.cross(hub.dir).normalize();
-        let h_north = hub.dir.cross(h_east).normalize();
-
-        let r0 = hash3a(0, 1, 7, h_seed);
-        let r1 = hash3a(0, 2, 13, h_seed);
-        let r2 = hash3a(0, 3, 29, h_seed);
-        let ind_ang = hub.industrial_angle;
-        // 4 well-separated quadrant slots per city hub (guaranteed >= 650m apart & clear of Central<->Outer rail line!)
-        // Central station sits at `ind_ang ± PI/2` (`+PI/2` when `r0 > 0.5`, else `-PI/2`); place Tourist Centerpiece
-        // strictly in the OPPOSITE hemisphere so mainline railway tracks NEVER slice through the Eiffel Tower!
-        let c_sign = if hash3a(0, 5, 11, h_seed) > 0.5 { 1.0 } else { -1.0 };
-        let slots: [(u8, f64, f64, f64); 4] = [
-            // 0: SINGLE Iconic Tourist Centerpiece per city (250..390m on opposite side from railway corridor!)
-            (0, ind_ang - c_sign * std::f64::consts::PI * (0.48 + 0.16 * r0), (250.0 + 140.0 * r1) * s_scale, 34.0),
-            // 1: Grand Oval Sports Stadium far across town (680..920m on opposite quadrant!)
-            (1, ind_ang + std::f64::consts::PI * (1.38 + 0.14 * r1), (680.0 + 240.0 * r2) * s_scale, 52.0),
-            // 3: Heavy Industrial Complex (Smokestacks OR Refinery) deep in Industrial Sector (1,180..1,560m!)
-            (3, ind_ang + (r0 - 0.5) * 0.22, (1180.0 + 380.0 * r1) * s_scale, 44.0),
-            // 5: Outer Suburban Infrastructure (ATC Tower / Solar Farm / Radio Telescope) on orthogonal fringe!
-            (5, ind_ang - 0.62 + (r2 - 0.5) * 0.18, (1040.0 + 360.0 * r0) * s_scale, 38.0),
-        ];
-
-        for &(slot_id, ang, dist_m, fp_rad) in &slots {
-            if verts.len() / PROP_VERTEX_STRIDE >= max_verts {
-                break;
-            }
-            let (sa, ca) = ang.sin_cos();
-            let s_dir = hub
-                .dir
-                .add(h_east.scale(ca * dist_m / R_EARTH))
-                .add(h_north.scale(sa * dist_m / R_EARTH))
-                .normalize();
-            if sphere_dir_to_tile_key(s_dir, key.level) != key {
+    for plan in &cache.plans {
+        let h_seed = plan.hub.seed();
+        for site in &plan.landmarks {
+            let ld = plan.dir_at(site.x, site.z);
+            if sphere_dir_to_tile_key(ld, key.level) != key {
                 continue;
             }
-
-            let rel0 = s_dir.scale(R_EARTH).sub(cell_center);
-            let base_x = rel0.dot(east);
-            let base_z = rel0.dot(north);
-
-            let mut chosen: Option<(f64, f64, f64)> = None;
-            for trial in 0..9i32 {
-                let (ox, oz) = if trial == 0 {
-                    (0.0, 0.0)
-                } else {
-                    let ta = (trial as f64) * 0.785398 + (slot_id as f64);
-                    let tr = 32.0 + ((trial / 4) as f64) * 28.0;
-                    (ta.cos() * tr, ta.sin() * tr)
-                };
-                let cx = base_x + ox;
-                let cz = base_z + oz;
-                // Strict >= 420m spacing between any two city landmarks!
-                if !is_clear_fp(cx, cz, fp_rad, 420.0, &footprints) {
-                    continue;
-                }
-                let gs = cache.sample(cx, cz);
-                if gs.h < 22.0 || gs.h > 920.0 || gs.slope > 0.145 || gs.river > 0.08 || gs.canyon > 0.12 {
-                    continue;
-                }
-                if !road_net.is_clear_of_roads(cx, cz, fp_rad * 0.72, 2.5) {
-                    continue;
-                }
-                let cd = tangent_to_dir(cell_dir, east, north, cx, cz);
-                let h_c = terrain_height(cd.x, cd.y, cd.z, 5.45);
-                if h_c < 22.0 || h_c > 920.0 {
-                    continue;
-                }
-                chosen = Some((cx, cz, h_c));
-                break;
-            }
-
-            let Some((lx, lz, lh)) = chosen else {
-                continue;
-            };
+            let (lx, lz) = crate::city_plan::dir_to_tangent(cell_dir, east, north, ld);
+            let lh = terrain_height(ld.x, ld.y, ld.z, 5.45);
+            let (slot_id, fp_rad) = (site.slot, site.radius);
             let yaw = hash3a(slot_id as i32, 0, 41, h_seed) * std::f64::consts::TAU;
-            let (origin, right, up, fwd, ld, _) =
+            let (origin, right, up, fwd, _, _) =
                 make_lm_frame(cell_dir, cell_center, east, north, lx, lz, Some(lh), yaw);
             let lat_deg = ld.y.clamp(-1.0, 1.0).asin().to_degrees();
             let lon_deg = ld.z.atan2(ld.x).to_degrees();
@@ -1257,7 +1180,6 @@ pub fn build_cell_landmarks(
                 }
                 1 => {
                     emit_stadium(&mut lb);
-                    access_points.push((lx, lz, false));
                 }
                 3 => {
                     if variant < 0.55 {
@@ -1265,7 +1187,6 @@ pub fn build_cell_landmarks(
                     } else {
                         emit_refinery_tanks(&mut lb, variant);
                     }
-                    access_points.push((lx, lz, true));
                 }
                 _ => {
                     if variant < 0.36 {
@@ -1275,7 +1196,6 @@ pub fn build_cell_landmarks(
                     } else {
                         emit_radar_observatory(&mut lb);
                     }
-                    access_points.push((lx, lz, false));
                 }
             }
             footprints.push((lx, lz, fp_rad));
@@ -1338,7 +1258,7 @@ pub fn build_cell_landmarks(
                     }
                 } else if h >= 20.0 && h <= 140.0 && best_wind.is_none() {
                     let gs = cache.sample(fx, fz);
-                    if gs.slope < 0.14 && gs.urban < 0.12 && gs.forest < 0.30 {
+                    if gs.slope < 0.14 && cache.town(d).1 > 1.2 && gs.forest < 0.30 {
                         best_wind = Some((fx, fz, h));
                     }
                 }
@@ -1912,7 +1832,8 @@ pub fn emit_kowloon_yokocho_quarter(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::road_net::{build_cell_road_network, collect_nearby_city_hubs};
+    use crate::road_net::build_cell_road_network;
+    use crate::settlement::collect_nearby_city_hubs;
     use crate::tiles::cube_to_sphere_dir;
 
     #[test]
@@ -1965,7 +1886,7 @@ mod tests {
     #[test]
     fn test_city_cell_generates_landmarks_and_footprints() {
         // Test across the city hub neighborhood around (44.365, -120.595) to confirm landmarks generate!
-        let ck = crate::road_net::city_cell_near(44.365, -120.595);
+        let ck = crate::settlement::city_cell_near(44.365, -120.595);
         let scale = 2.0 / ((1u64 << 13) as f64);
         let mut total_verts = 0usize;
         let mut total_fps = 0usize;
@@ -1981,7 +1902,7 @@ mod tests {
                 let v0 = -1.0 + (k.iy as f64) * scale;
                 let cd = cube_to_sphere_dir(k.face, u0 + scale * 0.5, v0 + scale * 0.5);
                 let cc = cd.scale(R_EARTH);
-                let (rnet, cache) = build_cell_road_network(k, cd, cc, false);
+                let (rnet, cache) = build_cell_road_network(k, cd, cc);
                 let hubs = collect_nearby_city_hubs(k);
                 let lm = build_cell_landmarks(k, &rnet, &cache, &hubs, cd, cc, 42, false);
                 total_verts += lm.verts.len() / PROP_VERTEX_STRIDE;

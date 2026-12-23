@@ -4,17 +4,18 @@
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use seamoon_core::citizen_sim::{CitizenWorldSim, SimCellRef};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
-    build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_living_actors, populate_trains, PrioritizedActors, TrainCell,
+    build_all_actor_meshes, pack_buggy_wheel_state, populate_trains, TrainCell,
     populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
     push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
     NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
-use seamoon_core::road_net::SurfaceHit;
+use seamoon_core::city_plan::dir_to_tangent;
+use seamoon_core::road_bed::FINE_M;
+use seamoon_core::road_net::{guardrail_push, SurfaceHit};
 use seamoon_core::scatter::{
     build_broadleaf_unit_mesh, build_conifer_unit_mesh,  build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
     TREE_VERTEX_STRIDE,
@@ -486,10 +487,11 @@ pub struct GpuScatterSystem {
     /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
-    /// Stateful autonomous citizen, goal-driven vehicle, parking lot, boarding & train-commuter simulator!
-    citizen_sim: CitizenWorldSim,
-    /// Scratch for the anonymous traffic of towns and cities.
-    traffic: PrioritizedActors,
+    /// The player's own figure among the pedestrians.
+    player_ped: Option<usize>,
+    /// Where and until when the lamp posts handed to the town's people hold.
+    posts_at: DVec3,
+    posts_due: u64,
     actors_origin: DVec3,
     has_actors_origin: bool,
     cache: HashMap<TileKey, CachedCell>,
@@ -536,8 +538,9 @@ impl GpuScatterSystem {
             bldg_lod: Self::near_bldg_lod_dist(mobile, 1),
             actors,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
-            citizen_sim: CitizenWorldSim::new(),
-            traffic: PrioritizedActors::default(),
+            player_ped: None,
+            posts_at: DVec3::ZERO,
+            posts_due: 0,
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
             cache: HashMap::with_capacity(320),
@@ -658,12 +661,34 @@ impl GpuScatterSystem {
         }
     }
 
+    /// The ground as drawn, shaped by roads and rails, and the distance to the nearest kerb. `raw` is its
+    /// natural height.
+    pub fn ground_by_road(&self, dir: DVec3, raw: f64) -> (f64, f64) {
+        let Some(cell) = self.cache.get(&sphere_dir_to_tile_key(dir, SCATTER_LEVEL)) else { return (raw, f64::MAX) };
+        let c = &cell.data.collider;
+        if c.bed.is_empty() {
+            return (raw, f64::MAX);
+        }
+        let (x, z) = dir_to_tangent(c.up, c.east, c.north, dir);
+        c.bed.grade(x, z, raw, FINE_M)
+    }
+
+    /// Which of the cells around a point can be asked for their ground.
+    pub fn ground_known(&self, dir: DVec3) -> u32 {
+        let (e, n) = seamoon_core::settlement::hub_frame(dir);
+        let r = 280.0 / R_EARTH;
+        [(0.0, 0.0), (r, r), (r, -r), (-r, r), (-r, -r)]
+            .iter()
+            .map(|o| sphere_dir_to_tile_key(dir.add(e.scale(o.0)).add(n.scale(o.1)).normalize(), SCATTER_LEVEL))
+            .fold(0, |m, k| m << 1 | self.cache.contains_key(&k) as u32)
+    }
+
     /// Query exact 3D drivable Earth surface height (terrain + asphalt roads + arched viaduct bridges!)
     /// at `pos_abs`, using `ref_alt_m` (vehicle's current altitude above sea level) to cleanly distinguish
     /// driving ON TOP of a viaduct vs driving UNDERNEATH a viaduct!
     pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {
         let dir = pos_abs.normalize();
-        let ground_raw = terrain_height(dir.x, dir.y, dir.z, 5.45);
+        let ground_raw = self.ground_by_road(dir, terrain_height(dir.x, dir.y, dir.z, FINE_M)).0;
         let ground_h = ground_raw.max(0.0);
 
         let mut best_deck: Option<(f64, bool, f64)> = None;
@@ -732,20 +757,14 @@ impl GpuScatterSystem {
 
     /// Update live moving voxel traffic (cars, buses, cargo trucks, articulated 4-car trains, walking pedestrians)
     /// AND the 3rd-person Voxel Player Buggy / Voxel Player Airplane every frame (<0.25 ms CPU)!
-    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32) {
+    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives) {
         for b in &mut self.actor_scratch {
             b.clear();
         }
         self.actors_origin = sim.origin;
         self.has_actors_origin = true;
         if !sim.on_moon && earth_alt_km < 2.4 {
-            let craft_abs = if sim.mode == FlightMode::Buggy && sim.vehicle.pos_abs.len_sq() > 1.0 {
-                sim.vehicle.pos_abs
-            } else if sim.mode == FlightMode::Cruise && sim.aero.pos_abs.len_sq() > 1.0 {
-                sim.aero.pos_abs
-            } else {
-                sim.cam_abs
-            };
+            let craft_abs = sim.player_pos();
 
             // Cell centres lie at sea level, so measure from there
             let cam_sea = sim.cam_abs.normalize().scale(R_EARTH);
@@ -765,41 +784,37 @@ impl GpuScatterSystem {
                 .collect();
             sorted_cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-            // 1. Stateful Autonomous Citizens, Goal-Driven Cars (Board -> Drive -> Park -> Alight),
-            //    Pedestrian Collision Avoidance & Synchronized Railway Station Commuters!
-            let cell_refs: Vec<SimCellRef<'_>> = sorted_cells
-                .iter()
-                .map(|&(_, k, c)| SimCellRef {
-                    key: k,
-                    center: c.center,
-                    collider: &c.data.collider,
-                    rail_tracks: &c.data.rail_tracks,
-                })
-                .collect();
-            self.citizen_sim.sync_cells(&cell_refs, sim.cam_abs, self.mobile);
-            self.citizen_sim.step(sim.sim_time, craft_abs);
-            self.citizen_sim.emit_visible_actors(
-                sim.cam_abs,
-                sim.origin,
-                self.mobile,
-                &mut self.actor_scratch,
-            );
-
-            // The persistent population is spread over 900 m, which leaves the streets around the player empty: fill
-            // those of towns, and even more those of neon cities, with passing traffic
-            self.traffic.clear();
-            for &(d_cell, _, cell) in &sorted_cells {
-                if d_cell < 1_900.0 && !cell.data.collider.segments.is_empty() {
-                    let c = &cell.data.collider;
-                    populate_cell_living_actors(
-                        cell.center, c.east, c.north, &c.segments, sim.cam_abs, sim.cam_fwd(), sim.origin, sim.sim_time,
-                        self.mobile, if cell.is_city { 2.5 } else { 1.5 }, &mut self.traffic,
-                    );
+            // 1. The people of the towns around, on their way to work, to the shops and home
+            let player = match sim.mode {
+                FlightMode::Buggy | FlightMode::Cruise => Some((craft_abs, 1.9)),
+                FlightMode::Walk => Some((craft_abs, seamoon_core::walker::BODY_R)),
+                _ => None,
+            };
+            if self.frame >= self.posts_due || self.posts_at.dist(sim.cam_abs) > 25.0 {
+                self.posts_due = self.frame + 40;
+                self.posts_at = sim.cam_abs;
+                for t in &mut lives.towns {
+                    let h = t.hub;
+                    let near = sorted_cells.iter().filter(|c| c.0 < 1100.0).flat_map(|&(_, _, c)| {
+                        let k = &c.data.collider;
+                        let eye = cam_sea.sub(c.center);
+                        let (ex, ez) = (eye.dot(k.east) as f32, eye.dot(k.north) as f32);
+                        k.cylinders
+                            .iter()
+                            .filter(move |p| (p.x - ex).abs() < 190.0 && (p.z - ez).abs() < 190.0 && p.radius < 1.2)
+                            .map(move |p| (c.center.add(k.east.scale(p.x as f64)).add(k.north.scale(p.z as f64)), p))
+                    });
+                    t.set_posts(near.map(|(q, p)| {
+                        let (x, z) = seamoon_core::city_plan::dir_to_tangent(h.dir, h.east, h.north, q.normalize());
+                        // Colliders are made for cars; a post itself is thinner
+                        [x as f32, z as f32, (p.radius * 0.55).max(0.1), p.base_h, p.top_h]
+                    }));
                 }
             }
-            self.traffic.yield_to(craft_abs.sub(sim.origin).to_f32(), &self.actor_scratch);
-            let (cars, peds) = if self.mobile { (40, 50) } else { (150, 180) };
-            self.traffic.flush_closest_to_buckets(cars, peds, &mut self.actor_scratch);
+            lives.step(sim.cam_abs, sim.sim_time, player);
+            for t in &lives.towns {
+                t.emit(sim.cam_abs, sim.origin, self.mobile, &mut self.actor_scratch);
+            }
 
             // 2. Trains, one per route, station to station
             let train_cells: Vec<TrainCell<'_>> = sorted_cells
@@ -849,6 +864,17 @@ impl GpuScatterSystem {
                     );
                 }
             }
+        }
+        self.player_ped = None;
+        if sim.third_person && sim.mode == FlightMode::Walk && sim.walker.cam_dist > 0.7 {
+            let (w, l) = (&sim.walker, seamoon_core::person::player_look());
+            let buf = &mut self.actor_scratch[ActorKind::Pedestrian as usize];
+            self.player_ped = Some(buf.len() / ACTOR_INSTANCE_STRIDE);
+            let up = sim.local_up();
+            let sink = if w.swimming { 0.15 } else { 0.0 };
+            push_actor_instance_full(
+                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code, l.top, -2.0 - w.swing as f32,
+            );
         }
         // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)
         if sim.third_person && (sim.mode == FlightMode::Buggy || sim.mode == FlightMode::Cruise) {
@@ -1021,7 +1047,15 @@ impl GpuScatterSystem {
             if cell.center.dist(pos_abs) > 1450.0 {
                 continue;
             }
-            if let Some((p, n)) = cell.data.collider.resolve_obstacles(pos_abs, car_alt_m, car_radius, on_bridge) {
+            if let Some((p, n)) = cell.data.collider.resolve_obstacles(pos_abs, car_alt_m, car_radius, false) {
+                total_push = total_push.add(p);
+                total_nrm = total_nrm.add(n);
+                hit = true;
+            }
+        }
+        if on_bridge {
+            let near = self.cache.values().filter(|c| c.center.dist(pos_abs) <= 1450.0).map(|c| &c.data.collider);
+            if let Some((p, n)) = guardrail_push(near, pos_abs, car_alt_m, car_radius) {
                 total_push = total_push.add(p);
                 total_nrm = total_nrm.add(n);
                 hit = true;
@@ -1032,17 +1066,26 @@ impl GpuScatterSystem {
         if self.has_actors_origin {
             let up = pos_abs.normalize();
             let car_rel = pos_abs.sub(self.actors_origin);
-            let kind_half_dims: [(usize, f64, f64); 5] = [
+            let kind_half_dims: [(usize, f64, f64); 6] = [
                 (ActorKind::Sedan as usize, 1.05, 2.25),
                 (ActorKind::Bus as usize, 1.30, 4.70),
                 (ActorKind::Truck as usize, 1.30, 4.15),
                 (ActorKind::TrainCar as usize, 1.55, 5.45),
                 (ActorKind::FreightCar as usize, 1.55, 5.45),
+                (ActorKind::Pedestrian as usize, 0.22, 0.16),
             ];
             for &(k_idx, hw, hd) in &kind_half_dims {
+                let people = k_idx == ActorKind::Pedestrian as usize;
+                // People jump aside for cars; only somebody on foot can bump into them
+                if people && !(0.2..0.6).contains(&car_radius) {
+                    continue;
+                }
                 let buf = &self.actor_scratch[k_idx];
                 let n = buf.len() / ACTOR_INSTANCE_STRIDE;
                 for i in 0..n {
+                    if people && self.player_ped == Some(i) {
+                        continue;
+                    }
                     let o = i * ACTOR_INSTANCE_STRIDE;
                     let a_rel = DVec3::new(buf[o] as f64, buf[o + 1] as f64, buf[o + 2] as f64);
                     let diff = car_rel.sub(a_rel);

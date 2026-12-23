@@ -51,7 +51,7 @@ impl VoxelMat {
 
 /// Functional urban planning zones.
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrbanZone {
     CommercialCore = 0,  // CBD high-rises & landmarks
     CommercialStrip = 1, // Arterial shopping streets, shophouses, civic markets
@@ -61,7 +61,7 @@ pub enum UrbanZone {
 
 /// 6 Regional architectural themes parameterized by `(lat_deg, lon_deg, elev_m, moisture)`.
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionStyle {
     AlpineHighland = 0, // Steep timber/plaster chalets, slate/snow-dusted roofs (elev > 280m)
     Nordic = 1,         // Falu red / ochre / coastal-blue timber walls, steep dark roofs (|lat| > 52)

@@ -1,21 +1,16 @@
-//! Procedural Connected Organic Road-Growth Simulator, Inter-City Expressways & 3D River Viaduct Bridges.
+//! Roads: vertex format, collision, terrain cache, and the geometry of ribbons, junctions, alleys and car parks.
 //!
-//! Architecture ("Clean Junctions, Watertight Mitered Ribbons, Connected Roads First"):
-//! 1. **Continuous Mitered Road Ribbons**: Shares averaged `(left, right)` vertices across every curve
-//!    vertex so curved boulevards & streets have ZERO V-notch gaps or overlapping cracks!
-//! 2. **Direction-Independent Unified Deck Height**: Every road meeting at `(x, z)` resolves to the
-//!    EXACT same elevation (using 1 `terrain_height` + isotropic slope lift), eliminating vertical steps!
-//! 3. **Flush 3D Asphalt Intersection Pads (`kind = 4.0`)**: Placed at every hub, T-junction & crossing
-//!    so incoming sidewalks and yellow centerlines terminate cleanly at the intersection boundary with
-//!    ZERO sidewalk walls slicing across asphalt and ZERO Z-fighting!
-//! 4. **Clean 52°–128° Organic Intersections & 100% Connected Graph**: Rejects acute spaghetti crossings,
-//!    connects shared L13 cell-border portals, and only emits streets whose endpoints connect cleanly!
+//! *Where* roads run is decided by `city_plan`; this module draws the part of them that one L13 cell owns.
+//! Ribbons share mitred vertices at every bend, every road meeting at a point takes the same height there, and
+//! ribbons end exactly at the sockets of the junction prefabs, so nothing gaps, overlaps or z-fights.
 
 use crate::hero_building::EnterableSpec;
 use crate::math::DVec3;
-use crate::noise::{grad_fbm3, hash3a};
-use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
-use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
+use crate::city_plan::{dir_to_tangent, gate_trunk, plans_near, trunks_near, ArmTo, CityPlan, MapZone};
+use crate::road_bed::{RoadBed, FINE_M};
+use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
+use crate::tiles::{sphere_dir_to_tile_key, TileKey};
+use std::rc::Rc;
 
 /// Road vertex stride: `pos3 + norm3 + u_across1 + v_along1 + kind1 = 9` floats (36 bytes).
 /// `kind`:
@@ -224,44 +219,6 @@ pub struct RailBarrierCollider {
     pub is_elevated: bool,
 }
 
-/// Destination category for autonomous citizens, parked/driven cars, and train commuters.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PoiKind {
-    Home = 0,
-    Commercial = 1,
-    Industrial = 2,
-    ShoppingMall = 3,
-    Station = 4,
-}
-
-/// A painted 3D parking stall (`駐車場`) belonging to a Shopping Mall, House, Building, or Station!
-#[derive(Clone, Copy, Debug)]
-pub struct ParkingBay {
-    /// Center of the parking stall in cell tangent meters `(x, z)` and exact surface elevation `h`.
-    pub x: f32,
-    pub z: f32,
-    pub h: f32,
-    /// Unit heading `(fx, fz)` pointing OUT of the bay toward the drive aisle / street.
-    pub fx: f32,
-    pub fz: f32,
-    /// Street/aisle connection point `(entry_x, entry_z)` where a car pulls onto the road.
-    pub entry_x: f32,
-    pub entry_z: f32,
-    /// Associated building/mall/station doorway `(walk_x, walk_z)` for the driver after alighting.
-    pub walk_x: f32,
-    pub walk_z: f32,
-    pub kind: PoiKind,
-}
-
-/// A walkable destination doorway / plaza (`家・商店・ビル・ショッピングモール・駅`) in cell tangent meters.
-#[derive(Clone, Copy, Debug)]
-pub struct WorldPoi {
-    pub x: f32,
-    pub z: f32,
-    pub h: f32,
-    pub kind: PoiKind,
-}
-
 /// Compact per-L13-cell 3D road deck, viaduct guardrail, building, rail, station, landmark, tree & prop collider.
 #[derive(Default)]
 pub struct CellRoadCollider {
@@ -276,10 +233,23 @@ pub struct CellRoadCollider {
     pub cylinders: Vec<CylinderCollider>,
     pub oriented_boxes: Vec<OrientedBoxCollider>,
     pub rail_barriers: Vec<RailBarrierCollider>,
-    /// Striped parking lot stalls across Shopping Malls, Houses, Offices & Train Stations!
-    pub parking_bays: Vec<ParkingBay>,
-    /// Walkable POIs (homes, shops, offices, shopping malls, stations) for autonomous citizen routing!
-    pub pois: Vec<WorldPoi>,
+    /// The shape of the ground along roads and rails.
+    pub bed: RoadBed,
+}
+
+/// Keep a car on the bridge deck it drives on. Decks run on from cell to cell and into each other, so the
+/// parapet only holds where no deck of any of the `cells` carries on: `(push, normal)`.
+pub fn guardrail_push<'a>(
+    cells: impl Iterator<Item = &'a CellRoadCollider>,
+    pos_abs: DVec3,
+    car_alt_m: f64,
+    car_radius: f64,
+) -> Option<(DVec3, DVec3)> {
+    cells
+        .filter_map(|c| c.deck_overhang(pos_abs, car_alt_m, car_radius))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .filter(|(over, _)| *over > 0.0)
+        .map(|(over, n)| (n.scale(over), n))
 }
 
 impl CellRoadCollider {
@@ -480,6 +450,30 @@ impl CellRoadCollider {
         (best, ceiling)
     }
 
+    /// How far a car sticks out over the edge of this cell's nearest bridge deck (negative: well on it),
+    /// and the way back.
+    fn deck_overhang(&self, pos_abs: DVec3, car_alt_m: f64, car_radius: f64) -> Option<(f64, DVec3)> {
+        let rel = pos_abs.sub(self.center);
+        let (px, pz) = (rel.dot(self.east), rel.dot(self.north));
+        let mut best: Option<(f64, DVec3)> = None;
+        for seg in self.segments.iter().filter(|s| s.is_bridge) {
+            let pad = seg.half_w + 4.5;
+            if px < seg.x0.min(seg.x1) - pad || px > seg.x0.max(seg.x1) + pad
+                || pz < seg.z0.min(seg.z1) - pad || pz > seg.z0.max(seg.z1) + pad
+            {
+                continue;
+            }
+            let (cx, cz, dist, t) = seg.closest_point_t(px, pz);
+            let deck_h = seg.h0 + (seg.h1 - seg.h0) * t;
+            let over = dist - (seg.half_w - car_radius * 0.72).max(2.0);
+            if (car_alt_m - deck_h).abs() < 4.5 && dist < seg.half_w + 3.5 && best.map_or(true, |b| over < b.0) {
+                let back = self.east.scale(cx - px).add(self.north.scale(cz - pz));
+                best = Some((over, back.scale(1.0 / dist.max(1e-4))));
+            }
+        }
+        best
+    }
+
     /// Resolve horizontal obstacle collisions against buildings, viaduct guardrails, railway tracks,
     /// train stations, trees, landmarks, bridge piers, catenary poles & street props!
     /// Returns `(push_world_vec, hit_normal_opt)` in absolute tangent meters.
@@ -577,39 +571,10 @@ impl CellRoadCollider {
 
         // 2. Elevated viaduct concrete parapet guardrail containment!
         if on_bridge {
-            let mut best_br: Option<(f64, f64, f64, f64)> = None; // (dist, cx, cz, half_w)
-            for seg in &self.segments {
-                if !seg.is_bridge {
-                    continue;
-                }
-                let pad = seg.half_w + 4.5;
-                if px < seg.x0.min(seg.x1) - pad || px > seg.x0.max(seg.x1) + pad
-                    || pz < seg.z0.min(seg.z1) - pad || pz > seg.z0.max(seg.z1) + pad
-                {
-                    continue;
-                }
-                let (cx, cz, dist, t) = seg.closest_point_t(px, pz);
-                let deck_h = seg.h0 + (seg.h1 - seg.h0) * t;
-                if (car_alt_m - deck_h).abs() < 4.5 && dist < seg.half_w + 3.5 {
-                    if best_br.map_or(true, |b| dist < b.0) {
-                        best_br = Some((dist, cx, cz, seg.half_w));
-                    }
-                }
-            }
-            if let Some((dist, cx, cz, hw)) = best_br {
-                let rail_lim = (hw - car_radius * 0.72).max(2.0);
-                if dist > rail_lim {
-                    let dx = cx - px;
-                    let dz = cz - pz;
-                    let dl = dx.hypot(dz).max(1e-4);
-                    let nx = dx / dl;
-                    let nz = dz / dl;
-                    let pen = dist - rail_lim;
-                    let wn = self.east.scale(nx).add(self.north.scale(nz));
-                    total_push = total_push.add(wn.scale(pen));
-                    hit_nrm = hit_nrm.add(wn);
-                    any_hit = true;
-                }
+            if let Some((push, n)) = guardrail_push(std::iter::once(self), pos_abs, car_alt_m, car_radius) {
+                total_push = total_push.add(push);
+                hit_nrm = hit_nrm.add(n);
+                any_hit = true;
             }
         }
 
@@ -749,6 +714,8 @@ pub struct CellTerrainCache {
     cells: Vec<GroundSample>,
     pub has_urban: bool,
     pub has_forest: bool,
+    /// Towns whose sheet reaches into the cell.
+    pub plans: Vec<Rc<CityPlan>>,
 }
 
 impl CellTerrainCache {
@@ -809,7 +776,28 @@ impl CellTerrainCache {
                 };
             }
         }
-        Self { dim: DIM, extent, step, cells, has_urban, has_forest }
+        Self { dim: DIM, extent, step, cells, has_urban, has_forest, plans: Vec::new() }
+    }
+
+    /// Slope and river under a road. In town they come from the survey, so that every cell agrees on them.
+    pub fn road_ground(&self, d: DVec3, x: f64, z: f64) -> GroundSample {
+        let mut g = self.sample(x, z);
+        if let Some(s) = self.plans.iter().find_map(|p| p.ground_near(d)) {
+            g = GroundSample { slope: s.slope, grad_x: s.grad_x, grad_z: s.grad_z, river: s.river, canyon: s.canyon, ..g };
+        }
+        g
+    }
+
+    /// Zone, ring (0 centre .. 1 limit) and plan of the town a point belongs to.
+    pub fn town(&self, d: DVec3) -> (MapZone, f64, Option<&Rc<CityPlan>>) {
+        self.plans
+            .iter()
+            .map(|p| {
+                let (x, z) = p.local(d);
+                (p.zone_at(x, z), p.ring_at(x, z), Some(p))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((MapZone::None, f64::INFINITY, None))
     }
 
     #[inline]
@@ -852,8 +840,8 @@ pub struct PropJunctionArm {
     pub dz: f64,
     pub half_w: f64,
     pub kind: RoadKind,
-    /// Orthogonal signal timing group (`0` = N-S green phase, `1` = E-W green phase).
-    pub phase_group: u8,
+    /// Phase of the traffic light, where there is one.
+    pub signal: Option<u8>,
     pub is_roundabout: bool,
     pub arm_count: u8,
 }
@@ -882,35 +870,26 @@ pub fn classify_settlement_tier(hub_urban: f64) -> SettlementTier {
     }
 }
 
-/// Precomputed nearby L11 city hub metadata for O(1) concentric urban zoning!
-#[derive(Clone, Copy, Debug)]
-pub struct CityHubInfo {
-    pub dir: DVec3,
-    pub urban: f64,
-    pub tier: SettlementTier,
-    pub east: DVec3,
-    pub north: DVec3,
-    /// Deterministic downwind industrial corridor bearing angle `[-PI, PI]` in hub's `(east, north)` frame.
-    pub industrial_angle: f64,
-}
-
 pub struct CellRoadNetwork {
     pub segments: Vec<RoadSegment>,
     pub lot_edges: Vec<RoadSegment>,
-    /// Inside a neon city, where towers also line the expressways.
-    in_city: bool,
     pub junction_pads: Vec<[f64; 4]>,
-    pub border_portals: Vec<(f64, f64)>,
     pub prop_junctions: Vec<PropJunctionArm>,
-    pub parking_bays: Vec<ParkingBay>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub east: DVec3,
     pub north: DVec3,
     pub up: DVec3,
+    /// The shape of the ground along roads and rails.
+    pub bed: RoadBed,
 }
 
 impl CellRoadNetwork {
+    /// Height of the shaped ground at a point of the cell.
+    fn ground(&self, d: DVec3, x: f64, z: f64) -> f64 {
+        self.bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
+    }
+
     pub fn empty(up: DVec3) -> Self {
         let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
         let east = ref_a.cross(up).normalize();
@@ -918,16 +897,14 @@ impl CellRoadNetwork {
         Self {
             segments: Vec::new(),
             lot_edges: Vec::new(),
-            in_city: false,
             junction_pads: Vec::new(),
-            border_portals: Vec::new(),
             prop_junctions: Vec::new(),
-            parking_bays: Vec::new(),
             verts: Vec::new(),
             indices: Vec::new(),
             east,
             north,
             up,
+            bed: RoadBed::default(),
         }
     }
 
@@ -1111,7 +1088,12 @@ impl CellRoadNetwork {
             let z = z0 + (z1 - z0) * t;
             let d = tangent_to_dir(cell_dir, east, north, x, z);
             let gs = cache.sample(x, z);
-            let gh = terrain_height(d.x, d.y, d.z, 5.45);
+            // The mesh rounds off the edges of banks, so look a little to every side
+            let raw = terrain_height(d.x, d.y, d.z, FINE_M);
+            let gh = [(0.0, 0.0), (2.2, 0.0), (-2.2, 0.0), (0.0, 2.2), (0.0, -2.2)]
+                .iter()
+                .map(|o| self.bed.grade(x + o.0, z + o.1, raw, FINE_M).0)
+                .fold(f64::MIN, f64::max);
             // Slim slope-safe walkway profile so curved terrain bumps NEVER bury mid-span stone pavers!
             let natural_h = gh + 0.13 + (gs.slope * 2.2).min(0.32);
             // Smoothly ramp the last `blend_len` meters straight onto the parent street's EXACT `street_deck_h`!
@@ -1119,7 +1101,7 @@ impl CellRoadNetwork {
             let u_st = (1.0 - rem_to_street / blend_len).clamp(0.0, 1.0);
             let smooth_st = u_st * u_st * (3.0 - 2.0 * u_st);
             let target_st_h = street_deck_h + 0.012;
-            let h = natural_h * (1.0 - smooth_st) + target_st_h * smooth_st;
+            let h = (natural_h * (1.0 - smooth_st) + target_st_h * smooth_st).max(gh + 0.08);
             pts.push(AlleyPt {
                 x,
                 z,
@@ -1248,7 +1230,7 @@ impl CellRoadNetwork {
     }
 
     /// Emit a striped asphalt Parking Lot (`駐車場`, `shader_id = 9.0`) with a flush driveway apron
-    /// connecting directly into the adjacent street asphalt, plus `n_cols` individual `ParkingBay`s!
+    /// connecting directly into the adjacent street asphalt with `n_cols` painted stalls.
     /// `(fwd_x, fwd_z)` points FROM the lot back curb OUTWARD toward the street (`v = 1 -> v = 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn add_parking_lot(
@@ -1269,9 +1251,6 @@ impl CellRoadNetwork {
         st_tz: f64,
         st_slope: f64,
         n_cols: usize,
-        walk_x: f64,
-        walk_z: f64,
-        kind: PoiKind,
     ) {
         let n_cols = n_cols.clamp(1, 10);
         let east = self.east;
@@ -1283,7 +1262,7 @@ impl CellRoadNetwork {
 
         // Sample lot center elevation & blend gently toward street elevation near the front edge
         let c_dir = tangent_to_dir(cell_dir, east, north, lot_cx, lot_cz);
-        let c_gh = terrain_height(c_dir.x, c_dir.y, c_dir.z, 5.45);
+        let c_gh = self.ground(c_dir, lot_cx, lot_cz);
         let c_gs = cache.sample(lot_cx, lot_cz);
         let lot_h_back = c_gh + 0.12 + (c_gs.slope * 2.2).min(0.35);
         // Smoothly tilt lot plane toward the street so cars glide smoothly into & out of every bay!
@@ -1312,7 +1291,7 @@ impl CellRoadNetwork {
                 let px = lot_cx + rx * local_r + fwd_x * local_f;
                 let pz = lot_cz + rz * local_r + fwd_z * local_f;
                 let pd = tangent_to_dir(cell_dir, east, north, px, pz);
-                let pgh = terrain_height(pd.x, pd.y, pd.z, 5.45);
+                let pgh = self.ground(pd, px, pz);
                 // Keep pad comfortably above grass while staying smooth and flat for parked cars
                 let ph = base_h.max(pgh + 0.08);
                 grid_pts.push(pd.scale(R_EARTH + ph).sub(cell_center));
@@ -1431,32 +1410,6 @@ impl CellRoadNetwork {
                     .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
             }
         }
-
-        // Register exact 3D ParkingBay stalls (`v_lot ~ 0.62` inside the striped bay region!)
-        let bay_v = 0.62;
-        let bay_local_f = half_d * (1.0 - 2.0 * bay_v);
-        let bay_base_h = lot_h_front * (1.0 - bay_v) + lot_h_back * bay_v;
-        for ci in 0..n_cols {
-            let u_mid = ((ci as f64) + 0.5) / (n_cols as f64);
-            let local_r = half_w * (2.0 * u_mid - 1.0);
-            let bx = lot_cx + rx * local_r + fwd_x * bay_local_f;
-            let bz = lot_cz + rz * local_r + fwd_z * bay_local_f;
-            let bd = tangent_to_dir(cell_dir, east, north, bx, bz);
-            let bgh = terrain_height(bd.x, bd.y, bd.z, 5.45);
-            let bh = bay_base_h.max(bgh + 0.08) + 0.04;
-            self.parking_bays.push(ParkingBay {
-                x: bx as f32,
-                z: bz as f32,
-                h: bh as f32,
-                fx: fwd_x as f32,
-                fz: fwd_z as f32,
-                entry_x: street_x as f32,
-                entry_z: street_z as f32,
-                walk_x: walk_x as f32,
-                walk_z: walk_z as f32,
-                kind,
-            });
-        }
     }
 
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
@@ -1480,15 +1433,6 @@ impl CellRoadNetwork {
                 return false;
             }
         }
-        let pm = rm + 16.0;
-        let pm2 = pm * pm;
-        for &(bx, bz) in &self.border_portals {
-            let dx = px - bx;
-            let dz = pz - bz;
-            if dx * dx + dz * dz < pm2 {
-                return false;
-            }
-        }
         true
     }
 }
@@ -1505,7 +1449,7 @@ pub fn tangent_to_dir(cell_dir: DVec3, east: DVec3, north: DVec3, x: f64, z: f64
 /// Thin, realistic road deck lift above terrain (~13.5cm on flat ground vs 52cm before),
 /// scaling just enough on cross-slopes so asphalt clears uphill terrain without thick slab walls.
 #[inline]
-fn road_base_lift(slope: f64) -> f64 {
+pub fn road_base_lift(slope: f64) -> f64 {
     (slope * 4.8).min(0.85) + 0.12
 }
 
@@ -1550,535 +1494,12 @@ fn iso_road_base_h_world(d: DVec3) -> (f64, f64, DVec3) {
     (gh, base_h, nrm)
 }
 
-#[inline]
-fn intersect_2d(
-    ax0: f64, az0: f64, ax1: f64, az1: f64,
-    bx0: f64, bz0: f64, bx1: f64, bz1: f64,
-) -> Option<(f64, f64, f64)> {
-    let dax = ax1 - ax0;
-    let daz = az1 - az0;
-    let dbx = bx1 - bx0;
-    let dbz = bz1 - bz0;
-    let denom = dax * dbz - daz * dbx;
-    if denom.abs() < 1e-6 {
-        return None;
-    }
-    let rx = bx0 - ax0;
-    let rz = bz0 - az0;
-    let t = (rx * dbz - rz * dbx) / denom;
-    let u = (rx * daz - rz * dax) / denom;
-    if t > 0.05 && t <= 1.0 && u >= -0.02 && u <= 1.02 {
-        Some((t, ax0 + dax * t, az0 + daz * t))
-    } else {
-        None
-    }
-}
-
-/// Find a deterministic urban town/city hub inside a macro Level-11 tile (~6.2 km), cached O(1) per thread!
-/// Uses a 4x4 probe grid down to `urban > 0.14` so smaller regional towns are discovered and linked by trunk roads!
-pub(crate) fn find_l11_city_hub(face: u8, ix: i32, iy: i32) -> Option<(DVec3, f64)> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static HUB_CACHE: RefCell<HashMap<(u8, i32, i32), Option<(DVec3, f64)>>> =
-            RefCell::new(HashMap::with_capacity(512));
-    }
-
-    let n = 1i32 << 11;
-    if ix < 0 || iy < 0 || ix >= n || iy >= n {
-        return None;
-    }
-    if let Some(hit) = HUB_CACHE.with(|c| c.borrow().get(&(face, ix, iy)).copied()) {
-        return hit;
-    }
-
-    let scale = 2.0 / (n as f64);
-    let u0 = -1.0 + (ix as f64) * scale;
-    let v0 = -1.0 + (iy as f64) * scale;
-    let mut best: Option<(DVec3, f64)> = None;
-    for py in 0..4 {
-        for px in 0..4 {
-            let u = u0 + ((px as f64) + 0.5) * (scale / 4.0);
-            let v = v0 + ((py as f64) + 0.5) * (scale / 4.0);
-            let d = cube_to_sphere_dir(face, u, v);
-            let h = terrain_height(d.x, d.y, d.z, 25.0);
-            if h < 24.0 || h > 900.0 {
-                continue;
-            }
-            let eps = 35.0 / R_EARTH;
-            let t1 = if d.y.abs() < 0.9 { DVec3::Y.cross(d).normalize() } else { DVec3::X.cross(d).normalize() };
-            let t2 = d.cross(t1).normalize();
-            let d1 = d.add(t1.scale(eps)).normalize();
-            let d2 = d.add(t2.scale(eps)).normalize();
-            let h1 = terrain_height(d1.x, d1.y, d1.z, 25.0);
-            let h2 = terrain_height(d2.x, d2.y, d2.z, 25.0);
-            let slope = (h1 - h).abs().max((h2 - h).abs()) / 35.0;
-            if slope > 0.13 {
-                continue;
-            }
-            let m = terrain_moisture(d.x, d.y, d.z);
-            let f = terrain_features(d.x, d.y, d.z, h, slope, m);
-            if f.urban > 0.14 && best.map_or(true, |b| f.urban > b.1) {
-                best = Some((d, f.urban));
-            }
-        }
-    }
-    HUB_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 16384 {
-            map.clear();
-        }
-        map.insert((face, ix, iy), best);
-    });
-    best
-}
-
-/// Find a deterministic world-fixed macro city hub inside a Level-9 (~25 km) or Level-7 (~100 km) tile,
-/// snapping to the exact underlying Level-11 city hub when present so radar markers match real 3D cities 1:1!
-///
-/// Reports nothing (and caches nothing) for a tile not seen before once `fresh` new tiles have been scanned.
-fn find_macro_city_hub(level: u8, face: u8, ix: i32, iy: i32, fresh: &mut u32) -> Option<(DVec3, f64)> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static MACRO_HUB_CACHE: RefCell<HashMap<(u8, u8, i32, i32), Option<(DVec3, f64)>>> =
-            RefCell::new(HashMap::with_capacity(1024));
-    }
-
-    let n = 1i32 << level;
-    if ix < 0 || iy < 0 || ix >= n || iy >= n {
-        return None;
-    }
-    if let Some(hit) = MACRO_HUB_CACHE.with(|c| c.borrow().get(&(level, face, ix, iy)).copied()) {
-        return hit;
-    }
-    if *fresh == 0 {
-        return None;
-    }
-    *fresh -= 1;
-
-    let scale = 2.0 / (n as f64);
-    let u0 = -1.0 + (ix as f64) * scale;
-    let v0 = -1.0 + (iy as f64) * scale;
-    let mut best: Option<(DVec3, f64)> = None;
-    for py in 0..4 {
-        for px in 0..4 {
-            let u = u0 + ((px as f64) + 0.5) * (scale / 4.0);
-            let v = v0 + ((py as f64) + 0.5) * (scale / 4.0);
-            let d = cube_to_sphere_dir(face, u, v);
-            let h = terrain_height(d.x, d.y, d.z, 25.0);
-            if h < 24.0 || h > 900.0 {
-                continue;
-            }
-            let eps = 35.0 / R_EARTH;
-            let t1 = if d.y.abs() < 0.9 {
-                DVec3::Y.cross(d).normalize()
-            } else {
-                DVec3::X.cross(d).normalize()
-            };
-            let t2 = d.cross(t1).normalize();
-            let d1 = d.add(t1.scale(eps)).normalize();
-            let d2 = d.add(t2.scale(eps)).normalize();
-            let h1 = terrain_height(d1.x, d1.y, d1.z, 25.0);
-            let h2 = terrain_height(d2.x, d2.y, d2.z, 25.0);
-            let slope = (h1 - h).abs().max((h2 - h).abs()) / 35.0;
-            if slope > 0.13 {
-                continue;
-            }
-            let m = terrain_moisture(d.x, d.y, d.z);
-            let f = terrain_features(d.x, d.y, d.z, h, slope, m);
-            if f.urban > 0.14 && best.map_or(true, |b| f.urban > b.1) {
-                best = Some((d, f.urban));
-            }
-        }
-    }
-
-    // Refine any discovered macro peak to its exact underlying L11 world-fixed city hub!
-    let refined = best.map(|(bd, bu)| {
-        let k11 = sphere_dir_to_tile_key(bd, 11);
-        find_l11_city_hub(k11.face, k11.ix as i32, k11.iy as i32).unwrap_or((bd, bu))
-    });
-
-    MACRO_HUB_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 8192 {
-            map.clear();
-        }
-        map.insert((level, face, ix, iy), refined);
-    });
-    refined
-}
-
-/// Urban strength from which a hub can become a neon city, and the most a town may have.
-pub const CITY_URBAN: f64 = 0.44;
-const TOWN_URBAN: f64 = 0.40;
-/// No other settlement stands closer than this to a neon city.
-const GREEN_BELT_M: f64 = 3200.0;
-
-/// Collect world-fixed, flicker-free city hubs around `cam_abs` for the 2D Surface Radar!
-///
-/// Uses fixed world-space cube-sphere tiles (L11 locally + overlapping L9/L7 at high altitude) with
-/// camera-independent priority deduplication, then projects every city onto the player's LIVE
-/// `(east, north)` great-circle frame.
-///
-/// Returns up to `max_cities` tuples of `[dx_km, dz_km, dist_km, urban_strength]`: neon cities
-/// (`urban_strength >= CITY_URBAN`) by distance, then towns by distance. Which hubs are cities is worked out
-/// a few per call, nearest first, so a fresh area shows towns for a moment before its cities light up.
-pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -> Vec<[f32; 4]> {
-    use std::collections::HashSet;
-
-    let up = cam_abs.normalize();
-    let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
-    let east = ref_a.cross(up).normalize();
-    let north = up.cross(east).normalize();
-
-    let mut raw_hubs: Vec<(DVec3, f64, u64)> = Vec::with_capacity(64);
-    let mut visited_tiles: HashSet<(u8, u8, i32, i32)> = HashSet::with_capacity(256);
-
-    // New evaluations allowed per call, so that a zoom change never stalls a frame
-    let (mut budget, mut fresh) = (5, 30);
-    let mut scan_level = |level: u8, span: i32| {
-        let k0 = sphere_dir_to_tile_key(up, level);
-        let n = 1i32 << level;
-        let scale = 2.0 / (n as f64);
-        let mut offsets: Vec<(i32, i32)> = (-span..=span).flat_map(|dy| (-span..=span).map(move |dx| (dx, dy))).collect();
-        offsets.sort_by_key(|&(dx, dy)| dx.abs().max(dy.abs()));
-        for (dx, dy) in offsets {
-            let tx = k0.ix as i32 + dx;
-            let ty = k0.iy as i32 + dy;
-            let (face, ix, iy) = if tx >= 0 && tx < n && ty >= 0 && ty < n {
-                (k0.face, tx, ty)
-            } else {
-                // Seam-safe cross-face lookup!
-                let u = -1.0 + ((tx as f64) + 0.5) * scale;
-                let v = -1.0 + ((ty as f64) + 0.5) * scale;
-                let d = cube_to_sphere_dir(k0.face, u, v);
-                let nk = sphere_dir_to_tile_key(d, level);
-                (nk.face, nk.ix as i32, nk.iy as i32)
-            };
-            if !visited_tiles.insert((level, face, ix, iy)) {
-                continue;
-            }
-            let hit = match level {
-                11 => find_l11_city_hub(face, ix, iy),
-                // Prefer a real city over the macro tile's most urban village
-                9 => {
-                    let village = find_macro_city_hub(level, face, ix, iy, &mut fresh);
-                    // Its cached peak tells open sea and wilderness apart without looking at 16 children
-                    let urban = village.is_some_and(|h| h.1 >= CITY_URBAN);
-                    urban.then(|| city_in_l9(face, ix, iy, &mut budget)).flatten().or(village)
-                }
-                _ => find_macro_city_hub(level, face, ix, iy, &mut fresh),
-            };
-            if let Some((dir, urban)) = hit {
-                let k11 = sphere_dir_to_tile_key(dir, 11);
-                // Everything that does not grow into a neon city is a town, whatever its raw urban strength
-                let city = is_city_core_budgeted(k11.face, k11.ix as i32, k11.iy as i32, &mut budget);
-                let urban = if city == Some(true) { urban } else { urban.min(TOWN_URBAN) };
-                let id = ((k11.face as u64) << 40) | ((k11.ix as u64) << 20) | (k11.iy as u64);
-                raw_hubs.push((dir, urban, id));
-            }
-        }
-    };
-
-    // Overlapping multi-scale scan: nearby L11 cities remain rock-steady while zooming out to L9 / L7!
-    if radius_m <= 38_000.0 {
-        let span = (((radius_m * 1.35) / 4_400.0).ceil() as i32 + 1).clamp(5, 9);
-        scan_level(11, span);
-    } else if radius_m <= 220_000.0 {
-        let span9 = (((radius_m * 1.25) / 17_500.0).ceil() as i32 + 1).clamp(4, 11);
-        scan_level(9, span9);
-        // Also merge local cached L11 ring (~25 km) so nearby towns never pop out when climbing!
-        scan_level(11, 5);
-    } else {
-        let span7 = (((radius_m * 1.25) / 70_000.0).ceil() as i32 + 1).clamp(4, 14);
-        scan_level(7, span7);
-        scan_level(9, 4);
-    }
-
-    // Remove exact duplicate L11 hub IDs first, then sort by CAMERA-INDEPENDENT priority
-    // `(urban desc, id asc)` so spatial deduplication NEVER flickers or swaps between two hubs as you move!
-    raw_hubs.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    raw_hubs.dedup_by_key(|h| h.2);
-
-    let min_sep_m = (radius_m * 0.075).clamp(2_600.0, 42_000.0);
-    let min_sep_cos = (min_sep_m / R_EARTH).cos();
-    let mut kept: Vec<(DVec3, f64)> = Vec::with_capacity(raw_hubs.len().min(48));
-    for &(dir, urban, _) in &raw_hubs {
-        // Settlements this close to a city are not built (see `collect_nearby_city_hubs`)
-        let swallowed = |kd: DVec3, ku: f64| ku >= CITY_URBAN && urban < CITY_URBAN && kd.dist(dir) * R_EARTH < GREEN_BELT_M;
-        if kept.iter().any(|&(kd, ku)| kd.dot(dir) > min_sep_cos || swallowed(kd, ku)) {
-            continue;
-        }
-        kept.push((dir, urban));
-    }
-
-    // Project onto live great-circle `(east, north)` radar coordinates & sort by distance from player!
-    let mut projected: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(kept.len());
-    for &(dir, urban) in &kept {
-        let cos_t = up.dot(dir).clamp(-1.0, 1.0);
-        let theta = cos_t.acos();
-        let dist_m = theta * R_EARTH;
-        let tang = dir.sub(up.scale(cos_t));
-        let (dx_m, dz_m) = if tang.len_sq() > 1e-12 {
-            let tu = tang.normalize();
-            (tu.dot(east) * dist_m, tu.dot(north) * dist_m)
-        } else {
-            (0.0, 0.0)
-        };
-        projected.push((dx_m, dz_m, dist_m, urban));
-    }
-    // Real cities first, each group by distance
-    projected.sort_by(|a, b| (a.3 < CITY_URBAN).cmp(&(b.3 < CITY_URBAN)).then(a.2.total_cmp(&b.2)));
-
-    // Include all cities within radar circle (`radius_m * 1.03`), plus always keep nearest 1 outside as beacon!
-    let in_limit = radius_m * 1.03;
-    let outer_limit = (radius_m * 2.6).max(40_000.0);
-    let mut out = Vec::with_capacity(max_cities.min(projected.len()));
-    for &(dx_m, dz_m, dist_m, urban) in &projected {
-        if out.len() >= max_cities {
-            break;
-        }
-        if dist_m <= in_limit || (out.is_empty() && dist_m <= outer_limit) {
-            out.push([
-                (dx_m * 0.001) as f32,
-                (dz_m * 0.001) as f32,
-                (dist_m * 0.001) as f32,
-                urban as f32,
-            ]);
-        }
-    }
-    out
-}
-
-/// A hub large enough for a city *and* standing on mostly level, dry, urban land out to ~900 m.
-fn is_big_hub(face: u8, ix: i32, iy: i32) -> bool {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static SITE_CACHE: RefCell<HashMap<(u8, i32, i32), bool>> = RefCell::new(HashMap::with_capacity(512));
-    }
-    let Some((dir, urban)) = find_l11_city_hub(face, ix, iy) else { return false };
-    if urban < CITY_URBAN {
-        return false;
-    }
-    if let Some(hit) = SITE_CACHE.with(|c| c.borrow().get(&(face, ix, iy)).copied()) {
-        return hit;
-    }
-    let e = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X }.cross(dir).normalize();
-    let n = dir.cross(e).normalize();
-    let height = |x: f64, z: f64| {
-        let d = tangent_to_dir(dir, e, n, x, z);
-        (d, terrain_height(d.x, d.y, d.z, 25.0))
-    };
-    let level = (0..12)
-        .filter(|&i| {
-            let a = i as f64 * std::f64::consts::TAU / 12.0;
-            let r = [380.0, 640.0, 900.0][i % 3];
-            let (x, z) = (r * a.cos(), r * a.sin());
-            let (d, h) = height(x, z);
-            let slope = (height(x + 40.0, z).1 - h).abs().max((height(x, z + 40.0).1 - h).abs()) / 40.0;
-            (26.0..850.0).contains(&h)
-                && slope < 0.10
-                && terrain_features(d.x, d.y, d.z, h, slope, terrain_moisture(d.x, d.y, d.z)).urban > 0.3
-        })
-        .count();
-    let good = level >= 9;
-    SITE_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 16384 {
-            map.clear();
-        }
-        map.insert((face, ix, iy), good);
-    });
-    good
-}
-
-/// Cell at the centre of the city nearest to `(lat, lon)` in degrees, for tests that need a real city.
-#[cfg(test)]
-pub(crate) fn city_cell_near(lat: f64, lon: f64) -> TileKey {
-    let (la, lo) = (lat.to_radians(), lon.to_radians());
-    let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
-    let k = sphere_dir_to_tile_key(d, 11);
-    let (x0, y0) = (k.ix as i32, k.iy as i32);
-    let hub = (-8..=8)
-        .flat_map(|dy| (-8..=8).map(move |dx| (x0 + dx, y0 + dy)))
-        .filter(|&(x, y)| is_city_core(k.face, x, y))
-        .filter_map(|(x, y)| find_l11_city_hub(k.face, x, y))
-        .min_by(|a, b| a.0.dist(d).total_cmp(&b.0.dist(d)))
-        .expect("no city within ~40 km");
-    sphere_dir_to_tile_key(hub.0, 13)
-}
-
-/// Habitable plains saturate the urban field for tens of kilometres, which would otherwise merge every
-/// large hub into one endless megacity. Only the winner of each 3x3 neighbourhood grows into a real city.
-fn is_city_core(face: u8, ix: i32, iy: i32) -> bool {
-    let score = |x: i32, y: i32| hash3a(x, y, face as i32 + 11, 90_113);
-    let mine = score(ix, iy);
-    is_big_hub(face, ix, iy)
-        && (-1..=1).all(|dy| (-1..=1).all(|dx| (dx == 0 && dy == 0) || score(ix + dx, iy + dy) < mine || !is_big_hub(face, ix + dx, iy + dy)))
-}
-
-
-thread_local! {
-    static CORE_CACHE: std::cell::RefCell<std::collections::HashMap<(u8, i32, i32), bool>> = Default::default();
-}
-
-/// Cached [`is_city_core`] that answers `None` once `budget` new evaluations have been spent.
-fn is_city_core_budgeted(face: u8, ix: i32, iy: i32, budget: &mut u32) -> Option<bool> {
-    let key = (face, ix, iy);
-    if let Some(hit) = CORE_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return Some(hit);
-    }
-    // Cheap rejection first: most tiles have no hub, or only a village
-    let candidate = find_l11_city_hub(face, ix, iy).is_some_and(|h| h.1 >= CITY_URBAN);
-    if candidate {
-        if *budget == 0 {
-            return None;
-        }
-        *budget -= 1;
-    }
-    let core = candidate && is_city_core(face, ix, iy);
-    CORE_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 65_536 {
-            map.clear();
-        }
-        map.insert(key, core);
-    });
-    Some(core)
-}
-
-/// First real city among the 4x4 L11 tiles of an L9 tile, as far as the budget has got.
-fn city_in_l9(face: u8, ix: i32, iy: i32, budget: &mut u32) -> Option<(DVec3, f64)> {
-    for i in [5, 6, 9, 10, 0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15] {
-        let (x, y) = (ix * 4 + i % 4, iy * 4 + i / 4);
-        match is_city_core_budgeted(face, x, y, budget) {
-            Some(true) => return find_l11_city_hub(face, x, y),
-            Some(false) => {}
-            None => return None,
-        }
-    }
-    None
-}
-
-/// Real city closest to `dir` that is not within 2 km of any of `skip`: `(unit direction, urban strength)`.
-/// Looks ~150 km around first, then around the nearest habitable plains anywhere on Earth.
-pub fn nearest_city(dir: DVec3, skip: &[DVec3]) -> Option<(DVec3, f64)> {
-    let fresh = |d: DVec3| skip.iter().all(|s| s.dist(d) * R_EARTH > 2000.0);
-    let tile_at = |k: TileKey, level: u8, dx: i32, dy: i32| {
-        let s = 2.0 / (1u32 << level) as f64;
-        let (u, v) = (-1.0 + (k.ix as f64 + 0.5 + dx as f64) * s, -1.0 + (k.iy as f64 + 0.5 + dy as f64) * s);
-        sphere_dir_to_tile_key(cube_to_sphere_dir(k.face, u, v), level)
-    };
-    let ring = |r: i32| (-r..=r).flat_map(move |y| (-r..=r).map(move |x| (x, y))).filter(move |&(x, y)| x.abs().max(y.abs()) == r);
-    let around = |d: DVec3, rings: i32| {
-        let k = sphere_dir_to_tile_key(d, 11);
-        let mut best: Option<(DVec3, f64)> = None;
-        let mut last = rings;
-        for r in 0..=rings {
-            if r > last {
-                break;
-            }
-            for (dx, dy) in ring(r) {
-                let t = tile_at(k, 11, dx, dy);
-                let mut unlimited = u32::MAX;
-                if is_city_core_budgeted(t.face, t.ix as i32, t.iy as i32, &mut unlimited) != Some(true) {
-                    continue;
-                }
-                let Some(h) = find_l11_city_hub(t.face, t.ix as i32, t.iy as i32) else { continue };
-                if fresh(h.0) && best.map_or(true, |b| h.0.dist(d) < b.0.dist(d)) {
-                    best = Some(h);
-                    // A corner tile of this ring can be farther than an edge tile of the next few
-                    last = last.min(r + r / 2 + 1);
-                }
-            }
-        }
-        best
-    };
-    around(dir, 30).or_else(|| {
-        let k = sphere_dir_to_tile_key(dir, 7);
-        (0..=64).flat_map(ring).find_map(|(dx, dy)| {
-            let t = tile_at(k, 7, dx, dy);
-            let h = find_macro_city_hub(7, t.face, t.ix as i32, t.iy as i32, &mut 1).filter(|h| h.1 >= CITY_URBAN)?;
-            around(h.0, 8)
-        })
-    })
-}
-
-/// Collect nearby L11 city hubs (`±2` macro tiles) once per L13 cell for fast concentric urban zoning.
-pub fn collect_nearby_city_hubs(key: TileKey) -> Vec<CityHubInfo> {
-    let shift = key.level.saturating_sub(11);
-    let mx = (key.ix >> shift) as i32;
-    let my = (key.iy >> shift) as i32;
-    let mut out = Vec::with_capacity(16);
-    for dy in -2..=2 {
-        for dx in -2..=2 {
-            let hx = mx + dx;
-            let hy = my + dy;
-            if let Some((dir, mut urban)) = find_l11_city_hub(key.face, hx, hy) {
-                if !is_city_core(key.face, hx, hy) {
-                    // Keep a green belt around each city, and let the remaining large hubs be towns
-                    let crowded = (-1..=1).any(|ny| (-1..=1).any(|nx| {
-                        is_city_core(key.face, hx + nx, hy + ny)
-                            && find_l11_city_hub(key.face, hx + nx, hy + ny).is_some_and(|c| c.0.dist(dir) * R_EARTH < GREEN_BELT_M)
-                    }));
-                    if crowded {
-                        continue;
-                    }
-                    urban = urban.min(TOWN_URBAN);
-                }
-                let ref_a = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
-                let east = ref_a.cross(dir).normalize();
-                let north = dir.cross(east).normalize();
-                let hseed = ((key.face as i32) * 73856093)
-                    ^ hx.wrapping_mul(19349663)
-                    ^ hy.wrapping_mul(83492791);
-                let industrial_angle = (hash3a(hx, hy, 53, hseed) * 2.0 - 1.0) * std::f64::consts::PI;
-                let tier = classify_settlement_tier(urban);
-                out.push(CityHubInfo { dir, urban, tier, east, north, industrial_angle });
-            }
-        }
-    }
-    out
-}
-
-/// Query the nearest city center hub from a pre-collected list:
-/// returns `(dist_m, sector_angle_rad, industrial_angle_rad, hub_urban)`.
-#[inline]
-pub fn query_nearest_city_hub(hubs: &[CityHubInfo], pd: DVec3) -> Option<(f64, f64, f64, f64)> {
-    let mut best_i: Option<(usize, f64)> = None;
-    for (i, h) in hubs.iter().enumerate() {
-        let d_m = pd.dist(h.dir) * R_EARTH;
-        if best_i.map_or(true, |b| d_m < b.1) {
-            best_i = Some((i, d_m));
-        }
-    }
-    let (idx, dist_m) = best_i?;
-    let h = &hubs[idx];
-    let rel = pd.sub(h.dir);
-    let sector_angle = rel.dot(h.north).atan2(rel.dot(h.east));
-    Some((dist_m, sector_angle, h.industrial_angle, h.urban))
-}
-
 #[derive(Clone, Copy)]
 struct JunctionArm {
-    edge_idx: usize,
     angle: f64,
     kind: RoadKind,
     setback: f64,
-}
-
-#[derive(Clone, Copy)]
-struct SocketAnchor {
-    sx: f64,
-    sz: f64,
-    dx: f64,
-    dz: f64,
+    signal: Option<u8>,
 }
 
 /// 2D ray-ray intersection: `p0 + d0 * t = p1 + d1 * u`, returning `(t, u)` if non-parallel.
@@ -2123,7 +1544,7 @@ fn road_pt_nrm_fast(
 ) -> (DVec3, DVec3, f64) {
     let d = tangent_to_dir(cell_dir, east, north, x, z);
     let gh = terrain_height(d.x, d.y, d.z, 5.45);
-    let gs = cache.sample(x, z);
+    let gs = cache.road_ground(d, x, z);
     let base_h = gh + road_base_lift(gs.slope);
     let h = base_h + lift;
     let p = d.scale(R_EARTH + h).sub(cell_center);
@@ -2149,7 +1570,7 @@ fn emit_filleted_junction_prefab(
     jx: f64,
     jz: f64,
     arms: &[JunctionArm],
-) -> Vec<(usize, SocketAnchor)> {
+) {
     let k = arms.len();
     let east = net.east;
     let north = net.north;
@@ -2158,7 +1579,6 @@ fn emit_filleted_junction_prefab(
 
     let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift);
     let mut max_r = 8.0f64;
-    let mut sockets = Vec::with_capacity(k);
 
     struct ArmGeom {
         dx: f64,
@@ -2188,9 +1608,7 @@ fn emit_filleted_junction_prefab(
         let sx = jx + dx * a.setback;
         let sz = jz + dz * a.setback;
         max_r = max_r.max(a.setback + hw * 0.5);
-        sockets.push((a.edge_idx, SocketAnchor { sx, sz, dx, dz }));
         if k >= 3 {
-            let phase_group = if dx.abs() < dz.abs() { 0 } else { 1 };
             net.prop_junctions.push(PropJunctionArm {
                 sx,
                 sz,
@@ -2198,7 +1616,7 @@ fn emit_filleted_junction_prefab(
                 dz,
                 half_w: hw,
                 kind: a.kind,
-                phase_group,
+                signal: a.signal,
                 is_roundabout: false,
                 arm_count: k as u8,
             });
@@ -2351,13 +1769,12 @@ fn emit_filleted_junction_prefab(
         net.indices.extend_from_slice(&[c_idx, ring_idx[i], ring_idx[ni]]);
     }
 
-    sockets
 }
 
 /// Compute deterministic roundabout radii & socket setback for `(arm_count, is_highway)`:
 /// Scales smoothly across 1..6 arms for both urban streets and 4-lane Inter-City Expressways!
 #[inline]
-fn roundabout_dims(arm_count: usize, is_highway: bool) -> (f64, f64, f64, f64, f64, f64) {
+pub fn roundabout_dims(arm_count: usize, is_highway: bool) -> (f64, f64, f64, f64, f64, f64) {
     if is_highway {
         let ra = if arm_count <= 1 {
             18.5
@@ -2395,16 +1812,19 @@ fn emit_roundabout_prefab(
     jx: f64,
     jz: f64,
     arms: &[JunctionArm],
-) -> Vec<(usize, SocketAnchor)> {
+    setback: f64,
+) {
     let m = arms.len();
     if m == 0 {
-        return Vec::new();
+        return;
     }
     let east = net.east;
     let north = net.north;
     let up = net.up;
     let is_highway = arms.iter().any(|a| a.kind == RoadKind::Highway);
-    let (r_island, r_asphalt, r_walk, setback, cw_r, deck_lift) = roundabout_dims(m, is_highway);
+    let (r_island, r_asphalt, r_walk, sb, cw_r, deck_lift) = roundabout_dims(m, is_highway);
+    // The plan may have reserved a wider circle than the arms that were finally built need
+    let (r_island, r_asphalt, r_walk, cw_r) = (r_island + setback - sb, r_asphalt + setback - sb, r_walk + setback - sb, cw_r + setback - sb);
     const ISLAND_CURB: f64 = 0.11;
     const N_MOUTH: usize = 6;
     const N_FILLET: usize = 4;
@@ -2542,7 +1962,6 @@ fn emit_roundabout_prefab(
     }
 
     // 4. Watertight Flared Entry Aprons, Curved Sidewalk Fillets & Zebra Crosswalks at every Arm Socket!
-    let mut sockets = Vec::with_capacity(m);
     let max_ctrl_d = (setback - r_asphalt) + 3.5;
     for i in 0..m {
         let a = &arms[i];
@@ -2554,7 +1973,6 @@ fn emit_roundabout_prefab(
         let aw = hw * a.kind.asphalt_frac();
         let sx = jx + dx * setback;
         let sz = jz + dz * setback;
-        sockets.push((a.edge_idx, SocketAnchor { sx, sz, dx, dz }));
         net.prop_junctions.push(PropJunctionArm {
             sx,
             sz,
@@ -2562,7 +1980,7 @@ fn emit_roundabout_prefab(
             dz,
             half_w: hw,
             kind: a.kind,
-            phase_group: 0,
+            signal: None,
             is_roundabout: true,
             arm_count: m as u8,
         });
@@ -2733,12 +2151,78 @@ fn emit_roundabout_prefab(
         }
     }
 
-    sockets
 }
 
-/// Emit a WATERTIGHT CONTINUOUS MITERED 3D road/highway/bridge ribbon!
-/// Every bend shares exact `(left, right)` vertices -> ZERO V-shaped cracks or overlapping rectangular tabs!
-#[allow(clippy::too_many_arguments)]
+/// One cross-section of a road: where it is, how high the ground and the deck are.
+#[derive(Clone, Copy)]
+pub struct RoadPt {
+    pub x: f64,
+    pub z: f64,
+    pub d: DVec3,
+    pub ground_h: f64,
+    pub deck_h: f64,
+    pub river: f64,
+    pub is_bridge: bool,
+    pub s_along: f64,
+}
+
+impl RoadPt {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(x: f64, z: f64, d: DVec3, ground_h: f64, slope: f64, river: f64, kind: RoadKind, s_along: f64) -> Self {
+        let base = ground_h + road_base_lift(slope);
+        RoadPt { x, z, d, ground_h, deck_h: base + kind.layer_bias_m(), river, is_bridge: river > 0.07 || base < 5.0, s_along }
+    }
+}
+
+/// Lift the parts of a main road that cross water or a hollow into arched viaducts. Both ends stay put.
+pub fn raise_bridges(pts: &mut [RoadPt], kind: RoadKind) {
+    let n = pts.len();
+    if matches!(kind, RoadKind::Local | RoadKind::Alley) || n < 4 {
+        return;
+    }
+    let ends = (pts[0].deck_h, pts[n - 1].deck_h);
+    for i in 1..(n - 1) {
+        let avg_bank = 0.5 * (pts[i.saturating_sub(3)].ground_h + pts[(i + 3).min(n - 1)].ground_h);
+        if avg_bank - pts[i].ground_h > 5.5 || pts[i].river > 0.07 || pts[i].ground_h < 4.5 {
+            pts[i].is_bridge = true;
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        if !pts[i].is_bridge {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && pts[j].is_bridge {
+            j += 1;
+        }
+        let a = i.saturating_sub(2);
+        let b = (j + 1).min(n - 1);
+        let h_a = pts[a].deck_h.max(8.5);
+        let h_b = pts[b].deck_h.max(8.5);
+        let span_len = (pts[b].s_along - pts[a].s_along).max(1.0);
+        let clearance = if kind == RoadKind::Highway { 12.0 } else { 8.5 };
+        let arch_h = (span_len * 0.032).clamp(2.5, clearance);
+        let (s_a, s_n) = (pts[a].s_along, pts[n - 1].s_along);
+        for p in &mut pts[a..=b] {
+            let u = ((p.s_along - s_a) / span_len).clamp(0.0, 1.0);
+            let s = (u * std::f64::consts::PI).sin();
+            // Climb no faster than one in eight from either end of the road
+            let climb = p.s_along.min(s_n - p.s_along) * 0.125;
+            let clear = if p.is_bridge { 6.5f64.min(climb) } else { 0.16 };
+            p.deck_h = (h_a + (h_b - h_a) * u + arch_h * s * s).max(p.ground_h.max(0.0) + clear);
+            if p.deck_h - p.ground_h > 1.8 {
+                p.is_bridge = true;
+            }
+        }
+        i = j;
+    }
+    pts[0].deck_h = ends.0;
+    pts[n - 1].deck_h = ends.1;
+}
+
+/// Straight polyline of a cell's own access road (ports and the like).
 fn emit_road_polyline(
     net: &mut CellRoadNetwork,
     cache: &CellTerrainCache,
@@ -2747,141 +2231,72 @@ fn emit_road_polyline(
     pts: &[(f64, f64)],
     kind: RoadKind,
 ) {
-    if pts.len() < 2 {
+    let (east, north) = (net.east, net.north);
+    let mut line: Vec<RoadPt> = Vec::with_capacity(pts.len() * 4);
+    for w in pts.windows(2) {
+        let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        let steps = ((len / 14.0).ceil() as usize).max(1);
+        for k in line.len().min(1)..=steps {
+            let t = k as f64 / steps as f64;
+            let (x, z) = (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t);
+            let s = line.last().map_or(0.0, |p| p.s_along + (x - p.x).hypot(z - p.z));
+            let d = tangent_to_dir(cell_dir, east, north, x, z);
+            let gs = cache.road_ground(d, x, z);
+            line.push(RoadPt::new(x, z, d, terrain_height(d.x, d.y, d.z, 5.45), gs.slope, gs.river, kind, s));
+        }
+    }
+    raise_bridges(&mut line, kind);
+    emit_ribbon(net, cell_center, &line, kind, &|d| dir_to_tangent(cell_dir, east, north, d), &|_| true);
+}
+
+/// Build the stretches of a road whose midpoints satisfy `mine` as one watertight mitred ribbon, with rails
+/// and piers on bridges. Bends share their vertices, also across cells. `here` maps into the cell's plane.
+fn emit_ribbon(
+    net: &mut CellRoadNetwork,
+    cell_center: DVec3,
+    line: &[RoadPt],
+    kind: RoadKind,
+    here: &dyn Fn(DVec3) -> (f64, f64),
+    mine: &dyn Fn(DVec3) -> bool,
+) {
+    let n = line.len();
+    if n < 2 {
         return;
     }
+    let own: Vec<bool> = line.windows(2).map(|w| mine(w[0].d.add(w[1].d).normalize())).collect();
+    if !own.iter().any(|o| *o) {
+        return;
+    }
+    let samples: Vec<RoadPt> = line
+        .iter()
+        .map(|p| {
+            let (x, z) = here(p.d);
+            RoadPt { x, z, ..*p }
+        })
+        .collect();
     let hw = kind.half_width();
     let east = net.east;
     let north = net.north;
     let up = net.up;
-    let layer_bias = kind.layer_bias_m();
 
-    struct Sample {
-        x: f64,
-        z: f64,
-        d: DVec3,
-        ground_h: f64,
-        deck_h: f64,
-        river: f64,
-        is_bridge: bool,
-        s_along: f64,
-    }
-    let mut samples: Vec<Sample> = Vec::with_capacity(pts.len() * 2);
-    let mut s_acc = 0.0f64;
-    let sub_len = if kind == RoadKind::Highway { 16.0 } else { 14.0 };
-
-    for i in 0..(pts.len() - 1) {
-        let (x0, z0) = pts[i];
-        let (x1, z1) = pts[i + 1];
-        let seg_l = (x1 - x0).hypot(z1 - z0);
-        if seg_l < 0.4 {
-            continue;
-        }
-        let steps = ((seg_l / sub_len).ceil() as usize).max(1);
-        let start_k = if i == 0 { 0 } else { 1 };
-        for k in start_k..=steps {
-            let t = (k as f64) / (steps as f64);
-            let x = x0 + (x1 - x0) * t;
-            let z = z0 + (z1 - z0) * t;
-            if let Some(prev) = samples.last() {
-                s_acc += (x - prev.x).hypot(z - prev.z);
-            }
-            let d = tangent_to_dir(cell_dir, east, north, x, z);
-            let gs = cache.sample(x, z);
-            let gh = terrain_height(d.x, d.y, d.z, 5.45);
-            let base_h = gh + road_base_lift(gs.slope);
-            let wet = gs.river > 0.07 || base_h < 5.0;
-            samples.push(Sample {
-                x,
-                z,
-                d,
-                ground_h: gh,
-                deck_h: base_h + layer_bias,
-                river: gs.river,
-                is_bridge: wet,
-                s_along: s_acc,
-            });
-        }
-    }
-    if samples.len() < 2 {
-        return;
-    }
-
-    // Record macro ~55m lot-fronting chords along the road for dense parcel-first building placement!
-    if kind != RoadKind::Highway || net.in_city {
-        let mut chord_start = 0usize;
-        for i in 1..samples.len() {
-            let is_last = i + 1 == samples.len();
-            let dist = samples[i].s_along - samples[chord_start].s_along;
-            if dist >= 50.0 || (is_last && dist >= 20.0) {
-                let x0 = samples[chord_start].x;
-                let z0 = samples[chord_start].z;
-                let x1 = samples[i].x;
-                let z1 = samples[i].z;
-                let gs = cache.sample(0.5 * (x0 + x1), 0.5 * (z0 + z1));
-                let br = gs.river > 0.07 || gs.h < 18.0;
-                net.lot_edges.push(RoadSegment {
-                    x0,
-                    z0,
-                    x1,
-                    z1,
-                    h0: 0.0,
-                    h1: 0.0,
-                    half_w: hw,
-                    kind,
-                    is_bridge: br,
-                });
-                chord_start = i;
-            }
-        }
-    }
-
-    // Elevate river/valley spans on highways & arterials into arched viaduct bridges with piers!
-    if kind != RoadKind::Local && kind != RoadKind::Alley && samples.len() >= 4 {
-        let n = samples.len();
-        let orig_h: Vec<f64> = samples.iter().map(|s| s.ground_h).collect();
-        for i in 1..(n - 1) {
-            let i0 = i.saturating_sub(3);
-            let i1 = (i + 3).min(n - 1);
-            let avg_bank = 0.5 * (orig_h[i0] + orig_h[i1]);
-            if avg_bank - orig_h[i] > 5.5 || samples[i].river > 0.07 || samples[i].ground_h < 4.5 {
-                samples[i].is_bridge = true;
-            }
-        }
-        let mut i = 0;
-        while i < n {
-            if !samples[i].is_bridge {
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j < n && samples[j].is_bridge {
-                j += 1;
-            }
-            let a = i.saturating_sub(2);
-            let b = (j + 1).min(n - 1);
-            let h_a = samples[a].deck_h.max(8.5);
-            let h_b = samples[b].deck_h.max(8.5);
-            let span_len = (samples[b].s_along - samples[a].s_along).max(1.0);
-            let clearance = if kind == RoadKind::Highway { 12.0 } else { 8.5 };
-            let arch_h = (span_len * 0.032).clamp(2.5, clearance);
-            for k in a..=b {
-                let u = ((samples[k].s_along - samples[a].s_along) / span_len).clamp(0.0, 1.0);
-                let lin = h_a + (h_b - h_a) * u;
-                let s = (u * std::f64::consts::PI).sin();
-                let deck = (lin + arch_h * s * s)
-                    .max(samples[k].ground_h.max(0.0) + if samples[k].is_bridge { 6.5 } else { 0.16 });
-                samples[k].deck_h = deck;
-                if deck - samples[k].ground_h > 1.8 {
-                    samples[k].is_bridge = true;
+    // ~55 m stretches of kerb for street furniture
+    if kind != RoadKind::Highway {
+        let mut start = 0;
+        for i in 1..n {
+            let dist = samples[i].s_along - samples[start].s_along;
+            if dist >= 50.0 || (i + 1 == n && dist >= 20.0) {
+                let (a, b) = (&samples[start], &samples[i]);
+                if mine(a.d.add(b.d).normalize()) {
+                    net.lot_edges.push(RoadSegment {
+                        x0: a.x, z0: a.z, x1: b.x, z1: b.z, h0: a.deck_h, h1: b.deck_h, half_w: hw, kind,
+                        is_bridge: samples[start..=i].iter().any(|p| p.is_bridge),
+                    });
                 }
+                start = i;
             }
-            i = j;
         }
     }
-
-    // Record exact 3D collision segments (with exact deck_h at both endpoints!)
-    for i in 0..(samples.len() - 1) {
+    for i in (0..n - 1).filter(|&i| own[i]) {
         net.segments.push(RoadSegment {
             x0: samples[i].x,
             z0: samples[i].z,
@@ -2896,7 +2311,6 @@ fn emit_road_polyline(
     }
 
     // Precompute SHARED MITERED left/right ribbon vertices at every sample `i` (ZERO cracks at bends!)
-    let n = samples.len();
     let mut left_pts: Vec<DVec3> = Vec::with_capacity(n);
     let mut right_pts: Vec<DVec3> = Vec::with_capacity(n);
     let mut centers: Vec<DVec3> = Vec::with_capacity(n);
@@ -2983,6 +2397,14 @@ fn emit_road_polyline(
     for i in 0..(n - 1) {
         let s0 = &samples[i];
         let s1 = &samples[i + 1];
+        // Piers keep their rhythm along the whole road, whoever builds them
+        let pier = (s0.is_bridge || s1.is_bridge) && s1.s_along >= next_pier_s && (s1.deck_h - s1.ground_h) > 2.4;
+        if pier {
+            next_pier_s = s1.s_along + 36.0;
+        }
+        if !own[i] {
+            continue;
+        }
         let l0 = left_pts[i];
         let r0 = right_pts[i];
         let l1 = left_pts[i + 1];
@@ -3029,8 +2451,7 @@ fn emit_road_polyline(
             push_quad(&mut net.verts, &mut net.indices, r1, r0, r0_top, r1_top, right.scale(-1.0), [0.0, v1], [0.0, v0], [1.0, v0], [1.0, v1], k_concrete);
             push_quad(&mut net.verts, &mut net.indices, r0_bot, l0_bot, l1_bot, r1_bot, up.scale(-1.0), [0.0, v0], [1.0, v0], [1.0, v1], [0.0, v1], k_concrete);
 
-            if s1.s_along >= next_pier_s && (s1.deck_h - s1.ground_h) > 2.4 {
-                next_pier_s = s1.s_along + 36.0;
+            if pier {
                 let pier_w = if kind == RoadKind::Highway { 1.4 } else { 1.05 };
                 let pier_drop = (s1.deck_h - s1.ground_h).max(3.0) + 4.0;
                 let c1 = centers[i + 1];
@@ -3059,870 +2480,71 @@ fn emit_road_polyline(
     }
 }
 
-/// Check that a candidate inter-town trunk corridor between `hd` and `nd` does NOT cross deep open ocean
-/// or impassable extreme mountain walls (shallow bays/rivers up to -20m are bridged automatically!).
-fn trunk_corridor_passable(hd: DVec3, nd: DVec3) -> bool {
-    for &t in &[0.25f64, 0.50, 0.75] {
-        let md = hd.scale(1.0 - t).add(nd.scale(t)).normalize();
-        let mh = terrain_height(md.x, md.y, md.z, 45.0);
-        if mh < -22.0 || mh > 2600.0 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Locally deterministic nearest land-reachable L11 town/city neighbors for hub `(face, hx, hy)`!
-/// Searches `±4` macro L11 tiles (`900 m .. 34 km`) so towns across valleys, hills & rivers
-/// connect via regional trunk roads & expressways wherever passable terrain exists!
-fn local_l11_hub_neighbors(face: u8, hx: i32, hy: i32, hd: DVec3) -> Vec<(i32, i32, DVec3, f64)> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static NBR_CACHE: RefCell<HashMap<(u8, i32, i32), Vec<(i32, i32, DVec3, f64)>>> =
-            RefCell::new(HashMap::with_capacity(512));
-    }
-    if let Some(hit) = NBR_CACHE.with(|c| c.borrow().get(&(face, hx, hy)).cloned()) {
-        return hit;
-    }
-    let mut nbrs: Vec<(i32, i32, DVec3, f64)> = Vec::with_capacity(48);
-    for dy in -4..=4 {
-        for dx in -4..=4 {
-            if dx == 0 && dy == 0 {
-                continue;
-            }
-            let nx = hx + dx;
-            let ny = hy + dy;
-            if let Some((nd, _)) = find_l11_city_hub(face, nx, ny) {
-                let dist_m = hd.dist(nd) * R_EARTH;
-                if dist_m > 900.0 && dist_m < 34_000.0 {
-                    nbrs.push((nx, ny, nd, dist_m));
-                }
-            }
-        }
-    }
-    nbrs.sort_unstable_by(|a, b| a.3.total_cmp(&b.3));
-    // Terrain probes are the costly part: walk outward and stop at the fourth reachable town
-    let nbrs: Vec<_> = nbrs.into_iter().filter(|n| trunk_corridor_passable(hd, n.2)).take(4).collect();
-    NBR_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 4096 {
-            map.clear();
-        }
-        map.insert((face, hx, hy), nbrs.clone());
-    });
-    nbrs
-}
-
-/// Locally deterministic symmetric L11 inter-town trunk road edges incident to hub `(face, hx, hy)`!
-/// Cached O(1) per thread so expanding regional town-to-town connectivity up to 34 km has ZERO CPU overhead!
-fn local_l11_hub_incident_edges(face: u8, hx: i32, hy: i32, hd: DVec3) -> Vec<(i32, i32)> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static INC_CACHE: RefCell<HashMap<(u8, i32, i32), Vec<(i32, i32)>>> =
-            RefCell::new(HashMap::with_capacity(512));
-    }
-    if let Some(hit) = INC_CACHE.with(|c| c.borrow().get(&(face, hx, hy)).cloned()) {
-        return hit;
-    }
-
-    let my_nbrs = local_l11_hub_neighbors(face, hx, hy, hd);
-    let mut raw: Vec<(i32, i32, DVec3, f64)> = Vec::with_capacity(12);
-    for dy in -4..=4 {
-        for dx in -4..=4 {
-            if dx == 0 && dy == 0 {
-                continue;
-            }
-            let nx = hx + dx;
-            let ny = hy + dy;
-            let Some((nd, _)) = find_l11_city_hub(face, nx, ny) else { continue; };
-            let dist_m = hd.dist(nd) * R_EARTH;
-            if dist_m <= 900.0 || dist_m >= 34_000.0 {
-                continue;
-            }
-            let in_mine = my_nbrs.iter().any(|&(ax, ay, _, _)| ax == nx && ay == ny);
-            let in_theirs = if in_mine {
-                true
-            } else {
-                local_l11_hub_neighbors(face, nx, ny, nd)
-                    .iter()
-                    .any(|&(ax, ay, _, _)| ax == hx && ay == hy)
-            };
-            if in_mine || in_theirs {
-                raw.push((nx, ny, nd, dist_m));
-            }
-        }
-    }
-    raw.sort_unstable_by(|a, b| a.3.total_cmp(&b.3));
-    // Local tangent frame strictly at `hd` for cell-independent angle filtering (>= 34°, max 6 trunk arms)!
-    let ref_a = if hd.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
-    let e_loc = ref_a.cross(hd).normalize();
-    let n_loc = hd.cross(e_loc).normalize();
-    let mut accepted: Vec<(i32, i32)> = Vec::with_capacity(6);
-    let mut acc_angs: Vec<f64> = Vec::with_capacity(6);
-    for item in raw {
-        if accepted.len() >= 6 {
-            break;
-        }
-        let d_vec = item.2.sub(hd);
-        let ang = d_vec.dot(n_loc).atan2(d_vec.dot(e_loc)).rem_euclid(std::f64::consts::TAU);
-        let too_close = acc_angs.iter().any(|&oa| {
-            let mut diff = (ang - oa).rem_euclid(std::f64::consts::TAU);
-            if diff > std::f64::consts::PI { diff = std::f64::consts::TAU - diff; }
-            diff < 0.58
-        });
-        if !too_close {
-            acc_angs.push(ang);
-            accepted.push((item.0, item.1));
-        }
-    }
-    INC_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 4096 {
-            map.clear();
-        }
-        map.insert((face, hx, hy), accepted.clone());
-    });
-    accepted
-}
-
-/// Generate the complete Connected Road-First network + shared `CellTerrainCache` for an L13 cell!
-pub fn build_cell_road_network(
-    key: TileKey,
-    cell_dir: DVec3,
-    cell_center: DVec3,
-    mobile: bool,
-) -> (CellRoadNetwork, CellTerrainCache) {
+/// Everything needed to draw the roads of one cell: the plans of the towns it touches and the highways between.
+///
+/// Towns are planned as a whole (`city_plan`); a cell only builds the junctions standing on its ground and the
+/// stretches of road whose midpoint it owns, so neighbours meet without gaps or doubles.
+pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3) -> (CellRoadNetwork, CellTerrainCache) {
     let mut net = CellRoadNetwork::empty(cell_dir);
-    net.in_city = collect_nearby_city_hubs(key).iter().any(|h| {
-        let edge = crate::skyway::city_edge(h.tier);
-        edge > 0.0 && h.dir.dist(cell_dir) * R_EARTH < edge + 300.0
-    });
-    let east = net.east;
-    let north = net.north;
-
-    let cell_u_scale = 2.0 / ((1u64 << key.level) as f64);
+    let (east, north) = (net.east, net.north);
     let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.56;
-    let cache = CellTerrainCache::build(cell_dir, east, north, half_cell_m + 60.0);
+    let mut cache = CellTerrainCache::build(cell_dir, east, north, half_cell_m + 60.0);
+    let reach = half_cell_m * 1.42;
+    cache.plans = plans_near(cell_dir, reach);
+    let mine = |d: DVec3| sphere_dir_to_tile_key(d, key.level) == key;
+    let here = |d: DVec3| dir_to_tangent(cell_dir, east, north, d);
 
-    // ------------------------------------------------------------------
-    // 1. Inter-Town Trunk Roads & 4-Lane Expressways + Grand Interchange Roundabouts (1..6-way hubs!)
-    //    Connects towns & cities up to 34 km apart across valleys/rivers wherever passable terrain exists!
-    //    100% locally deterministic per L11 hub -> EVERY neighboring L13 cell agrees bit-for-bit!
-    // ------------------------------------------------------------------
-    let shift = key.level.saturating_sub(11);
-    let mx = (key.ix >> shift) as i32;
-    let my = (key.iy >> shift) as i32;
-    let mut hubs: Vec<(DVec3, f64, i32, i32, f64, f64)> = Vec::with_capacity(81);
-    for dy in -5..=5 {
-        for dx in -5..=5 {
-            if let Some((hd, u)) = find_l11_city_hub(key.face, mx + dx, my + dy) {
-                let prel = hd.scale(R_EARTH).sub(cell_center);
-                hubs.push((hd, u, mx + dx, my + dy, prel.dot(east), prel.dot(north)));
-            }
-        }
-    }
-
-    if hubs.len() >= 2 {
-        struct HwEdge {
-            i: usize,
-            j: usize,
-            dist_m: f64,
-            ctrl: (f64, f64),
-            ang_i: f64,
-            ang_j: f64,
-            kind: RoadKind,
-        }
-        // Build cell-invariant incident sets strictly via O(1)-cached `local_l11_hub_incident_edges`:
-        // An edge `(i, j)` exists iff BOTH `i` accepts `j` AND `j` accepts `i` locally!
-        let mut local_inc: Vec<Vec<(i32, i32)>> = Vec::with_capacity(hubs.len());
-        for h in &hubs {
-            local_inc.push(local_l11_hub_incident_edges(key.face, h.2, h.3, h.0));
-        }
-
-        let mut hw_edges: Vec<HwEdge> = Vec::new();
-        let mut hub_arms: Vec<Vec<(usize, f64, RoadKind)>> = vec![Vec::new(); hubs.len()];
-        for i in 0..hubs.len() {
-            for j in (i + 1)..hubs.len() {
-                let i_accepts_j = local_inc[i].iter().any(|&(nx, ny)| nx == hubs[j].2 && ny == hubs[j].3);
-                let j_accepts_i = local_inc[j].iter().any(|&(nx, ny)| nx == hubs[i].2 && ny == hubs[i].3);
-                if !(i_accepts_j && j_accepts_i) {
-                    continue;
-                }
-                let dist_m = hubs[i].0.dist(hubs[j].0) * R_EARTH;
-                let a = (hubs[i].4, hubs[i].5);
-                let b = (hubs[j].4, hubs[j].5);
-                let (si, sj) = if (hubs[i].2, hubs[i].3) <= (hubs[j].2, hubs[j].3) { (i, j) } else { (j, i) };
-                let edge_seed = hubs[si].2.wrapping_mul(73856093)
-                    ^ hubs[si].3.wrapping_mul(19349663)
-                    ^ hubs[sj].2.wrapping_mul(83492791)
-                    ^ hubs[sj].3.wrapping_mul(297121507);
-                let bend_sgn = (hash3a(hubs[si].2, hubs[sj].3, 1, edge_seed) - 0.5) * 2.0;
-                let dx = hubs[sj].4 - hubs[si].4;
-                let dz = hubs[sj].5 - hubs[si].5;
-                let len = dx.hypot(dz).max(1.0);
-                let px = -dz / len;
-                let pz = dx / len;
-                let ctrl = (
-                    0.5 * (a.0 + b.0) + px * (dist_m * 0.11 * bend_sgn),
-                    0.5 * (a.1 + b.1) + pz * (dist_m * 0.11 * bend_sgn),
-                );
-                let ang_i = (ctrl.1 - a.1).atan2(ctrl.0 - a.0).rem_euclid(std::f64::consts::TAU);
-                let ang_j = (ctrl.1 - b.1).atan2(ctrl.0 - b.0).rem_euclid(std::f64::consts::TAU);
-                // Major city-to-city corridors get 4-lane Expressway (`Highway`); smaller regional town links get 2-lane Trunk Arterial!
-                let trunk_kind = if hubs[i].1.max(hubs[j].1) >= 0.42 || hubs[i].1.min(hubs[j].1) >= 0.26 {
-                    RoadKind::Highway
-                } else {
-                    RoadKind::Arterial
-                };
-
-                let eidx = hw_edges.len();
-                hw_edges.push(HwEdge { i, j, dist_m, ctrl, ang_i, ang_j, kind: trunk_kind });
-                hub_arms[i].push((eidx, ang_i, trunk_kind));
-                hub_arms[j].push((eidx, ang_j, trunk_kind));
-            }
-        }
-
-        // Compute deterministic Grand Interchange Roundabout setback for every hub,
-        // and UNCONDITIONALLY emit the watertight Interchange Roundabout in the SINGLE owning L13 cell!
-        let mut hub_setback = vec![0.0f64; hubs.len()];
-        let clip = half_cell_m + 340.0;
-        for hi in 0..hubs.len() {
-            let deg = hub_arms[hi].len();
-            if deg == 0 {
+    for pi in 0..cache.plans.len() {
+        // The junctions of a town follow its own survey, also where two sheets overlap
+        cache.plans.swap(0, pi);
+        let plan = cache.plans[0].clone();
+        let to_cell = |x: f64, z: f64| here(plan.dir_at(x, z));
+        for n in &plan.nodes {
+            if !mine(plan.dir_at(n.x, n.z)) {
                 continue;
             }
-            let need_interchange = if deg == 2 {
-                let mut da = (hub_arms[hi][0].1 - hub_arms[hi][1].1).rem_euclid(std::f64::consts::TAU);
-                if da > std::f64::consts::PI { da = std::f64::consts::TAU - da; }
-                (da - std::f64::consts::PI).abs() >= 0.42
+            let (jx, jz) = to_cell(n.x, n.z);
+            let mut arms: Vec<JunctionArm> = n
+                .arms
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| match a.to {
+                    ArmTo::Edge(_) => true,
+                    // The other end may have found no room for this road
+                    ArmTo::Gate(g) => gate_trunk(&plan, g as usize).is_some(),
+                })
+                .map(|(_, a)| {
+                    let (qx, qz) = to_cell(n.x + a.angle.cos() * 40.0, n.z + a.angle.sin() * 40.0);
+                    JunctionArm { angle: (qz - jz).atan2(qx - jx).rem_euclid(std::f64::consts::TAU), kind: a.kind, setback: a.setback, signal: a.signal }
+                })
+                .collect();
+            if arms.len() < 2 || arms.iter().all(|a| a.setback == 0.0) {
+                continue;
+            }
+            arms.sort_by(|a, b| a.angle.total_cmp(&b.angle));
+            if n.roundabout {
+                emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, jx, jz, &arms, arms[0].setback);
             } else {
-                true
-            };
-            if !need_interchange {
-                continue;
-            }
-            let has_hw_arm = hub_arms[hi].iter().any(|&(_, _, rk)| rk == RoadKind::Highway);
-            let (_, _, _, sb, _, _) = roundabout_dims(deg, has_hw_arm);
-            hub_setback[hi] = sb;
-
-            let hx = hubs[hi].4;
-            let hz = hubs[hi].5;
-            let owns_hub = sphere_dir_to_tile_key(hubs[hi].0, key.level) == key;
-            if owns_hub {
-                let mut arms: Vec<JunctionArm> = hub_arms[hi]
-                    .iter()
-                    .map(|&(eidx, ang, rk)| JunctionArm {
-                        edge_idx: eidx,
-                        angle: ang,
-                        kind: rk,
-                        setback: sb,
-                    })
-                    .collect();
-                arms.sort_unstable_by(|a, b| a.angle.total_cmp(&b.angle));
-                let _ = emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, hx, hz, &arms);
-            } else if hx.abs() <= clip + sb + 40.0 && hz.abs() <= clip + sb + 40.0 {
-                let hub_h = terrain_height(hubs[hi].0.x, hubs[hi].0.y, hubs[hi].0.z, 5.45) + 0.18;
-                net.junction_pads.push([hx, hz, sb + 5.0, hub_h]);
+                emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, jx, jz, &arms);
             }
         }
-
-        // Emit every Inter-Town Trunk Road & Expressway ribbon trimmed EXACTLY to its hub interchange sockets!
-        for e in &hw_edges {
-            let a = (hubs[e.i].4, hubs[e.i].5);
-            let b = (hubs[e.j].4, hubs[e.j].5);
-            let bow = e.dist_m * 0.14;
-            let min_x = a.0.min(b.0) - bow - half_cell_m - 120.0;
-            let max_x = a.0.max(b.0) + bow + half_cell_m + 120.0;
-            let min_z = a.1.min(b.1) - bow - half_cell_m - 120.0;
-            let max_z = a.1.max(b.1) + bow + half_cell_m + 120.0;
-            if 0.0 < min_x || 0.0 > max_x || 0.0 < min_z || 0.0 > max_z {
-                continue;
-            }
-
-            let sb_i = hub_setback[e.i];
-            let sb_j = hub_setback[e.j];
-            let sock_a = (a.0 + e.ang_i.cos() * sb_i, a.1 + e.ang_i.sin() * sb_i);
-            let sock_b = (b.0 + e.ang_j.cos() * sb_j, b.1 + e.ang_j.sin() * sb_j);
-            let t_min = (sb_i / e.dist_m.max(1.0)).clamp(0.0, 0.25);
-            let t_max = (1.0 - sb_j / e.dist_m.max(1.0)).clamp(0.75, 1.0);
-            let n_steps = ((e.dist_m / 65.0).ceil() as usize).clamp(16, 360);
-
-            let mut full_pts: Vec<(f64, f64)> = Vec::with_capacity(n_steps + 4);
-            full_pts.push(sock_a);
-            if sb_i > 1.0 {
-                // Exact 14m tangent-locked lead-out from hub `i` roundabout socket -> 0.000mm join!
-                full_pts.push((sock_a.0 + e.ang_i.cos() * 14.0, sock_a.1 + e.ang_i.sin() * 14.0));
-            }
-            for s in 1..n_steps {
-                let u = (s as f64) / (n_steps as f64);
-                let t = t_min + (t_max - t_min) * u;
-                let omt = 1.0 - t;
-                let x = omt * omt * a.0 + 2.0 * omt * t * e.ctrl.0 + t * t * b.0;
-                let z = omt * omt * a.1 + 2.0 * omt * t * e.ctrl.1 + t * t * b.1;
-                if (x - sock_a.0).hypot(z - sock_a.1) > 18.0 && (x - sock_b.0).hypot(z - sock_b.1) > 18.0 {
-                    full_pts.push((x, z));
-                }
-            }
-            if sb_j > 1.0 {
-                // Exact 14m tangent-locked lead-in to hub `j` roundabout socket -> 0.000mm join!
-                full_pts.push((sock_b.0 + e.ang_j.cos() * 14.0, sock_b.1 + e.ang_j.sin() * 14.0));
-            }
-            full_pts.push(sock_b);
-
-            let mut run: Vec<(f64, f64)> = Vec::new();
-            for &(x, z) in &full_pts {
-                if x.abs() <= clip && z.abs() <= clip {
-                    run.push((x, z));
-                } else if run.len() >= 2 {
-                    emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &run, e.kind);
-                    run.clear();
-                } else {
-                    run.clear();
-                }
-            }
-            if run.len() >= 2 {
-                emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &run, e.kind);
+        let (cx, cz) = plan.local(cell_dir);
+        for (ei, e) in plan.edges.iter().enumerate() {
+            let near = |i: usize| (e.pts[i][0] - cx).hypot(e.pts[i][1] - cz) < reach + 30.0;
+            if near(0) || near(e.pts.len() / 2) || near(e.pts.len() - 1) {
+                emit_ribbon(&mut net, cell_center, plan.profile(ei), e.kind, &here, &mine);
             }
         }
+        for s in &plan.spurs {
+            if s.pts.iter().any(|p| (p.0 - cx).hypot(p.1 - cz) < reach + 30.0) {
+                emit_ribbon(&mut net, cell_center, &plan.deck(s.pts.iter().copied(), s.kind), s.kind, &here, &mine);
+            }
+        }
+        cache.plans.swap(0, pi);
     }
-
-    let hw_seg_count = net.segments.len();
-    let hw_pad_count = net.junction_pads.len();
-
-    if !cache.has_urban {
-        return (net, cache);
+    for t in trunks_near(cell_dir, reach) {
+        emit_ribbon(&mut net, cell_center, &t.pts, t.kind, &here, &mine);
     }
-
-    // ------------------------------------------------------------------
-    // 2. Node-First Modular Intersection Prefab City Graph!
-    //    Prefabs: Roundabout (downtown hub), Cross4 (十字路), Tee3 (T字路), YFork (Y字分岐).
-    //    Every road connects EXACTLY socket-to-socket via C1 Cubic Bezier ribbons ->
-    //    ZERO stabbing sidewalks, ZERO overlapping quads, ZERO dead-end stubs, ZERO border blobs!
-    // ------------------------------------------------------------------
-    let u0_cell = -1.0 + (key.ix as f64) * cell_u_scale;
-    let v0_cell = -1.0 + (key.iy as f64) * cell_u_scale;
-    let cell_seed = ((key.face as i32) * 73856093) ^ ((key.ix as i32).wrapping_mul(83492791)) ^ ((key.iy as i32).wrapping_mul(297121507));
-
-    #[derive(Clone, Copy)]
-    struct CityNode {
-        x: f64,
-        z: f64,
-        urban: f64,
-        is_portal: bool,
-        in_x: f64,
-        in_z: f64,
-        alive: bool,
-    }
-
-    #[derive(Clone, Copy)]
-    struct CityEdge {
-        u: usize,
-        v: usize,
-        kind: RoadKind,
-        alive: bool,
-    }
-
-    let mut nodes: Vec<CityNode> = Vec::with_capacity(24);
-    let mut edges: Vec<CityEdge> = Vec::with_capacity(48);
-
-    // 2a. Generate Organic Domain-Warped Interior Junction Nodes (strictly inside THIS L13 cell!)
-    // Big cities get tighter blocks, which also survive the inter-city expressways slicing through the centre
-    let g: usize = match (net.in_city, mobile) {
-        (true, false) => 6,
-        (false, true) => 3,
-        _ => 4,
-    };
-    let inner_span = half_cell_m * 0.70;
-    let mut grid_idx: Vec<Option<usize>> = vec![None; g * g];
-    let mut best_hub_node: Option<(usize, f64)> = None;
-
-    for gy in 0..g {
-        for gx in 0..g {
-            let fx = if g > 1 { (gx as f64) / ((g - 1) as f64) * 2.0 - 1.0 } else { 0.0 };
-            let fz = if g > 1 { (gy as f64) / ((g - 1) as f64) * 2.0 - 1.0 } else { 0.0 };
-            let bx = fx * inner_span;
-            let bz = fz * inner_span;
-
-            // Organic world-space Perlin warp + deterministic jitter (non-grid organic city blocks!)
-            let d_base = tangent_to_dir(cell_dir, east, north, bx, bz);
-            let wx = grad_fbm3(d_base.x * 520.0, d_base.y * 520.0, d_base.z * 520.0, SEED + 3109, 2, 0.0, 0.0) * 52.0;
-            let wz = grad_fbm3(d_base.x * 520.0, d_base.y * 520.0, d_base.z * 520.0, SEED + 4217, 2, 0.0, 0.0) * 52.0;
-            let jx = (hash3a(gx as i32, gy as i32, 3, cell_seed) - 0.5) * 44.0;
-            let jz = (hash3a(gx as i32, gy as i32, 7, cell_seed) - 0.5) * 44.0;
-            let x = bx + wx + jx;
-            let z = bz + wz + jz;
-
-            // Keep every interior junction >= 42m inside THIS L13 cell's exact CubeSphere boundary!
-            let inside = [
-                (x - 42.0, z - 42.0),
-                (x + 42.0, z - 42.0),
-                (x - 42.0, z + 42.0),
-                (x + 42.0, z + 42.0),
-            ]
-            .iter()
-            .all(|&(cx, cz)| sphere_dir_to_tile_key(tangent_to_dir(cell_dir, east, north, cx, cz), key.level) == key);
-            if !inside {
-                continue;
-            }
-
-            let gs = cache.sample(x, z);
-            if gs.urban <= 0.13 || gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.13 || gs.river > 0.07 {
-                continue;
-            }
-            // Keep urban interior nodes clear of Inter-City Expressways & Highway Interchange Roundabouts!
-            if net.junction_pads[..hw_pad_count].iter().any(|jp| (x - jp[0]).hypot(z - jp[1]) < jp[2] + 22.0) {
-                continue;
-            }
-            if net.segments[..hw_seg_count].iter().any(|seg| seg.dist_to_point(x, z) < seg.half_w + 20.0) {
-                continue;
-            }
-            // Enforce minimum 110m spacing between any two interior junction nodes
-            if nodes.iter().any(|n| (n.x - x).hypot(n.z - z) < 110.0) {
-                continue;
-            }
-            let ni = nodes.len();
-            nodes.push(CityNode {
-                x,
-                z,
-                urban: gs.urban,
-                is_portal: false,
-                in_x: 0.0,
-                in_z: 0.0,
-                alive: true,
-            });
-            grid_idx[gy * g + gx] = Some(ni);
-            // Prefer central nodes for the downtown Roundabout / main hub
-            let center_bonus = 1.0 - 0.35 * fx.hypot(fz);
-            let hub_score = gs.urban * center_bonus;
-            if best_hub_node.map_or(true, |b| hub_score > b.1) {
-                best_hub_node = Some((ni, hub_score));
-            }
-        }
-    }
-
-    if nodes.len() < 2 {
-        return (net, cache);
-    }
-
-    // Helper: validate & add a planar, non-crossing edge `(u, v)` with clean >= 52° arm angles at both ends!
-    let try_add_edge = |edges: &mut Vec<CityEdge>, nodes: &[CityNode], u: usize, v: usize, kind: RoadKind| -> bool {
-        if u == v || !nodes[u].alive || !nodes[v].alive {
-            return false;
-        }
-        if edges.iter().any(|e| e.alive && ((e.u == u && e.v == v) || (e.u == v && e.v == u))) {
-            return false;
-        }
-        let ax = nodes[u].x;
-        let az = nodes[u].z;
-        let bx = nodes[v].x;
-        let bz = nodes[v].z;
-        let dist = (bx - ax).hypot(bz - az);
-        if dist < 82.0 || dist > 460.0 {
-            return false;
-        }
-        // Check terrain & cell containment along the edge (quarter, mid, three-quarter)
-        for &ft in &[0.25, 0.50, 0.75] {
-            let mx = ax + (bx - ax) * ft;
-            let mz = az + (bz - az) * ft;
-            if sphere_dir_to_tile_key(tangent_to_dir(cell_dir, east, north, mx, mz), key.level) != key {
-                return false;
-            }
-            let gs = cache.sample(mx, mz);
-            if gs.h < 23.0 || gs.h > 900.0 || gs.slope > 0.14 || gs.river > 0.075 || gs.urban < 0.10 {
-                return false;
-            }
-        }
-        // Reject crossing any existing urban edge, Highway, or Highway Interchange Roundabout!
-        for e in edges.iter().filter(|e| e.alive) {
-            if e.u == u || e.u == v || e.v == u || e.v == v {
-                continue;
-            }
-            if intersect_2d(ax, az, bx, bz, nodes[e.u].x, nodes[e.u].z, nodes[e.v].x, nodes[e.v].z).is_some() {
-                return false;
-            }
-        }
-        for seg in &net.segments[..hw_seg_count] {
-            if intersect_2d(ax, az, bx, bz, seg.x0, seg.z0, seg.x1, seg.z1).is_some() {
-                return false;
-            }
-            let min_hw_clear = seg.half_w + kind.half_width() + 5.0;
-            let tmp = RoadSegment { x0: ax, z0: az, x1: bx, z1: bz, h0: 0.0, h1: 0.0, half_w: 0.0, kind, is_bridge: false };
-            if tmp.dist_to_point(0.5 * (seg.x0 + seg.x1), 0.5 * (seg.z0 + seg.z1)) < min_hw_clear {
-                return false;
-            }
-        }
-        for jp in &net.junction_pads[..hw_pad_count] {
-            let tmp = RoadSegment { x0: ax, z0: az, x1: bx, z1: bz, h0: 0.0, h1: 0.0, half_w: 0.0, kind, is_bridge: false };
-            if tmp.dist_to_point(jp[0], jp[1]) < jp[2] + 10.0 {
-                return false;
-            }
-        }
-        // Enforce clean >= 40° arm angle separation & support up to 6-way intersections (5差路・6差路)!
-        let ang_uv = (bz - az).atan2(bx - ax);
-        let ang_vu = (az - bz).atan2(ax - bx);
-        for &(end_n, new_ang) in &[(u, ang_uv), (v, ang_vu)] {
-            let mut deg = 0usize;
-            for e in edges.iter().filter(|e| e.alive) {
-                let other = if e.u == end_n {
-                    e.v
-                } else if e.v == end_n {
-                    e.u
-                } else {
-                    continue;
-                };
-                deg += 1;
-                let oa = (nodes[other].z - nodes[end_n].z).atan2(nodes[other].x - nodes[end_n].x);
-                let mut diff = (new_ang - oa).rem_euclid(std::f64::consts::TAU);
-                if diff > std::f64::consts::PI {
-                    diff = std::f64::consts::TAU - diff;
-                }
-                if diff < 0.70 {
-                    // < 40.1 degrees -> reject acute sliver while natively supporting 5-way (~72°) & 6-way (~60°)!
-                    return false;
-                }
-            }
-            if deg >= 6 {
-                return false;
-            }
-        }
-        edges.push(CityEdge { u, v, kind, alive: true });
-        true
-    };
-
-    // 2b. Connect warped interior nodes into an organic mix of Cross4, Tee3 & YFork intersections!
-    let mid_g = g / 2;
-    for gy in 0..g {
-        for gx in 0..g {
-            let Some(u) = grid_idx[gy * g + gx] else { continue; };
-            // Horizontal neighbor
-            if gx + 1 < g {
-                if let Some(v) = grid_idx[gy * g + (gx + 1)] {
-                    let is_spine = gy == mid_g || gy + 1 == mid_g;
-                    let drop_r = hash3a(gx as i32, gy as i32, 31, cell_seed);
-                    if is_spine || drop_r > 0.22 {
-                        let rk = if is_spine { RoadKind::Arterial } else { RoadKind::Local };
-                        try_add_edge(&mut edges, &nodes, u, v, rk);
-                    }
-                }
-            }
-            // Vertical neighbor
-            if gy + 1 < g {
-                if let Some(v) = grid_idx[(gy + 1) * g + gx] {
-                    let is_spine = gx == mid_g || gx + 1 == mid_g;
-                    let drop_r = hash3a(gx as i32, gy as i32, 47, cell_seed);
-                    if is_spine || drop_r > 0.22 {
-                        let rk = if is_spine { RoadKind::Arterial } else { RoadKind::Local };
-                        try_add_edge(&mut edges, &nodes, u, v, rk);
-                    }
-                }
-            }
-        }
-    }
-
-    // Add organic diagonal radial avenues -> creates authentic 5-way (5差路), 6-way (6差路) & YFork hubs!
-    for gy in 0..(g - 1) {
-        for gx in 0..(g - 1) {
-            let r_diag = hash3a(gx as i32, gy as i32, 67, cell_seed);
-            if r_diag < 0.44 {
-                if let (Some(a), Some(b)) = (grid_idx[gy * g + gx], grid_idx[(gy + 1) * g + (gx + 1)]) {
-                    let rk = if r_diag < 0.16 { RoadKind::Arterial } else { RoadKind::Local };
-                    try_add_edge(&mut edges, &nodes, a, b, rk);
-                }
-            } else if r_diag > 0.56 {
-                if let (Some(a), Some(b)) = (grid_idx[gy * g + (gx + 1)], grid_idx[(gy + 1) * g + gx]) {
-                    let rk = if r_diag > 0.84 { RoadKind::Arterial } else { RoadKind::Local };
-                    try_add_edge(&mut edges, &nodes, a, b, rk);
-                }
-            }
-        }
-    }
-
-    // 2c. Shared L13 Cell-Border Portals (1 per border edge, C1-perpendicular into neighboring cell!)
-    let border_specs: [(bool, u32, u32, f64, f64); 4] = [
-        (true,  key.ix,     key.iy,     u0_cell,                v0_cell),
-        (true,  key.ix + 1, key.iy,     u0_cell + cell_u_scale, v0_cell),
-        (false, key.ix,     key.iy,     u0_cell,                v0_cell),
-        (false, key.ix,     key.iy + 1, u0_cell,                v0_cell + cell_u_scale),
-    ];
-    let interior_count = nodes.len();
-    for (edge_idx, &(is_vert, eix, eiy, eu, ev)) in border_specs.iter().enumerate() {
-        let edge_seed = ((key.face as i32) * 374761393)
-            ^ (if is_vert { 1234567 } else { 7654321 })
-            ^ ((eix as i32).wrapping_mul(668265263))
-            ^ ((eiy as i32).wrapping_mul(224682251));
-        let frac = 0.50 + (hash3a(eix as i32, eiy as i32, 0, edge_seed) - 0.5) * 0.36;
-        let (pu, pv) = if is_vert {
-            (eu, ev + frac * cell_u_scale)
-        } else {
-            (eu + frac * cell_u_scale, ev)
-        };
-        let pd = cube_to_sphere_dir(key.face, pu, pv);
-        let prel = pd.scale(R_EARTH).sub(cell_center);
-        let px = prel.dot(east);
-        let pz = prel.dot(north);
-        let gs = cache.sample(px, pz);
-        if gs.urban <= 0.14 || gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.13 || gs.river > 0.08 {
-            continue;
-        }
-        let step_in = cell_u_scale * 0.04;
-        let (iu, iv) = match edge_idx {
-            0 => (pu + step_in, pv),
-            1 => (pu - step_in, pv),
-            2 => (pu, pv + step_in),
-            _ => (pu, pv - step_in),
-        };
-        let p_in = cube_to_sphere_dir(key.face, iu, iv).scale(R_EARTH).sub(cell_center);
-        let ix_d = p_in.dot(east) - px;
-        let iz_d = p_in.dot(north) - pz;
-        let il = ix_d.hypot(iz_d).max(1e-4);
-        let (in_x, in_z) = (ix_d / il, iz_d / il);
-
-        let p_idx = nodes.len();
-        nodes.push(CityNode {
-            x: px,
-            z: pz,
-            urban: gs.urban,
-            is_portal: true,
-            in_x,
-            in_z,
-            alive: true,
-        });
-        net.border_portals.push((px, pz));
-
-        // Connect portal cleanly to the nearest compatible interior node!
-        let mut cands: Vec<(usize, f64)> = (0..interior_count)
-            .map(|ni| (ni, (nodes[ni].x - px).hypot(nodes[ni].z - pz)))
-            .collect();
-        cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        let mut linked = false;
-        for (ni, _) in cands.into_iter().take(4) {
-            if try_add_edge(&mut edges, &nodes, p_idx, ni, RoadKind::Arterial) {
-                linked = true;
-                break;
-            }
-        }
-        if !linked {
-            nodes[p_idx].alive = false;
-        }
-    }
-
-    // 2d. Iterative Dead-End Pruning: remove EVERY non-portal degree-1 node -> ZERO dangling stubs!
-    loop {
-        let mut deg = vec![0usize; nodes.len()];
-        for e in &edges {
-            if e.alive {
-                deg[e.u] += 1;
-                deg[e.v] += 1;
-            }
-        }
-        let mut changed = false;
-        for ni in 0..nodes.len() {
-            if nodes[ni].alive && !nodes[ni].is_portal && deg[ni] <= 1 {
-                nodes[ni].alive = false;
-                for e in &mut edges {
-                    if e.alive && (e.u == ni || e.v == ni) {
-                        e.alive = false;
-                    }
-                }
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // 2e. Emit Modular Junction Prefabs (`Roundabout`, `Cross4`, `Tee3`, `YFork`) & collect exact sockets!
-    // Each edge `ei` gets `(socket_at_u, socket_at_v)`.
-    let mut edge_sockets: Vec<(Option<SocketAnchor>, Option<SocketAnchor>)> = vec![(None, None); edges.len()];
-    let hub_ni = best_hub_node.map(|b| b.0);
-
-    for ni in 0..nodes.len() {
-        let nd = nodes[ni];
-        if !nd.alive {
-            continue;
-        }
-        let mut inc: Vec<(usize, usize, RoadKind)> = Vec::new(); // (edge_idx, other_node, kind)
-        for (ei, e) in edges.iter().enumerate() {
-            if !e.alive {
-                continue;
-            }
-            if e.u == ni {
-                inc.push((ei, e.v, e.kind));
-            } else if e.v == ni {
-                inc.push((ei, e.u, e.kind));
-            }
-        }
-        if inc.is_empty() {
-            continue;
-        }
-
-        // Case A: Cell-Border Portal -> exact perpendicular socket on shared border, ZERO junction pad!
-        if nd.is_portal {
-            for &(ei, _, _) in &inc {
-                let sock = SocketAnchor { sx: nd.x, sz: nd.z, dx: nd.in_x, dz: nd.in_z };
-                if edges[ei].u == ni {
-                    edge_sockets[ei].0 = Some(sock);
-                } else {
-                    edge_sockets[ei].1 = Some(sock);
-                }
-            }
-            continue;
-        }
-
-        // Case B: Degree-2 pass-through bend -> emit a tiny clean 2-arm smooth connector (no blob, exact tangents!)
-        if inc.len() == 2 {
-            let (e0, o0, k0) = inc[0];
-            let (e1, o1, k1) = inc[1];
-            let a0 = (nodes[o0].z - nd.z).atan2(nodes[o0].x - nd.x);
-            let a1 = (nodes[o1].z - nd.z).atan2(nodes[o1].x - nd.x);
-            // Smooth bisector tangent so both edges meet C1-smoothly right at `(nd.x, nd.z)`!
-            let t0x = a0.cos() - a1.cos();
-            let t0z = a0.sin() - a1.sin();
-            let tl = t0x.hypot(t0z).max(1e-4);
-            let (dx0, dz0) = (t0x / tl, t0z / tl);
-            // If road widths differ (`Arterial` meeting `Local`), emit a clean 2-arm filleted transition;
-            // if same width, join directly at `(nd.x, nd.z)` with exact opposite tangents!
-            if k0 == k1 {
-                let s0 = SocketAnchor { sx: nd.x, sz: nd.z, dx: dx0, dz: dz0 };
-                let s1 = SocketAnchor { sx: nd.x, sz: nd.z, dx: -dx0, dz: -dz0 };
-                if edges[e0].u == ni { edge_sockets[e0].0 = Some(s0); } else { edge_sockets[e0].1 = Some(s0); }
-                if edges[e1].u == ni { edge_sockets[e1].0 = Some(s1); } else { edge_sockets[e1].1 = Some(s1); }
-            } else {
-                let mut arms = vec![
-                    JunctionArm { edge_idx: e0, angle: dz0.atan2(dx0).rem_euclid(std::f64::consts::TAU), kind: k0, setback: 8.5 },
-                    JunctionArm { edge_idx: e1, angle: (-dz0).atan2(-dx0).rem_euclid(std::f64::consts::TAU), kind: k1, setback: 8.5 },
-                ];
-                arms.sort_unstable_by(|a, b| a.angle.total_cmp(&b.angle));
-                for (ei, sock) in emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms) {
-                    if edges[ei].u == ni { edge_sockets[ei].0 = Some(sock); } else { edge_sockets[ei].1 = Some(sock); }
-                }
-            }
-            continue;
-        }
-
-        // Case C: Degree 3, 4, 5, or 6 -> Modular Intersection Prefab (`Roundabout` / `Star5` / `Star6` / `Cross4` / `Tee3` / `YFork`)!
-        let mut arms: Vec<JunctionArm> = inc
-            .iter()
-            .map(|&(ei, other, kind)| {
-                let ang = (nodes[other].z - nd.z).atan2(nodes[other].x - nd.x).rem_euclid(std::f64::consts::TAU);
-                JunctionArm { edge_idx: ei, angle: ang, kind, setback: 11.0 }
-            })
-            .collect();
-        arms.sort_unstable_by(|a, b| a.angle.total_cmp(&b.angle));
-
-        // Exact geometric non-overlap setback `(other_hw + hw_i * cos(da)) / sin(da) + 4.4` so 5-way & 6-way
-        // curved concrete sidewalks & zebra crosswalks NEVER pinch or overlap!
-        let m = arms.len();
-        for i in 0..m {
-            let prev = &arms[(i + m - 1) % m];
-            let next = &arms[(i + 1) % m];
-            let mut da_prev = arms[i].angle - prev.angle;
-            if da_prev <= 0.0 { da_prev += std::f64::consts::TAU; }
-            let mut da_next = next.angle - arms[i].angle;
-            if da_next <= 0.0 { da_next += std::f64::consts::TAU; }
-            let hw_i = arms[i].kind.half_width();
-            let req_for = |da: f64, other_hw: f64| -> f64 {
-                if (da - std::f64::consts::PI).abs() < 0.30 {
-                    hw_i * 1.35 + 2.4
-                } else {
-                    let s = da.sin().abs().max(0.45);
-                    let corner_d = (other_hw + hw_i * da.cos()) / s;
-                    corner_d.max(hw_i) + 4.4
-                }
-            };
-            let req_prev = req_for(da_prev, prev.kind.half_width());
-            let req_next = req_for(da_next, next.kind.half_width());
-            let max_sb = if m >= 5 { 24.0 } else { 17.5 };
-            arms[i].setback = req_prev.max(req_next).clamp(hw_i * 1.45 + 2.4, max_sb);
-        }
-
-        // Downtown hub OR major 5-way/6-way hubs -> scaled Roundabout; other 3/4/5/6-way -> Star/Cross/Tee/YFork Filleted Plaza!
-        let use_roundabout = (hub_ni == Some(ni) && m >= 3 && nd.urban > 0.36)
-            || (m >= 5 && hash3a(ni as i32, m as i32, 91, cell_seed) > 0.45);
-        let built_sockets = if use_roundabout {
-            emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms)
-        } else {
-            emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, nd.x, nd.z, &arms)
-        };
-        for (ei, sock) in built_sockets {
-            if edges[ei].u == ni {
-                edge_sockets[ei].0 = Some(sock);
-            } else {
-                edge_sockets[ei].1 = Some(sock);
-            }
-        }
-    }
-
-    // 2f. Emit Trimmed Socket-to-Socket C1 Cubic Bezier Road Ribbons!
-    // Every road starts & ends EXACTLY at its two junction prefab sockets with 0.000° tangent alignment!
-    for (ei, e) in edges.iter().enumerate() {
-        if !e.alive {
-            continue;
-        }
-        let (Some(su), Some(sv)) = (edge_sockets[ei].0, edge_sockets[ei].1) else {
-            continue;
-        };
-        let dist = (sv.sx - su.sx).hypot(sv.sz - su.sz);
-        if dist < 6.0 {
-            continue;
-        }
-        // Extend border portal ends by tiny +0.35m outward along `-in` to seal 1-pixel float32 rounding seams across L13 borders!
-        let end_u = if nodes[e.u].is_portal { (su.sx - su.dx * 0.35, su.sz - su.dz * 0.35) } else { (su.sx, su.sz) };
-        let end_v = if nodes[e.v].is_portal { (sv.sx - sv.dx * 0.35, sv.sz - sv.dz * 0.35) } else { (sv.sx, sv.sz) };
-        let lead_u = if nodes[e.u].is_portal { 10.0f64.min(dist * 0.22) } else { 7.5f64.min(dist * 0.20) };
-        let lead_v = if nodes[e.v].is_portal { 10.0f64.min(dist * 0.22) } else { 7.5f64.min(dist * 0.20) };
-        let p0x = su.sx + su.dx * lead_u;
-        let p0z = su.sz + su.dz * lead_u;
-        let p3x = sv.sx + sv.dx * lead_v;
-        let p3z = sv.sz + sv.dz * lead_v;
-        let inner_d = (p3x - p0x).hypot(p3z - p0z);
-        let segs = ((inner_d / 14.0).ceil() as usize).clamp(5, 28);
-
-        let mut poly: Vec<(f64, f64)> = Vec::with_capacity(segs + 3);
-        let mut built_ok = false;
-        let hw_clear_r = RoadKind::Highway.half_width() + e.kind.half_width() + 2.0;
-        for &h_frac in &[0.36, 0.24, 0.12, 0.04, 0.0] {
-            let h = (inner_d * h_frac).clamp(0.0, 68.0);
-            let c1x = p0x + su.dx * h;
-            let c1z = p0z + su.dz * h;
-            let c2x = p3x + sv.dx * h;
-            let c2z = p3z + sv.dz * h;
-            poly.clear();
-            poly.push(end_u);
-            let mut all_in = true;
-            for s in 0..=segs {
-                let t = (s as f64) / (segs as f64);
-                let omt = 1.0 - t;
-                let omt2 = omt * omt;
-                let t2 = t * t;
-                let x = omt2 * omt * p0x + 3.0 * omt2 * t * c1x + 3.0 * omt * t2 * c2x + t2 * t * p3x;
-                let z = omt2 * omt * p0z + 3.0 * omt2 * t * c1z + 3.0 * omt * t2 * c2z + t2 * t * p3z;
-                if s > 0 && s < segs && sphere_dir_to_tile_key(tangent_to_dir(cell_dir, east, north, x, z), key.level) != key {
-                    all_in = false;
-                    break;
-                }
-                if hw_seg_count > 0 && net.segments[..hw_seg_count].iter().any(|hs| hs.dist_to_point(x, z) < hw_clear_r) {
-                    all_in = false;
-                    break;
-                }
-                poly.push((x, z));
-            }
-            if all_in {
-                poly.push(end_v);
-                built_ok = true;
-                break;
-            }
-        }
-        if !built_ok {
-            // Preserve tangent-locked lead-ins at both ends even on tight fallback!
-            poly = vec![end_u, (p0x, p0z), (p3x, p3z), end_v];
-        }
-        emit_road_polyline(&mut net, &cache, cell_center, cell_dir, &poly, e.kind);
-    }
-
     (net, cache)
 }
 
@@ -3944,157 +2566,39 @@ mod tests {
             for i in 0..m {
                 let ang = (i as f64) * std::f64::consts::TAU / (m as f64) + 0.17;
                 let kind = if i % 2 == 0 { RoadKind::Arterial } else { RoadKind::Local };
-                arms.push(JunctionArm { edge_idx: i, angle: ang, kind, setback: 18.0 });
+                arms.push(JunctionArm { angle: ang, kind, setback: 18.0, signal: Some(0) });
             }
-            let s1 = emit_filleted_junction_prefab(&mut net, &cache, center, dir, 0.0, 0.0, &arms);
-            assert_eq!(s1.len(), m, "filleted {m}-way socket count mismatch");
-            let s2 = emit_roundabout_prefab(&mut net, &cache, center, dir, 90.0, 0.0, &arms);
-            assert_eq!(s2.len(), m, "urban roundabout {m}-way socket count mismatch");
+            let before = net.prop_junctions.len();
+            emit_filleted_junction_prefab(&mut net, &cache, center, dir, 0.0, 0.0, &arms);
+            assert_eq!(net.prop_junctions.len() - before, m, "filleted {m}-way");
+            let before = net.prop_junctions.len();
+            emit_roundabout_prefab(&mut net, &cache, center, dir, 90.0, 0.0, &arms, roundabout_dims(m, false).3);
+            assert_eq!(net.prop_junctions.len() - before, m, "urban roundabout {m}-way");
 
             // Highway 1..6-way Interchange Roundabout
             let hw_arms: Vec<JunctionArm> = (0..m)
                 .map(|i| JunctionArm {
-                    edge_idx: i,
                     angle: (i as f64) * std::f64::consts::TAU / (m as f64) + 0.25,
                     kind: RoadKind::Highway,
                     setback: 32.0,
+                    signal: None,
                 })
                 .collect();
-            let s3 = emit_roundabout_prefab(&mut net, &cache, center, dir, -90.0, 0.0, &hw_arms);
-            assert_eq!(s3.len(), m, "highway interchange {m}-way socket count mismatch");
+            let before = net.prop_junctions.len();
+            emit_roundabout_prefab(&mut net, &cache, center, dir, -90.0, 0.0, &hw_arms, roundabout_dims(m, true).3);
+            assert_eq!(net.prop_junctions.len() - before, m, "highway interchange {m}-way");
         }
         let v_cnt = (net.verts.len() / ROAD_VERTEX_STRIDE) as u32;
         assert!(v_cnt > 800, "expected rich multi-way prefab vertices");
         assert!(net.indices.iter().all(|&i| i < v_cnt), "road prefab index out of bounds");
-
-        // Real-world check around (44.365, -120.598): verify owning cell emits Highway Interchange Roundabout!
-        let ck = sphere_dir_to_tile_key(dir, 13);
-        let scale = 2.0 / ((1u64 << 13) as f64);
-        let mut found_hw_hub_cells = 0usize;
-        let mut found_hw_crossings = 0usize;
-        for dy in -2i32..=2 {
-            for dx in -2i32..=2 {
-                let k = TileKey {
-                    face: ck.face,
-                    level: 13,
-                    ix: (ck.ix as i32 + dx) as u32,
-                    iy: (ck.iy as i32 + dy) as u32,
-                };
-                let u0 = -1.0 + (k.ix as f64) * scale;
-                let v0 = -1.0 + (k.iy as f64) * scale;
-                let cd = cube_to_sphere_dir(k.face, u0 + scale * 0.5, v0 + scale * 0.5);
-                let cc = cd.scale(R_EARTH);
-                let (rnet, _) = build_cell_road_network(k, cd, cc, false);
-                let hw_segs: Vec<&RoadSegment> = rnet.segments.iter().filter(|s| s.kind == RoadKind::Highway).collect();
-                let urb_segs: Vec<&RoadSegment> = rnet.segments.iter().filter(|s| s.kind != RoadKind::Highway).collect();
-                for hs in &hw_segs {
-                    for us in &urb_segs {
-                        if intersect_2d(hs.x0, hs.z0, hs.x1, hs.z1, us.x0, us.z0, us.x1, us.z1).is_some() {
-                            found_hw_crossings += 1;
-                        }
-                    }
-                }
-                let big_pads: Vec<[f64; 4]> = rnet.junction_pads.iter().copied().filter(|jp| jp[2] > 27.0).collect();
-                if !big_pads.is_empty() || !hw_segs.is_empty() {
-                    let has_k6 = (0..rnet.verts.len() / ROAD_VERTEX_STRIDE)
-                        .any(|vi| (rnet.verts[vi * ROAD_VERTEX_STRIDE + 8] - 6.0).abs() < 0.1);
-                    println!(
-                        "CELL ({},{}) hw_segs={} urb_segs={} big_pads={:?} has_roundabout_k6={} verts={}",
-                        dx, dy, hw_segs.len(), urb_segs.len(), big_pads, has_k6, rnet.verts.len() / ROAD_VERTEX_STRIDE
-                    );
-                    if !big_pads.is_empty() && has_k6 {
-                        found_hw_hub_cells += 1;
-                    }
-                }
-            }
-        }
-        println!("DIAG: found_hw_hub_cells={} found_hw_crossings={}", found_hw_hub_cells, found_hw_crossings);
-        assert!(found_hw_hub_cells >= 1, "expected at least one owned Grand Highway Interchange Roundabout");
-        assert_eq!(found_hw_crossings, 0, "expected ZERO urban streets slicing flat across 4-lane highways!");
-    }
-
-    #[test]
-    fn test_radar_cities_multi_city_and_zero_flicker_across_movement() {
-        let lat0 = 44.365f64.to_radians();
-        let lon0 = (-120.595f64).to_radians();
-        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
-        let east = DVec3::Y.cross(d0).normalize();
-        let north = d0.cross(east).normalize();
-
-        // 1. At 25 km radius around the city, MUST discover multiple distinct cities consistently!
-        // (a few calls first: cities are told from towns gradually)
-        for _ in 0..40 {
-            discover_radar_cities(d0.scale(R_EARTH + 320.0), 25_000.0, 64);
-        }
-        let c0 = discover_radar_cities(d0.scale(R_EARTH + 320.0), 25_000.0, 64);
-        assert!(c0.len() >= 2, "expected multiple cities in 25km radar, got {}", c0.len());
-        let first_dist0 = c0[0][2];
-        assert!(c0[0][3] >= CITY_URBAN as f32 && first_dist0 < 12.0, "expected a real city within 12km first, got {:?}", c0[0]);
-
-        // 2. Move smoothly in 120m steps for 10 steps -> EVERY city well inside the radar (<18 km)
-        //    MUST remain present on every single step and glide smoothly with ZERO vanishing or jumping!
-        let mut prev_cities = c0.clone();
-        for step in 1..=10 {
-            let off_m = (step as f64) * 120.0;
-            let p_dir = d0
-                .add(east.scale(off_m / R_EARTH))
-                .add(north.scale(off_m * 0.5 / R_EARTH))
-                .normalize();
-            let cs = discover_radar_cities(p_dir.scale(R_EARTH + 320.0), 25_000.0, 64);
-            assert!(cs.len() >= 2, "cities disappeared on radar at step {step}!");
-            for pc in prev_cities.iter().filter(|c| c[2] < 18.0) {
-                let min_move = cs
-                    .iter()
-                    .map(|nc| (nc[0] - pc[0]).hypot(nc[1] - pc[1]))
-                    .fold(f32::INFINITY, f32::min);
-                assert!(
-                    min_move < 0.25,
-                    "step {step}: city at ({:.2}, {:.2}) dist={:.2}km vanished or jumped {:.2}km!",
-                    pc[0], pc[1], pc[2], min_move
-                );
-            }
-            prev_cities = cs;
-        }
-
-        // 3. Wide regional zoom (120 km) & continental zoom (450 km) also discover multiple cities!
-        let c_reg = discover_radar_cities(d0.scale(R_EARTH + 8_000.0), 120_000.0, 16);
-        let c_con = discover_radar_cities(d0.scale(R_EARTH + 45_000.0), 450_000.0, 16);
-        assert!(c_reg.len() >= 3, "expected >= 3 cities at 120km zoom, got {}", c_reg.len());
-        assert!(c_con.len() >= 3, "expected >= 3 cities at 450km zoom, got {}", c_con.len());
-    }
-
-    /// The radar's cities, the jump target and the towers actually built all agree.
-    #[test]
-    fn nearest_city_is_built_and_on_radar() {
-        for (lat, lon) in [(44.365f64, -120.595f64), (30.0434, -107.00781), (0.0, -150.0)] {
-            let (la, lo) = (lat.to_radians(), lon.to_radians());
-            let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
-            let t0 = std::time::Instant::now();
-            let (c, urban) = nearest_city(d, &[]).expect("no city found");
-            println!("({lat}, {lon}): {:.1} km away, search {:?}", c.dist(d) * R_EARTH / 1000.0, t0.elapsed());
-            assert!(urban >= CITY_URBAN);
-            let cell = crate::scatter::build_tile_scatter(sphere_dir_to_tile_key(c, 13), false);
-            let n: usize = cell.1.voxel_buildings.iter().map(|b| b.len() / 8).sum();
-            assert!(n > 60, "only {n} buildings at the city centre");
-            for _ in 0..40 {
-                discover_radar_cities(c.scale(R_EARTH + 320.0), 12_000.0, 14);
-            }
-            let r = discover_radar_cities(c.scale(R_EARTH + 320.0), 12_000.0, 14)[0];
-            assert!(r[2] < 0.05 && r[3] >= CITY_URBAN as f32, "radar shows {r:?} at a city centre");
-            let next = nearest_city(c, &[c]).unwrap().0;
-            assert!(next.dist(c) * R_EARTH > 2000.0);
-        }
     }
 
     #[test]
     fn test_alleys_connect_flush_to_parent_street_sidewalk_height_and_position() {
         use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
-        use crate::tiles::{sphere_dir_to_tile_key, TileKey};
+        use crate::tiles::TileKey;
 
-        let lat0 = 44.365f64.to_radians();
-        let lon0 = (-120.595f64).to_radians();
-        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
-        let ck0 = sphere_dir_to_tile_key(d0, SCATTER_LEVEL);
+        let ck0 = crate::settlement::city_cell_near(44.365, -120.595);
 
         let mut total_alleys = 0usize;
         let mut max_h_err = 0.0f64;

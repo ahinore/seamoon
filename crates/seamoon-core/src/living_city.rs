@@ -8,7 +8,7 @@
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::rail_net::RailTrackPath;
-use crate::road_net::{tangent_to_dir, CellRoadCollider, RoadKind, RoadSegment};
+use crate::road_net::{tangent_to_dir, CellRoadCollider};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
 
@@ -16,8 +16,7 @@ use crate::tiles::{sphere_dir_to_tile_key, TileKey};
 /// `flag`:
 /// - ` 0.0`: Standard PBR voxel (tires, windows, bumpers, wings)
 /// - `-1.0`: Paintable body panel (multiplied by per-instance `iTint.rgb`!)
-/// - `-2.0`: Pedestrian left limb (animated stride in vertex shader!)
-/// - `-3.0`: Pedestrian right limb (opposite phase stride in vertex shader!)
+/// - `-20.0..-24.0`: People, see `person`
 /// - ` 1.0`: Bright HDR headlights / cabin windows / aircraft nav & cockpit lights
 /// - ` 2.0`: Bright HDR red taillights / brake lights (boosted by `iFwdPhase.w`!)
 /// - ` 3.0`: Warm jet afterburner / engine exhaust glow
@@ -30,7 +29,7 @@ pub const ACTOR_VERTEX_STRIDE: usize = 10;
 /// - `[12..16]`: `tint.rgb` (paint color) + `unused`
 pub const ACTOR_INSTANCE_STRIDE: usize = 16;
 
-pub const NUM_ACTOR_KINDS: usize = 12;
+pub const NUM_ACTOR_KINDS: usize = 14;
 
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,15 +46,17 @@ pub enum ActorKind {
     Horse = 9,
     BoidBird = 10,
     Sailboat = 11,
+    Cow = 12,
+    FishingBoat = 13,
 }
 
-struct VoxelActorBuilder {
+pub(crate) struct VoxelActorBuilder {
     verts: Vec<f32>,
     indices: Vec<u16>,
 }
 
 impl VoxelActorBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             verts: Vec::with_capacity(2048),
             indices: Vec::with_capacity(1024),
@@ -79,7 +80,7 @@ impl VoxelActorBuilder {
 
     /// Add an axis-aligned voxel box in local `(right = +X, up = +Y, forward = +Z)` meters!
     #[allow(clippy::too_many_arguments)]
-    fn add_box(&mut self, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32, col: [f32; 3], flag: f32) {
+    pub(crate) fn add_box(&mut self, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32, col: [f32; 3], flag: f32) {
         // +Z (front)
         self.push_quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0.0, 0.0, 1.0], col, flag);
         // -Z (back)
@@ -241,7 +242,7 @@ impl VoxelActorBuilder {
         }
     }
 
-    fn finish(self) -> (Vec<f32>, Vec<u16>) {
+    pub(crate) fn finish(self) -> (Vec<f32>, Vec<u16>) {
         (self.verts, self.indices)
     }
 }
@@ -507,28 +508,6 @@ fn build_voxel_freight_car() -> (Vec<f32>, Vec<u16>) {
     b.finish()
 }
 
-/// 5. Articulated Walking Voxel Pedestrian (`1.72 m` tall) with shader-animated swinging limbs (`flag = -2 / -3`)!
-fn build_voxel_pedestrian() -> (Vec<f32>, Vec<u16>) {
-    let mut b = VoxelActorBuilder::new();
-    let skin = [0.88, 0.72, 0.58];
-    let hair = [0.18, 0.14, 0.11];
-    let jacket = [1.0, 1.0, 1.0];
-    let pants = [0.20, 0.24, 0.32];
-
-    // Head & Hair (`y: 1.42..1.74m`)
-    b.add_box(-0.14, 0.14, 1.42, 1.70, -0.14, 0.14, skin, 0.0);
-    b.add_box(-0.15, 0.15, 1.62, 1.75, -0.15, 0.15, hair, 0.0);
-    // Painted Torso Jacket (`y: 0.78..1.42m`)
-    b.add_box(-0.22, 0.22, 0.78, 1.42, -0.13, 0.13, jacket, -1.0);
-    // Left Arm (`flag = -3.0` opposite leg!) & Right Arm (`flag = -2.0`)
-    b.add_box(-0.35, -0.22, 0.80, 1.38, -0.07, 0.07, jacket, -3.0);
-    b.add_box(0.22, 0.35, 0.80, 1.38, -0.07, 0.07, jacket, -2.0);
-    // Left Leg (`flag = -2.0`) & Right Leg (`flag = -3.0`)
-    b.add_box(-0.19, -0.02, 0.0, 0.78, -0.09, 0.09, pants, -2.0);
-    b.add_box(0.02, 0.19, 0.0, 0.78, -0.09, 0.09, pants, -3.0);
-    b.finish()
-}
-
 /// 6. Player 3rd-Person Voxel Rally / Sports Buggy (`4.7 m` long × `2.16 m` wide) — wide stance, spoiler & lights!
 fn build_voxel_player_buggy() -> (Vec<f32>, Vec<u16>) {
     let mut b = VoxelActorBuilder::new();
@@ -746,7 +725,7 @@ fn build_voxel_sailboat() -> (Vec<f32>, Vec<u16>) {
     b.finish()
 }
 
-/// Build all 12 voxel actor unit meshes once at startup.
+/// Build all voxel actor unit meshes once at startup.
 pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
     vec![
         build_voxel_sedan(),
@@ -754,13 +733,15 @@ pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
         build_voxel_truck(),
         build_voxel_train_car(),
         build_voxel_freight_car(),
-        build_voxel_pedestrian(),
+        crate::person::build_person(),
         build_voxel_player_buggy(),
         build_voxel_player_airplane(),
         build_voxel_deer(),
         build_voxel_horse(),
         build_voxel_boid_bird(),
         build_voxel_sailboat(),
+        crate::rural::build_cow(),
+        crate::rural::build_fishing_boat(),
     ]
 }
 
@@ -857,6 +838,51 @@ fn sample_rail_path(
     let last = *path.pts.last().unwrap();
     let d = tangent_to_dir(cell_dir, east, north, last[0] as f64, last[1] as f64);
     (d.scale(R_EARTH + last[2] as f64 + 0.16), east, d)
+}
+
+/// When the train of a line is where. Shared by the trains and the people taking them.
+#[derive(Clone, Copy, Debug)]
+pub struct Timetable {
+    pub start_s: f64,
+    pub end_s: f64,
+    speed: f64,
+    accel: f64,
+    phase: f64,
+}
+
+const DWELL_S: f64 = 7.0;
+
+impl Timetable {
+    /// `len` includes the overrun tails past both stations.
+    pub fn new(route_id: u64, len: f64, is_freight: bool) -> Self {
+        let tail = crate::rail_net::OVERRUN_M;
+        Self {
+            start_s: tail,
+            end_s: len - tail,
+            speed: if is_freight { 14.0 } else { 22.0 },
+            accel: if is_freight { 1.1 } else { 1.65 },
+            phase: hash3a((route_id & 0xffff) as i32, ((route_id >> 16) & 0xffff) as i32, 19, 9973) * 120.0,
+        }
+    }
+
+    /// `(position of the middle of the train, direction, stopped)`
+    pub fn at(&self, t: f64) -> (f64, f64, bool) {
+        eval_station_to_station_schedule(t, self.phase, self.start_s, self.end_s, self.speed, self.accel, DWELL_S)
+    }
+
+    pub fn door(&self, t: f64) -> f32 {
+        eval_train_door_open(t, self.phase, self.start_s, self.end_s, self.speed, self.accel, DWELL_S)
+    }
+
+    /// `(position, end it is standing at, seconds until it leaves)`
+    pub fn stop(&self, t: f64) -> (f64, Option<usize>, f64) {
+        let (s, dir, stopped) = self.at(t);
+        if !stopped {
+            return (s, None, 0.0);
+        }
+        let left = (1..=(DWELL_S * 4.0) as i32).map(|i| i as f64 * 0.25).find(|d| !self.at(t + d).2).unwrap_or(DWELL_S);
+        (s, Some((dir < 0.0) as usize), left)
+    }
 }
 
 /// Smooth trapezoidal velocity timetable between two terminal stations (`start_s` and `end_s`)
@@ -970,394 +996,6 @@ pub fn eval_train_door_open(
     (c * c * (3.0 - 2.0 * c)) as f32
 }
 
-/// Reusable per-frame collector for dense city-wide simulated traffic & pedestrians.
-/// Evaluates the full continuous analytical simulation across all loaded city road chains
-/// around the viewer, then keeps ONLY the `N` closest (forward-view prioritized) vehicles
-/// and pedestrians for GPU instanced rendering (< 0.15 ms total CPU!).
-#[derive(Default)]
-pub struct PrioritizedActors {
-    pub cars: Vec<(f32, ActorKind, [f32; ACTOR_INSTANCE_STRIDE])>,
-    pub peds: Vec<(f32, [f32; ACTOR_INSTANCE_STRIDE])>,
-}
-
-impl PrioritizedActors {
-    pub fn with_capacity(car_cap: usize, ped_cap: usize) -> Self {
-        Self {
-            cars: Vec::with_capacity(car_cap),
-            peds: Vec::with_capacity(ped_cap),
-        }
-    }
-
-    /// Make way for the cars of `CitizenWorldSim` already in `buckets`, and for the player at `craft`.
-    pub fn yield_to(&mut self, craft: [f32; 3], buckets: &[Vec<f32>; NUM_ACTOR_KINDS]) {
-        let d2 = |a: &[f32], b: &[f32]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>();
-        let taken: Vec<&[f32]> = [ActorKind::Sedan, ActorKind::Bus, ActorKind::Truck]
-            .iter()
-            .flat_map(|&k| buckets[k as usize].chunks_exact(ACTOR_INSTANCE_STRIDE))
-            .collect();
-        self.cars.retain_mut(|(_, _, c)| {
-            c[3] *= ((d2(&c[..3], &craft).sqrt() - 7.0) / 7.0).clamp(0.0, 1.0);
-            c[3] > 0.02 && taken.iter().all(|t| d2(&c[..3], t) > 81.0)
-        });
-    }
-
-    pub fn clear(&mut self) {
-        self.cars.clear();
-        self.peds.clear();
-    }
-
-    /// Select ONLY the `max_cars` closest simulated vehicles and `max_peds` closest simulated
-    /// pedestrians to the camera in O(N) time and flush them into GPU instance buckets!
-    pub fn flush_closest_to_buckets(
-        &mut self,
-        max_cars: usize,
-        max_peds: usize,
-        out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
-    ) {
-        if self.cars.len() > max_cars {
-            self.cars
-                .select_nth_unstable_by(max_cars, |a, b| a.0.total_cmp(&b.0));
-            self.cars.truncate(max_cars);
-        }
-        for &(_, kind, ref inst) in &self.cars {
-            out_buckets[kind as usize].extend_from_slice(inst);
-        }
-
-        if self.peds.len() > max_peds {
-            self.peds
-                .select_nth_unstable_by(max_peds, |a, b| a.0.total_cmp(&b.0));
-            self.peds.truncate(max_peds);
-        }
-        let ped_bucket = &mut out_buckets[ActorKind::Pedestrian as usize];
-        for &(_, ref inst) in &self.peds {
-            ped_bucket.extend_from_slice(inst);
-        }
-    }
-}
-
-/// Build a 16-float actor instance array directly (for zero-alloc candidate sorting).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn pack_actor_instance(
-    pos_rel: DVec3,
-    scale: f32,
-    fwd: DVec3,
-    phase_or_brake: f32,
-    up: DVec3,
-    tint: [f32; 3],
-) -> [f32; ACTOR_INSTANCE_STRIDE] {
-    [
-        pos_rel.x as f32, pos_rel.y as f32, pos_rel.z as f32, scale,
-        fwd.x as f32, fwd.y as f32, fwd.z as f32, phase_or_brake,
-        up.x as f32, up.y as f32, up.z as f32, 0.0,
-        tint[0], tint[1], tint[2], 0.0,
-    ]
-}
-
-/// Sample a point at arc-length `s_m` along a stitched contiguous `RoadSegment` polyline.
-/// Returns `(x, z, h, dx, dz, dh_per_m, half_w, is_bridge)`.
-#[inline]
-fn sample_road_chain(
-    chain: &[RoadSegment],
-    cum_s: &[f64],
-    s_m: f64,
-) -> (f64, f64, f64, f64, f64, f64, f64, bool) {
-    let idx = cum_s
-        .partition_point(|&v| v < s_m)
-        .saturating_sub(1)
-        .min(chain.len() - 1);
-    let seg = &chain[idx];
-    let seg_len = (cum_s[idx + 1] - cum_s[idx]).max(1e-4);
-    let t = ((s_m - cum_s[idx]) / seg_len).clamp(0.0, 1.0);
-    let x = seg.x0 + (seg.x1 - seg.x0) * t;
-    let z = seg.z0 + (seg.z1 - seg.z0) * t;
-    let h = seg.h0 + (seg.h1 - seg.h0) * t;
-    let dx = (seg.x1 - seg.x0) / seg_len;
-    let dz = (seg.z1 - seg.z0) / seg_len;
-    let dh_per_m = (seg.h1 - seg.h0) / seg_len;
-    (x, z, h, dx, dz, dh_per_m, seg.half_w, seg.is_bridge)
-}
-
-/// Populate dense continuous city-wide simulated traffic (cars, buses, trucks) and sidewalk & alley
-/// pedestrians for one cached L13 cell! `crowd` multiplies the number of pedestrians.
-/// - Stitches contiguous 14m road sub-segments back into smooth multi-hundred-meter continuous routes
-///   so vehicles & pedestrians move smoothly across entire streets, curves, hills & alleys!
-/// - Collects ALL simulated vehicles/pedestrians inside the camera's visibility radius into `out_cands`
-///   with forward-frustum-prioritized camera distance so ONLY the closest nearby ones are drawn!
-#[allow(clippy::too_many_arguments)]
-pub fn populate_cell_living_actors(
-    cell_center: DVec3,
-    east: DVec3,
-    north: DVec3,
-    segments: &[RoadSegment],
-    cam_abs: DVec3,
-    cam_fwd: DVec3,
-    origin: DVec3,
-    sim_time: f64,
-    mobile: bool,
-    crowd: f64,
-    out_cands: &mut PrioritizedActors,
-) {
-    let cell_dir = cell_center.normalize();
-    let car_max_d = if mobile { 280.0 } else { 520.0 };
-    let ped_max_d = if mobile { 130.0 } else { 240.0 };
-
-    let cell_seed = ((cell_dir.x * 1e5) as i32)
-        .wrapping_mul(73856093)
-        ^ ((cell_dir.y * 1e5) as i32).wrapping_mul(19349663)
-        ^ ((cell_dir.z * 1e5) as i32).wrapping_mul(83492791);
-
-    // Express camera in cell tangent plane once for nanosecond AABB & distance culling!
-    let cam_rel_c = cam_abs.sub(cell_center);
-    let cam_x = cam_rel_c.dot(east);
-    let cam_z = cam_rel_c.dot(north);
-
-    let car_colors: [[f32; 3]; 8] = [
-        [0.86, 0.20, 0.18], // crimson
-        [0.18, 0.44, 0.84], // cobalt blue
-        [0.92, 0.93, 0.94], // pearl white
-        [0.64, 0.68, 0.72], // metallic silver
-        [0.94, 0.76, 0.14], // taxi yellow
-        [0.16, 0.56, 0.42], // forest emerald
-        [0.24, 0.26, 0.30], // charcoal
-        [0.88, 0.46, 0.14], // sunset orange
-    ];
-    let ped_colors: [[f32; 3]; 8] = [
-        [0.88, 0.24, 0.22], // crimson jacket
-        [0.18, 0.50, 0.88], // cobalt coat
-        [0.20, 0.68, 0.38], // emerald hoodie
-        [0.94, 0.76, 0.16], // sunny yellow
-        [0.92, 0.92, 0.94], // crisp white
-        [0.74, 0.30, 0.76], // magenta
-        [0.92, 0.48, 0.14], // warm orange
-        [0.26, 0.30, 0.36], // navy slate
-    ];
-
-    // 1. Stitch contiguous `RoadSegment` runs (road_net subdivides every ~14m) back into continuous
-    //    multi-100m polylines so thousands of simulated cars & pedestrians flow seamlessly city-wide!
-    let mut cum_s: Vec<f64> = Vec::with_capacity(64);
-    let mut seg_i = 0usize;
-    let mut chain_idx = 0usize;
-    while seg_i < segments.len() {
-        let kind = segments[seg_i].kind;
-        let start_i = seg_i;
-        let mut end_i = seg_i + 1;
-
-        let mut min_x = segments[seg_i].x0.min(segments[seg_i].x1);
-        let mut max_x = segments[seg_i].x0.max(segments[seg_i].x1);
-        let mut min_z = segments[seg_i].z0.min(segments[seg_i].z1);
-        let mut max_z = segments[seg_i].z0.max(segments[seg_i].z1);
-
-        while end_i < segments.len() {
-            let prev = &segments[end_i - 1];
-            let next = &segments[end_i];
-            if next.kind != kind || (prev.x1 - next.x0).hypot(prev.z1 - next.z0) > 0.30 {
-                break;
-            }
-            min_x = min_x.min(next.x1);
-            max_x = max_x.max(next.x1);
-            min_z = min_z.min(next.z1);
-            max_z = max_z.max(next.z1);
-            end_i += 1;
-        }
-        let chain = &segments[start_i..end_i];
-        let ci = chain_idx;
-        chain_idx += 1;
-        seg_i = end_i;
-
-        // Fast 2D AABB cull: skip chains completely outside the camera's traffic visibility bubble!
-        let dx_box = if cam_x < min_x {
-            min_x - cam_x
-        } else if cam_x > max_x {
-            cam_x - max_x
-        } else {
-            0.0
-        };
-        let dz_box = if cam_z < min_z {
-            min_z - cam_z
-        } else if cam_z > max_z {
-            cam_z - max_z
-        } else {
-            0.0
-        };
-        let box_dist = dx_box.hypot(dz_box);
-        if box_dist > car_max_d + 16.0 {
-            continue;
-        }
-
-        // Build exact cumulative arc-length table for this continuous road/alley chain
-        cum_s.clear();
-        cum_s.push(0.0);
-        let mut chain_len = 0.0f64;
-        for s in chain {
-            chain_len += s.len();
-            cum_s.push(chain_len);
-        }
-        let min_len = if kind == RoadKind::Alley { 5.5 } else { 10.0 };
-        if chain_len < min_len {
-            continue;
-        }
-
-        // 1a. Continuous Two-Way Simulated Traffic (Sedans, City Buses & Cargo Trucks; ZERO cars in Alleys!)
-        if kind != RoadKind::Alley {
-            let (spacing, car_occ) = match kind {
-                RoadKind::Highway => (52.0, 0.78),
-                RoadKind::Arterial => (44.0, 0.72),
-                RoadKind::Local => (56.0, 0.62),
-                RoadKind::Alley => (999.0, 0.0),
-            };
-            let n_per_lane = ((chain_len / spacing).ceil() as usize).clamp(1, 14);
-            for lane_i in 0..2usize {
-                let dir_sgn = if lane_i == 0 { 1.0f64 } else { -1.0f64 };
-                // Uniform per-lane cruise speed + staggered spacing => ZERO car-on-car overlap!
-                let lane_rnd = hash3a(ci as i32, lane_i as i32, 7, cell_seed);
-                let speed = match kind {
-                    RoadKind::Highway => 21.0 + 6.0 * lane_rnd,
-                    RoadKind::Arterial => 10.5 + 3.8 * lane_rnd,
-                    RoadKind::Local => 6.2 + 2.4 * lane_rnd,
-                    RoadKind::Alley => 0.0,
-                };
-                for vi in 0..n_per_lane {
-                    // Organic probabilistic occupancy so traffic has natural gaps instead of a uniform parade!
-                    let occ = hash3a(ci as i32, (lane_i * 64 + vi) as i32, 5, cell_seed);
-                    if occ > car_occ {
-                        continue;
-                    }
-                    let h0 = hash3a(ci as i32, (lane_i * 64 + vi) as i32, 11, cell_seed);
-                    let h1 = hash3a(ci as i32, (lane_i * 64 + vi) as i32, 29, cell_seed);
-                    // Evenly staggered slot along full chain with gentle natural jitter
-                    let u_slot = ((vi as f64) + 0.18 + 0.56 * h1) / (n_per_lane as f64);
-                    let u_raw = (u_slot + (sim_time * speed) / chain_len).fract();
-                    let s_pos = if dir_sgn > 0.0 {
-                        u_raw * chain_len
-                    } else {
-                        (1.0 - u_raw) * chain_len
-                    };
-                    let (cx, cz, ch, dx, dz, dh_pm, hw, _br) = sample_road_chain(chain, &cum_s, s_pos);
-                    // Right vector `(dz, -dx)` -> Japan LEFT-hand traffic lane is `-dir_sgn * right`!
-                    let rx = dz;
-                    let rz = -dx;
-                    let lane_off = -dir_sgn * (hw * match kind {
-                        RoadKind::Highway => 0.44,
-                        RoadKind::Arterial => 0.34,
-                        _ => 0.30,
-                    });
-                    let vx = cx + rx * lane_off;
-                    let vz = cz + rz * lane_off;
-                    // Fast 2D cull before 3D sphere projection!
-                    if (vx - cam_x).hypot(vz - cam_z) > car_max_d {
-                        continue;
-                    }
-                    let vd = tangent_to_dir(cell_dir, east, north, vx, vz);
-                    let v_abs = vd.scale(R_EARTH + ch + 0.05);
-                    let to_v = v_abs.sub(cam_abs);
-                    let d_cam = to_v.len();
-                    if d_cam > car_max_d {
-                        continue;
-                    }
-                    let cos_view = if d_cam > 1.0 { to_v.dot(cam_fwd) / d_cam } else { 1.0 };
-                    // Prioritize vehicles in front of the viewer so visible streets are ALWAYS rich!
-                    let eff_d = (d_cam as f32) * if cos_view > 0.10 { 0.72 } else { 1.18 };
-
-                    let f_raw = east
-                        .scale(dx * dir_sgn)
-                        .add(north.scale(dz * dir_sgn))
-                        .add(vd.scale(dh_pm * dir_sgn));
-                    let fwd = f_raw.normalize();
-
-                    let akind = if kind == RoadKind::Highway && h0 > 0.58 {
-                        ActorKind::Truck
-                    } else if kind == RoadKind::Arterial && h0 > 0.78 {
-                        ActorKind::Bus
-                    } else if kind == RoadKind::Arterial && h0 > 0.58 {
-                        ActorKind::Truck
-                    } else {
-                        ActorKind::Sedan
-                    };
-                    let tint = car_colors[((ci * 3 + lane_i * 7 + vi * 5 + (h1 * 16.0) as usize)) % car_colors.len()];
-                    out_cands.cars.push((
-                        eff_d,
-                        akind,
-                        // Grow in and shrink out where the road chain ends instead of popping
-                        pack_actor_instance(v_abs.sub(origin), (s_pos.min(chain_len - s_pos) / 7.0).clamp(0.0, 1.0) as f32, fwd, 0.0, vd, tint),
-                    ));
-                }
-            }
-        }
-
-        // 1b. Naturally Sparse, Organically Randomized Sidewalk & Alley Pedestrians (`歩道・路地`)!
-        if kind != RoadKind::Highway && box_dist <= ped_max_d + 14.0 {
-            let (ped_spacing, ped_occ, n_sides) = match kind {
-                RoadKind::Arterial => (42.0, 0.54, 2usize),
-                RoadKind::Local => (58.0, 0.42, 2usize),
-                RoadKind::Alley => (26.0, 0.22, 1usize),
-                RoadKind::Highway => (999.0, 0.0, 0usize),
-            };
-            let (ped_spacing, ped_occ) = (ped_spacing / crowd, (ped_occ * crowd.sqrt()).min(0.9));
-            for side_i in 0..n_sides {
-                let side = if side_i == 0 { 1.0f64 } else { -1.0f64 };
-                let n_slots = ((chain_len / ped_spacing).ceil() as usize).clamp(1, (12.0 * crowd) as usize);
-                for pi in 0..n_slots {
-                    // Per-pedestrian Bernoulli presence + independent uniform random position along the chain
-                    // => organic Poisson-like quiet stretches & occasional casual passersby (NO uniform line!)
-                    let p_occ = hash3a(ci as i32, (side_i * 128 + pi) as i32, 19, cell_seed);
-                    if p_occ > ped_occ {
-                        continue;
-                    }
-                    let p0 = hash3a(ci as i32, (side_i * 128 + pi) as i32, 47, cell_seed);
-                    let p1 = hash3a(ci as i32, (side_i * 128 + pi) as i32, 83, cell_seed);
-                    let p2 = hash3a(ci as i32, (side_i * 128 + pi) as i32, 131, cell_seed);
-                    let speed = 0.95 + 0.65 * p0;
-                    // Smooth ping-pong stroll from an independent random start & heading (`p1 * 2.0`)
-                    let cyc = (p1 * 2.0 + (sim_time * speed) / chain_len).rem_euclid(2.0);
-                    let (u_pos, dir_sgn) = if cyc <= 1.0 { (cyc, 1.0) } else { (2.0 - cyc, -1.0) };
-                    let s_pos = u_pos * chain_len;
-
-                    let (cx, cz, ch, dx, dz, dh_pm, hw, is_br) = sample_road_chain(chain, &cum_s, s_pos);
-                    if is_br && kind == RoadKind::Local {
-                        continue;
-                    }
-                    let rx = dz;
-                    let rz = -dx;
-                    let sw_off = if kind == RoadKind::Alley {
-                        (p2 - 0.5) * 1.15
-                    } else {
-                        // Natural random lateral position within the widened sidewalk (`asphalt_frac .. 1.0`)
-                        let sw_mid = 0.5 * (kind.asphalt_frac() + 0.96);
-                        let lat_j = (p2 - 0.5) * 0.14;
-                        side * (hw * (sw_mid + lat_j))
-                    };
-                    let px = cx + rx * sw_off;
-                    let pz = cz + rz * sw_off;
-                    if (px - cam_x).hypot(pz - cam_z) > ped_max_d {
-                        continue;
-                    }
-                    let pd = tangent_to_dir(cell_dir, east, north, px, pz);
-                    let p_abs = pd.scale(R_EARTH + ch + 0.04);
-                    let to_p = p_abs.sub(cam_abs);
-                    let d_cam = to_p.len();
-                    if d_cam > ped_max_d {
-                        continue;
-                    }
-                    let cos_view = if d_cam > 1.0 { to_p.dot(cam_fwd) / d_cam } else { 1.0 };
-                    let eff_d = (d_cam as f32) * if cos_view > 0.10 { 0.70 } else { 1.20 };
-
-                    let fwd = east
-                        .scale(dx * dir_sgn)
-                        .add(north.scale(dz * dir_sgn))
-                        .add(pd.scale(dh_pm * dir_sgn))
-                        .normalize();
-                    let tint = ped_colors[(ci + side_i * 3 + pi * 5 + (p0 * 14.0) as usize) % ped_colors.len()];
-                    out_cands.peds.push((
-                        eff_d,
-                        pack_actor_instance(p_abs.sub(origin), 1.0, fwd, (p1 * 6.283) as f32, pd, tint),
-                    ));
-                }
-            }
-        }
-    }
-}
-
 /// Rails of one loaded cell.
 pub struct TrainCell<'a> {
     pub key: TileKey,
@@ -1367,7 +1005,7 @@ pub struct TrainCell<'a> {
     pub tracks: &'a [RailTrackPath],
 }
 
-/// Emit one 3-car train per route, gliding station to station in step with `CitizenWorldSim`'s commuters.
+/// Emit one 3-car train per route, gliding station to station in step with the commuters of `town_life`.
 ///
 /// Every cell along a route holds the whole route, but only draws the rails (and knows the overpasses) inside
 /// itself. Each car is therefore placed by the cell it is in, and left out while that cell is not loaded.
@@ -1389,19 +1027,8 @@ pub fn populate_trains(
         let len_f = track.total_len as f64;
         let car_count: usize = 3; // 3 cars x 11.4 m fit inside both the 36 m and the 48 m platforms
         let car_pitch = 11.4;
-        let half_consist = 0.5 * ((car_count - 1) as f64) * car_pitch;
-        let start_s = (track.stop_start_m as f64).clamp(half_consist + 2.0, (len_f * 0.45).max(half_consist + 2.0));
-        let end_s = (track.stop_end_m as f64).clamp((start_s + 20.0).min(len_f - half_consist - 2.0), len_f - half_consist - 2.0);
-        if end_s <= start_s + 10.0 {
-            continue;
-        }
-
-        let speed = if track.is_freight { 14.0 } else { 22.0 };
-        let accel = if track.is_freight { 1.1 } else { 1.65 };
-        let dwell_s = 5.5;
-        let phase_s = hash3a((track.route_id & 0xffff) as i32, ((track.route_id >> 16) & 0xffff) as i32, 19, 9973) * 120.0;
-        let (center_s, dir_sgn, is_stopped) =
-            eval_station_to_station_schedule(sim_time, phase_s, start_s, end_s, speed, accel, dwell_s);
+        let table = Timetable::new(track.route_id, len_f, track.is_freight);
+        let (center_s, dir_sgn, is_stopped) = table.at(sim_time);
         if at(cell, track, center_s).0.dist(cam_abs) > train_max_d {
             continue;
         }
@@ -1417,7 +1044,7 @@ pub fn populate_trains(
         let door_open = if track.is_freight {
             0.0
         } else {
-            eval_train_door_open(sim_time, phase_s, start_s, end_s, speed, accel, dwell_s)
+            table.door(sim_time)
         };
 
         for ci in 0..car_count {
@@ -1526,10 +1153,10 @@ pub fn populate_cell_wildlife_and_boats(
             // Keep wildlife strictly out of dense downtown urban centers, roads & tracks!
             let m = terrain_moisture(hd.x, hd.y, hd.z);
             let feat = terrain_features(hd.x, hd.y, hd.z, h_rough, 0.04, m);
-            if feat.urban > 0.22 || feat.river > 0.08 {
+            if feat.river > 0.08 {
                 continue;
             }
-            if collider.segments.iter().any(|s| s.dist_to_point(hx, hz) < s.half_w + 18.0) {
+            if collider.segments.iter().any(|s| s.dist_to_point(hx, hz) < s.half_w + 60.0) {
                 continue;
             }
             let is_horse = feat.forest < 0.32 && (hi % 2 == 1);
@@ -1738,98 +1365,5 @@ mod tests {
             prev_s = s;
         }
         assert!(stopped_at_b, "train must smoothly arrive and stop at Station B");
-    }
-
-    #[test]
-    fn test_city_street_spawns_abundant_nearby_cars_and_pedestrians_sorted_by_camera() {
-        use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
-
-        let lat0 = 44.365f64.to_radians();
-        let lon0 = (-120.595f64).to_radians();
-        let d0 = DVec3::new(lat0.cos() * lon0.cos(), lat0.sin(), lat0.cos() * lon0.sin()).normalize();
-        let ck0 = sphere_dir_to_tile_key(d0, SCATTER_LEVEL);
-
-        let mut cells = Vec::new();
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                let ck = TileKey {
-                    face: ck0.face,
-                    level: SCATTER_LEVEL,
-                    ix: (ck0.ix as i32 + dx) as u32,
-                    iy: (ck0.iy as i32 + dy) as u32,
-                };
-                cells.push(build_tile_scatter(ck, false));
-            }
-        }
-
-        // Stand right on an arterial/local road in the center city cell!
-        let (c0, sc0) = &cells[4];
-        let seg = sc0
-            .collider
-            .segments
-            .iter()
-            .find(|s| s.kind == RoadKind::Arterial || s.kind == RoadKind::Local)
-            .expect("center city cell must have urban streets");
-        let mx = 0.5 * (seg.x0 + seg.x1);
-        let mz = 0.5 * (seg.z0 + seg.z1);
-        let md = tangent_to_dir(c0.normalize(), sc0.collider.east, sc0.collider.north, mx, mz);
-        let cam_abs = md.scale(R_EARTH + 0.5 * (seg.h0 + seg.h1) + 4.0);
-        let cam_fwd = sc0.collider.north;
-
-        // Run in REVERSE order (simulating worst-case arbitrary HashMap iteration!)
-        let mut cands = PrioritizedActors::with_capacity(1024, 1024);
-        let mut buckets: [Vec<f32>; NUM_ACTOR_KINDS] = std::array::from_fn(|_| Vec::new());
-        for (center, sc) in cells.iter().rev() {
-            populate_cell_living_actors(
-                *center,
-                sc.collider.east,
-                sc.collider.north,
-                &sc.collider.segments,
-                cam_abs,
-                cam_fwd,
-                cam_abs,
-                12.5,
-                false,
-                1.0,
-                &mut cands,
-            );
-        }
-        let sim_cars = cands.cars.len();
-        let sim_peds = cands.peds.len();
-        cands.flush_closest_to_buckets(340, 380, &mut buckets);
-
-        let drawn_cars = (buckets[ActorKind::Sedan as usize].len()
-            + buckets[ActorKind::Bus as usize].len()
-            + buckets[ActorKind::Truck as usize].len())
-            / ACTOR_INSTANCE_STRIDE;
-        let drawn_peds = buckets[ActorKind::Pedestrian as usize].len() / ACTOR_INSTANCE_STRIDE;
-
-        let mut close_cars = 0usize;
-        for &k in &[ActorKind::Sedan, ActorKind::Bus, ActorKind::Truck] {
-            let b = &buckets[k as usize];
-            for i in 0..(b.len() / ACTOR_INSTANCE_STRIDE) {
-                let o = i * ACTOR_INSTANCE_STRIDE;
-                let d = (b[o] * b[o] + b[o + 1] * b[o + 1] + b[o + 2] * b[o + 2]).sqrt();
-                if d < 120.0 {
-                    close_cars += 1;
-                }
-            }
-        }
-        let mut close_peds = 0usize;
-        let pb = &buckets[ActorKind::Pedestrian as usize];
-        for i in 0..(pb.len() / ACTOR_INSTANCE_STRIDE) {
-            let o = i * ACTOR_INSTANCE_STRIDE;
-            let d = (pb[o] * pb[o] + pb[o + 1] * pb[o + 1] + pb[o + 2] * pb[o + 2]).sqrt();
-            if d < 90.0 {
-                close_peds += 1;
-            }
-        }
-        println!(
-            "LIVING_CITY_DENSITY sim_cars={sim_cars} sim_peds={sim_peds} drawn_cars={drawn_cars} drawn_peds={drawn_peds} close_cars(<120m)={close_cars} close_peds(<90m)={close_peds}"
-        );
-        assert!(sim_cars >= 25 && drawn_cars >= 25, "expected simulated & drawn cars, got sim={sim_cars} drawn={drawn_cars}");
-        assert!(sim_peds >= 10 && drawn_peds >= 10, "expected natural sparse pedestrians, got sim={sim_peds} drawn={drawn_peds}");
-        assert!(close_cars >= 2, "expected cars on nearby streets (<120m), got {close_cars}");
-        assert!(close_peds >= 2 && close_peds <= 16, "expected sparse natural pedestrians (<90m) in [2..16], got {close_peds}");
     }
 }

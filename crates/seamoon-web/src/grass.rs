@@ -9,6 +9,7 @@
 use seamoon_core::math::{smoothstep, DVec3};
 use seamoon_core::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, R_EARTH};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
+use crate::towns::Towns;
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
 
 #[inline]
@@ -61,9 +62,13 @@ fn build_grass_tuft_mesh() -> (Vec<f32>, Vec<u16>) {
 #[derive(Clone, Copy, Default)]
 struct EcoCell {
     h: f64,
+    /// Before roads shaped it.
+    raw: f64,
     moist: f32,
     lush: f32,
     flower_ok: f32,
+    /// A road or railway may cross here.
+    by_road: bool,
 }
 
 pub struct GpuGrassField {
@@ -89,6 +94,10 @@ pub struct GpuGrassField {
     eco_dim: usize,
     eco_step: f64,
     eco_grid: Vec<EcoCell>,
+    /// `Towns::revision` the grid was made for.
+    eco_towns: u32,
+    /// Cells whose roads the grid knows.
+    eco_cells: u32,
     scratch: Vec<f32>,
 }
 
@@ -144,6 +153,8 @@ impl GpuGrassField {
             eco_dim: 0,
             eco_step: 9.5,
             eco_grid: Vec::with_capacity(64 * 64),
+            eco_towns: 0,
+            eco_cells: 0,
             scratch: Vec::with_capacity(14000 * 8),
         })
     }
@@ -156,6 +167,8 @@ impl GpuGrassField {
         agl_m: f64,
         on_moon: bool,
         quality: u8,
+        towns: &Towns,
+        scatter: &crate::gpu_scatter::GpuScatterSystem,
     ) {
         if on_moon || agl_m > 125.0 || agl_m < -2.0 {
             self.inst_count = 0;
@@ -180,9 +193,10 @@ impl GpuGrassField {
             self.has_eco = false;
         }
 
+        let known = scatter.ground_known(cam_dir);
         let origin_changed = origin.dist(self.last_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_build_cam);
-        if self.has_built && !origin_changed && moved < 5.5 {
+        if self.has_built && !origin_changed && moved < 5.5 && self.eco_cells == known {
             return;
         }
 
@@ -259,13 +273,14 @@ impl GpuGrassField {
         // Rebuilt ONLY once every 42m of travel (with +48m extra buffer!), so 7 out of 8 grass updates
         // while driving execute in ~0.3ms with ZERO `terrain_height` / `terrain_features` calls!
         let grid_step: f64 = if self.mobile { 8.8 } else { 9.6 };
-        const MESH_L16_SPACING: f64 = 5.45;
         let eco_moved = cam_abs.dist(self.last_eco_cam);
-        let need_eco = !self.has_eco || eco_moved > 42.0 || (self.eco_step - grid_step).abs() > 0.1;
+        let need_eco = !self.has_eco || self.eco_towns != towns.revision || self.eco_cells != known || eco_moved > 42.0 || (self.eco_step - grid_step).abs() > 0.1;
 
         if need_eco {
             self.last_eco_cam = cam_abs;
             self.has_eco = true;
+            self.eco_towns = towns.revision;
+            self.eco_cells = known;
             self.eco_step = grid_step;
             let eco_r = max_r + 48.0;
             let pad = eco_r + grid_step * 2.0;
@@ -295,9 +310,10 @@ impl GpuGrassField {
                         .add(self.anchor_east.scale(wx))
                         .add(self.anchor_north.scale(wz));
                     let d = p_surf.normalize();
-                    let h = terrain_height(d.x, d.y, d.z, MESH_L16_SPACING);
+                    let raw = terrain_height(d.x, d.y, d.z, seamoon_core::road_bed::FINE_M);
+                    let (h, kerb) = scatter.ground_by_road(d, raw);
                     let moist = if h >= 3.0 { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
-                    self.eco_grid[gz * g_dim + gx] = EcoCell { h, moist, lush: 0.0, flower_ok: 0.0 };
+                    self.eco_grid[gz * g_dim + gx] = EcoCell { h, raw, moist, lush: 0.0, flower_ok: 0.0, by_road: kerb < 30.0 };
                     dirs.push(d);
                 }
             }
@@ -340,14 +356,14 @@ impl GpuGrassField {
                     }
 
                     let tf = terrain_features(d.x, d.y, d.z, h, slope, moist);
-                    if tf.river > 0.14 || tf.urban > 0.10 || tf.canyon > 0.18 {
+                    if tf.river > 0.14 || tf.canyon > 0.18 || towns.built(d) {
                         continue;
                     }
 
                     let beach_w = (1.0 - smoothstep(4.0, 22.5, h)) * (1.0 - smoothstep(0.14, 0.30, slope));
                     let desert_w = 1.0 - smoothstep(-0.22, -0.04, moist);
                     let cliff_w = smoothstep(0.28, 0.40, slope).max(tf.canyon);
-                    let green_biome = (1.0 - beach_w) * (1.0 - desert_w) * (1.0 - cliff_w) * (1.0 - tf.urban);
+                    let green_biome = (1.0 - beach_w) * (1.0 - desert_w) * (1.0 - cliff_w);
                     if green_biome < 0.30 {
                         continue;
                     }
@@ -434,7 +450,7 @@ impl GpuGrassField {
                         continue;
                     }
 
-                    let h = c00.h * w00 + c10.h * w10 + c01.h * w01 + c11.h * w11;
+                    let mut h = c00.h * w00 + c10.h * w10 + c01.h * w01 + c11.h * w11;
                     let moist = c00.moist as f64 * w00 + c10.moist as f64 * w10 + c01.moist as f64 * w01 + c11.moist as f64 * w11;
                     let fl_ok = c00.flower_ok as f64 * w00 + c10.flower_ok as f64 * w10 + c01.flower_ok as f64 * w01 + c11.flower_ok as f64 * w11;
 
@@ -442,6 +458,13 @@ impl GpuGrassField {
                         .add(self.anchor_east.scale(wx))
                         .add(self.anchor_north.scale(wz));
                     let d = p_surf.normalize();
+                    if c00.by_road || c11.by_road {
+                        let (ground, kerb) = scatter.ground_by_road(d, c00.raw * w00 + c10.raw * w10 + c01.raw * w01 + c11.raw * w11);
+                        if kerb < 0.7 {
+                            continue;
+                        }
+                        h = ground;
+                    }
                     // Smooth slope-safe lift (+2cm near -> +10cm far) keeps distant blades cleanly above L15/L16 terrain triangles!
                     let dist_m = d2.sqrt();
                     let lift_m = 0.02 + 0.08 * smoothstep(42.0, 165.0, dist_m);

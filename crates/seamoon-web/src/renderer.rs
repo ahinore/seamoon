@@ -34,6 +34,7 @@ use seamoon_core::jobs::{decode_cell, decode_tile};
 use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart, ViewCull};
 use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
+use crate::towns::Towns;
 use crate::shaders::{
     aerial_fs,
     actor_fs, actor_vs, bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, dust_fs,
@@ -249,6 +250,7 @@ pub struct WebGlRenderer {
     scatter: GpuScatterSystem,
     pub jobs: JobQueue,
     grass: GpuGrassField,
+    pub towns: Towns,
     dust: DustParticleSystem,
 
     moon_fb_vao: WebGlVertexArrayObject,
@@ -375,7 +377,7 @@ impl WebGlRenderer {
                 }
             }
         };
-        set_samplers(&earth_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
+        set_samplers(&earth_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6), ("uTownMap", 13)]);
         set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&structure_prog, &[("uShadowMap", 6), ("uSignAtlas", 9)]);
@@ -487,6 +489,7 @@ impl WebGlRenderer {
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
         let tree_atlas = crate::tree_impostors::photograph_trees(&gl, &scatter.broadleafs, &scatter.conifers)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
+        let towns = Towns::new(&gl, &earth_prog, mobile)?;
         let dust = DustParticleSystem::new(&gl, mobile)?;
 
         let (fb_verts, fb_idx) = build_moon_fallback_mesh(20, 2600.0);
@@ -604,6 +607,7 @@ impl WebGlRenderer {
             scatter,
             jobs: JobQueue::default(),
             grass,
+            towns,
             dust,
             moon_fb_vao,
             _moon_fb_vbo: moon_fb_vbo,
@@ -615,9 +619,14 @@ impl WebGlRenderer {
     }
 
     /// Upload finished worker results, a few per frame so a burst never costs a visible hitch.
-    fn accept_results(&mut self) -> Result<(), String> {
+    fn accept_results(&mut self, cam_abs: DVec3) -> Result<(), String> {
         let gl = &self.gl;
         for (kind, k, bytes) in self.jobs.take_ready() {
+            if kind == JobKind::Town {
+                // SAFETY: only this binary's `run_job` produces results
+                unsafe { self.towns.accept(gl, k, &bytes, cam_abs)? };
+                continue;
+            }
             let (gpu, lod) = match kind {
                 JobKind::Cell => {
                     // SAFETY: only this binary's `run_job` produces results
@@ -627,6 +636,7 @@ impl WebGlRenderer {
                 JobKind::Earth => (&mut self.earth_gpu, &mut self.earth_lod),
                 JobKind::Sea => (&mut self.sea_gpu, &mut self.sea_lod),
                 JobKind::Moon => (&mut self.moon_gpu, &mut self.moon_lod),
+                JobKind::Town => unreachable!(),
             };
             // SAFETY: as above
             let built = unsafe { decode_tile(&bytes) };
@@ -735,12 +745,15 @@ impl WebGlRenderer {
 
         // 2. Update QuadTree LOD with 0.25s Look-Ahead (`lookingSoon`) & Adaptive Frame Governor!
         let t0 = js_sys::Date::now();
-        let in_voyage = sim.mode == seamoon_core::flight::FlightMode::Voyage;
+        use seamoon_core::flight::FlightMode;
+        // On the way down to a town everything there should already be building
+        let hopping = sim.mode == FlightMode::Hop;
+        let in_voyage = sim.mode == FlightMode::Voyage || hopping && sim.altitude_m > 30_000.0;
         let cam_moon = sim.cam_abs.sub(sim.moon_center);
         let moon_alt_km = ((cam_moon.len() - R_MOON) * 0.001) as f32;
         let near_moon = sim.on_moon || cam_moon.len() < 18.0e6;
 
-        self.accept_results()?;
+        self.accept_results(sim.cam_abs)?;
         let gl = &self.gl;
         let t_m0 = js_sys::Date::now();
         let moon_plan = if cam_moon.len() < 80.0e6 {
@@ -848,8 +861,9 @@ impl WebGlRenderer {
         };
         // Update 1-draw-call 3D wind-animated grass ring + live voxel traffic/trains/pedestrians & tire dust!
         self.structures.update(gl, sim);
-        self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality);
-        self.scatter.prepare_actors(gl, sim, earth_alt_km);
+        self.towns.update(gl, sim, earth_alt_km as f64, &mut self.jobs)?;
+        self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality, &self.towns, &self.scatter);
+        self.scatter.prepare_actors(gl, sim, earth_alt_km, &mut self.towns.lives);
         self.dust.update(gl, sim);
         let scatter_ms = (js_sys::Date::now() - t_sc0) as f32;
         let build_ms = (js_sys::Date::now() - t0) as f32;
@@ -859,8 +873,7 @@ impl WebGlRenderer {
         // In Forward-Z (iOS Safari without EXT_clip_control), tighten near/far dynamically so
         // Earth terrain + ocean get ~120x better depth precision and ZERO Z-fighting or sky clipping!
         let has_3p_craft = sim.third_person
-            && (sim.mode == seamoon_core::flight::FlightMode::Cruise
-                || sim.mode == seamoon_core::flight::FlightMode::Buggy);
+            && matches!(sim.mode, seamoon_core::flight::FlightMode::Cruise | seamoon_core::flight::FlightMode::Buggy | seamoon_core::flight::FlightMode::Walk);
         let (eff_near, eff_far) = if self.reversed_z {
             (sim.near_plane, sim.far_plane)
         } else {
@@ -1193,6 +1206,7 @@ impl WebGlRenderer {
 
         // 4b. Earth Terrain Tiles, after all opaque city geometry so towers occlude the costly ground shading (front-to-back! Pull distant Earth inside Forward-Z far plane when on Moon!)
         gl.use_program(Some(&self.earth_prog));
+        self.towns.bind(gl, sim.origin);
         let earth_dist = sim.origin.len();
         let earth_scale = if !self.reversed_z && sim.on_moon && earth_dist > eff_far * 0.45 {
             (eff_far * 0.78) / earth_dist
@@ -1376,7 +1390,7 @@ impl WebGlRenderer {
             // 7. FSR2-Inspired TAA Resolve (Depth Reprojection + 3x3 YCoCg Variance Clamp) -> taa_hist[write]
             let read_idx = self.taa_flip;
             let write_idx = 1 - self.taa_flip;
-            let jumped = !in_voyage && sim.cam_abs.dist(self.prev_cam_abs) > 2500.0;
+            let jumped = !in_voyage && !hopping && sim.cam_abs.dist(self.prev_cam_abs) > 2500.0;
             let do_reset = self.taa_reset || jumped;
             let delta_org = sim.origin.sub(self.prev_origin);
 
@@ -1397,7 +1411,7 @@ impl WebGlRenderer {
             gl.uniform4f(
                 self.u_taa_params.as_ref(),
                 if do_reset { 1.0 } else { 0.0 },
-                if in_voyage { 0.34 } else { 0.14 },
+                if in_voyage || hopping { 0.34 } else { 0.14 },
                 if self.mobile { 1.0 } else { 0.0 },
                 0.0,
             );

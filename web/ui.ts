@@ -1,0 +1,351 @@
+import type { SeamoonEngine } from './pkg/seamoon_web.js';
+import type { NavMapOverlay } from './navMap';
+
+/** `FlightMode` in the engine. */
+export const MODE = { fly: 0, plane: 1, buggy: 2, voyage: 3, walk: 4, hop: 5 } as const;
+const TIERS = ['村', '小都市', '中都市', '大都市'];
+/** Numbers per town in `atlas_towns`. */
+const ROW = 4;
+
+export interface UiHost {
+  engine: SeamoonEngine;
+  navMap: NavMapOverlay;
+  touch: boolean;
+  quality(): number;
+  setQuality(q: number): void;
+  details(): boolean;
+  setDetails(on: boolean): void;
+}
+
+interface Choice {
+  label: string;
+  on?: () => boolean;
+  run: () => void;
+}
+interface Item {
+  label: string;
+  key?: string;
+  /** Key code, when it does something else than running the only choice. */
+  code?: string;
+  cycle?: () => void;
+  choices: Choice[];
+}
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+};
+const people = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)}万人` : `${Math.round(n).toLocaleString()}人`);
+const distance = (km: number) => `${km < 100 ? km.toFixed(1) : Math.round(km).toLocaleString()} km`;
+
+const HELP: Record<number, [string, string][]> = {
+  [MODE.fly]: [['W A S D', '前後左右に移動'], ['E / Q', '上昇・下降'], ['Shift', '加速'], ['ホイール', '速さの倍率'], ['Z / X', '傾ける'], ['クリック', 'マウスで見回す(Escで解除)']],
+  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)']],
+  [MODE.buggy]: [['W / S', 'アクセル・ブレーキと後退'], ['A / D', 'ハンドル'], ['Space', 'ドリフト'], ['Shift', 'ターボ']],
+  [MODE.plane]: [['W / S', '機首を下げる・上げる'], ['A / D', '傾けて旋回'], ['E / Q', '推力を増やす・減らす'], ['Z / X', 'ラダー'], ['Shift', 'アフターバーナー']],
+};
+const TOUCH_HELP: Record<number, [string, string][]> = {
+  [MODE.fly]: [['左の円', '前後左右に移動'], ['画面をなぞる', '見回す'], ['右のボタン', '上昇・下降・加速']],
+  [MODE.walk]: [['左の円', '歩く'], ['画面をなぞる', '見回す'], ['右のボタン', 'ジャンプ・走る']],
+  [MODE.buggy]: [['左の円', 'アクセルとハンドル'], ['右のボタン', 'ドリフト・ブレーキ・ターボ']],
+  [MODE.plane]: [['左の円', '機首の上下と旋回'], ['右のボタン', '推力・アフターバーナー']],
+};
+const HINT: Record<number, string> = {
+  [MODE.fly]: 'WASD 移動 ・ E/Q 上昇下降 ・ Shift 加速 ・ クリックで見回す',
+  [MODE.walk]: 'WASD 歩く ・ Shift 走る ・ Space ジャンプ ・ クリックで見回す',
+  [MODE.buggy]: 'W アクセル ・ S ブレーキ ・ A/D ハンドル ・ Space ドリフト ・ Shift ターボ',
+  [MODE.plane]: 'W/S 機首 ・ A/D 旋回 ・ E/Q 推力 ・ Shift アフターバーナー',
+};
+
+/** Menu, mode buttons, list of towns and the banner shown on the way to one. */
+export class Ui {
+  private readonly items: Item[] = [];
+  private readonly refresh: (() => void)[] = [];
+  private readonly rows = new Map<number, { row: HTMLButtonElement; far: HTMLElement; name: string; tier: number; pop: number; km: number }>();
+  private open: 'menu' | 'towns' | null = null;
+  private tier = -1;
+  private byPeople = false;
+  private exploring = true;
+  private listedAt = 0;
+  private pressed = false;
+  private travelling = false;
+  private bannerUntil = 0;
+  private lastMode = -1;
+  private pad: boolean;
+
+  constructor(private readonly host: UiHost) {
+    this.pad = host.touch;
+    document.body.classList.toggle('show-pad', this.pad);
+    this.buildMenu();
+    for (const b of document.querySelectorAll<HTMLButtonElement>('#modes button')) {
+      const m = Number(b.dataset.mode);
+      this.onClick(b, () => this.setMode(m));
+      this.refresh.push(() => {
+        const now = host.engine.mode_id();
+        b.setAttribute('aria-pressed', String(m === now));
+        b.disabled = this.travelling;
+      });
+    }
+    this.onClick($('btn-menu'), () => this.show(this.open === 'menu' ? null : 'menu'));
+    this.onClick($('btn-towns'), () => this.show(this.open === 'towns' ? null : 'towns'));
+    for (const b of document.querySelectorAll<HTMLButtonElement>('.panel .close')) this.onClick(b, () => this.show(null));
+    this.onClick($('banner-stop'), () => { host.engine.stop_travel(); this.sync(); });
+    $('town-search').addEventListener('input', () => this.arrange());
+    for (const b of document.querySelectorAll<HTMLButtonElement>('#town-tiers button')) {
+      this.onClick(b, () => {
+        this.tier = Number(b.dataset.tier);
+        this.arrange();
+      });
+    }
+    for (const b of document.querySelectorAll<HTMLButtonElement>('#town-order button')) {
+      this.onClick(b, () => {
+        this.byPeople = b.dataset.order === 'people';
+        this.arrange();
+      });
+    }
+    // Never move a row away from under a finger
+    $('town-list').addEventListener('pointerdown', () => { this.pressed = true; });
+    for (const e of ['pointerup', 'pointercancel']) window.addEventListener(e, () => { this.pressed = false; });
+    this.sync();
+  }
+
+  /** Buttons give the keyboard back to the game after a click, but stay reachable by Tab inside the panels. */
+  private onClick(b: HTMLElement, run: () => void) {
+    b.addEventListener('click', (e) => {
+      run();
+      if (e.detail > 0) b.blur();
+      this.sync();
+    });
+  }
+
+  private setMode(m: number) {
+    const { engine } = this.host;
+    const now = engine.mode_id();
+    if (m === now || this.travelling) return;
+    if (m === MODE.fly) this.leave(now);
+    else if (m === MODE.walk) engine.toggle_walk();
+    else if (m === MODE.buggy) engine.toggle_buggy();
+    else engine.toggle_cruise();
+  }
+
+  private leave(now: number) {
+    const { engine } = this.host;
+    if (now === MODE.plane) engine.toggle_cruise();
+    else if (now === MODE.buggy) engine.toggle_buggy();
+    else if (now === MODE.walk) engine.toggle_walk();
+  }
+
+  private buildMenu() {
+    const h = this.host;
+    const e = h.engine;
+    const swap = (m: number) => () => (e.mode_id() === m ? this.setMode(MODE.fly) : this.setMode(m));
+    const away = (run: () => void) => () => { run(); this.show(null); };
+    const onOff = (get: () => boolean, flip: () => void): Choice[] => [
+      { label: 'オン', on: get, run: () => { if (!get()) flip(); } },
+      { label: 'オフ', on: () => !get(), run: () => { if (get()) flip(); } },
+    ];
+    const groups: [string, Item[]][] = [
+      ['行き先', [
+        { label: '都市を選ぶ', key: 'J', code: 'KeyJ', choices: [{ label: '一覧を開く', run: () => this.show('towns') }] },
+        { label: 'まだ見ていない都市', key: 'U', code: 'KeyU', choices: [{ label: '飛んでいく', run: away(() => e.fly_to_next_city()) }] },
+        { label: '月と地球の間', key: 'P', code: 'KeyP', choices: [{ label: '自動で飛ぶ', on: () => e.mode_id() === MODE.voyage, run: away(() => e.toggle_voyage()) }] },
+        { label: '宇宙ステーション', key: 'N', code: 'KeyN', choices: [{ label: '次へ移る', run: away(() => e.goto_next_structure(false)) }] },
+        { label: '月面都市', key: 'K', code: 'KeyK', choices: [{ label: '次へ移る', run: away(() => e.goto_next_structure(true)) }] },
+      ]],
+      ['乗り物', [
+        { label: '歩く', key: 'R', code: 'KeyR', choices: [{ label: '歩く', on: () => e.mode_id() === MODE.walk, run: swap(MODE.walk) }] },
+        { label: '車', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
+        { label: '飛行機', key: 'C', code: 'KeyC', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.plane, run: swap(MODE.plane) }] },
+        { label: '車と飛行機を切り替え', key: 'G', code: 'KeyG', choices: [{ label: '変形', run: () => { if (!this.travelling) e.transform_craft(); } }] },
+        { label: '移動の速さ', key: 'ホイール', choices: [
+          { label: '半分', run: () => e.adjust_speed_mult(0.5) },
+          { label: '2倍', run: () => e.adjust_speed_mult(2) },
+        ] },
+      ]],
+      ['見え方', [
+        { label: '視点', key: 'F', code: 'KeyF', cycle: () => e.toggle_third_person(), choices: [
+          { label: '後ろから', on: () => e.third_person(), run: () => { if (!e.third_person()) e.toggle_third_person(); } },
+          { label: '本人の目', on: () => !e.third_person(), run: () => { if (e.third_person()) e.toggle_third_person(); } },
+        ] },
+        { label: '地図', key: 'M', code: 'KeyM', cycle: () => h.navMap.toggle(), choices: ['なし', '小', '大'].map((label, i) => ({
+          label, on: () => h.navMap.mapSize() === i, run: () => h.navMap.setSize(i),
+        })) },
+        { label: '時刻', key: 'T', code: 'KeyT', cycle: () => e.cycle_sun_time(), choices: ['朝', '昼', '夕方', '夜'].map((label, i) => ({
+          label, run: () => e.set_day_part(i),
+        })) },
+        { label: '雲', choices: onOff(() => e.clouds_enabled(), () => e.toggle_clouds()) },
+        { label: '自動で水平に戻す', key: 'L', code: 'KeyL', cycle: () => e.toggle_auto_level(), choices: onOff(() => e.auto_level_enabled(), () => e.toggle_auto_level()) },
+        { label: '画質', key: 'V', code: 'KeyV', cycle: () => h.setQuality((h.quality() + 1) % 3), choices: ['軽い', '標準', '高い'].map((label, i) => ({
+          label, on: () => h.quality() === i, run: () => h.setQuality(i),
+        })) },
+        { label: '画面の操作ボタン', choices: onOff(() => this.pad, () => {
+          this.pad = !this.pad;
+          document.body.classList.toggle('show-pad', this.pad);
+        }) },
+        { label: '詳しい数値', key: 'H', code: 'KeyH', cycle: () => h.setDetails(!h.details()), choices: onOff(() => h.details(), () => h.setDetails(!h.details())) },
+      ]],
+    ];
+    const body = $('menu-body');
+    for (const [title, items] of groups) {
+      body.append(el('h3', '', title));
+      for (const it of items) {
+        this.items.push(it);
+        const row = el('div', 'item');
+        const name = el('span', 'name', it.label);
+        if (it.key && !h.touch) name.append(el('kbd', '', it.key));
+        const set = el('div', 'set');
+        for (const c of it.choices) {
+          const b = el('button', '', c.label);
+          b.type = 'button';
+          this.onClick(b, c.run);
+          if (c.on) this.refresh.push(() => b.setAttribute('aria-pressed', String(c.on!())));
+          set.append(b);
+        }
+        row.append(name, set);
+        body.append(row);
+      }
+    }
+    body.append(el('h3', '', '操作のしかた'));
+    const help = el('dl');
+    help.id = 'help';
+    body.append(help);
+  }
+
+  /** Runs what a key stands for; false if it stands for nothing here. */
+  key(code: string): boolean {
+    if (code === 'Escape' || code === 'Tab') {
+      if (code === 'Escape' && !this.open) return false;
+      this.show(this.open ? null : 'menu');
+      return true;
+    }
+    const it = this.items.find((i) => i.code === code);
+    if (!it) return false;
+    if (code === 'KeyJ' && this.open === 'towns') this.show(null);
+    else (it.cycle ?? it.choices[0].run)();
+    this.sync();
+    return true;
+  }
+
+  show(what: 'menu' | 'towns' | null) {
+    this.open = what;
+    $('menu').hidden = what !== 'menu';
+    $('towns').hidden = what !== 'towns';
+    $('btn-menu').setAttribute('aria-expanded', String(what === 'menu'));
+    $('btn-towns').setAttribute('aria-expanded', String(what === 'towns'));
+    document.body.classList.toggle('panel-open', what !== null);
+    if (what) document.exitPointerLock?.();
+    if (what === 'towns') {
+      this.listedAt = 0;
+      this.update(performance.now());
+      if (!this.host.touch) $('town-search').focus();
+    } else if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }
+
+  /** Called every frame. */
+  update(now: number) {
+    if (this.open === 'towns') {
+      if (this.exploring) this.exploring = this.host.engine.explore_atlas(2) < 1;
+      if (now - this.listedAt > (this.exploring ? 600 : 1500) && !this.pressed) {
+        this.listedAt = now;
+        this.list();
+      }
+    }
+  }
+
+  private list() {
+    const { engine } = this.host;
+    const t = engine.atlas_towns();
+    const seen = new Set<number>();
+    for (let i = 0; i < t.length; i += ROW) {
+      const [id, tier, pop, km] = t.subarray(i, i + ROW);
+      seen.add(id);
+      let r = this.rows.get(id);
+      if (!r) {
+        const row = el('button', 'town');
+        row.type = 'button';
+        const name = engine.town_name_of(id);
+        const left = el('span', 'who');
+        left.append(el('b', '', name), el('small', '', `${TIERS[tier]} ・ 人口${people(pop)}`));
+        const far = el('span', 'far');
+        row.append(left, far);
+        row.dataset.tier = String(tier);
+        this.onClick(row, () => {
+          if (engine.fly_to_town(id)) this.show(null);
+        });
+        r = { row, far, name, tier, pop, km };
+        this.rows.set(id, r);
+      }
+      r.km = km;
+      r.far.textContent = distance(km);
+    }
+    for (const [id, r] of this.rows) {
+      if (!seen.has(id)) {
+        r.row.remove();
+        this.rows.delete(id);
+      }
+    }
+    this.arrange();
+  }
+
+  private arrange() {
+    const q = $<HTMLInputElement>('town-search').value.trim();
+    for (const b of document.querySelectorAll<HTMLButtonElement>('#town-tiers button')) b.setAttribute('aria-pressed', String(Number(b.dataset.tier) === this.tier));
+    for (const b of document.querySelectorAll<HTMLButtonElement>('#town-order button')) b.setAttribute('aria-pressed', String((b.dataset.order === 'people') === this.byPeople));
+    const show = [...this.rows.values()]
+      .filter((r) => (this.tier < 0 || r.tier === this.tier) && (!q || r.name.includes(q)))
+      .sort((a, b) => (this.byPeople ? b.pop - a.pop : a.km - b.km));
+    const box = $('town-list');
+    const want = show.map((r) => r.row);
+    if (want.length !== box.children.length || want.some((r, i) => box.children[i] !== r)) {
+      const top = box.scrollTop;
+      const held = document.activeElement;
+      box.replaceChildren(...want);
+      box.scrollTop = top;
+      if (held instanceof HTMLElement && box.contains(held)) held.focus({ preventScroll: true });
+    }
+    $('town-note').textContent = this.exploring
+      ? `${show.length}か所 ・ 世界の都市を調べています…`
+      : show.length ? `${show.length}か所` : '条件に合う町がありません';
+  }
+
+  /** Bring buttons, hints and the banner in line with the engine. */
+  sync() {
+    const { engine } = this.host;
+    const mode = engine.mode_id();
+    const was = this.travelling;
+    this.travelling = mode === MODE.voyage || mode === MODE.hop;
+    for (const f of this.refresh) f();
+    const label = engine.travel_label();
+    const now = performance.now();
+    if (this.travelling) {
+      $('banner-text').textContent = label;
+      this.bannerUntil = Infinity;
+    } else if (was) {
+      const done = $('banner-text').textContent!.match(/^(.*)へ/);
+      const arrived = engine.travel_arrived();
+      $('banner-text').textContent = arrived && done ? `${done[1]}に着きました` : '移動を止めました';
+      this.bannerUntil = now + 4000;
+    }
+    $('banner').hidden = now > this.bannerUntil;
+    $('banner-stop').hidden = !this.travelling;
+    if (mode === this.lastMode) return;
+    this.lastMode = mode;
+    document.body.dataset.mode = String(mode);
+    const known = HINT[mode] ? mode : MODE.fly;
+    $('hint').textContent = this.travelling ? '' : HINT[known];
+    $('help').replaceChildren(...(this.host.touch ? TOUCH_HELP : HELP)[known].flatMap(([k, v]) => [el('dt', '', k), el('dd', '', v)]));
+    const names: Record<string, string[]> = {
+      [MODE.fly]: ['上昇', '下降', '加速'], [MODE.plane]: ['推力 +', '推力 −', '全開'],
+      [MODE.buggy]: ['ドリフト', 'ブレーキ', 'ターボ'], [MODE.walk]: ['ジャンプ', '', '走る'],
+    };
+    const [up, down, boost] = names[known];
+    $('act-up').textContent = up;
+    $('act-down').textContent = down;
+    $('act-boost').textContent = boost;
+  }
+}

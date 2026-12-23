@@ -1,0 +1,381 @@
+//! The part of a town's plan its people need: streets with heights, plots with doors, car parks, stations and
+//! timetables, plus the painted map. Drawn on a worker, lives on the main thread.
+//!
+//! Everything is in metres in the hub's `(east, north)` plane; heights are above sea level.
+
+use crate::city_plan::{gate_trunk, plan_of, ArmTo, LotKind, PARKING_HALF_DEPTH};
+use crate::hero_building::EnterableSpec;
+use crate::living_city::Timetable;
+use crate::neon_city::{LotGrid, NeonLot};
+use crate::rail_net::PlannedRoute;
+use crate::road_net::{roundabout_dims, RoadKind};
+use crate::rural::Rural;
+use crate::settlement::CityHubInfo;
+use crate::road_bed::{RoadBed, FINE_M};
+use crate::terrain::terrain_height;
+use crate::voxel_city::UrbanZone;
+
+pub const NONE: u32 = u32::MAX;
+/// Edge length of [`TownSheet::picture`].
+pub const PICTURE: usize = 512;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SheetNode {
+    pub x: f64,
+    pub z: f64,
+    pub h: f64,
+    /// Its arms are `arms[first..first + count]`, sorted by angle.
+    pub first: u32,
+    pub count: u32,
+    /// Radius of the driving circle and of the walk around it; 0 at ordinary junctions.
+    pub circle: f64,
+    pub walk_r: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SheetArm {
+    pub node: u32,
+    pub link: u32,
+    /// The link starts here (its `a` end).
+    pub starts: bool,
+    pub angle: f64,
+    pub setback: f64,
+    pub signal: Option<u8>,
+}
+
+/// A street from junction to junction, or the near half of the road to another settlement (`b == NONE`).
+#[derive(Clone, Copy, Debug)]
+pub struct SheetLink {
+    pub a: u32,
+    pub b: u32,
+    pub kind: RoadKind,
+    pub first: u32,
+    pub count: u32,
+    pub len: f64,
+    pub to: Option<(u8, i32, i32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SheetLot {
+    pub kind: LotKind,
+    pub zone: UrbanZone,
+    pub x: f64,
+    pub z: f64,
+    /// Where people step out of the building.
+    pub door: [f64; 3],
+    /// Front centre of the plot, where a car leaves the garage.
+    pub front: [f64; 3],
+    /// Unit vector towards the street.
+    pub fwd: (f64, f64),
+    pub link: u32,
+    pub s: f64,
+    pub side: f64,
+    pub homes: u32,
+    pub jobs: u32,
+    /// Nothing stands between the door and the pavement.
+    pub open: bool,
+    /// Rest of the way from the pavement, for places off the street: `vias[first..first + count]`.
+    pub via: (u32, u32),
+    /// Index into `yards` for outdoor workplaces, else `NONE`.
+    pub yard: u32,
+}
+
+/// Outdoor workplace with its ground: heights on a 5x5 grid, front left first.
+#[derive(Clone, Copy, Debug)]
+pub struct SheetYard {
+    pub kind: Rural,
+    pub lot: u32,
+    pub h: [f32; 25],
+}
+
+impl SheetYard {
+    pub fn height(&self, r: f64, f: f64) -> f64 {
+        let w = self.kind.width();
+        let (u, v) = (((r / w + 0.5) * 4.0).clamp(0.0, 3.999), ((f / w + 0.5) * 4.0).clamp(0.0, 3.999));
+        let (i, j) = (u as usize, v as usize);
+        let (a, b) = (u - i as f64, v - j as f64);
+        let q = |i: usize, j: usize| self.h[j * 5 + i] as f64;
+        (q(i, j) * (1.0 - a) + q(i + 1, j) * a) * (1.0 - b) + (q(i, j + 1) * (1.0 - a) + q(i + 1, j + 1) * a) * b
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SheetBay {
+    pub x: f64,
+    pub z: f64,
+    pub h: f64,
+    pub lot: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SheetStation {
+    pub x: f64,
+    pub z: f64,
+    /// Platform height.
+    pub h: f64,
+    pub dir: (f64, f64),
+    pub half_len: f64,
+    /// Plaza, and the street it hangs on.
+    pub plaza: [f64; 3],
+    pub link: u32,
+    pub s: f64,
+    pub side: f64,
+}
+
+/// A railway line calling at one or two stations of this town.
+#[derive(Clone, Copy, Debug)]
+pub struct SheetLine {
+    pub timetable: Timetable,
+    /// Station index at either end, `NONE` in another town.
+    pub ends: [u32; 2],
+    /// Town and station number at either end; names the line.
+    pub calls: [((u8, i32, i32), u32); 2],
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct TownSheet {
+    pub id: (u8, i32, i32),
+    pub nodes: Vec<SheetNode>,
+    pub arms: Vec<SheetArm>,
+    pub links: Vec<SheetLink>,
+    /// `x, z, deck height, arc length`
+    pub pts: Vec<[f64; 4]>,
+    pub lots: Vec<SheetLot>,
+    pub vias: Vec<[f64; 3]>,
+    pub yards: Vec<SheetYard>,
+    pub bays: Vec<SheetBay>,
+    pub stations: Vec<SheetStation>,
+    pub lines: Vec<SheetLine>,
+    /// Expressways: `x, z, height, arc length`; `sky[i]` is `(first, count, closed)`.
+    pub sky_pts: Vec<[f64; 4]>,
+    pub sky: Vec<(u32, u32, bool)>,
+    /// Half the edge of the map in metres, and the map itself (`CityPlan::picture`).
+    pub extent: f64,
+    pub picture: Vec<u8>,
+}
+
+impl TownSheet {
+    pub fn draw(hub: &CityHubInfo) -> TownSheet {
+        let p = plan_of(hub);
+        let bed = RoadBed::in_plane(hub.dir, hub.east, hub.north, p.extent, FINE_M);
+        let ground = |x: f64, z: f64| {
+            let d = p.dir_at(x, z);
+            bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
+        };
+        let mut t = TownSheet { id: hub.id, extent: p.extent, picture: p.picture(PICTURE), ..Default::default() };
+
+        for (i, e) in p.edges.iter().enumerate() {
+            let first = t.pts.len() as u32;
+            t.pts.extend(p.profile(i).iter().map(|q| [q.x, q.z, q.deck_h, q.s_along]));
+            let len = t.pts.last().unwrap()[3];
+            t.links.push(SheetLink { a: e.a, b: e.b, kind: e.kind, first, count: t.pts.len() as u32 - first, len, to: None });
+        }
+        // Each town drives the half of a country road that starts at its own gate
+        let mut gate_link = vec![NONE; p.gates.len()];
+        for (gi, g) in p.gates.iter().enumerate() {
+            let Some(road) = gate_trunk(&p, gi) else { continue };
+            let total = road.pts.last().unwrap().s_along;
+            let mine = road.from.id == hub.id;
+            let first = t.pts.len() as u32;
+            let mut push = |q: &crate::road_net::RoadPt| {
+                let s = if mine { q.s_along } else { total - q.s_along };
+                if s <= total * 0.5 + 8.0 {
+                    let (x, z) = p.local(q.d);
+                    t.pts.push([x, z, q.deck_h, s]);
+                }
+            };
+            if mine { road.pts.iter().for_each(&mut push) } else { road.pts.iter().rev().for_each(&mut push) }
+            let count = t.pts.len() as u32 - first;
+            if count < 4 {
+                t.pts.truncate(first as usize);
+                continue;
+            }
+            gate_link[gi] = t.links.len() as u32;
+            t.links.push(SheetLink { a: g.node, b: NONE, kind: road.kind, first, count, len: t.pts.last().unwrap()[3], to: Some(g.to.id) });
+        }
+        for (ni, n) in p.nodes.iter().enumerate() {
+            let first = t.arms.len() as u32;
+            for a in &n.arms {
+                let (link, starts) = match a.to {
+                    ArmTo::Edge(e) => (e, p.edges[e as usize].a as usize == ni),
+                    ArmTo::Gate(g) => (gate_link[g as usize], true),
+                };
+                if link != NONE {
+                    t.arms.push(SheetArm { node: ni as u32, link, starts, angle: a.angle, setback: a.setback, signal: a.signal });
+                }
+            }
+            let highway = n.arms.iter().any(|a| a.kind == RoadKind::Highway);
+            let (ri, ra, rw, sb, ..) = roundabout_dims(n.arms.len(), highway);
+            let grown = n.arms.first().map_or(0.0, |a| a.setback) - sb;
+            let (circle, walk_r) = if n.roundabout { ((ri + ra) * 0.5 + grown, (ra + rw) * 0.5 + grown) } else { (0.0, 0.0) };
+            t.nodes.push(SheetNode { x: n.x, z: n.z, h: p.node_height(ni), first, count: t.arms.len() as u32 - first, circle, walk_r });
+        }
+
+        let mut grid = LotGrid::default();
+        for l in &p.lots().list {
+            if !matches!(l.kind, LotKind::Park | LotKind::Parking(_) | LotKind::Rural(_)) {
+                grid.push(NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch });
+            }
+        }
+        for l in &p.lots().list {
+            let (sn, cs) = l.rot.sin_cos();
+            let fwd = (-sn, -cs);
+            let out = |r: f64| (l.x + fwd.0 * r, l.z + fwd.1 * r);
+            let half = match l.kind {
+                LotKind::Building => EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch).half_d,
+                LotKind::Mall => 4.5,
+                LotKind::Yokocho => 6.0,
+                LotKind::Rural(k) => k.width() * 0.5 - 1.5,
+                _ => 0.0,
+            };
+            let (dx, dz) = out(half + if l.kind == LotKind::Building { 1.6 } else { 0.0 });
+            let (fx, fz) = out(l.width * 0.5);
+            let link = &t.links[l.edge as usize];
+            let (kx, kz, kh, tx, tz) = t.on_link(l.edge, l.s);
+            let off = walk_offset(link.kind) * l.side;
+            let (wx, wz) = (kx - tz * off, kz + tx * off);
+            let n = ((wx - dx).hypot(wz - dz) / 3.0).ceil().max(1.0) as usize;
+            let open = (l.kind != LotKind::Building && l.row < 9)
+                || (0..n).all(|i| {
+                    let f = i as f64 / n as f64;
+                    let (x, z) = (dx + (wx - dx) * f, dz + (wz - dz) * f);
+                    let me = NeonLot { x, z, width: 0.5, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0 };
+                    grid.near(x, z, 40.0).all(|(_, o)| (o.x == l.x && o.z == l.z) || !me.overlaps(o, 0.0))
+                });
+            let id = t.lots.len() as u32;
+            if let LotKind::Parking(bays) = l.kind {
+                // As painted by `add_parking_lot`
+                let g = p.ground_at(l.x, l.z).unwrap_or_default();
+                let back = ground(l.x, l.z) + 0.12 + (g.slope * 2.2).min(0.35);
+                let gap = 5.6 - PARKING_HALF_DEPTH + link.kind.half_width() * (1.0 - link.kind.asphalt_frac());
+                let w = (1.0 - gap / 16.0).clamp(0.25, 0.85);
+                let front = back * (1.0 - w) + (kh + 0.018) * w;
+                let n = (bays as usize).clamp(1, 10);
+                for i in 0..n {
+                    let r = l.width * 0.5 * (2.0 * (i as f64 + 0.5) / n as f64 - 1.0);
+                    let (x, z) = (l.x + fwd.1 * r - fwd.0 * 0.24 * PARKING_HALF_DEPTH, l.z - fwd.0 * r - fwd.1 * 0.24 * PARKING_HALF_DEPTH);
+                    t.bays.push(SheetBay { x, z, h: (front * 0.38 + back * 0.62).max(ground(x, z) + 0.08) + 0.04, lot: id });
+                }
+            }
+            if l.kind == LotKind::Mall {
+                // Eight bays in front of it, as painted by the scatter pass
+                let (cx, cz) = out(10.3);
+                let g = p.ground_at(cx, cz).unwrap_or_default();
+                let back = ground(cx, cz) + 0.12 + (g.slope * 2.2).min(0.35);
+                let w = 0.6;
+                let front = back * (1.0 - w) + (kh + 0.018) * w;
+                for i in 0..8 {
+                    let r = 13.0 * (2.0 * (i as f64 + 0.5) / 8.0 - 1.0);
+                    let (x, z) = (cx + fwd.1 * r - fwd.0 * 1.6, cz - fwd.0 * r - fwd.1 * 1.6);
+                    t.bays.push(SheetBay { x, z, h: (front * 0.38 + back * 0.62).max(ground(x, z) + 0.08) + 0.04, lot: id });
+                }
+            }
+            let mut via = (t.vias.len() as u32, 0);
+            let mut yard = NONE;
+            let mut open = open;
+            if let LotKind::Rural(k) = l.kind {
+                yard = t.yards.len() as u32;
+                let w = k.width();
+                let h = std::array::from_fn(|i| {
+                    let (r, f) = (((i % 5) as f64 / 4.0 - 0.5) * w, ((i / 5) as f64 / 4.0 - 0.5) * w);
+                    ground(l.x + fwd.1 * r + fwd.0 * f, l.z - fwd.0 * r + fwd.1 * f) as f32
+                });
+                t.yards.push(SheetYard { kind: k, lot: id, h });
+                if let (Rural::Harbour, Some((.., spur))) = (k, p.harbour) {
+                    open = true;
+                    for q in &p.deck(p.spurs[spur].pts.iter().copied(), RoadKind::Local) {
+                        t.vias.push([q.x, q.z, q.deck_h + 0.04]);
+                    }
+                    via.1 = t.vias.len() as u32 - via.0;
+                }
+            }
+            t.lots.push(SheetLot {
+                kind: l.kind, zone: l.zone, x: l.x, z: l.z, door: [dx, dz, ground(dx, dz) + 0.06], front: [fx, fz, ground(fx, fz) + 0.05],
+                fwd, link: l.edge, s: l.s, side: l.side, homes: l.homes, jobs: l.jobs, open, via, yard,
+            });
+        }
+
+        for st in &p.stations {
+            let (fx, fz) = st.forecourt();
+            let near = p.street_near(fx, fz, 460.0);
+            // The approach road knows which street it hangs on
+            let foot = p.spurs.iter().find(|s| s.pts.last().is_some_and(|q| (q.0 - fx).hypot(q.1 - fz) < 1.0)).map(|s| s.pts[0]);
+            let hang = foot.and_then(|f| p.street_near(f.0, f.1, 30.0)).or(near.filter(|n| n.0 < 60.0));
+            let (link, s) = hang.map_or((NONE, 0.0), |h| (h.1, h.2));
+            let side = if link == NONE {
+                1.0
+            } else {
+                let (x, z, _, tx, tz) = t.on_link(link, s);
+                if (fx - x) * -tz + (fz - z) * tx >= 0.0 { 1.0 } else { -1.0 }
+            };
+            t.stations.push(SheetStation {
+                x: st.x, z: st.z, h: ground(st.x, st.z) + 1.6, dir: st.dir, half_len: if st.is_central { 24.0 } else { 18.0 },
+                plaza: [fx, fz, ground(fx, fz) + 0.12], link, s, side,
+            });
+        }
+        for r in &p.rails {
+            let ends = r.ends.map(|(id, i)| if id == hub.id { i as u32 } else { NONE });
+            if ends != [NONE; 2] {
+                t.lines.push(SheetLine { timetable: line_timetable(r), ends, calls: r.ends.map(|(id, i)| (id, i as u32)) });
+            }
+        }
+        for l in &p.skyway {
+            let first = t.sky_pts.len() as u32;
+            let mut s = 0.0;
+            for (d, h, _) in l.pts.iter().chain(l.closed.then(|| &l.pts[0])) {
+                let (x, z) = p.local(*d);
+                if t.sky_pts.len() as u32 > first {
+                    let q = t.sky_pts.last().unwrap();
+                    s += (x - q[0]).hypot(z - q[1]);
+                }
+                t.sky_pts.push([x, z, *h, s]);
+            }
+            t.sky.push((first, t.sky_pts.len() as u32 - first, l.closed));
+        }
+        t
+    }
+
+    pub fn link_pts(&self, link: u32) -> &[[f64; 4]] {
+        let l = &self.links[link as usize];
+        &self.pts[l.first as usize..(l.first + l.count) as usize]
+    }
+
+    /// `(x, z, height, unit tangent)` at arc length `s` of a link.
+    pub fn on_link(&self, link: u32, s: f64) -> (f64, f64, f64, f64, f64) {
+        sample(self.link_pts(link), s)
+    }
+
+    pub fn node_arms(&self, node: u32) -> &[SheetArm] {
+        let n = &self.nodes[node as usize];
+        &self.arms[n.first as usize..(n.first + n.count) as usize]
+    }
+}
+
+pub fn sample(pts: &[[f64; 4]], s: f64) -> (f64, f64, f64, f64, f64) {
+    let i = pts.partition_point(|p| p[3] <= s).clamp(1, pts.len() - 1);
+    let (p, q) = (pts[i - 1], pts[i]);
+    let l = (q[3] - p[3]).max(1e-6);
+    let t = ((s - p[3]) / l).clamp(0.0, 1.0);
+    (p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t, (q[0] - p[0]) / l, (q[1] - p[1]) / l)
+}
+
+/// Middle of the pavement, from the centreline.
+pub fn walk_offset(kind: RoadKind) -> f64 {
+    kind.half_width() * 0.5 * (kind.asphalt_frac() + 0.96)
+}
+
+/// Middle of a lane, from the centreline.
+pub fn lane_offset(kind: RoadKind) -> f64 {
+    kind.half_width()
+        * match kind {
+            RoadKind::Highway => 0.44,
+            RoadKind::Arterial => 0.34,
+            _ => 0.30,
+        }
+}
+
+fn line_timetable(r: &PlannedRoute) -> Timetable {
+    let len: f64 = r.pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+    Timetable::new(r.id, len + 2.0 * crate::rail_net::OVERRUN_M, false)
+}
+

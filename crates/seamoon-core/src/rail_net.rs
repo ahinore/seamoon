@@ -16,11 +16,12 @@
 //!    glide smoothly along the exact 3D rail centerline.
 
 use crate::math::DVec3;
+use crate::city_plan::dir_to_tangent;
 use crate::noise::hash3a;
 use crate::road_net::{
-    tangent_to_dir, CellTerrainCache, CityHubInfo, CylinderCollider, OrientedBoxCollider,
-    RailBarrierCollider, RoadKind, RoadSegment,
+    tangent_to_dir, CylinderCollider, OrientedBoxCollider, RailBarrierCollider, RoadKind, RoadSegment, SettlementTier,
 };
+use crate::settlement::{cached, settlements_around, CityHubInfo};
 use crate::street_props::PROP_VERTEX_STRIDE;
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
@@ -891,7 +892,7 @@ fn register_full_train_route(
     let d1 = (p_end.0 - p_prev.0).hypot(p_end.1 - p_prev.1).max(1.0);
 
     // Add 26m overrun tail past each station center so trains can pull dead-center onto both platforms!
-    let ext = 26.0;
+    let ext = OVERRUN_M;
     let mut extended = Vec::with_capacity(station_pts.len() + 2);
     extended.push((p_start.0 - (p_next.0 - p_start.0) / d0 * ext, p_start.1 - (p_next.1 - p_start.1) / d0 * ext));
     extended.extend_from_slice(station_pts);
@@ -934,19 +935,125 @@ fn hash_route_id(a: DVec3, b: DVec3, leg_tag: u64) -> u64 {
     h
 }
 
-/// One railway line, in the tangent plane of the cell it was planned for.
+/// A railway station of one settlement, in its hub's `(east, north)` frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Station {
+    pub x: f64,
+    pub z: f64,
+    /// Unit direction of the track.
+    pub dir: (f64, f64),
+    pub is_central: bool,
+}
+
+impl Station {
+    /// Plaza in front of the headhouse, on the left of the track.
+    pub fn forecourt(&self) -> (f64, f64) {
+        (self.x - self.dir.1 * 23.5, self.z + self.dir.0 * 23.5)
+    }
+}
+
+/// Track on which a train may run past the middle of a terminus, so that it can stop centred on the platform.
+pub const OVERRUN_M: f64 = 26.0;
+
+/// Longest trunk line. Any cell it crosses knows at least one of its ends.
+const MAX_TRUNK_M: f64 = 17_500.0;
+
+/// Towns joined to `h` by rail: no third town is closer to both (relative neighbourhood graph), and there is
+/// no deep sea or high peak in between.
+pub fn rail_neighbours(h: &CityHubInfo) -> Vec<CityHubInfo> {
+    cached!(2048, (u8, i32, i32), h.id, Vec<CityHubInfo>, {
+        let key = TileKey { face: h.id.0, level: 11, ix: h.id.1 as u32, iy: h.id.2 as u32 };
+        let mut towns = settlements_around(key, 4);
+        towns.retain(|t| t.tier >= SettlementTier::Town);
+        let mut out: Vec<CityHubInfo> = towns
+            .iter()
+            .filter(|g| {
+                let d = g.dir.dist(h.dir);
+                let (a, b) = if h.id < g.id { (h.dir, g.dir) } else { (g.dir, h.dir) };
+                h.tier >= SettlementTier::Town
+                    && g.id != h.id
+                    && d * R_EARTH < MAX_TRUNK_M
+                    && !towns.iter().any(|k| k.id != h.id && k.id != g.id && k.dir.dist(h.dir).max(k.dir.dist(g.dir)) < d)
+                    && (1..12).all(|k| {
+                        let p = a.lerp(b, k as f64 / 12.0).normalize();
+                        (-60.0..1900.0).contains(&terrain_height(p.x, p.y, p.z, 25.0))
+                    })
+            })
+            .copied()
+            .collect();
+        out.sort_by_key(|g| g.id);
+        out
+    })
+}
+
+/// Stations of a settlement: Central first, then the works and the outer quarter in cities. Towns have one
+/// if a line passes; villages none.
+pub fn stations_of(hub: &CityHubInfo) -> Vec<Station> {
+    cached!(2048, (u8, i32, i32), hub.id, Vec<Station>, {
+        let city = hub.tier >= SettlementTier::City;
+        let lines = rail_neighbours(hub);
+        if hub.tier == SettlementTier::Village || (!city && lines.is_empty()) {
+            return Vec::new();
+        }
+        let r = hub.radius;
+        let ind = hub.industrial_angle;
+        let side = if hash3a(0, 5, 11, hub.seed()) > 0.5 { 1.0 } else { -1.0 };
+        // Level, dry ground for the whole platform
+        let fits = |x: f64, z: f64| {
+            let h = |dx: f64, dz: f64| {
+                let d = tangent_to_dir(hub.dir, hub.east, hub.north, x + dx, z + dz);
+                terrain_height(d.x, d.y, d.z, 25.0)
+            };
+            let hs = [h(0.0, 0.0), h(24.0, 0.0), h(-24.0, 0.0), h(0.0, 24.0), h(0.0, -24.0)];
+            let (lo, hi) = hs.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+            lo > 23.0 && hi < 880.0 && hi - lo < 4.5
+        };
+        let find = |ang: f64, dists: [f64; 4]| {
+            dists.iter().find_map(|&f| {
+                [0.0, 0.14, -0.14, 0.28, -0.28].iter().find_map(|da| {
+                    let (x, z) = ((ang + da).cos() * r * f, (ang + da).sin() * r * f);
+                    fits(x, z).then_some((x, z))
+                })
+            })
+        };
+        let near = if city { [0.14, 0.18, 0.11, 0.24] } else { [0.34, 0.42, 0.28, 0.52] };
+        let central = find(ind + std::f64::consts::FRAC_PI_2 * side, near).or_else(|| find(ind - std::f64::consts::FRAC_PI_2 * side, near));
+        let Some(c) = central else { return Vec::new() };
+        let dir = |a: (f64, f64), b: (f64, f64)| {
+            let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-6);
+            ((b.0 - a.0) / l, (b.1 - a.1) / l)
+        };
+        let (works, outer) = if city {
+            (find(ind, [0.84, 0.76, 0.92, 0.68]), find(ind + std::f64::consts::PI * 1.08, [0.62, 0.70, 0.54, 0.78]))
+        } else {
+            (None, None)
+        };
+        let axis = works.or(outer).unwrap_or_else(|| lines.first().map_or((c.0 + 1.0, c.1), |g| dir_to_tangent(hub.dir, hub.east, hub.north, g.dir)));
+        let mut out = vec![Station { x: c.0, z: c.1, dir: dir(c, axis), is_central: true }];
+        out.extend([works, outer].iter().flatten().map(|&p| Station { x: p.0, z: p.1, dir: dir(p, c), is_central: false }));
+        out
+    })
+}
+
+/// One railway line, in the tangent plane it was planned for.
 pub struct PlannedRoute {
-    id: u64,
+    pub id: u64,
     /// Station A -> station B centreline.
     pub pts: Vec<(f64, f64)>,
+    /// `(settlement, station index)` at either end.
+    pub ends: [((u8, i32, i32), usize); 2],
     /// Track drawn past station A and B.
     tails: [Option<(f64, f64)>; 2],
     /// Station cores whose rails belong to another line.
     skip: Vec<(f64, f64)>,
-    is_freight: bool,
 }
 
 impl PlannedRoute {
+    /// The rails as laid, past the stations where this line owns them.
+    pub fn track(&self) -> Vec<(f64, f64)> {
+        self.tails[0].iter().chain(&self.pts).chain(&self.tails[1]).copied().collect()
+    }
+
     pub fn dist_to(&self, x: f64, z: f64) -> f64 {
         self.pts
             .windows(2)
@@ -959,96 +1066,52 @@ impl PlannedRoute {
     }
 }
 
-/// Station anchors of one hub: `(position, unit track direction)`.
-struct HubStations {
-    central: ((f64, f64), (f64, f64)),
-    industrial: ((f64, f64), (f64, f64)),
-    outer: ((f64, f64), (f64, f64)),
-}
-
-fn hub_seed(hub: &CityHubInfo) -> i32 {
-    ((hub.dir.x * 1e5) as i32).wrapping_mul(73856093) ^ ((hub.dir.z * 1e5) as i32).wrapping_mul(19349663)
-}
-
-/// Anchors are laid out in the hub's own frame, then projected, so every cell puts them in the same place.
-fn hub_stations(hub: &CityHubInfo, cell_center: DVec3, east: DVec3, north: DVec3) -> HubStations {
-    let s = (0.72 + 0.52 * hub.urban).clamp(0.78, 1.24);
-    let ind = hub.industrial_angle;
-    let side = if hash3a(0, 5, 11, hub_seed(hub)) > 0.5 { 1.0 } else { -1.0 };
-    let at = |ang: f64, r: f64| {
-        let d = tangent_to_dir(hub.dir, hub.east, hub.north, ang.cos() * r * s, ang.sin() * r * s);
-        let rel = d.scale(R_EARTH).sub(cell_center);
-        (rel.dot(east), rel.dot(north))
+/// Every line that may cross the square `±reach` around `center`. Trains run through many cells, so the plan
+/// must come out the same in all of them: it depends on nothing but the hubs themselves.
+pub fn plan_routes(hubs: &[CityHubInfo], center: DVec3, east: DVec3, north: DVec3, reach: f64) -> Vec<PlannedRoute> {
+    let mut out: Vec<PlannedRoute> = Vec::new();
+    // Station in this plane: position and track direction
+    let place = |h: &CityHubInfo, s: &Station| {
+        let at = |x: f64, z: f64| dir_to_tangent(center, east, north, tangent_to_dir(h.dir, h.east, h.north, x, z));
+        let (p, q) = (at(s.x, s.z), at(s.x + s.dir.0 * 100.0, s.z + s.dir.1 * 100.0));
+        let l = (q.0 - p.0).hypot(q.1 - p.1);
+        (p, ((q.0 - p.0) / l, (q.1 - p.1) / l))
     };
-    let c = at(ind + std::f64::consts::FRAC_PI_2 * side, 145.0);
-    let i = at(ind, 1120.0);
-    let o = at(ind + std::f64::consts::PI * 1.08, 640.0);
-    let dir = |a: (f64, f64), b: (f64, f64)| {
-        let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-6);
-        ((b.0 - a.0) / l, (b.1 - a.1) / l)
-    };
-    HubStations { central: (c, dir(c, i)), industrial: (i, dir(i, c)), outer: (o, dir(o, c)) }
-}
-
-/// Longest trunk line. Cells know all hubs within two L11 tiles (~9.8 km), enough to judge lines this long.
-const MAX_TRUNK_M: f64 = 8500.0;
-
-/// Every line that may cross this cell. Trains run through many cells, so the plan must come out the same in
-/// all of them: it depends on nothing but the hubs themselves, never on list order or on a cell's contents.
-pub fn plan_routes(hubs: &[CityHubInfo], cell_center: DVec3, east: DVec3, north: DVec3, reach: f64) -> Vec<PlannedRoute> {
-    let mut out = Vec::new();
-    let crosses = |pts: &[(f64, f64)]| {
+    // The line that lays the rails through Central; all others merge into its throat
+    let owner = |h: &CityHubInfo| if stations_of(h).len() > 1 { None } else { rail_neighbours(h).first().map(|g| g.id) };
+    let mut add = |a: (&CityHubInfo, usize), b: (&CityHubInfo, usize), bow: f64, owns: [bool; 2]| {
+        let (Some(sa), Some(sb)) = (stations_of(a.0).get(a.1).copied(), stations_of(b.0).get(b.1).copied()) else { return };
+        let (pa, pb) = (place(a.0, &sa), place(b.0, &sb));
+        let pts = build_station_aligned_track(pa.0, Some(pa.1), pb.0, Some(pb.1), bow);
+        let past = |p: (f64, f64), q: (f64, f64)| {
+            let l = (p.0 - q.0).hypot(p.1 - q.1).max(1e-6);
+            (p.0 + (p.0 - q.0) / l * 50.0, p.1 + (p.1 - q.1) / l * 50.0)
+        };
+        let ends = [past(pts[0], pts[1]), past(pts[pts.len() - 1], pts[pts.len() - 2])];
         let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
-        for p in pts {
+        for p in pts.iter().chain(&ends) {
             lo = (lo.0.min(p.0), lo.1.min(p.1));
             hi = (hi.0.max(p.0), hi.1.max(p.1));
         }
-        lo.0 < reach && hi.0 > -reach && lo.1 < reach && hi.1 > -reach
-    };
-    for hub in hubs {
-        let st = hub_stations(hub, cell_center, east, north);
-        // The industrial leg owns the rails through Central; the commuter leg merges into its throat
-        for (a, b, is_freight, tag) in [(st.central, st.industrial, true, 2), (st.outer, st.central, false, 1)] {
-            let pts = build_station_aligned_track(a.0, Some(a.1), b.0, Some(b.1), 0.0);
-            let back = |p: ((f64, f64), (f64, f64))| (p.0 .0 - p.1 .0 * 50.0, p.0 .1 - p.1 .1 * 50.0);
-            let ends = [back(a), back(b)];
-            if crosses(&pts) || crosses(&ends) {
-                out.push(PlannedRoute {
-                    id: hash_route_id(hub.dir, hub.dir, tag),
-                    pts,
-                    tails: [Some(ends[0]), is_freight.then_some(ends[1])],
-                    skip: if is_freight { vec![] } else { vec![b.0] },
-                    is_freight,
-                });
-            }
-        }
-    }
-    // Trunk lines join two hubs unless a third is closer to both (relative neighbourhood graph)
-    for (i, h) in hubs.iter().enumerate() {
-        for g in &hubs[i + 1..] {
-            let d = h.dir.dist(g.dir) * R_EARTH;
-            let bypassed = hubs.iter().any(|k| k.dir.dist(h.dir).max(k.dir.dist(g.dir)) * R_EARTH < d - 0.01);
-            if !(1200.0..MAX_TRUNK_M).contains(&d) || bypassed {
-                continue;
-            }
-            // Same direction in every cell
-            let q = |v: DVec3| ((v.x * 1e6).round() as i64, (v.y * 1e6).round() as i64, (v.z * 1e6).round() as i64);
-            let (a, b) = if q(h.dir) <= q(g.dir) { (h, g) } else { (g, h) };
-            // No deep sea or high peaks: cells out there are left empty
-            let passable = (1..12).all(|k| {
-                let t = k as f64 / 12.0;
-                let p = a.dir.scale(1.0 - t).add(b.dir.scale(t)).normalize();
-                (-60.0..1500.0).contains(&terrain_height(p.x, p.y, p.z, 25.0))
+        if lo.0 < reach && hi.0 > -reach && lo.1 < reach && hi.1 > -reach {
+            out.push(PlannedRoute {
+                id: hash_route_id(tangent_to_dir(center, east, north, pa.0 .0, pa.0 .1), tangent_to_dir(center, east, north, pb.0 .0, pb.0 .1), 3),
+                pts,
+                ends: [(a.0.id, a.1), (b.0.id, b.1)],
+                tails: [owns[0].then_some(ends[0]), owns[1].then_some(ends[1])],
+                skip: [(owns[0], pa.0), (owns[1], pb.0)].iter().filter(|e| !e.0).map(|e| e.1).collect(),
             });
-            if !passable {
-                continue;
-            }
-            let (sa, sb) = (hub_stations(a, cell_center, east, north).central, hub_stations(b, cell_center, east, north).central);
-            let bow = if hash3a(1, 7, 23, hub_seed(a) ^ hub_seed(b)) > 0.5 { 0.05 } else { -0.05 };
-            let pts = build_station_aligned_track(sa.0, Some(sa.1), sb.0, Some(sb.1), bow);
-            if crosses(&pts) {
-                out.push(PlannedRoute { id: hash_route_id(a.dir, b.dir, 3), pts, tails: [None, None], skip: vec![sa.0, sb.0], is_freight: false });
-            }
+        }
+    };
+    for h in hubs {
+        for i in 1..stations_of(h).len() {
+            add((h, 0), (h, i), 0.0, [i == 1, true]);
+        }
+        // From the lesser number, unless that end is too far away to be listed
+        for g in rail_neighbours(h).iter().filter(|g| h.id < g.id || hubs.iter().all(|k| k.id != g.id)) {
+            let (h, g) = if h.id < g.id { (h, g) } else { (g, h) };
+            let bow = if hash3a(1, 7, 23, h.seed() ^ g.seed()) > 0.5 { 0.05 } else { -0.05 };
+            add((h, 0), (g, 0), bow, [owner(h) == Some(g.id), owner(g) == Some(h.id)]);
         }
     }
     out
@@ -1059,7 +1122,6 @@ pub fn plan_routes(hubs: &[CityHubInfo], cell_center: DVec3, east: DVec3, north:
 #[allow(clippy::too_many_arguments)]
 pub fn build_cell_rail_network(
     key: TileKey,
-    cache: &CellTerrainCache,
     road_segments: &[RoadSegment],
     city_hubs: &[CityHubInfo],
     port_and_ind_points: &[(f64, f64, bool)],
@@ -1074,77 +1136,19 @@ pub fn build_cell_rail_network(
     let mut placed_crossings: Vec<(f64, f64)> = Vec::new();
     let half_cell_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.50;
 
-    // 1. For each nearby City Hub, define deterministic Station anchor positions:
-    //    - Central Station (`中央駅`) near CBD
-    //    - Industrial Freight Station (`貨物駅`) in industrial sector
-    //    - Outer / Stadium Station (`公園・スタジアム駅`) on opposite side of town
+    // 1. Stations standing in this cell
     let mut hub_centrals: Vec<(f64, f64, (f64, f64), DVec3)> = Vec::new(); // (x, z, track_dir, hub_dir)
-
     for hub in city_hubs {
-        let st = hub_stations(hub, cell_center, east, north);
-        let ((cx, cz), (ix, iz), (ox, oz)) = (st.central.0, st.industrial.0, st.outer.0);
-        let ang = |d: (f64, f64)| d.1.atan2(d.0);
-        let (c_track_ang, i_track_ang, o_track_ang) = (ang(st.central.1), ang(st.industrial.1), ang(st.outer.1));
-        hub_centrals.push((cx, cz, st.central.1, hub.dir));
-
-        // Emit Stations strictly owned by THIS L13 cell!
-        let station_specs: [(f64, f64, f64, bool, bool); 3] = [
-            (cx, cz, c_track_ang, true, false),
-            (ix, iz, i_track_ang, false, true),
-            (ox, oz, o_track_ang, false, false),
-        ];
-        for &(sx, sz, track_ang, is_central, is_freight) in &station_specs {
+        for st in stations_of(hub) {
+            let at = |x: f64, z: f64| dir_to_tangent(cell_dir, east, north, tangent_to_dir(hub.dir, hub.east, hub.north, x, z));
+            let ((sx, sz), q) = (at(st.x, st.z), at(st.x + st.dir.0 * 100.0, st.z + st.dir.1 * 100.0));
+            let track_ang = (q.1 - sz).atan2(q.0 - sx);
+            let (is_central, is_freight) = (st.is_central, false);
+            if is_central {
+                hub_centrals.push((sx, sz, (track_ang.cos(), track_ang.sin()), hub.dir));
+            }
             if sx.abs() > half_cell_m + 60.0 || sz.abs() > half_cell_m + 60.0 {
                 continue;
-            }
-            // Ensure the ENTIRE station (both platforms `±4.4m × ±24m` + headhouse `-11.4m`) clears roads, landmarks & other stations!
-            let (mut sx, mut sz) = (sx, sz);
-            let (sa0, ca0) = track_ang.sin_cos();
-            let rx0 = sa0;
-            let rz0 = -ca0;
-            let station_blocked = |qx: f64, qz: f64| -> bool {
-                let mut hits_road = false;
-                for &along in &[-24.0f64, -12.0, 0.0, 12.0, 24.0] {
-                    for &across in &[-4.4f64, 4.4] {
-                        let px = qx + ca0 * along + rx0 * across;
-                        let pz = qz + sa0 * along + rz0 * across;
-                        if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(px, pz) < s.half_w + 5.5) {
-                            hits_road = true;
-                            break;
-                        }
-                    }
-                    if hits_road { break; }
-                }
-                if !hits_road {
-                    for &along in &[-12.0f64, 0.0, 12.0] {
-                        let px = qx + ca0 * along - rx0 * 12.0;
-                        let pz = qz + sa0 * along - rz0 * 12.0;
-                        if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(px, pz) < s.half_w + 6.5) {
-                            hits_road = true;
-                            break;
-                        }
-                    }
-                }
-                hits_road
-                    || lm_footprints.iter().any(|&(lx, lz, lr)| (qx - lx).hypot(qz - lz) < lr + 24.0)
-                    || out.footprints.iter().any(|&(fx, fz, fr)| (qx - fx).hypot(qz - fz) < fr + 30.0)
-            };
-            if station_blocked(sx, sz) {
-                let mut nudged = false;
-                // Keep any nudge strictly along `track_ang` inside `±18m` so the coaxial `>= 58m` throat stays 100% straight past the entire platform!
-                for &shift in &[18.0f64, -18.0] {
-                    let nx = sx + ca0 * shift;
-                    let nz = sz + sa0 * shift;
-                    if !station_blocked(nx, nz) {
-                        sx = nx;
-                        sz = nz;
-                        nudged = true;
-                        break;
-                    }
-                }
-                if !nudged {
-                    continue;
-                }
             }
             let sd = tangent_to_dir(cell_dir, east, north, sx, sz);
             if sphere_dir_to_tile_key(sd, key.level) != key {
@@ -1207,12 +1211,9 @@ pub fn build_cell_rail_network(
     }
 
     // 2. Intra-city and trunk lines. Each cell draws the rails inside it and registers the full route.
-    for route in plan_routes(city_hubs, cell_center, east, north, half_cell_m * 1.5) {
-        let mut geom_pts = route.pts.clone();
-        geom_pts.splice(0..0, route.tails[0]);
-        geom_pts.extend(route.tails[1]);
-        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, &geom_pts, mobile);
-        register_full_train_route(&mut out, route.id, road_segments, cell_dir, east, north, &route.pts, route.is_freight);
+    for route in plan_routes(city_hubs, cell_dir, east, north, half_cell_m * 1.5) {
+        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, &route.track(), mobile);
+        register_full_train_route(&mut out, route.id, road_segments, cell_dir, east, north, &route.pts, false);
     }
 
     // 3. Port & Coastal Industrial Freight Rail Spur (`港湾・工業地帯への貨物引き込み線`)!
@@ -1359,7 +1360,8 @@ pub fn build_cell_rail_network(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::road_net::{build_cell_road_network, collect_nearby_city_hubs};
+    use crate::road_net::build_cell_road_network;
+    use crate::settlement::collect_nearby_city_hubs;
     use crate::tiles::cube_to_sphere_dir;
 
     /// Wherever a train can go, the cell it is in must have drawn rails right there.
@@ -1367,8 +1369,7 @@ mod tests {
     fn trains_only_run_on_drawn_rails() {
         use std::collections::HashMap;
         for (lat, lon) in [(30.7f64, -109.9f64), (44.365, -120.595), (30.0434, -107.00781)] {
-            let (la, lo) = (lat.to_radians(), lon.to_radians());
-            let mid = sphere_dir_to_tile_key(DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()), 13);
+            let mid = crate::settlement::city_cell_near(lat, lon);
             const R: i32 = 4;
             let mut cells = HashMap::new();
             for dy in -R..=R {
@@ -1388,12 +1389,9 @@ mod tests {
                         let Some((_, at)) = cells.get(&(k.ix, k.iy)) else { continue };
                         let o = &at.collider;
                         let rel = d.scale(R_EARTH + p[2] as f64).sub(o.center);
-                        let (x, z) = (rel.dot(o.east), rel.dot(o.north));
-                        let near = o.rail_barriers.iter().any(|b| {
-                            let (ax, az) = (b.x0 as f64, b.z0 as f64);
-                            let (dx, dz) = (b.x1 as f64 - ax, b.z1 as f64 - az);
-                            let u = (((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz)).clamp(0.0, 1.0);
-                            (x - ax - dx * u).hypot(z - az - dz * u) < 22.0
+                        // Rail pieces are at most 18 m long, with vertices at both ends
+                        let near = at.landmark_verts.chunks_exact(PROP_VERTEX_STRIDE).any(|v| {
+                            (v[0] as f64 - rel.x).powi(2) + (v[1] as f64 - rel.y).powi(2) + (v[2] as f64 - rel.z).powi(2) < 10.0 * 10.0
                         });
                         total += 1;
                         let e = routes.entry(t.route_id).or_insert((0, t.is_freight));
@@ -1412,7 +1410,7 @@ mod tests {
 
     #[test]
     fn test_rail_network_and_stations_in_city() {
-        let ck = crate::road_net::city_cell_near(44.365, -120.595);
+        let ck = crate::settlement::city_cell_near(44.365, -120.595);
         let scale = 2.0 / ((1u64 << 13) as f64);
         let mut total_verts = 0usize;
         let mut total_tracks = 0usize;
@@ -1429,9 +1427,9 @@ mod tests {
                 let v0 = -1.0 + (k.iy as f64) * scale;
                 let cd = cube_to_sphere_dir(k.face, u0 + scale * 0.5, v0 + scale * 0.5);
                 let cc = cd.scale(R_EARTH);
-                let (rnet, cache) = build_cell_road_network(k, cd, cc, false);
+                let (rnet, _) = build_cell_road_network(k, cd, cc);
                 let hubs = collect_nearby_city_hubs(k);
-                let rail = build_cell_rail_network(k, &cache, &rnet.segments, &hubs, &[], &[], cd, cc, rnet.east, rnet.north, false);
+                let rail = build_cell_rail_network(k, &rnet.segments, &hubs, &[], &[], cd, cc, rnet.east, rnet.north, false);
                 let vc = rail.verts.len() / PROP_VERTEX_STRIDE;
                 assert_eq!(rail.verts.len() % PROP_VERTEX_STRIDE, 0);
                 assert_eq!(rail.indices.len() % 3, 0);
@@ -1475,10 +1473,7 @@ mod tests {
     #[test]
     fn test_zero_buildings_on_railway_tracks_in_city() {
         use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
-        let lat = 44.365f64.to_radians();
-        let lon = (-120.595f64).to_radians();
-        let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
-        let ck = sphere_dir_to_tile_key(dir, SCATTER_LEVEL);
+        let ck = crate::settlement::city_cell_near(44.365, -120.595);
 
         let mut total_bldgs = 0usize;
         let mut total_tracks = 0usize;
@@ -1533,10 +1528,7 @@ mod tests {
         let mut bad_rail_segs = 0usize;
         let mut bad_road_segs = 0usize;
         for &(lat_d, lon_d) in &test_coords {
-            let lat = lat_d.to_radians();
-            let lon = lon_d.to_radians();
-            let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
-            let ck = sphere_dir_to_tile_key(dir, SCATTER_LEVEL);
+            let ck = crate::settlement::city_cell_near(lat_d, lon_d);
             for dy in -1i32..=1 {
                 for dx in -1i32..=1 {
                     let k = TileKey {

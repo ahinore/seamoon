@@ -1,0 +1,3179 @@
+//! The people of a town. Everybody has a home and most have a job; they walk, drive or take the train to work,
+//! go out for lunch and shopping, and return home. Nothing on the streets is scripted: every car and pedestrian
+//! is a resident on the way from one place of the town plan to another.
+//!
+//! * Time: one hour of town life takes two and a half minutes, the small hours pass two and a half times as fast.
+//! * People inside buildings cost nothing: they sleep in a queue until they want to leave.
+//! * People under way are stepped every frame near the camera and every few frames elsewhere.
+//! * Cars keep to their lane, queue behind each other, obey the signals drawn at the junctions, and stop for
+//!   pedestrians and the player. Pedestrians keep to the pavement and cross at zebra crossings.
+//!
+//! A town of 100 000 is represented by a sample of its residents (`resident_cap`).
+
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::f64::consts::TAU;
+
+use crate::city_plan::LotKind;
+use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
+use crate::math::DVec3;
+use crate::noise::hash3a;
+use crate::road_net::{tangent_to_dir, RoadKind, SettlementTier};
+use crate::rural::Rural;
+use crate::settlement::CityHubInfo;
+use crate::terrain::R_EARTH;
+use crate::town_sheet::{lane_offset, sample, walk_offset, TownSheet, NONE};
+use crate::voxel_city::UrbanZone;
+
+type TownId = (u8, i32, i32);
+type P2 = (f64, f64);
+
+/// The player on the ground: `[x, z, height, radius]`. A radius below 1 is somebody on foot.
+pub type Player = [f64; 4];
+/// People keep this far apart (between their middles).
+const ELBOW_M: f64 = 0.62;
+/// Within this distance of the viewer people make way for each other.
+const CROWD_M: f64 = 170.0;
+
+/// Real seconds per hour of town life, by day.
+pub const HOUR_S: f64 = 150.0;
+const WALK_MAX_M: f64 = 460.0;
+const CAR_COLORS: [[f32; 3]; 8] = [
+    [0.86, 0.20, 0.18], [0.18, 0.44, 0.84], [0.92, 0.93, 0.94], [0.64, 0.68, 0.72],
+    [0.94, 0.76, 0.14], [0.16, 0.56, 0.42], [0.24, 0.26, 0.30], [0.88, 0.46, 0.14],
+];
+
+/// Residents simulated one by one.
+fn resident_cap(tier: SettlementTier, mobile: bool) -> usize {
+    let n = [220, 2200, 5500, 9000][tier as usize];
+    if mobile { n * 2 / 5 } else { n }
+}
+
+/// Is the signal of `phase` green (or yellow, with `or_yellow`) for cars? Same cycle as the lamps in the prop shader.
+pub fn car_green(phase: u8, t: f64, or_yellow: bool) -> bool {
+    let c = (t / 32.0 + if phase == 0 { 0.0 } else { 0.5 }).rem_euclid(1.0);
+    c < if or_yellow { 0.50 } else { 0.42 }
+}
+
+/// May people start to cross a street whose cars have `phase`?
+fn walk_green(phase: u8, t: f64) -> bool {
+    (0.51..0.66).contains(&(t / 32.0 + if phase == 0 { 0.0 } else { 0.5 }).rem_euclid(1.0))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Role {
+    /// Works from `start` to `end` o'clock.
+    Worker { start: f64, end: f64 },
+    /// Runs the errands: shops, parks, visits.
+    Home,
+    /// Drives a bus, lorry or taxi all day.
+    Driver(ActorKind),
+    /// From another town, here for this many more errands.
+    Guest { errands: u8, back: Place },
+    /// Gone; the entry is free.
+    Nobody,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    Lot(u32),
+    /// Out of town, by road (link) or rail (line).
+    ByRoad(u32),
+    ByRail(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CarAt {
+    None,
+    Bay(u32),
+    Road,
+}
+
+pub struct Resident {
+    pub home: u32,
+    /// Plot, or `Place::ByRoad`/`ByRail` for commuters to other towns.
+    pub work: Place,
+    pub role: Role,
+    look: u32,
+    pub at: Place,
+    /// When they came there.
+    since: f64,
+    next: Place,
+    dress: crate::person::Look,
+    /// Guests: their town and number there.
+    origin: Option<(TownId, u32)>,
+    /// Staying in a neighbouring town that looks after them.
+    abroad: Option<TownId>,
+    car: CarAt,
+    trip: Option<Box<Trip>>,
+}
+
+struct Trip {
+    dest: Place,
+    legs: VecDeque<Leg>,
+    /// Time of the last step.
+    t: f64,
+    waited: f64,
+    /// Arm whose zebra crossing the walker is on.
+    crossing: u32,
+    pos: [f64; 3],
+    dir: P2,
+    pitch: f64,
+    scale: f64,
+    braking: bool,
+    idle: bool,
+    /// Step aside from the planned way, to pass people and posts, and how much of the usual pace is possible.
+    aside: P2,
+    pace: f64,
+}
+
+enum Leg {
+    Walk { path: Vec<Stop>, i: usize, d: f64, speed: f64 },
+    /// Getting into (`true`) or out of the car standing in a bay.
+    Board { into: bool, u: f64 },
+    /// Between a bay and `lane` at `s`: nose first going in, backwards coming `out`. `crosses` the oncoming lane.
+    Pull { curve: [P2; 4], h: (f64, f64), len: f64, d: f64, lane: u32, s: f64, started: bool, out: bool, crosses: bool, bay: u32 },
+    Drive(Box<Drive>),
+    Train { line: u32, end: usize, spot: f64, state: Rail },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rail {
+    Waiting,
+    Boarding(f64),
+    Riding { left: bool },
+    Alighting(f64),
+}
+
+/// Point of a walk. `gate` is 1 + the arm crossed on the way to the next point.
+#[derive(Clone, Copy)]
+struct Stop {
+    x: f64,
+    z: f64,
+    h: f64,
+    gate: u32,
+}
+
+struct Drive {
+    /// Directed lanes: `link * 2`, `+ 1` against the direction of the link.
+    route: Vec<u32>,
+    i: usize,
+    /// Where to turn off the last lane.
+    end_s: f64,
+    /// Speed there.
+    end_v: f64,
+    v: f64,
+    turn: Option<Turn>,
+    /// The junction ahead is reserved for me.
+    granted: bool,
+}
+
+/// What a driver may do at the line.
+#[derive(Clone, Copy, PartialEq)]
+enum Go {
+    Now,
+    Stop,
+    /// Only other cars are in the way.
+    Yield,
+}
+
+/// A car seen from above: a row of circles.
+#[derive(Clone, Copy)]
+struct CarBody {
+    p: P2,
+    dir: P2,
+    half: f64,
+}
+
+const CAR_HALF_W: f64 = 0.98;
+
+impl CarBody {
+    fn touches(&self, o: &CarBody, gap: f64) -> bool {
+        let (dx, dz) = (o.p.0 - self.p.0, o.p.1 - self.p.1);
+        let reach = self.half + o.half + gap;
+        if dx * dx + dz * dz > reach * reach {
+            return false;
+        }
+        let near = (2.0 * CAR_HALF_W + gap) * (2.0 * CAR_HALF_W + gap);
+        let row = |b: &CarBody| {
+            let l = b.half - CAR_HALF_W;
+            let n = (l / 0.8).ceil() as i32;
+            (l / n.max(1) as f64, n)
+        };
+        let ((ka, na), (kb, nb)) = (row(self), row(o));
+        (-na..=na).any(|i| {
+            let (ax, az) = (dx - self.dir.0 * ka * i as f64, dz - self.dir.1 * ka * i as f64);
+            (-nb..=nb).any(|j| {
+                let (x, z) = (ax + o.dir.0 * kb * j as f64, az + o.dir.1 * kb * j as f64);
+                x * x + z * z < near
+            })
+        })
+    }
+
+    /// `self` is something round of radius `half`.
+    fn round_touches(&self, car: &CarBody) -> bool {
+        let (dx, dz) = (self.p.0 - car.p.0, self.p.1 - car.p.1);
+        let al = (dx * car.dir.0 + dz * car.dir.1).abs() - car.half;
+        let ac = (dx * car.dir.1 - dz * car.dir.0).abs() - CAR_HALF_W;
+        al.max(0.0).hypot(ac.max(0.0)) < self.half
+    }
+
+    /// Distance from `p` to this car if it stands in the lane of somebody going in direction `dir`.
+    fn ahead_of(&self, p: P2, dir: P2) -> Option<f64> {
+        let (dx, dz) = (self.p.0 - p.0, self.p.1 - p.1);
+        let (al, ac) = (dx * dir.0 + dz * dir.1, (dx * dir.1 - dz * dir.0).abs());
+        let (c, s) = ((self.dir.0 * dir.0 + self.dir.1 * dir.1).abs(), (self.dir.0 * dir.1 - self.dir.1 * dir.0).abs());
+        (al > 0.0 && ac < self.half * s + CAR_HALF_W * c + CAR_HALF_W + 0.25).then_some(al - self.half * c - CAR_HALF_W * s)
+    }
+}
+
+/// Way across a junction.
+struct Turn {
+    node: u32,
+    /// Lanes it connects.
+    from: u32,
+    to: u32,
+    u: f64,
+    len: f64,
+    p: [P2; 2],
+    t: [P2; 2],
+    h: [f64; 3],
+    /// `(centre, radius, start angle, sweep)` on roundabouts.
+    circle: Option<(P2, f64, f64, f64)>,
+}
+
+#[derive(PartialEq)]
+struct Wake(f64, u32);
+impl Eq for Wake {}
+impl PartialOrd for Wake {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Wake {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.0.total_cmp(&self.0).then(o.1.cmp(&self.1))
+    }
+}
+
+/// Somebody going on into the next town.
+pub struct Crossing {
+    pub from: TownId,
+    pub to: TownId,
+    kind: ActorKind,
+    look: u32,
+    v: f64,
+    /// Whom to return to where, for all but professional drivers.
+    home: Option<(TownId, u32)>,
+    /// By train: the line, as both of its stations.
+    rail: Option<[(TownId, u32); 2]>,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Census {
+    pub residents: usize,
+    pub walking: usize,
+    pub driving: usize,
+    pub on_train: usize,
+    pub at_home: usize,
+    pub at_work: usize,
+    pub away: usize,
+}
+
+pub struct TownLife {
+    pub hub: CityHubInfo,
+    pub sheet: TownSheet,
+    /// Hours since midnight of the first day.
+    pub hour: f64,
+    t: f64,
+    frame: u32,
+    pub people: Vec<Resident>,
+    /// Everybody under way.
+    movers: Vec<u32>,
+    queue: BinaryHeap<Wake>,
+    /// Cars on each lane, first in front.
+    lanes: Vec<VecDeque<u32>>,
+    /// Along the lane, speed, half length: by resident, valid while driving.
+    car_s: Vec<f32>,
+    car_v: Vec<f32>,
+    car_half: Vec<f32>,
+    car_pos: Vec<[f32; 2]>,
+    car_dir: Vec<P2>,
+    /// How far across the junction, 0 before it.
+    car_u: Vec<f32>,
+    /// Cars moving in or out of bays, and people on foot, as of the last step.
+    pulling: Vec<(u32, CarBody)>,
+    walkers: Vec<P2>,
+    conflicts: std::cell::RefCell<HashMap<(u32, u32, u32, u32), Option<(f32, f32)>>>,
+    /// By junction: who has waited too long for a gap `(car, from, to, last seen, waited)`.
+    claim: Vec<(u32, u32, u32, f64, f64)>,
+    /// By arm: when somebody last grew tired of waiting to cross it.
+    wish: Vec<f64>,
+    /// Who works at which outdoor place.
+    hands: Vec<(u32, u32)>,
+    /// Free entries of `people`, left by guests.
+    spare: Vec<u32>,
+    /// Cars on each junction, with the lanes they come from and go to.
+    inside: Vec<Vec<(u32, u32, u32)>>,
+    /// People on each zebra crossing.
+    zebra: Vec<u8>,
+    bay_of: Vec<u32>,
+    /// Arm of each lane's end (`NONE` where a road leaves the map) and start.
+    lane_end: Vec<u32>,
+    lane_start: Vec<u32>,
+    ways: HashMap<u32, Vec<(u32, f64)>>,
+    shops: Vec<u32>,
+    works: Vec<(u32, u32)>,
+    road_out: Vec<u32>,
+    rail_out: Vec<u32>,
+    pub outbox: Vec<Crossing>,
+    /// Cars under way, and how many the streets can take before they clog up.
+    traffic: usize,
+    /// Residents already sent on their way by `settle`.
+    settled: u32,
+    /// Lamp posts, trees and the like near the viewer: `[x, z, radius, foot, top]`, by square of 4 m.
+    posts: HashMap<(i32, i32), Vec<[f32; 5]>>,
+    room: usize,
+    rng: u32,
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+fn smooth(v: f64) -> f64 {
+    let c = v.clamp(0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+fn unit(x: f64, z: f64) -> P2 {
+    let l = x.hypot(z).max(1e-6);
+    (x / l, z / l)
+}
+fn bezier(c: &[P2; 4], u: f64) -> (P2, P2) {
+    let o = 1.0 - u;
+    let w = [o * o * o, 3.0 * o * o * u, 3.0 * o * u * u, u * u * u];
+    let d = [-3.0 * o * o, 3.0 * o * (o - 2.0 * u), 3.0 * u * (2.0 * o - u), 3.0 * u * u];
+    let f = |w: &[f64; 4]| (0..4).fold((0.0, 0.0), |a, i| (a.0 + c[i].0 * w[i], a.1 + c[i].1 * w[i]));
+    let t = f(&d);
+    (f(&w), unit(t.0, t.1))
+}
+fn curve_len(c: &[P2; 4]) -> f64 {
+    let p: Vec<P2> = (0..=8).map(|i| bezier(c, i as f64 / 8.0).0).collect();
+    p.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum::<f64>().max(0.1)
+}
+/// Speed from which a car still stops within `d`.
+fn brake_to(d: f64) -> f64 {
+    (2.0 * 3.4 * d.max(0.0)).sqrt()
+}
+
+impl TownLife {
+    /// `hour` is the time of day the town starts at.
+    pub fn new(hub: CityHubInfo, sheet: TownSheet, sim_time: f64, hour: f64, mobile: bool) -> Self {
+        let n_lanes = sheet.links.len() * 2;
+        let mut lane_end = vec![NONE; n_lanes];
+        let mut lane_start = vec![NONE; n_lanes];
+        for (i, a) in sheet.arms.iter().enumerate() {
+            let out = (a.link * 2 + !a.starts as u32) as usize;
+            lane_start[out] = i as u32;
+            lane_end[out ^ 1] = i as u32;
+        }
+        let mut t = TownLife {
+            hub,
+            hour,
+            t: sim_time,
+            frame: 0,
+            people: Vec::new(),
+            movers: Vec::new(),
+            queue: BinaryHeap::new(),
+            lanes: vec![VecDeque::new(); n_lanes],
+            car_s: Vec::new(),
+            car_v: Vec::new(),
+            car_half: Vec::new(),
+            car_pos: Vec::new(),
+            car_dir: Vec::new(),
+            car_u: Vec::new(),
+            pulling: Vec::new(),
+            walkers: Vec::new(),
+            conflicts: Default::default(),
+            claim: vec![(NONE, 0, 0, -1e9, 0.0); sheet.nodes.len()],
+            wish: vec![-1e9; sheet.arms.len()],
+            spare: Vec::new(),
+            hands: Vec::new(),
+            inside: vec![Vec::new(); sheet.nodes.len()],
+            zebra: vec![0; sheet.arms.len()],
+            bay_of: vec![NONE; sheet.bays.len()],
+            lane_end,
+            lane_start,
+            ways: HashMap::new(),
+            shops: Vec::new(),
+            works: Vec::new(),
+            road_out: (0..sheet.links.len() as u32).filter(|&l| sheet.links[l as usize].b == NONE).collect(),
+            rail_out: (0..sheet.lines.len() as u32)
+                .filter(|&l| sheet.lines[l as usize].ends.iter().any(|&e| e == NONE))
+                .collect(),
+            outbox: Vec::new(),
+            traffic: 0,
+            settled: 0,
+            posts: HashMap::new(),
+            room: (sheet.links.iter().map(|l| if l.b == NONE { 0.0 } else { l.len }).sum::<f64>() / 100.0) as usize + 6,
+            rng: (hub.seed() as u32) | 1,
+            sheet,
+        };
+        t.populate(mobile);
+        t
+    }
+
+    fn rnd(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng >> 8) as f64 / (1u32 << 24) as f64
+    }
+
+    fn pick(&mut self, n: usize) -> usize {
+        ((self.rnd() * n as f64) as usize).min(n.saturating_sub(1))
+    }
+
+    pub fn day_hour(&self) -> f64 {
+        self.hour.rem_euclid(24.0)
+    }
+
+    // ------------------------------------------------------------------------------------------- Population
+
+    fn populate(&mut self, mobile: bool) {
+        // Homes and jobs are drawn in proportion to what each building holds
+        let mut homes: Vec<(u32, u32)> = Vec::new();
+        let (mut nh, mut nj) = (0, 0);
+        for (i, l) in self.sheet.lots.iter().enumerate() {
+            let i = i as u32;
+            if !l.open || matches!(l.kind, LotKind::Parking(_)) {
+                continue;
+            }
+            if l.homes > 0 {
+                nh += l.homes;
+                homes.push((nh, i));
+            }
+            if l.jobs > 0 && l.yard == NONE {
+                nj += l.jobs;
+                self.works.push((nj, i));
+            }
+            let shop = matches!(l.kind, LotKind::Mall | LotKind::Yokocho | LotKind::Park)
+                || (l.jobs > 0 && matches!(l.zone, UrbanZone::CommercialCore | UrbanZone::CommercialStrip));
+            if shop {
+                self.shops.push(i);
+            }
+        }
+        if homes.is_empty() || self.sheet.links.is_empty() {
+            return;
+        }
+        if self.shops.is_empty() {
+            self.shops = homes.iter().map(|h| h.1).collect();
+        }
+        let mut cars = 0;
+        let n = resident_cap(self.hub.tier, mobile).min(self.hub.population as usize).min(nh as usize * 3);
+        for _ in 0..n {
+            let draw = |v: &[(u32, u32)], r: f64| {
+                let k = (r * v.last().unwrap().0 as f64) as u32;
+                v[v.partition_point(|e| e.0 <= k).min(v.len() - 1)].1
+            };
+            let r = self.rnd();
+            let home = draw(&homes, r);
+            // Nobody keeps a car without a place for it, and some places must stay free
+            let bay = if self.rnd() < 0.62 && cars * 100 < self.sheet.bays.len() * 62 { self.free_bay(home, 380.0) } else { None };
+            let has_car = bay.is_some();
+            let (r, q) = (self.rnd(), self.rnd());
+            let mut work = Place::Lot(home);
+            let mut role = Role::Home;
+            if r < 0.018 {
+                role = Role::Driver([ActorKind::Truck, ActorKind::Sedan, ActorKind::Bus][((q * 3.0) as usize).min(2)]);
+            } else if r < 0.62 && nj > 0 {
+                let j = (self.rnd() - 0.5) * 1.6;
+                // Two in three work by day, the others in shifts
+                let start = if q < 0.68 { 8.3 + j } else if q < 0.86 { 14.0 + j } else { 21.5 + j };
+                role = Role::Worker { start, end: (start + 8.6 + self.rnd()).rem_euclid(24.0) };
+                let away = self.rnd();
+                work = if away < 0.07 && !self.road_out.is_empty() {
+                    let k = self.pick(self.road_out.len());
+                    Place::ByRoad(self.road_out[k])
+                } else if away < 0.13 && !self.rail_out.is_empty() {
+                    let k = self.pick(self.rail_out.len());
+                    Place::ByRail(self.rail_out[k])
+                } else {
+                    // Of the jobs on offer people take one close to home; those without a car look harder
+                    let l = &self.sheet.lots[home as usize];
+                    let (x, z) = (l.x, l.z);
+                    let far = |t: &Self, j: u32| (t.sheet.lots[j as usize].x - x).hypot(t.sheet.lots[j as usize].z - z);
+                    let mut best = NONE;
+                    for _ in 0..if has_car { 5 } else { 140 } {
+                        let r = self.rnd();
+                        let j = draw(&self.works, r);
+                        if best == NONE || far(self, j) < far(self, best) {
+                            best = j;
+                        }
+                    }
+                    Place::Lot(best)
+                };
+            }
+            let driver = matches!(role, Role::Driver(_));
+            let bay = bay.filter(|_| !driver);
+            if matches!(work, Place::ByRoad(_)) && bay.is_none() {
+                // Works from home then
+                (work, role) = (Place::Lot(home), Role::Home);
+            }
+            if let Some(b) = bay {
+                self.bay_of[b as usize] = self.people.len() as u32;
+                cars += 1;
+            }
+            let has_car = bay.is_some();
+            let half = match role {
+                Role::Driver(ActorKind::Truck) => 3.8,
+                Role::Driver(ActorKind::Bus) => 4.6,
+                _ => 2.3,
+            };
+            // `rnd` has 24 good bits
+            let look = ((self.rnd() * 65536.0) as u32) << 16 | (self.rnd() * 65536.0) as u32;
+            let dress = crate::person::dress(look, matches!(role, Role::Worker { .. }), role == Role::Home && !has_car && look % 3 == 0);
+            self.people.push(Resident {
+                home, work, role, look, dress,
+                at: Place::Lot(home), since: -1e3, next: Place::Lot(home),
+                car: if driver { CarAt::Road } else { bay.map_or(CarAt::None, CarAt::Bay) }, trip: None, origin: None, abroad: None,
+            });
+            self.new_car(half);
+        }
+        self.hire_hands();
+    }
+
+    /// A small crew for every field, farm, ranch and harbour, from the homes close by.
+    fn hire_hands(&mut self) {
+        let n = self.people.len();
+        for y in 0..self.sheet.yards.len() {
+            let yard = self.sheet.yards[y];
+            let l = self.sheet.lots[yard.lot as usize];
+            if !l.open || n < 200 {
+                continue;
+            }
+            let r = self.rnd();
+            let (crew, from) = yard.kind.crew(r);
+            for _ in 0..crew {
+                let mut best: Option<(f64, u32)> = None;
+                for _ in 0..160 {
+                    let id = self.pick(n) as u32;
+                    let p = &self.people[id as usize];
+                    if matches!(p.role, Role::Driver(_)) || p.car != CarAt::None || matches!(p.work, Place::ByRoad(_) | Place::ByRail(_)) || self.yard_kind(p.work).is_some() && p.role != Role::Home {
+                        continue;
+                    }
+                    let h = &self.sheet.lots[p.home as usize];
+                    let d = (h.door[0] - l.door[0]).hypot(h.door[1] - l.door[1]);
+                    if best.is_none_or(|b| d < b.0) {
+                        best = Some((d, id));
+                    }
+                }
+                let Some((_, id)) = best else { break };
+                let start = from + self.rnd();
+                let p = &mut self.people[id as usize];
+                p.work = Place::Lot(yard.lot);
+                p.role = Role::Worker { start, end: start + 9.5 };
+                p.dress = crate::person::work_clothes(p.dress, yard.kind == Rural::Harbour);
+                self.hands.push((yard.lot, id));
+            }
+        }
+    }
+
+    fn new_car(&mut self, half: f32) {
+        self.car_s.push(0.0);
+        self.car_v.push(0.0);
+        self.car_u.push(0.0);
+        self.car_half.push(half);
+        self.car_pos.push([0.0; 2]);
+        self.car_dir.push((1.0, 0.0));
+    }
+
+    /// Send the next `n` residents where they belong at this hour. Spread over the first second or so, because
+    /// planning thousands of trips at once would be felt.
+    pub fn settle(&mut self, n: usize) {
+        for id in (self.settled as usize)..(self.settled as usize + n).min(self.people.len()) {
+            self.settle_in(id as u32);
+            self.settled = id as u32 + 1;
+        }
+    }
+
+    /// Put a resident where the time of day would have them, many of them half way.
+    fn settle_in(&mut self, id: u32) {
+        let (home, work, role) = (self.people[id as usize].home, self.people[id as usize].work, self.people[id as usize].role);
+        let r = self.rnd();
+        let h = self.day_hour();
+        let half_way = match role {
+            Role::Worker { start, .. } => {
+                if self.on_shift(role) {
+                    self.people[id as usize].at = work;
+                    if let CarAt::Bay(b) = self.people[id as usize].car {
+                        let far = |t: &Self, w: u32| (t.sheet.lots[w as usize].x - t.sheet.lots[home as usize].x).hypot(t.sheet.lots[w as usize].z - t.sheet.lots[home as usize].z);
+                        match work {
+                            Place::Lot(w) if far(self, w) > WALK_MAX_M => if let Some(n) = self.free_bay(w, 380.0) {
+                                self.bay_of[b as usize] = NONE;
+                                self.bay_of[n as usize] = id;
+                                self.people[id as usize].car = CarAt::Bay(n);
+                            },
+                            Place::ByRoad(_) => {
+                                self.bay_of[b as usize] = NONE;
+                                self.people[id as usize].car = CarAt::Road;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let to_start = (start - h).rem_euclid(24.0);
+                if !(0.9..23.6).contains(&to_start) { r < 0.6 } else { r < 0.08 }
+            }
+            Role::Home => r < if (7.0..22.0).contains(&h) { 0.55 } else { 0.05 },
+            Role::Driver(_) => {
+                // Somewhere on their round
+                for _ in 0..12 {
+                    let lane = self.pick(self.lanes.len()) as u32;
+                    let link = self.sheet.links[lane as usize / 2];
+                    let s = self.rnd() * link.len;
+                    if link.b == NONE || self.car_half[id as usize] > 3.0 && link.kind == RoadKind::Local || !self.gap_at(lane, s, 12.0, 12.0) {
+                        continue;
+                    }
+                    let Some((dest, route)) = self.next_errand(id, lane) else { continue };
+                    let p = self.on_lane(lane, s);
+                    self.people[id as usize].trip = Some(Box::new(Trip {
+                        dest, legs: VecDeque::from([Leg::Drive(Box::new(Drive { route, i: 0, end_s: f64::INFINITY, end_v: 3.0, v: 5.0, turn: None, granted: false }))]),
+                        t: self.t, waited: 0.0, crossing: NONE, pos: [p.0, p.1, p.2], dir: p.3, pitch: 0.0, scale: 1.0, braking: false, idle: false, aside: (0.0, 0.0), pace: 1.0,
+                    }));
+                    self.movers.push(id);
+                    self.enter_lane(id, lane, s);
+                    self.car_pos[id as usize] = [p.0 as f32, p.1 as f32];
+                    self.car_dir[id as usize] = p.3;
+                    return;
+                }
+                if !self.road_out.is_empty() {
+                    let k = self.pick(self.road_out.len());
+                    self.people[id as usize].at = Place::ByRoad(self.road_out[k]);
+                }
+                false
+            }
+            Role::Guest { .. } | Role::Nobody => return,
+        };
+        if half_way {
+            let dest = match role {
+                Role::Worker { .. } if self.people[id as usize].at == Place::Lot(home) => work,
+                Role::Worker { .. } => self.shop_near(work),
+                Role::Home => self.shop_near(Place::Lot(home)),
+                _ => return,
+            };
+            let f = self.rnd();
+            if self.set_out(id, dest) && self.skip_ahead(id, f) {
+                return;
+            }
+            self.abandon(id);
+        }
+        self.plan_next(id, true);
+    }
+
+    fn on_shift(&self, role: Role) -> bool {
+        match role {
+            Role::Worker { start, end } => (self.day_hour() - start).rem_euclid(24.0) < (end - start).rem_euclid(24.0),
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------- Daily routine
+
+    /// Decide where to go next and when.
+    fn plan_next(&mut self, id: u32, first: bool) {
+        let me = &self.people[id as usize];
+        let (home, at, work, role, look) = (Place::Lot(me.home), me.at, me.work, me.role, me.look);
+        let h = self.day_hour();
+        let until = |to: f64| (to - h).rem_euclid(24.0);
+        let car = me.car;
+        let (r, q) = (self.rnd(), self.rnd());
+        let (next, stay) = match role {
+            Role::Worker { start, end } => {
+                if at == work && self.on_shift(role) {
+                    let left = until(end);
+                    let lunch = (start + 3.4 + r).rem_euclid(24.0);
+                    if q < 0.55 && matches!(at, Place::Lot(_)) && until(lunch) < left - 1.5 {
+                        (self.shop_near(at), until(lunch))
+                    } else {
+                        let after = if r < 0.4 { self.shop_near(home) } else { home };
+                        (after, left + 0.3 * q)
+                    }
+                } else if at == home {
+                    // Leave in time
+                    let (a, b) = (self.spot(home), self.spot(work));
+                    let d = (a.0 - b.0).hypot(a.1 - b.1) * 1.3;
+                    let lead = if d < WALK_MAX_M * 1.3 || car == CarAt::None { d / 1.35 } else { d / 7.0 + 25.0 } / HOUR_S;
+                    let mut early = until(start - lead - 0.4 * r);
+                    if early > 23.0 - lead {
+                        // Late already
+                        early = 0.0;
+                    }
+                    if early > 4.0 && q < 0.45 && (7.0..20.5).contains(&h) {
+                        (self.shop_near(home), 0.3 + r)
+                    } else {
+                        (work, early)
+                    }
+                } else if self.on_shift(role) && until(end) > 0.8 {
+                    (work, 0.1 + 0.4 * r)
+                } else {
+                    (home, 0.15 + 0.8 * r)
+                }
+            }
+            // Seeing somebody in the next town
+            _ if !matches!(at, Place::Lot(_)) && !matches!(role, Role::Driver(_) | Role::Guest { .. }) => (home, 0.8 + 2.0 * r),
+            Role::Home if at == home && q > 0.93 && (6.6..19.0).contains(&h) => (self.out_of_town(id).unwrap_or(home), 0.1 + r),
+            Role::Home => {
+                let owl = look % 5 == 0;
+                let awake = if owl { !(4.0..10.0).contains(&h) } else { (6.6..21.8).contains(&h) };
+                if at != home {
+                    if awake && q < 0.55 { (self.shop_near(at), 0.05 + 0.35 * r) } else { (home, 0.05 + 0.3 * r) }
+                } else if awake {
+                    (self.shop_near(home), 0.15 + 1.2 * r)
+                } else {
+                    (self.shop_near(home), until(if owl { 10.0 } else { 6.6 }) + 1.6 * r)
+                }
+            }
+            Role::Driver(_) => (self.round_trip(id), 0.02 + 0.10 * r),
+            Role::Guest { errands, back } => {
+                if errands == 0 {
+                    (back, 0.1 + 0.5 * r)
+                } else {
+                    self.people[id as usize].role = Role::Guest { errands: errands - 1, back };
+                    (self.shop_near(at), 0.15 + 0.7 * r)
+                }
+            }
+            Role::Nobody => return,
+        };
+        self.people[id as usize].next = next;
+        // Arriving in the middle of things, not everybody has just come in
+        let stay = if first && stay < 3.0 && at != work { stay * q } else { stay };
+        self.queue.push(Wake(self.hour + stay.max(0.01), id));
+    }
+
+    /// Somewhere in another town: by car if there is one, else by train.
+    fn out_of_town(&mut self, id: u32) -> Option<Place> {
+        if self.people[id as usize].car != CarAt::None && !self.road_out.is_empty() {
+            let k = self.pick(self.road_out.len());
+            return Some(Place::ByRoad(self.road_out[k]));
+        }
+        if self.rail_out.is_empty() {
+            return None;
+        }
+        let k = self.pick(self.rail_out.len());
+        Some(Place::ByRail(self.rail_out[k]))
+    }
+
+    fn spot(&self, p: Place) -> P2 {
+        match p {
+            Place::Lot(l) => (self.sheet.lots[l as usize].x, self.sheet.lots[l as usize].z),
+            Place::ByRoad(l) => {
+                let n = &self.sheet.nodes[self.sheet.links[l as usize].a as usize];
+                (n.x, n.z)
+            }
+            Place::ByRail(l) => self.home_end(l).map_or((0.0, 0.0), |(_, s)| (self.sheet.stations[s].x, self.sheet.stations[s].z)),
+        }
+    }
+
+    /// The end of a line that lies in this town, and its station.
+    fn home_end(&self, line: u32) -> Option<(usize, usize)> {
+        let e = self.sheet.lines[line as usize].ends;
+        (0..2).find(|&i| e[i] != NONE).map(|i| (i, e[i] as usize))
+    }
+
+    /// The closest of a few shops that come to mind.
+    fn shop_near(&mut self, p: Place) -> Place {
+        let (x, z) = self.spot(p);
+        let ideas: [u32; 7] = std::array::from_fn(|_| {
+            let k = self.pick(self.shops.len());
+            self.shops[k]
+        });
+        let best = ideas
+            .into_iter()
+            .filter(|&s| Place::Lot(s) != p)
+            .min_by(|&a, &b| {
+                let d = |l: u32| (self.sheet.lots[l as usize].x - x).hypot(self.sheet.lots[l as usize].z - z);
+                d(a).total_cmp(&d(b))
+            });
+        Place::Lot(best.unwrap_or(self.shops[0]))
+    }
+
+    /// Next stop of a professional driver.
+    fn round_trip(&mut self, _id: u32) -> Place {
+        if self.rnd() < 0.24 && !self.road_out.is_empty() {
+            let k = self.pick(self.road_out.len());
+            return Place::ByRoad(self.road_out[k]);
+        }
+        if self.works.is_empty() {
+            let k = self.pick(self.shops.len());
+            return Place::Lot(self.shops[k]);
+        }
+        let k = self.pick(self.works.len());
+        Place::Lot(self.works[k].1)
+    }
+
+    fn free_bay(&self, lot: u32, reach: f64) -> Option<u32> {
+        let l = &self.sheet.lots[lot as usize];
+        (0..self.sheet.bays.len() as u32)
+            .filter(|&b| self.bay_of[b as usize] == NONE)
+            .map(|b| (b, (self.sheet.bays[b as usize].x - l.x).hypot(self.sheet.bays[b as usize].z - l.z)))
+            .filter(|b| b.1 < reach)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|b| b.0)
+    }
+
+    // ------------------------------------------------------------------------------------------- Routes
+
+    /// For every junction the arm to take towards `goal`, and the distance.
+    fn ways_to(&mut self, goal: u32) -> &Vec<(u32, f64)> {
+        let sheet = &self.sheet;
+        self.ways.entry(goal).or_insert_with(|| {
+            let mut out = vec![(NONE, f64::INFINITY); sheet.nodes.len()];
+            out[goal as usize].1 = 0.0;
+            let mut heap = BinaryHeap::from([Wake(0.0, goal)]);
+            while let Some(Wake(d, n)) = heap.pop() {
+                if d > out[n as usize].1 {
+                    continue;
+                }
+                for a in sheet.node_arms(n) {
+                    let l = &sheet.links[a.link as usize];
+                    if l.b == NONE {
+                        continue;
+                    }
+                    let other = if a.starts { l.b } else { l.a };
+                    let cost = d + l.len / if l.kind == RoadKind::Local { 0.72 } else { 1.0 } + 22.0;
+                    if cost < out[other as usize].1 {
+                        // Arm at the far end of this link
+                        let far = sheet.nodes[other as usize].first as usize;
+                        let k = sheet.node_arms(other).iter().position(|b| b.link == a.link && b.starts != a.starts).unwrap();
+                        out[other as usize] = ((far + k) as u32, cost);
+                        heap.push(Wake(cost, other));
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// `(junction the lane leads to, distance to it)` when leaving `(link, s)` along the lane.
+    fn lane_goal(&self, lane: u32, s: f64) -> (u32, f64) {
+        let l = &self.sheet.links[lane as usize / 2];
+        if lane & 1 == 0 { (l.b, l.len - s) } else { (l.a, s) }
+    }
+
+    /// Lanes from one kerb to another, never turning back on the spot unless there is no other way.
+    fn drive_route(&mut self, from: (u32, f64, f64), to: (u32, f64, f64)) -> Option<Vec<u32>> {
+        let (l0, s0, side0) = from;
+        let (l1, s1, side1) = to;
+        if l0 == l1 && (s1 - s0).abs() > 26.0 {
+            return Some(vec![l0 * 2 + (s1 < s0) as u32]);
+        }
+        let mut best: Option<(f64, u32, u32)> = None;
+        for out in 0..2 {
+            let (n0, d0) = self.lane_goal(l0 * 2 + out, s0);
+            for inn in 0..2 {
+                // Coming in along `inn` means starting from the junction behind that lane
+                let (n1, d1) = self.lane_goal((l1 * 2 + inn) ^ 1, s1);
+                if n0 == NONE || n1 == NONE {
+                    continue;
+                }
+                let (hop, d) = self.ways_to(n1)[n0 as usize];
+                let turns_back = if n0 == n1 { l0 == l1 } else { hop != NONE && self.sheet.arms[hop as usize].link == l0 };
+                let last_back = n0 != n1 && self.last_link(n0, n1) == l1;
+                let far_side = |lane: u32, side: f64| if (lane & 1 == 0) == (side > 0.0) { 0.0 } else { 18.0 };
+                let c = d0 + d + d1 + far_side(out, side0) + far_side(inn, side1)
+                    + if turns_back { 900.0 } else { 0.0 } + if last_back { 900.0 } else { 0.0 };
+                if c.is_finite() && best.map_or(true, |b| c < b.0) {
+                    best = Some((c, out, inn));
+                }
+            }
+        }
+        let (_, out, inn) = best?;
+        let mut route = vec![l0 * 2 + out];
+        let mut n = self.lane_goal(l0 * 2 + out, s0).0;
+        let goal = self.lane_goal((l1 * 2 + inn) ^ 1, s1).0;
+        while n != goal {
+            let hop = self.ways_to(goal)[n as usize].0;
+            let a = self.sheet.arms.get(hop as usize)?;
+            route.push(a.link * 2 + !a.starts as u32);
+            n = self.lane_goal(*route.last()?, 0.0).0;
+            if route.len() > 200 {
+                return None;
+            }
+        }
+        route.push(l1 * 2 + inn);
+        Some(route)
+    }
+
+    /// From a lane on past its end and back to the same spot, and where to stop there.
+    fn round_the_block(&mut self, lane: u32, s: f64) -> Option<(Vec<u32>, f64)> {
+        let link = self.sheet.links[lane as usize / 2];
+        let n0 = if lane & 1 == 0 { link.b } else { link.a };
+        if n0 == NONE {
+            return None;
+        }
+        let firsts: Vec<u32> = self.sheet.node_arms(n0).iter().filter(|a| a.link != lane / 2).map(|a| a.link * 2 + !a.starts as u32).collect();
+        let mut best: Option<(f64, Vec<u32>, f64)> = None;
+        for inn in [lane, lane ^ 1] {
+            let goal = if inn & 1 == 0 { link.a } else { link.b };
+            let end_s = if inn == lane { s } else { (link.len - s - 11.0).max(1.0) };
+            for &first in &firsts {
+                let mut route = vec![lane, first];
+                let mut n = self.lane_goal(first, 0.0).0;
+                let mut cost = self.sheet.links[first as usize / 2].len + end_s;
+                while n != goal && n != NONE && route.len() < 60 {
+                    let hop = self.ways_to(goal)[n as usize].0;
+                    let Some(a) = self.sheet.arms.get(hop as usize) else { break };
+                    route.push(a.link * 2 + !a.starts as u32);
+                    cost += self.sheet.links[a.link as usize].len;
+                    n = self.lane_goal(*route.last().unwrap(), 0.0).0;
+                }
+                route.push(inn);
+                if n == goal && !route.windows(2).any(|w| w[0] / 2 == w[1] / 2) && best.as_ref().is_none_or(|b| cost < b.0) {
+                    best = Some((cost, route, end_s));
+                }
+            }
+        }
+        best.map(|b| (b.1, b.2))
+    }
+
+    fn last_link(&mut self, mut n: u32, goal: u32) -> u32 {
+        let ways = self.ways_to(goal).clone();
+        let mut last = NONE;
+        for _ in 0..200 {
+            if n == goal {
+                break;
+            }
+            let Some(a) = self.sheet.arms.get(ways[n as usize].0 as usize) else { break };
+            last = a.link;
+            let l = &self.sheet.links[a.link as usize];
+            n = if a.starts { l.b } else { l.a };
+        }
+        last
+    }
+
+    /// Way on foot between two kerbs, given as `(link, s, side)`. `sway` shifts people off the middle of the pavement.
+    fn walk_route(&mut self, from: (u32, f64, f64), to: (u32, f64, f64), sway: f64, path: &mut Vec<Stop>) -> bool {
+        let (l0, s0, side0) = from;
+        let (l1, s1, side1) = to;
+        if l0 == l1 && side0 == side1 {
+            self.along(l0, side0, s0, s1, sway, path);
+            return true;
+        }
+        let mut best: Option<(f64, u32, u32)> = None;
+        for out in 0..2 {
+            let (n0, d0) = self.lane_goal(l0 * 2 + out, s0);
+            for inn in 0..2 {
+                let (n1, d1) = self.lane_goal((l1 * 2 + inn) ^ 1, s1);
+                if n0 != NONE && n1 != NONE {
+                    let c = d0 + d1 + self.ways_to(n1)[n0 as usize].1;
+                    if c.is_finite() && best.map_or(true, |b| c < b.0) {
+                        best = Some((c, out, inn));
+                    }
+                }
+            }
+        }
+        let Some((_, out, inn)) = best else { return false };
+        let goal = self.lane_goal((l1 * 2 + inn) ^ 1, s1).0;
+        let (mut lane, mut s, mut side) = (l0 * 2 + out, s0, side0);
+        for _ in 0..200 {
+            let len = self.sheet.links[lane as usize / 2].len;
+            let end = if lane & 1 == 0 { len } else { 0.0 };
+            self.along(lane / 2, side, s, end, sway, path);
+            let arm_in = self.lane_end[lane as usize];
+            let n = self.sheet.arms[arm_in as usize].node;
+            let (arm_out, want) = if n == goal {
+                (self.lane_start[(l1 * 2 + inn) as usize], Some(side1))
+            } else {
+                (self.ways_to(goal)[n as usize].0, None)
+            };
+            if arm_out == NONE {
+                return false;
+            }
+            side = self.round_corner(arm_in, arm_out, side, want, sway, path);
+            let a = self.sheet.arms[arm_out as usize];
+            lane = a.link * 2 + !a.starts as u32;
+            s = if a.starts { 0.0 } else { self.sheet.links[a.link as usize].len };
+            if n == goal {
+                self.along(l1, side, s, s1, sway, path);
+                return side == side1;
+            }
+        }
+        false
+    }
+
+    fn along(&self, link: u32, side: f64, s0: f64, s1: f64, sway: f64, path: &mut Vec<Stop>) {
+        let kind = self.sheet.links[link as usize].kind;
+        let off = (walk_offset(kind) + sway * kind.half_width() * 0.07) * side;
+        let mut put = |s: f64| {
+            let (x, z, h, tx, tz) = self.sheet.on_link(link, s);
+            path.push(Stop { x: x - tz * off, z: z + tx * off, h: h + 0.04, gate: 0 });
+        };
+        put(s0);
+        let pts = self.sheet.link_pts(link);
+        if s0 < s1 {
+            pts.iter().filter(|p| p[3] > s0 + 1.0 && p[3] < s1 - 1.0).for_each(|p| put(p[3]));
+        } else {
+            pts.iter().rev().filter(|p| p[3] < s0 - 1.0 && p[3] > s1 + 1.0).for_each(|p| put(p[3]));
+        }
+        put(s1);
+    }
+
+    /// Walk around a junction from one arm to another, over as few zebra crossings as possible. Returns the
+    /// side of the new link one ends up on.
+    fn round_corner(&self, from: u32, to: u32, side: f64, want: Option<f64>, sway: f64, path: &mut Vec<Stop>) -> f64 {
+        let node = &self.sheet.nodes[self.sheet.arms[from as usize].node as usize];
+        let n = node.count as i32;
+        let (i, j) = ((from - node.first) as i32, (to - node.first) as i32);
+        let arm = |k: i32| (node.first as i32 + k.rem_euclid(n)) as u32;
+        // `ccw` side of an arm: to the left when looking away from the junction
+        let ccw_of = |a: u32, side: f64| (side > 0.0) == self.sheet.arms[a as usize].starts;
+        let side_of = |a: u32, ccw: bool| if ccw == self.sheet.arms[a as usize].starts { 1.0 } else { -1.0 };
+        let corner = |a: u32, ccw: bool, gate: u32| {
+            let q = &self.sheet.arms[a as usize];
+            let kind = self.sheet.links[q.link as usize].kind;
+            let off = (walk_offset(kind) + sway * kind.half_width() * 0.07) * if ccw { 1.0 } else { -1.0 };
+            let (dx, dz) = (q.angle.cos(), q.angle.sin());
+            let p = self.sheet.link_pts(q.link);
+            let h = if q.starts { p[0][2] } else { p[p.len() - 1][2] };
+            // Zebra crossings lie just inside the socket
+            let r = (q.setback - 1.6).max(0.0);
+            Stop { x: node.x + dx * r - dz * off, z: node.z + dz * r + dx * off, h: h + 0.04, gate }
+        };
+        let start = ccw_of(from, side);
+        let gap = (j - i).rem_euclid(n);
+        let wanted = want.map(|w| ccw_of(to, w));
+        if gap == 0 {
+            let end = wanted.unwrap_or(start);
+            if end != start {
+                path.push(corner(from, start, from + 1));
+                path.push(corner(from, end, 0));
+            }
+            return side_of(to, end);
+        }
+        let extra = |arrive: bool| wanted.is_some_and(|w| w != arrive) as i32;
+        let ccw_cost = !start as i32 + gap - 1 + extra(false);
+        let cw_cost = start as i32 + n - gap - 1 + extra(true);
+        let ccw = ccw_cost <= cw_cost;
+        let (step, steps) = if ccw { (1, gap) } else { (-1, n - gap) };
+        let mut on = start;
+        let mut k = i;
+        for hop in 0..=steps {
+            let a = arm(k);
+            // Leave each arm from the side facing the direction of travel
+            let need = if hop == steps { wanted.unwrap_or(on) } else { ccw };
+            if on != need {
+                path.push(corner(a, on, a + 1));
+                on = need;
+            }
+            path.push(corner(a, on, 0));
+            if hop < steps {
+                let b = arm(k + step);
+                let next = corner(b, !ccw, 0);
+                self.fillet(node, a, b, *path.last().unwrap(), next, ccw, path);
+                k += step;
+                on = !ccw;
+            }
+        }
+        side_of(to, on)
+    }
+
+    /// The bend of the pavement between two neighbouring arms.
+    #[allow(clippy::too_many_arguments)]
+    fn fillet(&self, node: &crate::town_sheet::SheetNode, a: u32, b: u32, p: Stop, q: Stop, ccw: bool, path: &mut Vec<Stop>) {
+        if node.walk_r > 0.0 {
+            let ang = |s: &Stop| (s.z - node.z).atan2(s.x - node.x);
+            let sweep = if ccw { (ang(&q) - ang(&p)).rem_euclid(TAU) } else { -(ang(&p) - ang(&q)).rem_euclid(TAU) };
+            let m = (sweep.abs() / 0.35).ceil() as i32;
+            for i in 0..=m {
+                let t = ang(&p) + sweep * i as f64 / m.max(1) as f64;
+                path.push(Stop { x: node.x + t.cos() * node.walk_r, z: node.z + t.sin() * node.walk_r, h: node.h + 0.04, gate: 0 });
+            }
+            return;
+        }
+        let d = |k: u32| (self.sheet.arms[k as usize].angle.cos(), self.sheet.arms[k as usize].angle.sin());
+        let (da, db) = (d(a), d(b));
+        let det = da.0 * db.1 - da.1 * db.0;
+        // Where the two pavement lines would meet
+        let c = if det.abs() > 0.3 {
+            let t = ((q.x - p.x) * db.1 - (q.z - p.z) * db.0) / det;
+            (p.x + da.0 * t, p.z + da.1 * t)
+        } else {
+            ((p.x + q.x) * 0.5, (p.z + q.z) * 0.5)
+        };
+        for t in [0.3, 0.5, 0.7] {
+            let o = 1.0 - t;
+            let f = |a: f64, m: f64, b: f64| o * o * a + 2.0 * o * t * m + t * t * b;
+            path.push(Stop { x: f(p.x, c.0, q.x), z: f(p.z, c.1, q.z), h: node.h + 0.04, gate: 0 });
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------- Trips
+
+    fn kerb(&self, lot: u32) -> (u32, f64, f64) {
+        let l = &self.sheet.lots[lot as usize];
+        (l.link, l.s, l.side)
+    }
+
+    /// `(x, z, h, direction, half width left)` on a lane.
+    fn on_lane(&self, lane: u32, s: f64) -> (f64, f64, f64, P2, f64) {
+        let l = &self.sheet.links[lane as usize / 2];
+        let fwd = lane & 1 == 0;
+        let at = if fwd { s } else { l.len - s };
+        let pts = self.sheet.link_pts(lane / 2);
+        let (x, z, h, tx, tz) = sample(pts, at);
+        let (tx, tz) = if fwd { (tx, tz) } else { (-tx, -tz) };
+        let off = lane_offset(l.kind);
+        let ahead = sample(pts, if fwd { at + 4.0 } else { at - 4.0 }).2;
+        (x - tz * off, z + tx * off, h + 0.05, (tx, tz), (ahead - h) / 4.0)
+    }
+
+    fn lane_s(&self, lane: u32, s: f64) -> f64 {
+        if lane & 1 == 0 { s } else { self.sheet.links[lane as usize / 2].len - s }
+    }
+
+    fn walk_leg(&self, id: u32, path: Vec<Stop>) -> Leg {
+        Leg::Walk { path, i: 0, d: 0.0, speed: 1.15 + 0.5 * ((self.people[id as usize].look >> 8 & 255) as f64 / 255.0) }
+    }
+
+    fn sway(&self, id: u32) -> f64 {
+        (self.people[id as usize].look & 255) as f64 / 127.5 - 1.0
+    }
+
+    /// Door of a plot, as the start or end of a walk.
+    fn door(&self, lot: u32) -> Stop {
+        let d = self.sheet.lots[lot as usize].door;
+        Stop { x: d[0], z: d[1], h: d[2], gate: 0 }
+    }
+
+    fn yard_kind(&self, p: Place) -> Option<Rural> {
+        let Place::Lot(l) = p else { return None };
+        let y = self.sheet.lots[l as usize].yard;
+        (y != NONE).then(|| self.sheet.yards[y as usize].kind)
+    }
+
+    /// `(r, f)` of a yard in town coordinates.
+    fn in_yard(&self, yard: u32, r: f64, f: f64) -> [f64; 3] {
+        let y = &self.sheet.yards[yard as usize];
+        let l = &self.sheet.lots[y.lot as usize];
+        [l.x + l.fwd.1 * r + l.fwd.0 * f, l.z - l.fwd.0 * r + l.fwd.1 * f, y.height(r, f) + 0.17]
+    }
+
+    /// Somebody at work outdoors: position, heading, and whether they are walking.
+    fn at_work_outdoors(&self, id: u32, lot: u32) -> ([f64; 3], P2, bool) {
+        const TURN_S: f64 = 38.0;
+        let l = &self.sheet.lots[lot as usize];
+        let kind = self.sheet.yards[l.yard as usize].kind;
+        let me = &self.people[id as usize];
+        // Everybody at their own rhythm
+        let t = ((self.t - me.since) / TURN_S).max(0.0) * (0.8 + 0.4 * (me.look & 255) as f64 / 255.0);
+        let n = t.floor();
+        let point = |k: i32| {
+            if k < 0 {
+                // In through the gate
+                self.sheet.lots[lot as usize].door
+            } else {
+                let (r, f) = kind.work_point(id, k);
+                self.in_yard(l.yard, r, f)
+            }
+        };
+        let (a, b) = (point(n as i32 - 1), point(n as i32));
+        let u = ((t - n) / 0.7).min(1.0);
+        let d = unit(b[0] - a[0] + 1e-4, b[1] - a[1]);
+        ([lerp(a[0], b[0], u), lerp(a[1], b[1], u), lerp(a[2], b[2], u)], d, u < 1.0)
+    }
+
+    /// From where somebody is on a plot to the pavement.
+    fn step_out(&self, id: u32, lot: u32, path: &mut Vec<Stop>) {
+        let l = &self.sheet.lots[lot as usize];
+        if l.yard != NONE && self.people[id as usize].at == Place::Lot(lot) {
+            let p = self.at_work_outdoors(id, lot).0;
+            path.push(Stop { x: p[0], z: p[1], h: p[2], gate: 0 });
+        }
+        path.push(self.door(lot));
+        path.extend(self.vias(lot).iter().rev().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
+    }
+
+    fn step_in(&self, lot: u32, path: &mut Vec<Stop>) {
+        path.extend(self.vias(lot).iter().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
+        path.push(self.door(lot));
+    }
+
+    fn vias(&self, lot: u32) -> &[[f64; 3]] {
+        let v = self.sheet.lots[lot as usize].via;
+        &self.sheet.vias[v.0 as usize..(v.0 + v.1) as usize]
+    }
+
+    fn walk_between(&mut self, id: u32, from: Place, to: Place) -> Option<Leg> {
+        let sway = self.sway(id);
+        let mut path = Vec::new();
+        let kerb = |t: &Self, p: Place| match p {
+            Place::Lot(l) => Some(t.kerb(l)),
+            Place::ByRail(l) => t.home_end(l).and_then(|(_, s)| {
+                let s = &t.sheet.stations[s];
+                (s.link != NONE).then_some((s.link, s.s, s.side))
+            }),
+            _ => None,
+        };
+        let (a, b) = (kerb(self, from)?, kerb(self, to)?);
+        if let Place::Lot(l) = from {
+            self.step_out(id, l, &mut path);
+        }
+        if !self.walk_route(a, b, sway, &mut path) {
+            return None;
+        }
+        if let Place::Lot(l) = to {
+            self.step_in(l, &mut path);
+        }
+        Some(self.walk_leg(id, path))
+    }
+
+    /// From the plaza over the end of the platform to a waiting spot, or back.
+    fn platform_walk(&self, id: u32, station: usize, spot: f64, arriving: bool) -> Leg {
+        let s = &self.sheet.stations[station];
+        let (d, r) = (s.dir, (s.dir.1, -s.dir.0));
+        let at = |along: f64, across: f64, h: f64| Stop { x: s.x + d.0 * along + r.0 * across, z: s.z + d.1 * along + r.1 * across, h, gate: 0 };
+        let e = s.half_len + 3.5;
+        let mut path = vec![
+            Stop { x: s.plaza[0], z: s.plaza[1], h: s.plaza[2], gate: 0 },
+            at(e * 0.8, -21.5, s.plaza[2]),
+            at(e, -8.0, lerp(s.plaza[2], s.h, 0.3)),
+            at(e - 4.5, -5.2, s.h),
+            at(spot, -4.6, s.h),
+        ];
+        if !arriving {
+            path.reverse();
+        }
+        self.walk_leg(id, path)
+    }
+
+    /// Plan the way from where somebody is to `dest` and send them off.
+    fn set_out(&mut self, id: u32, dest: Place) -> bool {
+        let at = self.people[id as usize].at;
+        if at == dest {
+            return false;
+        }
+        let Some(legs) = self.legs(id, at, dest) else { return false };
+        let (p, scale) = match at {
+            Place::Lot(l) if self.yard_kind(at).is_some() => (self.at_work_outdoors(id, l).0, 1.0),
+            Place::Lot(l) => (self.sheet.lots[l as usize].door, 0.0),
+            _ => ([0.0; 3], 0.0),
+        };
+        self.people[id as usize].trip = Some(Box::new(Trip {
+            dest, legs, t: self.t, waited: 0.0, crossing: NONE, pos: p, dir: (1.0, 0.0), pitch: 0.0, scale, braking: false, idle: true, aside: (0.0, 0.0), pace: 1.0,
+        }));
+        self.movers.push(id);
+        true
+    }
+
+    fn legs(&mut self, id: u32, at: Place, dest: Place) -> Option<VecDeque<Leg>> {
+        let mut legs = VecDeque::new();
+        let spot = (self.people[id as usize].look >> 16 & 255) as f64 / 255.0 * 26.0 - 13.0;
+        // Coming home by train
+        if let Place::ByRail(line) = at {
+            let (end, st) = self.home_end(line)?;
+            legs.push_back(Leg::Train { line, end: 1 - end, spot, state: Rail::Riding { left: false } });
+            legs.push_back(self.platform_walk(id, st, spot, false));
+            legs.push_back(self.walk_between(id, at, dest)?);
+            return Some(legs);
+        }
+        if let Place::ByRail(line) = dest {
+            let (end, st) = self.home_end(line)?;
+            if matches!(at, Place::Lot(_)) {
+                legs.push_back(self.walk_between(id, at, dest)?);
+            }
+            legs.push_back(self.platform_walk(id, st, spot, true));
+            legs.push_back(Leg::Train { line, end, spot, state: Rail::Waiting });
+            return Some(legs);
+        }
+        let (a, b) = (self.spot(at), self.spot(dest));
+        let far = (a.0 - b.0).hypot(a.1 - b.1);
+        let me = &self.people[id as usize];
+        let (car, driver) = (me.car, matches!(me.role, Role::Driver(_)));
+        let abroad = matches!(at, Place::ByRoad(_)) || matches!(dest, Place::ByRoad(_));
+        if !abroad && !driver {
+            if let Some(l) = self.by_train(id, at, dest, far, spot) {
+                return Some(l);
+            }
+        }
+        let car_near = match car {
+            CarAt::None | CarAt::Road => false,
+            CarAt::Bay(b) => {
+                let q = &self.sheet.bays[b as usize];
+                (q.x - a.0).hypot(q.z - a.1) < 420.0
+            }
+        } || matches!(at, Place::ByRoad(_));
+        if (far > WALK_MAX_M && car_near) || driver || abroad {
+            if let Some(l) = self.by_car(id, at, dest) {
+                return Some(l);
+            }
+            if driver || abroad {
+                return None;
+            }
+        }
+        legs.push_back(self.walk_between(id, at, dest)?);
+        Some(legs)
+    }
+
+    /// Two stations of the same line, one near each end of the trip.
+    fn by_train(&mut self, id: u32, at: Place, dest: Place, far: f64, spot: f64) -> Option<VecDeque<Leg>> {
+        if far < 420.0 {
+            return None;
+        }
+        let (a, b) = (self.spot(at), self.spot(dest));
+        let near = |s: u32, p: P2| {
+            let s = &self.sheet.stations[s as usize];
+            (s.link != NONE).then(|| (s.x - p.0).hypot(s.z - p.1))
+        };
+        let (_, line, end) = (0..self.sheet.lines.len())
+            .flat_map(|l| [(l, 0), (l, 1)])
+            .filter_map(|(l, e)| {
+                let ends = self.sheet.lines[l].ends;
+                if ends[0] == NONE || ends[1] == NONE {
+                    return None;
+                }
+                let d = near(ends[e], a)? + near(ends[1 - e], b)?;
+                (d < far * 0.75 && d < 620.0).then_some((d, l, e))
+            })
+            .min_by(|p, q| p.0.total_cmp(&q.0))?;
+        let ends = self.sheet.lines[line].ends;
+        let (s0, s1) = (ends[end] as usize, ends[1 - end] as usize);
+        let sway = self.sway(id);
+        let (Place::Lot(l0), Place::Lot(l1)) = (at, dest) else { return None };
+        let hang = |s: &crate::town_sheet::SheetStation| (s.link, s.s, s.side);
+        let mut to = Vec::new();
+        self.step_out(id, l0, &mut to);
+        let mut from = Vec::new();
+        let (k0, k1, h0, h1) = (self.kerb(l0), self.kerb(l1), hang(&self.sheet.stations[s0]), hang(&self.sheet.stations[s1]));
+        if !self.walk_route(k0, h0, sway, &mut to) || !self.walk_route(h1, k1, sway, &mut from) {
+            return None;
+        }
+        self.step_in(l1, &mut from);
+        Some(VecDeque::from([
+            self.walk_leg(id, to),
+            self.platform_walk(id, s0, spot, true),
+            Leg::Train { line: line as u32, end, spot, state: Rail::Waiting },
+            self.platform_walk(id, s1, spot, false),
+            self.walk_leg(id, from),
+        ]))
+    }
+
+    /// Curve between a bay (`dir` points to the street) and a lane, from the bay to the lane if `out`; with its
+    /// length and whether it crosses the other lane.
+    fn pull_leg(&self, p: [f64; 3], dir: P2, lane: u32, s: f64, out: bool, bay: u32) -> Leg {
+        let (x, z, h, t, _) = self.on_lane(lane, s);
+        let d = (x - p[0]).hypot(z - p[1]) * 0.46;
+        // Backing out, the tail swings against the direction of the lane; driving in, the nose comes along it
+        let mut curve = [(p[0], p[1]), (p[0] + dir.0 * d, p[1] + dir.1 * d), (x + t.0 * d, z + t.1 * d), (x, z)];
+        let mut h = (p[2], h);
+        if !out {
+            curve.reverse();
+            h = (h.1, h.0);
+        }
+        // `t` turned right points to the kerb of an oncoming lane
+        let crosses = (p[0] - x) * t.1 - (p[1] - z) * t.0 > 0.0;
+        Leg::Pull { curve, h, len: curve_len(&curve), d: 0.0, lane, s, started: false, out, crosses, bay }
+    }
+
+    fn by_car(&mut self, id: u32, at: Place, dest: Place) -> Option<VecDeque<Leg>> {
+        let mut legs = VecDeque::new();
+        let car = self.people[id as usize].car;
+        let driver = matches!(self.people[id as usize].role, Role::Driver(_));
+        // Where a car stands: kerb, position, heading
+        let bay_kerb = |t: &Self, b: u32| {
+            let q = t.sheet.bays[b as usize];
+            let l = &t.sheet.lots[q.lot as usize];
+            // Along the street, level with the bay
+            let (.., tx, tz) = t.sheet.on_link(l.link, l.s);
+            let s = (l.s + (q.x - l.x) * tx + (q.z - l.z) * tz).clamp(1.0, t.sheet.links[l.link as usize].len - 1.0);
+            ((l.link, s, l.side), [q.x, q.z, q.h], l.fwd)
+        };
+        let len = |t: &Self, lane: u32| t.sheet.links[lane as usize / 2].len;
+        let start = match (at, car) {
+            (Place::ByRoad(_), _) => None,
+            (Place::Lot(_), CarAt::Bay(b)) => Some(bay_kerb(self, b)),
+            _ => return None,
+        };
+        let bay = match dest {
+            // A free bay, but not one that is hardly closer than the start
+            Place::Lot(l) if !driver => {
+                let (a, b) = (self.spot(at), self.spot(dest));
+                Some(self.free_bay(l, if start.is_some() { ((a.0 - b.0).hypot(a.1 - b.1) * 0.6).min(420.0) } else { 1e9 })?)
+            }
+            _ => None,
+        };
+        let stop = bay.map(|b| bay_kerb(self, b));
+        let from = match (at, &start) {
+            (Place::ByRoad(l), _) => (l, len(self, l * 2), 1.0),
+            (_, Some(k)) => k.0,
+            _ => return None,
+        };
+        let to = match (dest, &stop) {
+            (Place::ByRoad(l), _) => (l, len(self, l * 2), 1.0),
+            (_, Some(k)) => k.0,
+            (Place::Lot(l), None) => self.kerb(l),
+            _ => return None,
+        };
+        let route = self.drive_route(from, to)?;
+        let (first, last) = (route[0], *route.last()?);
+        let mut s0 = 0.0;
+        if let (Some((k, p, dir)), Place::Lot(l)) = (start, at) {
+            let mut path = Vec::new();
+            self.step_out(id, l, &mut path);
+            if !self.walk_route(self.kerb(l), k, self.sway(id), &mut path) {
+                return None;
+            }
+            path.push(Stop { x: p[0] - dir.1 * 1.32, z: p[1] + dir.0 * 1.32, h: p[2], gate: 0 });
+            legs.push_back(self.walk_leg(id, path));
+            legs.push_back(Leg::Board { into: true, u: 0.0 });
+            // Backs into the lane a little further back
+            s0 = (self.lane_s(first, from.1) - 5.0).clamp(2.6, (len(self, first) - 6.0).max(2.7));
+            legs.push_back(self.pull_leg(p, dir, first, s0, true, match car { CarAt::Bay(b) => b, _ => NONE }));
+        }
+        let mut end_s = f64::INFINITY;
+        if stop.is_some() {
+            end_s = (self.lane_s(last, to.1) - 5.5).max(1.0);
+            if route.len() == 1 {
+                end_s = end_s.max(s0 + 1.0);
+            }
+        }
+        legs.push_back(Leg::Drive(Box::new(Drive { route, i: 0, end_s, end_v: if stop.is_some() { 1.5 } else { 3.0 }, v: 0.0, turn: None, granted: false })));
+        if let (Some((k, p, dir)), Some(b), Place::Lot(l)) = (stop, bay, dest) {
+            legs.push_back(self.pull_leg(p, dir, last, end_s, false, b));
+            legs.push_back(Leg::Board { into: false, u: 0.0 });
+            let mut path = vec![Stop { x: p[0] - dir.1 * 1.32, z: p[1] + dir.0 * 1.32, h: p[2], gate: 0 }];
+            if !self.walk_route(k, self.kerb(l), self.sway(id), &mut path) {
+                return None;
+            }
+            self.step_in(l, &mut path);
+            legs.push_back(self.walk_leg(id, path));
+            self.bay_of[b as usize] = id;
+        }
+        Some(legs)
+    }
+
+    /// Drop a trip that has not touched the road yet.
+    fn abandon(&mut self, id: u32) {
+        self.people[id as usize].trip = None;
+        self.movers.retain(|&m| m != id);
+        // A bay reserved for the arrival, unless the car stands in it
+        let mine = self.people[id as usize].car;
+        for b in 0..self.bay_of.len() {
+            if self.bay_of[b] == id && mine != CarAt::Bay(b as u32) {
+                self.bay_of[b] = NONE;
+            }
+        }
+    }
+
+    /// Start a trip somewhere along the way.
+    fn skip_ahead(&mut self, id: u32, f: f64) -> bool {
+        let mut trip = self.people[id as usize].trip.take().unwrap();
+        // The longest leg
+        let size = |l: &Leg| match l {
+            Leg::Walk { path, speed, .. } => path.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].z - w[0].z)).sum::<f64>() / speed,
+            Leg::Drive(d) => d.route.iter().map(|&l| self.sheet.links[l as usize / 2].len).sum::<f64>() / 9.0,
+            _ => 0.0,
+        };
+        let k = (0..trip.legs.len()).max_by(|&a, &b| size(&trip.legs[a]).total_cmp(&size(&trip.legs[b]))).unwrap_or(0);
+        trip.legs.drain(..k);
+        let mut ok = true;
+        match &mut trip.legs[0] {
+            Leg::Walk { path, i, d, .. } => {
+                let mut rem = f * path.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].z - w[0].z)).sum::<f64>();
+                while *i + 2 < path.len() {
+                    let l = (path[*i + 1].x - path[*i].x).hypot(path[*i + 1].z - path[*i].z);
+                    if rem < l {
+                        break;
+                    }
+                    rem -= l;
+                    *i += 1;
+                }
+                *d = rem;
+                let (a, b) = (path[*i], path[*i + 1]);
+                let k = (rem / (b.x - a.x).hypot(b.z - a.z).max(1e-3)).min(1.0);
+                trip.pos = [lerp(a.x, b.x, k), lerp(a.z, b.z, k), lerp(a.h, b.h, k)];
+                trip.dir = unit(b.x - a.x, b.z - a.z);
+                trip.scale = 1.0;
+                trip.idle = false;
+            }
+            Leg::Drive(dr) => {
+                dr.i = ((f * dr.route.len() as f64) as usize).min(dr.route.len() - 1);
+                let lane = dr.route[dr.i];
+                let len = self.sheet.links[lane as usize / 2].len;
+                let max = if dr.i + 1 == dr.route.len() { dr.end_s } else { len };
+                let s = self.rng as f64 / u32::MAX as f64 * max;
+                ok = self.gap_at(lane, s, 9.0, 9.0);
+                if ok {
+                    self.leave_bay(id);
+                    self.enter_lane(id, lane, s);
+                    dr.v = 5.0;
+                    let p = self.on_lane(lane, s);
+                    trip.pos = [p.0, p.1, p.2];
+                    trip.dir = p.3;
+                    trip.scale = 1.0;
+                    self.people[id as usize].car = CarAt::Road;
+                }
+            }
+            _ => ok = false,
+        }
+        self.people[id as usize].trip = Some(trip);
+        ok
+    }
+
+    fn leave_bay(&mut self, id: u32) {
+        if let CarAt::Bay(b) = self.people[id as usize].car {
+            self.bay_of[b as usize] = NONE;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------- Lanes
+
+    fn gap_at(&self, lane: u32, s: f64, behind: f64, ahead: f64) -> bool {
+        self.lanes[lane as usize].iter().all(|&o| {
+            let d = self.car_s[o as usize] as f64 - s;
+            let pad = self.car_half[o as usize] as f64;
+            if d >= 0.0 { d > ahead + pad } else { -d > behind + pad + self.car_v[o as usize] as f64 * 1.4 }
+        })
+    }
+
+    fn enter_lane(&mut self, id: u32, lane: u32, s: f64) {
+        self.car_s[id as usize] = s as f32;
+        let q = &mut self.lanes[lane as usize];
+        let at = q.iter().position(|&o| self.car_s[o as usize] < s as f32).unwrap_or(q.len());
+        q.insert(at, id);
+    }
+
+    fn quit_lane(&mut self, id: u32, lane: u32) {
+        self.lanes[lane as usize].retain(|&o| o != id);
+    }
+
+    /// Streets that simply go on in another direction, without a junction in between.
+    fn just_a_bend(&self, lane: u32) -> bool {
+        let arm = &self.sheet.arms[self.lane_end[lane as usize] as usize];
+        arm.setback < 1.0
+    }
+
+    /// The way across for a car whose nose is at the line.
+    fn turn_from(&self, lane: u32, next: u32, half: f64) -> Turn {
+        let mut t = self.turn(lane, next);
+        let len = self.sheet.links[lane as usize / 2].len;
+        let (x, z, h, dir, _) = self.on_lane(lane, (len - half).max(0.0));
+        t.len = if t.circle.is_none() { curve_len(&turn_curve([(x, z), t.p[1]], [dir, t.t[1]])) } else { t.len + half };
+        t.p[0] = (x, z);
+        t.t[0] = dir;
+        t.h[0] = h;
+        t
+    }
+
+    fn turn(&self, lane: u32, next: u32) -> Turn {
+        let arm = &self.sheet.arms[self.lane_end[lane as usize] as usize];
+        let node = &self.sheet.nodes[arm.node as usize];
+        let (x0, z0, h0, t0, _) = self.on_lane(lane, self.sheet.links[lane as usize / 2].len);
+        let (x1, z1, h1, t1, _) = self.on_lane(next, 0.0);
+        let mut circle = None;
+        let mut len = curve_len(&turn_curve([(x0, z0), (x1, z1)], [t0, t1]));
+        if node.circle > 0.0 {
+            // Keep left, so clockwise seen from above; `east x north` turns the plan's angles the same way
+            let a0 = (z0 - node.z).atan2(x0 - node.x);
+            let a1 = (z1 - node.z).atan2(x1 - node.x);
+            let mut sweep = -(a0 - a1).rem_euclid(TAU);
+            if sweep > -0.5 {
+                sweep -= TAU;
+            }
+            circle = Some(((node.x, node.z), node.circle, a0, sweep));
+            len = (x0 - node.x).hypot(z0 - node.z) - node.circle + (x1 - node.x).hypot(z1 - node.z) - node.circle + sweep.abs() * node.circle;
+        }
+        Turn { node: arm.node, from: lane, to: next, u: 0.0, len, p: [(x0, z0), (x1, z1)], t: [t0, t1], h: [h0, node.h + 0.05, h1], circle }
+    }
+
+    // ------------------------------------------------------------------------------------------- Stepping
+
+    /// Advance to `sim_time`. `eye` and `player` are in town coordinates; the player's car is an obstacle.
+    pub fn step(&mut self, sim_time: f64, eye: P2, player: Option<Player>) {
+        let dt = (sim_time - self.t).clamp(0.0, 0.5);
+        self.t = sim_time;
+        self.frame = self.frame.wrapping_add(1);
+        let night = !(5.0..23.0).contains(&self.day_hour());
+        self.hour += dt / HOUR_S * if night { 2.5 } else { 1.0 };
+
+        self.settle(120);
+        for _ in 0..40 {
+            if self.queue.peek().is_none_or(|w| w.0 > self.hour) {
+                break;
+            }
+            let Wake(_, id) = self.queue.pop().unwrap();
+            let next = self.people[id as usize].next;
+            // Heard on the radio that the streets are full: leave a little later
+            if self.people[id as usize].trip.is_some() || self.people[id as usize].role == Role::Nobody || self.people[id as usize].abroad.is_some() {
+                continue;
+            }
+            let drives = self.people[id as usize].car != CarAt::None;
+            if drives && self.traffic >= self.room {
+                let later = 0.05 + 0.15 * self.rnd();
+                self.queue.push(Wake(self.hour + later, id));
+                continue;
+            }
+            if !self.set_out(id, next) {
+                // No way there, or already there: think again
+                self.people[id as usize].next = Place::Lot(self.people[id as usize].home);
+                self.plan_next(id, false);
+            }
+        }
+
+        self.traffic = 0;
+        self.zebra.iter_mut().for_each(|z| *z = 0);
+        for &m in &self.movers {
+            let trip = self.people[m as usize].trip.as_ref().unwrap();
+            self.traffic += trip.legs.iter().any(|l| matches!(l, Leg::Drive(_))) as usize;
+            let c = trip.crossing;
+            if c != NONE {
+                self.zebra[c as usize] = self.zebra[c as usize].saturating_add(1);
+            }
+        }
+        self.pulling.clear();
+        self.walkers.clear();
+        for &m in &self.movers {
+            let trip = self.people[m as usize].trip.as_ref().unwrap();
+            match trip.legs.front() {
+                Some(Leg::Pull { started: true, .. }) => self.pulling.push((m, self.body(m, (trip.pos[0], trip.pos[1]), trip.dir))),
+                Some(Leg::Walk { .. }) if (trip.pos[0] - eye.0).hypot(trip.pos[1] - eye.1) < CROWD_M => {
+                    self.walkers.push((trip.pos[0] + trip.aside.0, trip.pos[1] + trip.aside.1));
+                }
+                _ => {}
+            }
+        }
+        let mut k = 0;
+        while k < self.movers.len() {
+            let id = self.movers[k];
+            let trip = self.people[id as usize].trip.as_ref().unwrap();
+            let away = (trip.pos[0] - eye.0).hypot(trip.pos[1] - eye.1);
+            let near = away < 420.0;
+            if !near && (id.wrapping_add(self.frame)) % 6 != 0 {
+                k += 1;
+                continue;
+            }
+            let mut trip = self.people[id as usize].trip.take().unwrap();
+            let step = (self.t - trip.t).clamp(0.0, 1.0);
+            trip.t = self.t;
+            let mut done = step > 0.0 && self.advance(id, &mut trip, step, player);
+            // Nobody watches a jam far away: spare them the rest of it
+            if !done && trip.waited > 60.0 && away > 600.0 && !matches!(self.people[id as usize].role, Role::Driver(_)) && matches!(trip.dest, Place::Lot(_)) && matches!(trip.legs.front(), Some(Leg::Drive(_))) {
+                self.park_now(id, &trip);
+                done = true;
+            }
+            if done {
+                self.people[id as usize].at = trip.dest;
+                self.people[id as usize].since = self.t;
+                self.movers.swap_remove(k);
+                if matches!(self.people[id as usize].role, Role::Guest { .. }) && !matches!(trip.dest, Place::Lot(_)) {
+                    // Back in their own town
+                    self.people[id as usize].role = Role::Nobody;
+                    self.people[id as usize].car = CarAt::None;
+                    self.spare.push(id);
+                    continue;
+                }
+                self.plan_next(id, false);
+            } else {
+                self.people[id as usize].trip = Some(trip);
+                k += 1;
+            }
+        }
+        self.make_way(dt, eye, player);
+    }
+
+    /// Things people have to walk round, `[x, z, radius, foot, top]`.
+    pub fn set_posts(&mut self, posts: impl Iterator<Item = [f32; 5]>) {
+        self.posts.clear();
+        for p in posts {
+            self.posts.entry(((p[0] / 4.0).floor() as i32, (p[1] / 4.0).floor() as i32)).or_default().push(p);
+        }
+    }
+
+    /// People near the viewer step aside for oncoming and standing people, posts and the player, queue behind
+    /// slower ones, and never share the same spot.
+    fn make_way(&mut self, dt: f64, eye: P2, player: Option<Player>) {
+        struct Body {
+            id: u32,
+            base: [f64; 3],
+            dir: P2,
+            off: P2,
+            speed: f64,
+        }
+        let mut all: Vec<Body> = Vec::new();
+        for &m in &self.movers {
+            let trip = self.people[m as usize].trip.as_mut().unwrap();
+            let speed = match trip.legs.front() {
+                Some(Leg::Walk { speed, .. }) if trip.scale > 0.3 => if trip.idle { 0.0 } else { *speed },
+                Some(Leg::Train { state: Rail::Waiting, .. }) => 0.0,
+                _ => {
+                    let k = (-6.0 * dt).exp();
+                    trip.aside = (trip.aside.0 * k, trip.aside.1 * k);
+                    trip.pace = 1.0;
+                    continue;
+                }
+            };
+            if (trip.pos[0] - eye.0).hypot(trip.pos[1] - eye.1) > CROWD_M {
+                trip.aside = (0.0, 0.0);
+                trip.pace = 1.0;
+                continue;
+            }
+            all.push(Body { id: m, base: trip.pos, dir: trip.dir, off: trip.aside, speed });
+        }
+        all.sort_by(|a, b| a.base[0].total_cmp(&b.base[0]));
+        const SEE: f64 = 2.8;
+        let at = |b: &Body| (b.base[0] + b.off.0, b.base[1] + b.off.1);
+        // Neighbours, by index into `all`
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                let (a, b) = (&all[i], &all[j]);
+                if b.base[0] - a.base[0] > SEE + 2.0 {
+                    break;
+                }
+                if (b.base[1] - a.base[1]).abs() < SEE + 2.0 && (b.base[2] - a.base[2]).abs() < 1.6 {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        // How far left (negative) and right each has to step, and the pace behind somebody slower
+        let mut want = vec![(0.0f64, 0.0f64, 1.0f64); all.len()];
+        // `clear` metres are needed between me and something at `q`; `share` of the way is mine to go
+        let dodge = |w: &mut (f64, f64, f64), me: &Body, q: P2, clear: f64, share: f64| {
+            let (dx, dz) = (q.0 - me.base[0], q.1 - me.base[1]);
+            let r = (me.dir.1, -me.dir.0);
+            let ahead = dx * me.dir.0 + dz * me.dir.1;
+            if ahead < -clear || ahead > SEE {
+                return;
+            }
+            let ease = smooth((SEE - ahead) / 1.6) * share;
+            let side = dx * r.0 + dz * r.1;
+            // Pass on the nearer side; head on, everybody keeps left
+            let now = side - me.off.0 * r.0 - me.off.1 * r.1;
+            if now > -0.12 {
+                w.0 = w.0.min((side - clear) * ease);
+            } else {
+                w.1 = w.1.max((side + clear) * ease);
+            }
+        };
+        for &(i, j) in &pairs {
+            for (i, j) in [(i, j), (j, i)] {
+                let (me, o) = (&all[i], &all[j]);
+                if me.speed == 0.0 {
+                    continue;
+                }
+                let same = me.dir.0 * o.dir.0 + me.dir.1 * o.dir.1;
+                if o.speed > 0.0 && same > 0.5 {
+                    let (p, q) = (at(me), at(o));
+                    let (dx, dz) = (q.0 - p.0, q.1 - p.1);
+                    let (al, ac) = (dx * me.dir.0 + dz * me.dir.1, (dx * me.dir.1 - dz * me.dir.0).abs());
+                    if al > 0.0 && al < 1.3 && ac < 0.5 && o.speed < me.speed {
+                        want[i].2 = want[i].2.min(o.speed / me.speed);
+                    }
+                } else {
+                    dodge(&mut want[i], me, at(o), ELBOW_M + 0.04, if o.speed > 0.0 { 0.55 } else { 1.0 });
+                }
+            }
+        }
+        let posts_near = |x: f64, z: f64| {
+            let (i, j) = ((x / 4.0).floor() as i32, (z / 4.0).floor() as i32);
+            (i - 1..=i + 1).flat_map(move |i| (j - 1..=j + 1).map(move |j| (i, j))).filter_map(|c| self.posts.get(&c)).flatten()
+        };
+        for (me, w) in all.iter().zip(&mut want) {
+            if me.speed == 0.0 {
+                continue;
+            }
+            for p in posts_near(me.base[0], me.base[1]) {
+                if me.base[2] > p[3] as f64 - 0.5 && me.base[2] < p[4] as f64 {
+                    dodge(w, me, (p[0] as f64, p[1] as f64), p[2] as f64 + 0.32, 1.0);
+                }
+            }
+            if let Some(p) = player.filter(|p| p[3] < 1.0 && (p[2] - me.base[2]).abs() < 1.6) {
+                dodge(w, me, (p[0], p[1]), p[3] + 0.42, 1.0);
+            }
+        }
+        for (b, w) in all.iter_mut().zip(&want) {
+            if b.speed > 0.0 {
+                let x = (w.0 + w.1).clamp(-0.85, 0.85);
+                let goal = (b.dir.1 * x, -b.dir.0 * x);
+                let (gx, gz) = (goal.0 - b.off.0, goal.1 - b.off.1);
+                let k = (1.0 - (-5.0 * dt).exp()).min(1.3 * dt / gx.hypot(gz).max(1e-6));
+                b.off = (b.off.0 + gx * k, b.off.1 + gz * k);
+            }
+        }
+        for _ in 0..3 {
+            for &(i, j) in &pairs {
+                let (p, q) = (at(&all[i]), at(&all[j]));
+                let (mut dx, mut dz) = (q.0 - p.0, q.1 - p.1);
+                let d = dx.hypot(dz);
+                if d >= ELBOW_M {
+                    continue;
+                }
+                if d < 0.02 {
+                    let a = (all[i].id ^ all[j].id) as f64;
+                    (dx, dz) = (a.cos(), a.sin());
+                } else {
+                    (dx, dz) = (dx / d, dz / d);
+                }
+                let push = ((ELBOW_M - d) * 0.5).min(2.5 * dt.max(0.01));
+                all[i].off = (all[i].off.0 - dx * push, all[i].off.1 - dz * push);
+                all[j].off = (all[j].off.0 + dx * push, all[j].off.1 + dz * push);
+            }
+        }
+        for (b, w) in all.iter().zip(&want) {
+            let mut off = b.off;
+            let mut cap: f64 = if b.speed > 0.0 { 1.0 } else { 1.9 };
+            if b.speed == 0.0 {
+                // Not off the kerb or the platform
+                let over = off.0 * b.dir.0 + off.1 * b.dir.1 - 0.15;
+                if over > 0.0 {
+                    off = (off.0 - b.dir.0 * over, off.1 - b.dir.1 * over);
+                }
+            }
+            // Out of the way of the player
+            if let Some(p) = player.filter(|p| (p[2] - b.base[2]).abs() < 2.0) {
+                let (dx, dz) = (b.base[0] + off.0 - p[0], b.base[1] + off.1 - p[1]);
+                let (d, need) = (dx.hypot(dz), p[3] + 0.34);
+                if d < need {
+                    let u = unit(dx + 1e-4, dz);
+                    let push = (need - d).min(4.0 * dt);
+                    off = (off.0 + u.0 * push, off.1 + u.1 * push);
+                    cap = 2.8;
+                }
+            }
+            let l = off.0.hypot(off.1);
+            if l > cap {
+                off = (off.0 * cap / l, off.1 * cap / l);
+            }
+            let trip = self.people[b.id as usize].trip.as_mut().unwrap();
+            trip.aside = off;
+            trip.pace = w.2;
+        }
+    }
+
+    /// End a car trip at its destination without driving the rest of the way.
+    fn park_now(&mut self, id: u32, trip: &Trip) {
+        if let Some(Leg::Drive(d)) = trip.legs.front() {
+            self.quit_lane(id, d.route[d.i]);
+            if let Some(t) = &d.turn {
+                self.inside[t.node as usize].retain(|q| q.0 != id);
+            }
+        }
+        let bay = (0..self.bay_of.len()).find(|&b| self.bay_of[b] == id);
+        self.people[id as usize].car = match (bay, trip.dest) {
+            (Some(b), _) => CarAt::Bay(b as u32),
+            _ => CarAt::Road,
+        };
+    }
+
+    fn advance(&mut self, id: u32, trip: &mut Trip, dt: f64, player: Option<Player>) -> bool {
+        let Some(mut leg) = trip.legs.pop_front() else { return true };
+        // Nobody vanishes into a door out in the fields
+        let last = trip.legs.is_empty() && self.yard_kind(trip.dest).is_none();
+        // No way into the bay for a long time, perhaps because somebody opposite wants to turn as well
+        if let Leg::Pull { started: false, out: false, lane, s, bay, .. } = leg {
+            if trip.waited > 35.0 + (id % 16) as f64 {
+                if let Some((route, end_s)) = self.round_the_block(lane, s) {
+                    let b = self.sheet.bays[bay as usize];
+                    let dir = self.sheet.lots[b.lot as usize].fwd;
+                    trip.legs.push_front(self.pull_leg([b.x, b.z, b.h], dir, *route.last().unwrap(), end_s, false, bay));
+                    leg = Leg::Drive(Box::new(Drive { route, i: 0, end_s, end_v: 1.5, v: 0.0, turn: None, granted: false }));
+                    trip.waited = 0.0;
+                }
+            }
+        }
+        let done = match &mut leg {
+            Leg::Walk { path, i, d, speed } => self.walk(trip, path, i, d, *speed, last, dt, player),
+            Leg::Board { into, u } => {
+                *u += dt / 1.8;
+                trip.idle = true;
+                trip.crossing = NONE;
+                if *into && *u >= 1.0 {
+                    self.people[id as usize].car = CarAt::Road;
+                }
+                *u >= 1.0
+            }
+            Leg::Pull { curve, h, len, d, lane, s, started, out, crosses, bay } => {
+                let (lane, s, len) = (*lane, *s, *len);
+                let other = self.sheet.links[lane as usize / 2].len - s;
+                if !*started {
+                    trip.waited += dt;
+                    let tired = trip.waited > 25.0;
+                    let (back, front) = if tired { (4.0, 3.0) } else { (13.0, 6.0) };
+                    let way = |u: f64| bezier(curve, u).0;
+                    // Somebody may be about to come round the corner
+                    let corner = |lane: u32, s: f64| s < 16.0 && {
+                        let arm = self.lane_start[lane as usize];
+                        arm != NONE && self.inside[self.sheet.arms[arm as usize].node as usize].iter().any(|q| q.2 == lane)
+                    };
+                    let clear = (!*out || !corner(lane, s) && self.gap_at(lane, s, back, front))
+                        && (!*crosses || !corner(lane ^ 1, other))
+                        && (!*crosses || self.gap_at(lane ^ 1, other, back, front))
+                        && self.pulling.iter().all(|o| o.0 == id || (0..=4).all(|i| {
+                            let p = way(i as f64 / 4.0);
+                            (p.0 - o.1.p.0).hypot(p.1 - o.1.p.1) > 7.0
+                        }));
+                    if clear {
+                        *started = true;
+                        trip.waited = 0.0;
+                        self.people[id as usize].car = CarAt::Road;
+                        if *out {
+                            self.enter_lane(id, lane, s);
+                        }
+                        self.car_v[id as usize] = 0.0;
+                    }
+                }
+                // Backing out, the car looks the other way
+                let sign = if *out { -1.0 } else { 1.0 };
+                if *started {
+                    let u = (*d / len).min(1.0);
+                    let ahead = |m: f64| {
+                        let (p, t) = bezier(curve, (u + m / len).min(1.0));
+                        CarBody { p, dir: t, half: 2.5 }
+                    };
+                    let someone = |x: f64, z: f64, r: f64| {
+                        let q = CarBody { p: (x, z), dir: (1.0, 0.0), half: r };
+                        !q.round_touches(&ahead(0.0)) && (q.round_touches(&ahead(0.9)) || q.round_touches(&ahead(1.9)))
+                    };
+                    let blocked = player.is_some_and(|p| (p[2] - trip.pos[2]).abs() < 3.0 && someone(p[0], p[1], p[3] + 0.3))
+                        || trip.waited < 8.0 && self.walkers.iter().any(|w| (w.0 - trip.pos[0]).abs() < 7.0 && (w.1 - trip.pos[1]).abs() < 7.0 && someone(w.0, w.1, 0.35));
+                    if blocked {
+                        trip.waited += dt;
+                    } else {
+                        *d += if *out { 2.4 } else { 3.2 } * dt;
+                    }
+                    trip.braking = blocked;
+                }
+                let u = (*d / len).min(1.0);
+                let (p, t) = bezier(curve, u);
+                if *started || *out {
+                    trip.pos = [p.0, p.1, lerp(h.0, h.1, u)];
+                    trip.dir = (t.0 * sign, t.1 * sign);
+                }
+                trip.pitch = 0.0;
+                trip.scale = 1.0;
+                self.car_pos[id as usize] = [trip.pos[0] as f32, trip.pos[1] as f32];
+                self.car_dir[id as usize] = trip.dir;
+                let done = *started && *d >= len;
+                if done && *out {
+                    self.bay_of[*bay as usize] = NONE;
+                }
+                if done && !*out {
+                    self.quit_lane(id, lane);
+                    self.people[id as usize].car = CarAt::Bay(*bay);
+                }
+                done
+            }
+            Leg::Drive(dr) => self.drive(id, trip, dr, dt, player),
+            Leg::Train { line, end, spot, state } => {
+                let done = self.ride(trip, *line, *end, *spot, state, dt);
+                let l = self.sheet.lines[*line as usize];
+                if done && l.ends[1 - *end] == NONE {
+                    let me = &self.people[id as usize];
+                    self.outbox.push(Crossing {
+                        from: self.sheet.id, to: l.calls[1 - *end].0, kind: ActorKind::Pedestrian, look: me.look, v: 0.0,
+                        home: me.origin.or(Some((self.sheet.id, id))), rail: Some(l.calls),
+                    });
+                }
+                done
+            }
+        };
+        if done {
+            trip.waited = 0.0;
+            trip.idle = matches!(leg, Leg::Board { .. });
+            return trip.legs.is_empty();
+        }
+        trip.legs.push_front(leg);
+        false
+    }
+
+    /// Room to the player's vehicle, if it is in the way.
+    fn ahead_of(&self, trip: &Trip, player: Option<Player>) -> Option<f64> {
+        let p = player?;
+        let (dx, dz) = (p[0] - trip.pos[0], p[1] - trip.pos[1]);
+        let along = dx * trip.dir.0 + dz * trip.dir.1;
+        let across = (dx * trip.dir.1 - dz * trip.dir.0).abs();
+        (along > 0.0 && along < 24.0 && across < 1.1 + p[3].min(1.2) && (p[2] - trip.pos[2]).abs() < 4.0).then_some(along - 3.0 - p[3])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(&mut self, trip: &mut Trip, path: &[Stop], i: &mut usize, d: &mut f64, speed: f64, last: bool, dt: f64, player: Option<Player>) -> bool {
+        trip.idle = false;
+        let mut go = speed * trip.pace * dt;
+        // Let the player's vehicle pass
+        if let Some(p) = player.filter(|p| p[3] > 1.0) {
+            if (p[0] - trip.pos[0]).hypot(p[1] - trip.pos[1]) < 3.4 && (p[2] - trip.pos[2]).abs() < 3.0 {
+                go = 0.0;
+                trip.idle = true;
+            }
+        }
+        while *i + 1 < path.len() {
+            let (a, b) = (path[*i], path[*i + 1]);
+            let l = (b.x - a.x).hypot(b.z - a.z);
+            if a.gate != 0 && *d <= 0.0 {
+                let arm = a.gate - 1;
+                trip.waited += dt;
+                let clear = match self.sheet.arms[arm as usize].signal {
+                    Some(p) => walk_green(p, self.t),
+                    None => trip.waited > 7.0 || !self.car_coming(arm),
+                } && !self.arm_busy(arm);
+                if !clear {
+                    if trip.waited > 5.0 {
+                        self.wish[arm as usize] = self.t;
+                    }
+                    trip.idle = true;
+                    trip.crossing = NONE;
+                    trip.pos = [a.x, a.z, a.h];
+                    // Face the crossing
+                    let (tx, tz) = unit(b.x - a.x, b.z - a.z);
+                    let k = (dt * 4.0).min(1.0);
+                    trip.dir = unit(lerp(trip.dir.0, tx, k) + 1e-5, lerp(trip.dir.1, tz, k));
+                    return false;
+                }
+                trip.crossing = arm;
+                trip.waited = 0.0;
+                *d = 1e-6;
+            }
+            if a.gate != 0 {
+                // Briskly
+                go *= 1.35;
+            }
+            if *d + go < l {
+                *d += go;
+                let f = *d / l;
+                trip.pos = [lerp(a.x, b.x, f), lerp(a.z, b.z, f), lerp(a.h, b.h, f)];
+                let (tx, tz) = unit(b.x - a.x, b.z - a.z);
+                let k = (dt * 7.0).min(1.0);
+                trip.dir = unit(lerp(trip.dir.0, tx, k) + 1e-5, lerp(trip.dir.1, tz, k));
+                // People come out of the first door and vanish into the last
+                let left = if last && *i + 2 == path.len() { l - *d } else { 9.0 };
+                let grown = trip.scale + dt * 2.0;
+                trip.scale = grown.min((left / 0.8).clamp(0.05, 1.0)).min(1.0);
+                return false;
+            }
+            go -= l - *d;
+            *d = 0.0;
+            *i += 1;
+            trip.crossing = NONE;
+        }
+        true
+    }
+
+    /// Is a car about to use this arm of the junction?
+    fn arm_busy(&self, arm: u32) -> bool {
+        self.inside[self.sheet.arms[arm as usize].node as usize]
+            .iter()
+            .any(|&(o, l, n)| self.lane_end[l as usize] == arm && self.car_u[o as usize] < 0.4 || self.lane_start[n as usize] == arm)
+    }
+
+    fn car_coming(&self, arm: u32) -> bool {
+        let a = &self.sheet.arms[arm as usize];
+        let lane = (a.link * 2 + a.starts as u32) as usize;
+        let len = self.sheet.links[a.link as usize].len;
+        !self.inside[a.node as usize].is_empty()
+            || self.lanes[lane].front().is_some_and(|&c| {
+                let left = len - self.car_s[c as usize] as f64;
+                self.car_v[c as usize] > 1.5 && left < 5.0 + self.car_v[c as usize] as f64 * 3.0
+            })
+    }
+
+    /// Outline of a car, for "would these two touch?".
+    fn body(&self, id: u32, p: P2, dir: P2) -> CarBody {
+        CarBody { p, dir, half: self.car_half[id as usize] as f64 }
+    }
+
+    /// The part of its way across the junction in which a car on `b` is in the way of one on `a`; both are
+    /// `(from, to, long vehicle)`.
+    fn conflict(&self, a: (u32, u32, bool), b: (u32, u32, bool)) -> Option<(f32, f32)> {
+        let key = (a.0 * 2 + a.2 as u32, a.1, b.0 * 2 + b.2 as u32, b.1);
+        if let Some(&hit) = self.conflicts.borrow().get(&key) {
+            return hit;
+        }
+        let along = |q: (u32, u32, bool)| -> Vec<CarBody> {
+            let half = if q.2 { 4.6 } else { 2.3 };
+            let t = self.turn_from(q.0, q.1, half);
+            let n = (t.len / 0.9).ceil().max(4.0) as i32;
+            // Until the tail is out
+            (0..=n + 3).map(|i| {
+                let u = i as f64 / n as f64;
+                let (p, dir) = t.at(u.min(1.0));
+                let over = (u - 1.0).max(0.0) * t.len;
+                CarBody { p: (p.0 + dir.0 * over, p.1 + dir.1 * over), dir, half }
+            }).collect()
+        };
+        let (pa, pb) = (along(a), along(b));
+        let n = pb.len() as f32 - 4.0;
+        let mut hit: Option<(f32, f32)> = None;
+        for (i, q) in pb.iter().enumerate() {
+            if pa.iter().any(|p| p.touches(q, 0.45)) {
+                let u = i as f32 / n;
+                hit = Some(hit.map_or((u, u), |h| (h.0, u)));
+            }
+        }
+        self.conflicts.borrow_mut().insert(key, hit);
+        hit
+    }
+
+    /// May a car enter the junction at the end of `lane` and go on into `next`?
+    fn may_enter(&self, id: u32, lane: u32, next: u32, v: f64, waited: f64) -> Go {
+        let (in_arm, out_arm) = (self.lane_end[lane as usize], self.lane_start[next as usize]);
+        let arm_in = &self.sheet.arms[in_arm as usize];
+        let node = &self.sheet.nodes[arm_in.node as usize];
+        if let Some(p) = arm_in.signal {
+            if !car_green(p, self.t, v > 5.0) {
+                return Go::Stop;
+            }
+        }
+        // Never block the junction
+        let half = self.car_half[id as usize] as f64;
+        let inside = &self.inside[arm_in.node as usize];
+        if let Some(&o) = self.lanes[next as usize].back() {
+            let coming: f64 = inside.iter().filter(|q| q.2 == next).map(|q| self.car_half[q.0 as usize] as f64 * 2.0 + 2.0).sum();
+            if (self.car_s[o as usize] - self.car_half[o as usize]) as f64 <= half * 2.0 + 1.5 + coming {
+                return Go::Stop;
+            }
+        }
+        for arm in [in_arm, out_arm] {
+            // People on the crossing, or tired of waiting for one
+            if self.zebra[arm as usize] > 0 || arm_in.signal.is_none() && self.t - self.wish[arm as usize] < 1.5 && waited < 9.0 {
+                return Go::Stop;
+            }
+        }
+        let c = self.claim[arm_in.node as usize];
+        let claimed = c.0 != id && self.t - c.3 < 1.5 && c.1 != lane && waited < c.4;
+        if node.circle > 0.0 {
+            if claimed {
+                return Go::Stop;
+            }
+            let turn = self.turn(lane, next);
+            let clear = inside.len() < 5
+                && inside.iter().all(|&(o, l, _)| {
+                    let q = self.car_pos[o as usize];
+                    l == lane || (q[0] as f64 - turn.p[0].0).hypot(q[1] as f64 - turn.p[0].1) > 12.0 + half + self.car_half[o as usize] as f64
+                });
+            return if clear { Go::Now } else { Go::Yield };
+        }
+        let me = (lane, next, half > 3.0);
+        let clear = |o: u32, l: u32, n: u32| {
+            l == lane || self.conflict(me, (l, n, self.car_half[o as usize] > 3.0)).is_none_or(|c| self.car_u[o as usize] > c.1 + 0.04)
+        };
+        if !inside.iter().all(|&(o, l, n)| clear(o, l, n)) {
+            return Go::Yield;
+        }
+        // Somebody has waited long for a gap: leave them one
+        if claimed && self.conflict(me, (c.1, c.2, true)).is_some() {
+            return Go::Stop;
+        }
+        Go::Now
+    }
+
+    /// Room ahead of a car that follows `path` (a pose for every distance), up to `far` metres.
+    fn room_along(&self, id: u32, far: f64, path: &dyn Fn(f64) -> (P2, P2), others: &[CarBody]) -> f64 {
+        let (p, d) = path(0.0);
+        let here = self.body(id, p, d);
+        // Whoever touches already would only lock up with me
+        let near: Vec<&CarBody> = others
+            .iter()
+            .filter(|o| (o.p.0 - p.0).hypot(o.p.1 - p.1) < far + o.half + here.half + 2.0 && !o.touches(&here, 0.0))
+            .collect();
+        if near.is_empty() {
+            return far;
+        }
+        let n = (far / 0.7).ceil() as usize;
+        for i in 1..=n {
+            let s = i as f64 * 0.7;
+            let (p, d) = path(s);
+            let me = self.body(id, p, d);
+            if near.iter().any(|o| o.touches(&me, 0.25)) {
+                return s - 0.7;
+            }
+        }
+        far
+    }
+
+    fn drive(&mut self, id: u32, trip: &mut Trip, dr: &mut Drive, dt: f64, player: Option<Player>) -> bool {
+        let me = id as usize;
+        let half = self.car_half[me] as f64;
+        let heavy = half > 3.0;
+        trip.crossing = NONE;
+        let mut cap = f64::INFINITY;
+        if let Some(gap) = self.ahead_of(trip, player) {
+            cap = brake_to(gap - half + 2.3);
+        }
+        // Cars moving in or out of a bay
+        for o in &self.pulling {
+            if o.0 != id && (o.1.p.0 - trip.pos[0]).hypot(o.1.p.1 - trip.pos[1]) < 32.0 {
+                if let Some(gap) = o.1.ahead_of((trip.pos[0], trip.pos[1]), trip.dir) {
+                    if gap > half * 0.5 {
+                        cap = cap.min(brake_to(gap - half - 1.2));
+                    }
+                }
+            }
+        }
+        // Lorries, buses and taxis are on the road all day: think of the next errand in time
+        if matches!(self.people[me].role, Role::Driver(_)) && dr.i + 1 == dr.route.len() && dr.turn.is_none() {
+            let lane = dr.route[dr.i];
+            if self.sheet.links[lane as usize / 2].b != NONE || lane & 1 == 1 {
+                if let Some((dest, r)) = self.next_errand(id, lane) {
+                    trip.dest = dest;
+                    dr.route = r;
+                    dr.i = 0;
+                    dr.end_s = f64::INFINITY;
+                }
+            }
+        }
+        let accel = if heavy { 1.5 } else { 2.4 };
+        let mut done = false;
+        if let Some(turn) = &mut dr.turn {
+            // Across the junction, not into anybody there or into the queue behind it
+            let node = turn.node as usize;
+            let far = dr.v * dr.v / 6.8 + 3.5;
+            let mut others: Vec<CarBody> = Vec::new();
+            for &(o, l, n) in &self.inside[node] {
+                if o == id || (self.car_u[o as usize] <= 0.0 && self.lanes[l as usize].contains(&o)) {
+                    continue;
+                }
+                let q = CarBody { p: (self.car_pos[o as usize][0] as f64, self.car_pos[o as usize][1] as f64), dir: self.car_dir[o as usize], half: self.car_half[o as usize] as f64 };
+                // Two that came from one lane and part, or go one behind the other: only the one behind looks
+                let behind = l == turn.from && n == turn.to && self.car_u[o as usize] < self.car_u[me];
+                // Round an island, whoever is behind gives way
+                let behind = behind || turn.circle.is_some_and(|(c, ..)| {
+                    let ang = |x: f64, z: f64| (z - c.1).atan2(x - c.0);
+                    (ang(trip.pos[0], trip.pos[1]) - ang(q.p.0, q.p.1)).rem_euclid(TAU) > std::f64::consts::PI
+                });
+                if !behind {
+                    others.push(q);
+                }
+            }
+            for lane in [turn.to, turn.to ^ 1] {
+                let q = &self.lanes[lane as usize];
+                if let Some(&o) = if lane == turn.to { q.back() } else { q.front() } {
+                    others.push(CarBody { p: (self.car_pos[o as usize][0] as f64, self.car_pos[o as usize][1] as f64), dir: self.car_dir[o as usize], half: self.car_half[o as usize] as f64 });
+                }
+            }
+            if trip.waited < 14.0 {
+                let (u0, len) = (turn.u, turn.len.max(0.5));
+                let t: &Turn = turn;
+                let path = |s: f64| {
+                    let u = u0 + s / len;
+                    let (p, d) = t.at(u.min(1.0));
+                    let over = (u - 1.0).max(0.0) * len;
+                    ((p.0 + d.0 * over, p.1 + d.1 * over), d)
+                };
+                let room = self.room_along(id, far, &path, &others);
+                if room < far {
+                    cap = cap.min(brake_to(room - 0.5));
+                }
+            }
+            let bend = (turn.t[0].0 * turn.t[1].1 - turn.t[0].1 * turn.t[1].0).abs();
+            let limit = if turn.circle.is_some() { 6.5 } else { lerp(10.0, 5.0, bend) };
+            let v = (dr.v + accel * dt).min(limit).min(cap).max(0.0);
+            trip.waited = if v < 0.3 { trip.waited + dt } else { 0.0 };
+            trip.braking = v < dr.v - 0.02 || v < 0.1;
+            dr.v = v;
+            turn.u += v * dt / turn.len.max(0.5);
+            let u = turn.u.min(1.0);
+            self.car_u[me] = u as f32;
+            let (p, t) = turn.at(u);
+            let h = if u < 0.5 { lerp(turn.h[0], turn.h[1], smooth(u * 2.0)) } else { lerp(turn.h[1], turn.h[2], smooth(u * 2.0 - 1.0)) };
+            trip.pos = [p.0, p.1, h];
+            trip.dir = t;
+            trip.pitch = 0.0;
+            if turn.u >= 1.0 {
+                self.inside[node].retain(|q| q.0 != id);
+                let over = (turn.u - 1.0) * turn.len;
+                dr.turn = None;
+                dr.i += 1;
+                dr.granted = false;
+                self.enter_lane(id, dr.route[dr.i], over.min(1.0));
+            }
+        } else {
+            let lane = dr.route[dr.i];
+            let link = self.sheet.links[lane as usize / 2];
+            let len = link.len;
+            let mut s = self.car_s[me] as f64;
+            let limit = match link.kind {
+                RoadKind::Highway => 21.0,
+                RoadKind::Arterial => 13.0,
+                _ => 8.6,
+            } * if heavy { 0.85 } else { 0.92 + 0.16 * (self.people[me].look >> 24) as f64 / 255.0 };
+            if !self.lanes[lane as usize].contains(&id) {
+                // Back from out of town: wait for a gap at the edge of the map
+                trip.scale = 0.0;
+                if self.gap_at(lane, 0.0, 1.0, 6.0) {
+                    self.enter_lane(id, lane, 0.0);
+                    dr.v = limit * 0.7;
+                    (trip.pos, trip.dir) = { let p = self.on_lane(lane, 0.0); ([p.0, p.1, p.2], p.3) };
+                }
+                return false;
+            }
+            let q = &self.lanes[lane as usize];
+            let at = q.iter().position(|&o| o == id).unwrap_or(0);
+            let on_last = dr.i + 1 == dr.route.len();
+            let follow = |gap: f64, vo: f64| (vo * vo * 0.8 + 2.0 * 3.4 * gap.max(0.0)).sqrt().min(gap.max(0.0) / dt.max(0.02));
+            let mut tail = f64::INFINITY;
+            if at > 0 {
+                let o = q[at - 1] as usize;
+                tail = follow(self.car_s[o] as f64 - s - self.car_half[o] as f64 - half - 1.8, self.car_v[o] as f64);
+            } else if !on_last {
+                let next = dr.route[dr.i + 1];
+                if self.just_a_bend(lane) {
+                    if let Some(&o) = self.lanes[next as usize].back() {
+                        let o = o as usize;
+                        tail = follow(len - s + self.car_s[o] as f64 - self.car_half[o] as f64 - half - 1.8, self.car_v[o] as f64);
+                    }
+                } else {
+                    // The one in front may still be leaving the lane
+                    for &(o, l, _) in &self.inside[self.sheet.arms[self.lane_end[lane as usize] as usize].node as usize] {
+                        if l == lane && o != id {
+                            let o = o as usize;
+                            let (dx, dz) = (self.car_pos[o][0] as f64 - trip.pos[0], self.car_pos[o][1] as f64 - trip.pos[1]);
+                            if dx * trip.dir.0 + dz * trip.dir.1 > 0.0 {
+                                tail = tail.min(follow(dx.hypot(dz) - self.car_half[o] as f64 - half - 1.4, self.car_v[o] as f64));
+                            }
+                        }
+                    }
+                }
+            }
+            cap = cap.min(tail);
+            if on_last {
+                if link.b != NONE || lane & 1 == 1 {
+                    cap = cap.min((dr.end_v * dr.end_v + 2.0 * 3.0 * (dr.end_s - s).max(0.0)).sqrt());
+                }
+            } else if !dr.granted && !self.just_a_bend(lane) {
+                let next = dr.route[dr.i + 1];
+                let left = len - s - half;
+                let node = self.sheet.arms[self.lane_end[lane as usize] as usize].node as usize;
+                // Ask when the way to the line is free
+                let first = at == 0 || self.inside[node].iter().any(|e| e.0 == q[at - 1]);
+                if left < dr.v * dr.v / 5.0 + 3.0 {
+                    let go = if first { self.may_enter(id, lane, next, dr.v, trip.waited) } else { Go::Stop };
+                    if go == Go::Now {
+                        // From now on the others leave the way across to me
+                        dr.granted = true;
+                        self.car_u[me] = 0.0;
+                        self.inside[node].push((id, lane, next));
+                        if self.claim[node].0 == id {
+                            self.claim[node] = (NONE, 0, 0, -1e9, 0.0);
+                        }
+                    } else {
+                        cap = cap.min(brake_to(left - 0.4));
+                        let c = self.claim[node];
+                        if go == Go::Yield && trip.waited > 6.0 && (c.0 == id || self.t - c.3 > 1.5 || trip.waited > c.4 + 3.0) {
+                            self.claim[node] = (id, lane, next, self.t, trip.waited);
+                        }
+                    }
+                }
+            }
+            let v = (dr.v + accel * dt).min(limit).min(cap).max(0.0).max(dr.v - 9.0 * dt).min(tail);
+            trip.waited = if v < 0.3 { trip.waited + dt } else { 0.0 };
+            trip.braking = v < dr.v - 0.02 || v < 0.1;
+            dr.v = v;
+            s += v * dt;
+            if on_last {
+                done = s >= dr.end_s.min(len);
+                s = s.min(len);
+            } else if self.just_a_bend(lane) {
+                if s >= len - 0.01 {
+                    let next = dr.route[dr.i + 1];
+                    self.quit_lane(id, lane);
+                    dr.i += 1;
+                    self.enter_lane(id, next, (s - len).max(0.0));
+                    self.car_v[me] = v as f32;
+                    return false;
+                }
+            } else if s + half >= len && dr.granted {
+                let next = dr.route[dr.i + 1];
+                let t = self.turn_from(lane, next, half);
+                self.quit_lane(id, lane);
+                self.car_u[me] = 1e-4;
+                dr.turn = Some(t);
+            } else if !dr.granted && s + half > len - 0.02 {
+                // At the line
+                s = s.min((len - half - 0.02).max(self.car_s[me] as f64));
+                dr.v = 0.0;
+            }
+            self.car_s[me] = s as f32;
+            let (x, z, h, dir, pitch) = self.on_lane(lane, s);
+            trip.pos = [x, z, h];
+            trip.dir = dir;
+            trip.pitch = pitch;
+            trip.scale = 1.0;
+            if done && link.b == NONE && lane & 1 == 0 {
+                self.quit_lane(id, lane);
+                let home = self.people[me].origin.or((!matches!(self.people[me].role, Role::Driver(_))).then_some((self.sheet.id, id)));
+                self.outbox.push(Crossing { from: self.sheet.id, to: link.to.unwrap(), kind: self.vehicle(id), look: self.people[me].look, v, home, rail: None });
+            }
+        }
+        self.car_pos[me] = [trip.pos[0] as f32, trip.pos[1] as f32];
+        self.car_dir[me] = trip.dir;
+        self.car_v[me] = dr.v as f32;
+        done
+    }
+
+    /// Where a professional driver on `lane` goes next, and how.
+    fn next_errand(&mut self, id: u32, lane: u32) -> Option<(Place, Vec<u32>)> {
+        let len = self.sheet.links[lane as usize / 2].len;
+        let n0 = self.lane_goal(lane, if lane & 1 == 0 { len } else { 0.0 }).0;
+        if n0 == NONE {
+            return None;
+        }
+        let mut fallback = None;
+        for _ in 0..8 {
+            let dest = self.round_trip(id);
+            let (l1, ends) = match dest {
+                Place::ByRoad(l) => (l, [l * 2, l * 2]),
+                Place::Lot(l) => { let l = self.kerb(l).0; (l, [l * 2, l * 2 + 1]) }
+                _ => continue,
+            };
+            if l1 == lane / 2 {
+                continue;
+            }
+            // Come in over whichever end is nearer
+            let start = |t: &Self, inn: u32| { let l = &t.sheet.links[inn as usize / 2]; if inn & 1 == 0 { l.a } else { l.b } };
+            let mut best: Option<(f64, u32)> = None;
+            for inn in ends {
+                let n1 = start(self, inn);
+                let c = self.ways_to(n1)[n0 as usize].1;
+                if c.is_finite() && best.is_none_or(|b| c < b.0) {
+                    best = Some((c, inn));
+                }
+            }
+            let Some((_, inn)) = best else { continue };
+            let goal = start(self, inn);
+            let (mut n, mut route) = (n0, vec![lane]);
+            while n != goal && route.len() < 200 {
+                let hop = self.ways_to(goal)[n as usize].0;
+                let Some(a) = self.sheet.arms.get(hop as usize) else { break };
+                let next = a.link * 2 + !a.starts as u32;
+                route.push(next);
+                n = self.lane_goal(next, 0.0).0;
+            }
+            route.push(inn);
+            let turns_back = route.windows(2).any(|w| w[0] / 2 == w[1] / 2);
+            if n == goal && !turns_back {
+                return Some((dest, route));
+            }
+            if n == goal && fallback.is_none() {
+                fallback = Some((dest, route));
+            }
+        }
+        fallback
+    }
+
+    fn vehicle(&self, id: u32) -> ActorKind {
+        match self.people[id as usize].role {
+            Role::Driver(k) => k,
+            _ => ActorKind::Sedan,
+        }
+    }
+
+    fn ride(&self, trip: &mut Trip, line: u32, end: usize, spot: f64, state: &mut Rail, dt: f64) -> bool {
+        let l = &self.sheet.lines[line as usize];
+        let (_, stop, left) = l.timetable.stop(self.t);
+        let side = |e: usize, across: f64| {
+            let s = &self.sheet.stations[l.ends[e] as usize];
+            ([s.x + s.dir.0 * spot - s.dir.1 * across, s.z + s.dir.1 * spot + s.dir.0 * across, s.h], (-s.dir.1, s.dir.0))
+        };
+        trip.idle = true;
+        trip.crossing = NONE;
+        match *state {
+            Rail::Waiting => {
+                let (p, out) = side(end, 4.6);
+                trip.pos = p;
+                trip.dir = (-out.0, -out.1);
+                trip.scale = 1.0;
+                if stop == Some(end) && left > 1.6 {
+                    *state = Rail::Boarding(0.0);
+                }
+                false
+            }
+            Rail::Boarding(u) => {
+                let u = u + dt / 1.5;
+                trip.pos = side(end, lerp(4.6, 1.5, u.min(1.0))).0;
+                trip.scale = (4.0 * (1.0 - u)).clamp(0.0, 1.0);
+                trip.idle = false;
+                *state = if u >= 1.0 { Rail::Riding { left: false } } else { Rail::Boarding(u) };
+                false
+            }
+            Rail::Riding { left: gone } => {
+                trip.scale = 0.0;
+                let gone = gone || stop != Some(end);
+                *state = Rail::Riding { left: gone };
+                if gone && stop == Some(1 - end) && left > 1.0 {
+                    if l.ends[1 - end] == NONE {
+                        return true;
+                    }
+                    *state = Rail::Alighting(0.0);
+                }
+                false
+            }
+            Rail::Alighting(u) => {
+                let u = u + dt / 1.5;
+                let (p, out) = side(1 - end, lerp(1.5, 4.6, u.min(1.0)));
+                trip.pos = p;
+                trip.dir = out;
+                trip.scale = (4.0 * u).clamp(0.0, 1.0);
+                trip.idle = false;
+                *state = Rail::Alighting(u);
+                u >= 1.0
+            }
+        }
+    }
+
+    /// Somebody from the next town arrives, by train or half way along the road: one of ours on the way home, or a
+    /// guest who will look around and return. False if they could not be taken in.
+    pub fn arrive(&mut self, c: &Crossing) -> bool {
+        let away = match c.rail {
+            Some(calls) => (0..self.sheet.lines.len() as u32).find(|&l| self.sheet.lines[l as usize].calls == calls).map(Place::ByRail),
+            None => self.road_out.iter().copied().find(|&l| self.sheet.links[l as usize].to == Some(c.from)).map(Place::ByRoad),
+        };
+        let Some(away) = away else { return false };
+        if self.shops.is_empty() {
+            return false;
+        }
+        let gate = match away {
+            Place::ByRoad(l) => Some(l * 2 + 1),
+            _ => None,
+        };
+        let id = match c.home {
+            Some((town, id)) if town == self.sheet.id => {
+                self.people[id as usize].abroad = None;
+                id
+            }
+            Some(_) => {
+                let k = self.pick(self.shops.len());
+                let first = self.shops[k];
+                let id = self.spare.pop().unwrap_or_else(|| {
+                    self.new_car(2.3);
+                    self.people.len() as u32
+                });
+                let who = Resident {
+                    home: first, work: Place::Lot(first), role: Role::Guest { errands: (c.look >> 5) as u8 % 3, back: away }, look: c.look,
+                    dress: crate::person::dress(c.look, false, false), origin: c.home, abroad: None, at: away, since: self.t, next: Place::Lot(first),
+                    car: if gate.is_some() { CarAt::Road } else { CarAt::None }, trip: None,
+                };
+                if id as usize == self.people.len() { self.people.push(who) } else { self.people[id as usize] = who }
+                id
+            }
+            None => {
+                let ours = |p: &Resident| p.trip.is_none() && p.at == away && matches!(p.role, Role::Driver(k) if k == c.kind);
+                let Some(id) = self.people.iter().position(ours) else { return false };
+                id as u32
+            }
+        };
+        self.people[id as usize].at = away;
+        let dest = match self.people[id as usize].role {
+            Role::Guest { .. } => self.people[id as usize].next,
+            Role::Driver(_) => self.round_trip(id),
+            _ => Place::Lot(self.people[id as usize].home),
+        };
+        if !self.set_out(id, dest) {
+            if let Some((town, _)) = c.home.filter(|h| h.0 != self.sheet.id) {
+                debug_assert!(town != self.sheet.id);
+                self.people[id as usize].role = Role::Nobody;
+                self.spare.push(id);
+                return false;
+            }
+            self.plan_next(id, false);
+            return true;
+        }
+        let gap = gate.is_some_and(|g| self.gap_at(g, 0.0, 1.0, 4.0));
+        match (self.people[id as usize].trip.as_mut().and_then(|t| t.legs.front_mut()), gate) {
+            (Some(Leg::Drive(d)), Some(g)) if gap => {
+                d.v = c.v;
+                self.enter_lane(id, g, 0.0);
+            }
+            (Some(Leg::Train { state, .. }), _) => *state = Rail::Riding { left: true },
+            _ => {}
+        }
+        true
+    }
+
+    /// Residents staying in a town that is no longer simulated come home on their own.
+    fn call_back(&mut self, alive: &[TownId]) {
+        for id in 0..self.people.len() {
+            if self.people[id].abroad.is_some_and(|a| !alive.contains(&a)) {
+                self.people[id].abroad = None;
+                self.plan_next(id as u32, false);
+            }
+        }
+    }
+
+    pub fn census(&self) -> Census {
+        let mut c = Census { residents: self.people.len(), ..Default::default() };
+        for p in &self.people {
+            match (&p.trip, p.at) {
+                (Some(t), _) => match t.legs.front() {
+                    Some(Leg::Walk { .. } | Leg::Board { .. }) => c.walking += 1,
+                    Some(Leg::Train { .. }) => c.on_train += 1,
+                    _ => c.driving += 1,
+                },
+                (None, Place::Lot(l)) if l == p.home => c.at_home += 1,
+                (None, Place::Lot(_)) => c.at_work += 1,
+                _ => c.away += 1,
+            }
+        }
+        c
+    }
+
+    // ------------------------------------------------------------------------------------------- Drawing
+
+    /// Add everything near the camera to the instance buckets.
+    pub fn emit(&self, cam_abs: DVec3, origin: DVec3, mobile: bool, out: &mut [Vec<f32>; NUM_ACTOR_KINDS]) {
+        let (car_d, ped_d) = if mobile { (290.0, 145.0) } else { (540.0, 260.0) };
+        let hub = &self.hub;
+        let eye = crate::city_plan::dir_to_tangent(hub.dir, hub.east, hub.north, cam_abs.normalize());
+        let up_h = cam_abs.len() - R_EARTH;
+        let near = |p: &[f64; 3], r: f64| {
+            let (dx, dz, dh) = (p[0] - eye.0, p[1] - eye.1, p[2] - up_h);
+            dx * dx + dz * dz + dh * dh < r * r
+        };
+        let mut put = |kind: ActorKind, p: [f64; 3], dir: P2, pitch: f64, scale: f64, phase: f32, tint: [f32; 3], pose: f32, code: f32| {
+            let up = tangent_to_dir(hub.dir, hub.east, hub.north, p[0], p[1]);
+            let f = hub.east.scale(dir.0).add(hub.north.scale(dir.1));
+            let f = f.sub(up.scale(f.dot(up))).normalize().add(up.scale(pitch)).normalize();
+            push_actor_instance_full(&mut out[kind as usize], up.scale(R_EARTH + p[2]).sub(origin), scale as f32, f, phase, up, code, tint, pose);
+        };
+        for &m in &self.movers {
+            let me = &self.people[m as usize];
+            let trip = me.trip.as_ref().unwrap();
+            let (coat, code, tall) = (me.dress.top, me.dress.code, me.dress.height as f64);
+            let paint = CAR_COLORS[(me.look >> 12) as usize % 8];
+            let phase = (me.look % 628) as f32 * 0.01;
+            match trip.legs.front() {
+                Some(Leg::Board { into, u }) => {
+                    let u = if *into { *u } else { 1.0 - *u };
+                    let CarAt::Bay(b) = me.car else { continue };
+                    let q = &self.sheet.bays[b as usize];
+                    if !near(&[q.x, q.z, q.h], ped_d) {
+                        continue;
+                    }
+                    let dir = self.parked_dir(b, m);
+                    let r = (dir.1, -dir.0);
+                    let door = if u < 0.25 { smooth(u * 4.0) } else if u < 0.7 { 1.0 } else { 1.0 - smooth((u - 0.7) / 0.3) };
+                    let sit = smooth((u - 0.25) / 0.45);
+                    let lat = lerp(1.32, 0.36, sit);
+                    put(ActorKind::Sedan, [q.x, q.z, q.h], dir, 0.0, 1.0, 0.0, paint, door as f32, 0.0);
+                    let face = unit(lerp(-r.0, dir.0, sit), lerp(-r.1, dir.1, sit));
+                    put(ActorKind::Pedestrian, [q.x + r.0 * lat + trip.aside.0, q.z + r.1 * lat + trip.aside.1, q.h + 0.04 - 0.34 * sit], face, 0.0, lerp(tall, tall.min(0.86), sit), phase, coat, if sit > 0.02 { sit as f32 } else { -1.0 }, code);
+                }
+                Some(Leg::Walk { .. } | Leg::Train { .. }) => {
+                    if trip.scale > 0.05 && near(&trip.pos, ped_d) {
+                        let p = [trip.pos[0] + trip.aside.0, trip.pos[1] + trip.aside.1, trip.pos[2]];
+                        put(ActorKind::Pedestrian, p, trip.dir, 0.0, trip.scale * tall, phase, coat, if trip.idle { -1.0 } else { 0.0 }, code);
+                    }
+                }
+                Some(Leg::Drive(_) | Leg::Pull { .. }) => {
+                    if trip.scale < 0.05 || !near(&trip.pos, car_d) {
+                        continue;
+                    }
+                    let kind = self.vehicle(m);
+                    put(kind, trip.pos, trip.dir, trip.pitch, trip.scale, trip.braking as u32 as f32, paint, 0.0, 0.0);
+                    if kind == ActorKind::Sedan && near(&trip.pos, 90.0) {
+                        let r = (trip.dir.1, -trip.dir.0);
+                        let p = [trip.pos[0] + r.0 * 0.36, trip.pos[1] + r.1 * 0.36, trip.pos[2] - 0.30];
+                        put(ActorKind::Pedestrian, p, trip.dir, trip.pitch, tall.min(0.86) * trip.scale, phase, coat, 1.0, code);
+                    }
+                }
+                None => {}
+            }
+        }
+        // At work in the open
+        for &(lot, id) in &self.hands {
+            let me = &self.people[id as usize];
+            if me.at == Place::Lot(lot) && me.trip.is_none() {
+                let (p, dir, walking) = self.at_work_outdoors(id, lot);
+                if near(&p, ped_d) {
+                    put(ActorKind::Pedestrian, p, dir, 0.0, me.dress.height as f64, (me.look % 628) as f32 * 0.01, me.dress.top, if walking { 0.0 } else { -1.0 }, me.dress.code);
+                }
+            }
+        }
+        for (y, yard) in self.sheet.yards.iter().enumerate() {
+            let l = &self.sheet.lots[yard.lot as usize];
+            if !matches!(yard.kind, Rural::Ranch | Rural::Harbour) || !near(&[l.x, l.z, yard.h[12] as f64], car_d + 150.0) {
+                continue;
+            }
+            if yard.kind == Rural::Ranch {
+                for k in 0..if mobile { 5 } else { 9 } {
+                    // Grazing: long stops, short walks
+                    let t = self.t / 47.0 + hash3a(k, 1, 90, y as i32) as f64 * 9.0;
+                    let n = t.floor();
+                    let at = |n: i32| {
+                        let h = |s: i32| hash3a(k, n, s, y as i32 + 500) * 2.0 - 1.0;
+                        // Each cow has its own patch of the pasture
+                        let (c, d) = ((k % 3) as f64 * 12.0 - 12.0, (k / 3) as f64 * 8.0 - 3.0);
+                        self.in_yard(y as u32, c + 3.6 * h(1), d + 2.2 * h(2))
+                    };
+                    let (a, b) = (at(n as i32 - 1), at(n as i32));
+                    let u = smooth((t - n) / 0.3);
+                    let p = [lerp(a[0], b[0], u), lerp(a[1], b[1], u), lerp(a[2], b[2], u)];
+                    let c = at(n as i32 - 2);
+                    let w = smooth((t - n) / 0.08);
+                    let (d0, d1) = (unit(a[0] - c[0] + 1e-3, a[1] - c[1]), unit(b[0] - a[0] + 1e-3, b[1] - a[1]));
+                    put(ActorKind::Cow, p, unit(lerp(d0.0, d1.0, w) + 1e-4, lerp(d0.1, d1.1, w)), 0.0, 0.92 + 0.16 * hash3a(k, 2, 90, y as i32), 0.0, [1.0; 3], 0.0, 0.0);
+                }
+            } else {
+                // Boats at the pier, and by day some out at sea
+                for k in 0..if mobile { 4 } else { 8 } {
+                    let h = hash3a(k, 3, 90, y as i32);
+                    let bob = 0.10 * (self.t * 0.9 + k as f64 * 1.7).sin();
+                    let local = |r: f64, f: f64| (l.x + l.fwd.1 * r + l.fwd.0 * f, l.z - l.fwd.0 * r + l.fwd.1 * f);
+                    let (x, z, dir) = if k < 5 {
+                        let (r, f) = (if k % 2 == 0 { 3.6 } else { -3.6 }, -37.0 - 10.0 * (k / 2) as f64);
+                        let (x, z) = local(r, f);
+                        (x, z, (-l.fwd.0, -l.fwd.1))
+                    } else {
+                        let a = self.t * 0.018 * if k % 2 == 0 { 1.0 } else { -1.0 } + h as f64 * TAU;
+                        let (c, d) = (local(90.0 * a.cos(), -165.0 + 55.0 * a.sin()), local(90.0 * (a + 0.02).cos(), -165.0 + 55.0 * (a + 0.02).sin()));
+                        let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+                        (c.0, c.1, unit((d.0 - c.0) * s, (d.1 - c.1) * s))
+                    };
+                    put(ActorKind::FishingBoat, [x, z, bob], dir, 0.02 * (self.t * 0.7 + k as f64).sin(), 1.0, 0.0, [1.0; 3], 0.0, 0.0);
+                }
+            }
+        }
+        // Parked cars
+        for (b, &id) in self.bay_of.iter().enumerate() {
+            if id == NONE || self.people[id as usize].car != CarAt::Bay(b as u32) {
+                continue;
+            }
+            let boarding = self.people[id as usize].trip.as_ref().is_some_and(|t| matches!(t.legs.front(), Some(Leg::Board { .. })));
+            let q = &self.sheet.bays[b];
+            if !boarding && near(&[q.x, q.z, q.h], car_d) {
+                let paint = CAR_COLORS[(self.people[id as usize].look >> 12) as usize % 8];
+                put(ActorKind::Sedan, [q.x, q.z, q.h], self.parked_dir(b as u32, id), 0.0, 1.0, 0.0, paint, 0.0, 0.0);
+            }
+        }
+        // Through traffic on the expressways: busy by day, thin at night
+        let h = self.day_hour();
+        let busy = if (6.5..21.0).contains(&h) { 0.8 } else { 0.35 };
+        for (li, &(first, count, closed)) in self.sheet.sky.iter().enumerate() {
+            let pts = &self.sheet.sky_pts[first as usize..(first + count) as usize];
+            let len = pts[pts.len() - 1][3];
+            let n = (len / 62.0) as i32;
+            for lane in 0..2 {
+                let v = 17.0 + 4.0 * hash3a(li as i32, lane, 3, hub.seed());
+                for i in 0..n {
+                    let r = hash3a(li as i32 * 2 + lane, i, 5, hub.seed());
+                    if r > busy {
+                        continue;
+                    }
+                    let u = ((i as f64 + 0.5 * r) / n as f64 * len + self.t * v).rem_euclid(len);
+                    let s = if lane == 0 { u } else { len - u };
+                    let (x, z, y, tx, tz) = sample(pts, s);
+                    let sg = if lane == 0 { 1.0 } else { -1.0 };
+                    let p = [x - tz * 3.1 * sg, z + tx * 3.1 * sg, y + 0.06];
+                    if near(&p, car_d) {
+                        let ahead = sample(pts, s + 6.0 * sg).2;
+                        let k = if r < 0.12 { ActorKind::Truck } else { ActorKind::Sedan };
+                        // Ramps end in the streets below
+                        let edge = if closed { 99.0 } else { s.min(len - s) };
+                        put(k, p, (tx * sg, tz * sg), (ahead - y) / 6.0, (edge / 10.0).clamp(0.0, 1.0), 0.0, CAR_COLORS[(r * 997.0) as usize % 8], 0.0, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cars stand nose in, whoever parks them.
+    fn parked_dir(&self, bay: u32, _id: u32) -> P2 {
+        let f = self.sheet.lots[self.sheet.bays[bay as usize].lot as usize].fwd;
+        (-f.0, -f.1)
+    }
+}
+
+fn turn_curve(p: [P2; 2], t: [P2; 2]) -> [P2; 4] {
+    let k = (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1) * 0.38;
+    [p[0], (p[0].0 + t[0].0 * k, p[0].1 + t[0].1 * k), (p[1].0 - t[1].0 * k, p[1].1 - t[1].1 * k), p[1]]
+}
+
+impl Turn {
+    fn at(&self, u: f64) -> (P2, P2) {
+        let Some((c, r, a0, sweep)) = self.circle else { return bezier(&turn_curve(self.p, self.t), u) };
+        // In along the arm, round the island, out along the other arm, blended
+        let on = |v: f64| {
+            let a = a0 + sweep * v;
+            (c.0 + a.cos() * r, c.1 + a.sin() * r)
+        };
+        let raw = |u: f64| {
+            let w = smooth(u / 0.2) * smooth((1.0 - u) / 0.2);
+            let q = on(((u - 0.12) / 0.76).clamp(0.0, 1.0));
+            let e = if u < 0.5 { self.p[0] } else { self.p[1] };
+            (lerp(e.0, q.0, w), lerp(e.1, q.1, w))
+        };
+        let (p, a, b) = (raw(u), raw((u - 0.02).max(0.0)), raw((u + 0.02).min(1.0)));
+        (p, unit(b.0 - a.0, b.1 - a.1))
+    }
+}
+
+/// The towns around the player.
+#[derive(Default)]
+pub struct TownLives {
+    pub towns: Vec<TownLife>,
+}
+
+/// Farther out nobody can be made out any more.
+fn reach(h: &CityHubInfo) -> f64 {
+    h.radius + 1500.0
+}
+
+/// Each town runs its half of the roads to the next ones, so half way along both must be alive.
+fn near_enough(h: &CityHubInfo, sheet: &TownSheet, d: DVec3, slack: f64) -> bool {
+    let far = h.dir.dist(d) * R_EARTH;
+    if far < reach(h) + slack {
+        return true;
+    }
+    far < 12_000.0 && {
+        let (x, z) = crate::city_plan::dir_to_tangent(h.dir, h.east, h.north, d);
+        let r = 650.0 + slack * 0.25;
+        sheet.links.iter().filter(|l| l.b == NONE).any(|l| {
+            sheet.pts[l.first as usize..(l.first + l.count) as usize].iter().any(|p| (p[0] - x).hypot(p[1] - z) < r)
+        })
+    }
+}
+
+impl TownLives {
+    /// Is the player close enough to see the people of this town, or its cars on the country roads?
+    pub fn in_reach(h: &CityHubInfo, sheet: &TownSheet, cam_abs: DVec3) -> bool {
+        near_enough(h, sheet, cam_abs.normalize(), 0.0)
+    }
+
+    /// Bring a town to life. The sun (sine of its elevation) decides what time it is when the player arrives;
+    /// neighbouring towns share one clock.
+    pub fn add(&mut self, hub: CityHubInfo, sheet: TownSheet, sim_time: f64, sun: f64, mobile: bool) {
+        let by_sun = if sun < -0.05 { 18.6 } else if sun < 0.42 { 7.7 } else { 11.9 };
+        let hour = self.towns.first().map_or(by_sun, |t| t.day_hour());
+        self.towns.push(TownLife::new(hub, sheet, sim_time, hour, mobile));
+    }
+
+    /// The town the player is in, or the nearest one.
+    pub fn here(&self, cam_abs: DVec3) -> Option<&TownLife> {
+        let d = cam_abs.normalize();
+        self.towns.iter().min_by(|a, b| a.hub.dir.dist(d).total_cmp(&b.hub.dir.dist(d)))
+    }
+
+    pub fn has(&self, id: TownId) -> bool {
+        self.towns.iter().any(|t| t.hub.id == id)
+    }
+
+    /// `player`: position and radius of the player on the ground.
+    pub fn step(&mut self, cam_abs: DVec3, sim_time: f64, player: Option<(DVec3, f64)>) {
+        let d = cam_abs.normalize();
+        self.towns.retain(|t| near_enough(&t.hub, &t.sheet, d, 1200.0));
+        for t in &mut self.towns {
+            let h = t.hub;
+            let local = |p: DVec3| crate::city_plan::dir_to_tangent(h.dir, h.east, h.north, p.normalize());
+            let p = player.map(|(p, r)| {
+                let (x, z) = local(p);
+                [x, z, p.len() - R_EARTH, r]
+            });
+            t.step(sim_time, local(d), p);
+        }
+        let gone: Vec<Crossing> = self.towns.iter_mut().flat_map(|t| t.outbox.drain(..)).collect();
+        for c in &gone {
+            let taken = self.towns.iter_mut().find(|t| t.hub.id == c.to).is_some_and(|t| t.arrive(c));
+            // Whoever is looked after there comes back from there
+            if let (true, Some((town, id))) = (taken, c.home) {
+                if town == c.from {
+                    if let Some(t) = self.towns.iter_mut().find(|t| t.hub.id == town) {
+                        t.people[id as usize].abroad = Some(c.to);
+                    }
+                }
+            }
+        }
+        let alive: Vec<TownId> = self.towns.iter().map(|t| t.hub.id).collect();
+        for t in &mut self.towns {
+            t.call_back(&alive);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settlement::city_near;
+
+    fn town(lat: f64, lon: f64) -> TownLife {
+        let hub = city_near(lat, lon);
+        let mut t = TownLife::new(hub, TownSheet::draw(&hub), 1000.0, 7.7, false);
+        t.settle(usize::MAX / 2);
+        t
+    }
+
+    /// People commute: they leave home, get to their job by car, train and on foot, and come back.
+    #[test]
+    fn people_go_to_work_and_return() {
+        let mut t = town(30.7, -109.9);
+        let c0 = t.census();
+        println!("TOWN {} {:?}", t.hub.name(), c0);
+        assert!(c0.residents > 3000 && c0.walking > 200 && c0.driving > 100, "{c0:?}");
+        let n = t.people.len();
+        let (mut worked, mut back, mut rode) = (vec![false; n], vec![false; n], 0);
+        let (mut now, dt) = (1000.0, 0.15);
+        let start = t.hour;
+        let mut peak = Census::default();
+        let mut stuck = 0.0f64;
+        // A day, and time for the night shift to get home
+        while t.hour < start + 27.0 {
+            now += dt;
+            t.step(now, (9000.0, 0.0), None);
+            for (i, p) in t.people.iter().enumerate() {
+                if p.trip.is_none() && matches!(p.role, Role::Worker { .. }) {
+                    worked[i] |= p.at == p.work;
+                    back[i] |= worked[i] && p.at == Place::Lot(p.home);
+                }
+                if let Some(q) = &p.trip {
+                    if matches!(q.legs.front(), Some(Leg::Drive(_))) {
+                        stuck = stuck.max(q.waited);
+                    }
+                }
+            }
+            let c = t.census();
+            rode = rode.max(c.on_train);
+            peak.driving = peak.driving.max(c.driving);
+            peak.walking = peak.walking.max(c.walking);
+        }
+        let workers = t.people.iter().filter(|p| matches!(p.role, Role::Worker { .. })).count();
+        let (w, b) = (worked.iter().filter(|x| **x).count(), back.iter().filter(|x| **x).count());
+        println!("DAY workers={workers} worked={w} back={b} peak={peak:?} on_train={rode} longest_wait={stuck:.0}s end={:?}", t.census());
+        assert!(w * 100 > workers * 95, "{w} of {workers} got to work");
+        assert!(b * 100 > workers * 95, "{b} of {workers} came home");
+        assert!(rode > 0, "nobody takes the train");
+        assert!(stuck < 240.0, "a car stood for {stuck} s");
+    }
+
+    /// Half way between two towns both are alive, and people drive over and come home again.
+    #[test]
+    fn people_travel_between_towns() {
+        let a = city_near(30.7, -109.9);
+        let p = crate::city_plan::plan_of(&a);
+        let sheet = TownSheet::draw(&a);
+        let link = sheet.links.iter().filter(|l| l.b == NONE).max_by(|x, y| x.len.total_cmp(&y.len)).unwrap();
+        let end = sheet.pts[(link.first + link.count - 1) as usize];
+        let mid = p.dir_at(end[0], end[1]);
+        let b = crate::settlement::settlement(link.to.unwrap()).unwrap();
+        let mut lives = TownLives::default();
+        for h in [a, b] {
+            let s = TownSheet::draw(&h);
+            assert!(TownLives::in_reach(&h, &s, mid.scale(R_EARTH + 300.0)), "{} is asleep at the half-way point", h.name());
+            lives.add(h, s, 1000.0, 0.3, true);
+        }
+        let (mut now, mut seen, mut guests, mut home) = (1000.0, 0, 0, 0);
+        for k in 0..9000 {
+            now += 0.15;
+            lives.step(mid.scale(R_EARTH + 300.0), now, None);
+            assert!(lives.towns.len() == 2);
+            let away = lives.towns.iter().map(|t| t.people.iter().filter(|p| p.abroad.is_some()).count()).sum::<usize>();
+            home += (away < seen) as usize;
+            seen = away;
+            guests = guests.max(lives.towns.iter().map(|t| t.people.iter().filter(|p| p.origin.is_some() && !matches!(p.role, Role::Nobody)).count()).sum());
+            if k == 0 { println!("BETWEEN {} and {}, half way {:.0} m", a.name(), b.name(), link.len); }
+        }
+        println!("BETWEEN guests at once={guests} returns={home} abroad now={seen}");
+        assert!(guests > 3 && home > 3);
+    }
+
+    /// Cars keep their distance and stay on the asphalt; nobody jumps.
+    #[test]
+    fn traffic_is_orderly() {
+        let mut t = town(35.0, 139.0);
+        let eye = { let n = &t.sheet.nodes[0]; (n.x, n.z) };
+        let (mut touching, mut seen, mut jumps, mut turning) = (0, 0, 0, 0);
+        let mut last: HashMap<u32, [f64; 3]> = HashMap::new();
+        for k in 0..2400 {
+            t.step(1000.0 + k as f64 / 30.0, eye, None);
+            for q in &t.lanes {
+                for w in q.iter().zip(q.iter().skip(1)) {
+                    let (a, b) = (*w.0 as usize, *w.1 as usize);
+                    seen += 1;
+                    touching += ((t.car_s[a] - t.car_s[b]) < t.car_half[a] + t.car_half[b] - 0.6) as usize;
+                }
+            }
+            for &m in &t.movers {
+                let q = t.people[m as usize].trip.as_ref().unwrap();
+                let driving = matches!(q.legs.front(), Some(Leg::Drive(_)));
+                if let (Some(o), true) = (last.get(&m), driving) {
+                    let near = (q.pos[0] - eye.0).hypot(q.pos[1] - eye.1) < 380.0;
+                    jumps += (near && o[0] != 0.0 && q.scale > 0.0 && (q.pos[0] - o[0]).hypot(q.pos[1] - o[1]) > 2.5) as usize;
+                }
+                if driving { last.insert(m, q.pos); } else { last.remove(&m); }
+                if let Some(Leg::Drive(d)) = q.legs.front() {
+                    turning += d.turn.is_some() as usize;
+                }
+            }
+        }
+        println!("TRAFFIC pairs={seen} touching={touching} jumps={jumps} crossings={turning}");
+        assert!(seen > 10_000 && turning > 1000);
+        assert!(touching * 500 < seen, "{touching} of {seen} pairs overlap");
+        assert_eq!(jumps, 0);
+    }
+
+    /// Cars never drive through each other, and every one of them stands in a bay when it is not on the road.
+    #[test]
+    fn cars_do_not_collide() {
+        for (lat, lon) in [(30.7, -109.9), (35.0, 139.0)] {
+            let mut t = town(lat, lon);
+            let n = t.sheet.nodes.iter().min_by(|a, b| a.x.hypot(a.z).total_cmp(&b.x.hypot(b.z))).unwrap();
+            let eye = (n.x, n.z);
+            let owners = t.people.iter().filter(|p| matches!(p.car, CarAt::Bay(_))).count();
+            println!("CARS bays={} parked={owners} links={} people={}", t.sheet.bays.len(), t.sheet.links.len(), t.people.len());
+            let mut hits: HashMap<(u32, u32), (usize, String)> = HashMap::new();
+            let (mut seen, mut moving, mut lost, mut stood) = (0usize, 0.0, 0, 0.0f64);
+            let mut last: HashMap<u32, P2> = HashMap::new();
+            for k in 0..5400 {
+                t.step(1000.0 + k as f64 / 30.0, eye, None);
+                if k % 3 != 0 {
+                    continue;
+                }
+                let mut cars: Vec<(u32, CarBody, char)> = Vec::new();
+                for &m in &t.movers {
+                    let q = t.people[m as usize].trip.as_ref().unwrap();
+                    let how = match q.legs.front() {
+                        Some(Leg::Drive(d)) => if d.turn.is_some() { 'x' } else { 'l' },
+                        Some(Leg::Pull { out, .. }) => if *out { 'o' } else { 'i' },
+                        _ => continue,
+                    };
+                    if q.scale > 0.0 && (q.pos[0] - eye.0).hypot(q.pos[1] - eye.1) < 400.0 {
+                        cars.push((m, t.body(m, (q.pos[0], q.pos[1]), q.dir), how));
+                        stood = stood.max(q.waited);
+                    }
+                }
+                for (b, &id) in t.bay_of.iter().enumerate() {
+                    if id != NONE && t.people[id as usize].car == CarAt::Bay(b as u32) {
+                        let q = &t.sheet.bays[b];
+                        if (q.x - eye.0).hypot(q.z - eye.1) < 400.0 {
+                            cars.push((id, CarBody { p: (q.x, q.z), dir: t.parked_dir(b as u32, id), half: 2.3 }, 'p'));
+                        }
+                    }
+                }
+                let now: HashMap<u32, P2> = cars.iter().map(|c| (c.0, c.1.p)).collect();
+                for (id, p) in &last {
+                    // Cars that vanish in the middle of the town
+                    lost += (!now.contains_key(id) && (p.0 - eye.0).hypot(p.1 - eye.1) < 380.0) as usize;
+                    lost += now.get(id).is_some_and(|q| (q.0 - p.0).hypot(q.1 - p.1) > 5.0) as usize;
+                }
+                last = now;
+                cars.sort_by(|a, b| a.1.p.0.total_cmp(&b.1.p.0));
+                for (i, a) in cars.iter().enumerate() {
+                    seen += 1;
+                    moving += (a.2 != 'p') as usize as f64;
+                    for b in cars[i + 1..].iter().take_while(|b| b.1.p.0 - a.1.p.0 < 9.5) {
+                        if (a.2, b.2) != ('p', 'p') && a.1.touches(&b.1, -0.25) {
+                            let mut w = [a.2, b.2];
+                            w.sort();
+                            hits.entry((a.0.min(b.0), a.0.max(b.0))).or_insert((0, w.iter().collect())).0 += 1;
+                        }
+                    }
+                }
+            }
+            let mut by: HashMap<&str, (usize, usize)> = HashMap::new();
+            for (n, w) in hits.values() {
+                let e = by.entry(w).or_default();
+                *e = (e.0 + 1, e.1 + n);
+            }
+            let total: usize = hits.values().map(|h| h.0).sum();
+            println!("CARS seen={seen} moving={:.0} touching={total} encounters={} {by:?} lost={lost} longest_stop={stood:.0}s {:?}", moving / 1800.0, hits.len(), t.census());
+            assert!(total * 1000 < seen, "{total} of {seen}");
+            assert!(lost < 4, "{lost} cars vanished");
+            // Four rounds of the lights
+            assert!(stood < 130.0);
+        }
+    }
+
+    /// The fields, pastures and boats have people at them, and nobody pops in or out on the way.
+    #[test]
+    fn people_work_the_land() {
+        let mut t = town(30.7, -109.9);
+        let yards = t.sheet.yards.len();
+        let mut last: HashMap<u32, [f64; 3]> = HashMap::new();
+        let (mut busy, mut jumps) = (0, 0);
+        for k in 0..6000 {
+            t.step(1000.0 + k as f64 / 15.0, (0.0, 0.0), None);
+            let mut now = HashMap::new();
+            for &(lot, id) in &t.hands {
+                let p = &t.people[id as usize];
+                let pos = match &p.trip {
+                    None if p.at == Place::Lot(lot) => { busy += 1; t.at_work_outdoors(id, lot).0 }
+                    Some(q) if matches!(q.legs.front(), Some(Leg::Walk { .. })) && q.scale > 0.9 => q.pos,
+                    _ => continue,
+                };
+                if let Some(o) = last.get(&id) {
+                    jumps += ((o[0] - pos[0]).hypot(o[1] - pos[1]) > 2.0) as usize;
+                }
+                now.insert(id, pos);
+            }
+            last = now;
+        }
+        println!("LAND yards={yards} hands={} busy={} jumps={jumps}", t.hands.len(), busy / 6000);
+        assert!(yards > 10 && t.hands.len() > 15 && busy > 6000 * 4);
+        assert!(jumps < 5);
+    }
+
+    /// Nobody walks through anybody else, a lamp post or the player.
+    #[test]
+    fn people_make_way() {
+        let mut t = town(30.7, -109.9);
+        let n = t.sheet.nodes.iter().min_by(|a, b| a.x.hypot(a.z).total_cmp(&b.x.hypot(b.z))).unwrap();
+        let eye = (n.x, n.z);
+        let (mut close, mut pairs, mut jumps, mut posts_hit, mut met) = (0, 0, 0, 0, 0);
+        let mut last: HashMap<u32, P2> = HashMap::new();
+        // Lamp posts at the outer edge of the pavements
+        let mut posts = Vec::new();
+        for (l, link) in t.sheet.links.iter().enumerate() {
+            let mut s = 12.0;
+            while s < link.len - 10.0 {
+                for side in [-1.0, 1.0] {
+                    let (x, z, h, tx, tz) = t.sheet.on_link(l as u32, s);
+                    let off = (link.kind.half_width() - 0.5) * side;
+                    posts.push([(x - tz * off) as f32, (z + tx * off) as f32, 0.2, h as f32 - 1.5, h as f32 + 6.0]);
+                }
+                s += 40.0;
+            }
+        }
+        t.set_posts(posts.iter().copied());
+        for k in 0..1800 {
+            t.step(1000.0 + k as f64 / 30.0, eye, None);
+            if k < 90 {
+                continue;
+            }
+            let who: Vec<(u32, P2, bool)> = t.movers.iter().filter_map(|&m| {
+                let q = t.people[m as usize].trip.as_ref().unwrap();
+                let on = matches!(q.legs.front(), Some(Leg::Walk { .. })) && q.scale > 0.95;
+                (on && (q.pos[0] - eye.0).hypot(q.pos[1] - eye.1) < 150.0).then_some((m, (q.pos[0] + q.aside.0, q.pos[1] + q.aside.1), q.idle))
+            }).collect();
+            for (i, a) in who.iter().enumerate() {
+                if let Some(o) = last.get(&a.0) {
+                    jumps += ((a.1 .0 - o.0).hypot(a.1 .1 - o.1) > 0.35) as usize;
+                }
+                for b in &who[i + 1..] {
+                    let d = (a.1 .0 - b.1 .0).hypot(a.1 .1 - b.1 .1);
+                    pairs += (d < 3.0) as usize;
+                    close += (d < 0.42) as usize;
+                }
+                for p in &posts {
+                    let d = (a.1 .0 - p[0] as f64).hypot(a.1 .1 - p[1] as f64);
+                    met += (d < 1.5) as usize;
+                    posts_hit += (d < 0.3) as usize;
+                }
+            }
+            last = who.iter().map(|a| (a.0, a.1)).collect();
+        }
+        println!("CROWD pairs within 3 m={pairs} overlapping={close} jumps={jumps} near posts={met} in posts={posts_hit}");
+        assert!(pairs > 5000 && met > 500);
+        assert!(close * 100 < pairs, "{close} of {pairs} overlap");
+        assert!(posts_hit * 50 < met);
+        assert!(jumps < 20);
+    }
+
+    /// The same town stepped with another frame rate or seen from elsewhere stays populated.
+    #[test]
+    fn streets_are_busy_around_the_player() {
+        let t = town(30.7, -109.9);
+        let cam = t.hub.dir.scale(R_EARTH + t.sheet.nodes[0].h + 10.0);
+        let mut out: [Vec<f32>; NUM_ACTOR_KINDS] = std::array::from_fn(|_| Vec::new());
+        t.emit(cam, cam, false, &mut out);
+        let n = |k: ActorKind| out[k as usize].len() / crate::living_city::ACTOR_INSTANCE_STRIDE;
+        println!("AROUND cars={} people={}", n(ActorKind::Sedan), n(ActorKind::Pedestrian));
+        assert!(n(ActorKind::Sedan) > 40 && n(ActorKind::Pedestrian) > 40);
+        assert!(out.iter().flatten().all(|v| v.is_finite()));
+    }
+}
