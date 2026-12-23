@@ -143,6 +143,8 @@ pub struct BuildingCollider {
     pub arch: u8,
     pub entry_drop: f32,
     pub ramp_len: f32,
+    /// Decides on the trade inside.
+    pub seed: f32,
 }
 
 #[inline]
@@ -607,6 +609,15 @@ impl CellRoadCollider {
                 } else {
                     // 2nd floor front wall (above doorway lintel)
                     test_wall(-hw, hd - wt, hw, hd);
+                }
+                if on_foot && lx.abs() < hw && lz.abs() < hd {
+                    // Furniture
+                    let y = car_alt_m - base_h;
+                    for q in &crate::interior::Interior::plan(&spec, b.zone, b.arch, b.seed).blocks {
+                        if q.y0 < y + 1.2 && q.y1 > y + 0.4 {
+                            test_wall(q.x0, q.z0, q.x1, q.z1);
+                        }
+                    }
                 }
             } else {
                 // Solid upper-story tower mass above enterable interior
@@ -2299,14 +2310,15 @@ fn emit_road_polyline(
     let mut line: Vec<RoadPt> = Vec::with_capacity(pts.len() * 4);
     for w in pts.windows(2) {
         let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
-        let steps = ((len / 14.0).ceil() as usize).max(1);
+        let steps = ((len / 7.0).ceil() as usize).max(1);
         for k in line.len().min(1)..=steps {
             let t = k as f64 / steps as f64;
             let (x, z) = (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t);
             let s = line.last().map_or(0.0, |p| p.s_along + (x - p.x).hypot(z - p.z));
             let d = tangent_to_dir(cell_dir, east, north, x, z);
             let gs = cache.road_ground(d, x, z);
-            line.push(RoadPt::new(x, z, d, terrain_height(d.x, d.y, d.z, 5.45), gs.slope, gs.river, kind, s));
+            // Down the bank of the road it leaves, too
+            line.push(RoadPt::new(x, z, d, net.ground(d, x, z), gs.slope, gs.river, kind, s));
         }
     }
     raise_bridges(&mut line, kind);

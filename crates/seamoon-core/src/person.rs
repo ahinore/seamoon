@@ -130,6 +130,9 @@ pub fn work_clothes(l: Look, at_sea: bool) -> Look {
     }
 }
 
+/// Added to `Look::code` of somebody in a lit room.
+pub const INDOORS: f32 = 2097152.0;
+
 /// The player on foot: a red jacket, jeans, a cap and a rucksack.
 pub fn player_look() -> Look {
     let s = Style { skin: 1, hair_colour: 1, hair: 0, bottom: 2, legs: 0, hat: 1, bag: 1, short_sleeves: false, build: 1 };

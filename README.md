@@ -17,12 +17,15 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
 ## Highlights
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~732 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`732 KB` gzipped / ~`2124.7 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~766 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`766 KB` gzipped / ~`2255.6 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
   - **2D town plan (`city_plan.rs`)**: Before anything is built, one map fitted to the terrain lays out the built-up area, the commercial, residential, industrial and park districts, streets, railways, stations and plots. Buildings go up until the population has homes and jobs, and the same map serves the distant view, the night lights and the surface map.
   - **Resident simulation (`town_life.rs`)**: Residents have a home and a workplace, commute on foot, by car or by train, and go home again. Cars keep to lanes, signals and safe gaps, give way to each other when turning, and park in marked bays. Clothes, hair and build differ from person to person, pedestrians step around each other, and some people travel to neighbouring towns. Up to 9,000 people are simulated at once and stand for the whole population; an hour lasts 150 real seconds.
+  - **Cities of many shapes (`town_shape.rs`)**: Built-up areas stretch along rivers, follow the coast or branch into valleys, so no two outlines are alike. In places several of them join into one huge city.
+  - **Regional building cultures (`regional.rs`)**: Eight cultures (Eastern, Desert, Stepped, Northern, Southern, Western, Savanna, Oceanic) differ in their towers and roofs, the colours of walls, roofs and neon, and the sound of city names.
+  - **Life inside the buildings (`interior.rs` + `indoors.rs`)**: Offices, banks, groceries, clothes shops, restaurants, markets, homes, apartment lobbies, factories and warehouses are furnished for their purpose. Residents come in through the door, work at desks, browse the shelves and pay at the till, eat, cook or run machines, and leave again.
   - **Farming, ranching and fishing (`rural.rs`)**: Where the land suits it, towns are surrounded by paddies, fields, orchards, farmyards and ranches, with a fishing harbour on the coast, each with its own barns, silos or market hall, cows, boats and workers.
   - **Between towns**: Cities are linked to neighbouring towns by trunk road or railway.
   - **Organic Road Networks (`road_net.rs`)**: Streets from the town plan, inter-city 4-lane expressways, arched concrete river viaducts & piers, and seamless modular 3/4/5/6-way & roundabout intersection prefabs with crosswalks and curbs.
@@ -44,11 +47,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `3.75 KB` | `12.91 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `17.75 KB` | `53.63 KB` |
-| `assets/worker-*.js` (background world building) | `5.61 KB` | `17.47 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `705.10 KB` | `2040.72 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~732 KB` (`0.72 MB`)** | **`~2124.7 KB` (`2.07 MB`)** |
+| `index.html` (HTML + CSS) | `3.64 KB` | `12.61 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `17.57 KB` | `53.95 KB` |
+| `assets/worker-*.js` (background world building) | `5.48 KB` | `17.06 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `739.41 KB` | `2171.95 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~766 KB` (`0.75 MB`)** | **`~2255.6 KB` (`2.20 MB`)** |
 
 ---
 
@@ -69,6 +72,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `J` | Open the **list of towns**; pick one to rise into the sky and fly there in about 7–15 seconds |
 | `R` | Toggle **Walk** mode |
 | `F` / `G` | Switch view (from behind / own eyes) / transform between car and aircraft |
+| Mouse wheel / `,` / `.` in the view from behind | Change the camera distance (also in the menu; tall screens start a little farther away) |
 | `P` | Toggle automatic **Earth ⇄ Moon Voyage** |
 | `C` | Toggle **Cruise** flight mode |
 | `B` | Toggle surface **Buggy** driving mode |
@@ -85,6 +89,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 - **Left thumb virtual stick**: Move / steer
 - **Right screen drag**: Smooth camera look
+- **Pinch**: Change the camera distance in the view from behind
 - **Bottom-right buttons**: follow the mode: `上昇` (up), `下降` (down), `加速` (boost), or `ジャンプ` (jump) and `走る` (run) on foot
 - **Top buttons**: `メニュー` (menu with every function), `都市へ` (list of towns), and `空` / `歩く` / `車` / `飛行機` (fly, walk, car, aircraft)
 
@@ -123,6 +128,9 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/tiles.rs` & `lod.rs` | Cube-sphere quadtree LOD (`L0..L16`), CDLOD morphing, vertical skirts, look-ahead & cache protection |
 | `crates/seamoon-core/src/settlement.rs` | Town sites, sizes, populations & names |
 | `crates/seamoon-core/src/city_plan.rs` | 2D town plan (zones, streets, railways, stations, plots) & its map picture |
+| `crates/seamoon-core/src/town_shape.rs` | Outlines of built-up areas, and cities that join into one |
+| `crates/seamoon-core/src/regional.rs` | Eight building cultures: towers, roofs and homes |
+| `crates/seamoon-core/src/interior.rs` & `indoors.rs` | Furniture for each trade, and what people do inside |
 | `crates/seamoon-core/src/town_sheet.rs` & `town_life.rs` | Streets, homes & workplaces for the simulation, and the commuting residents |
 | `crates/seamoon-core/src/rail_net.rs` | Tracks, stations & trains following the town plans |
 | `crates/seamoon-core/src/road_bed.rs` | Cuttings & embankments that keep the ground clear of roads and rails |

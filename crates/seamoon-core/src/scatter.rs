@@ -17,7 +17,8 @@ use crate::street_props::build_cell_street_props;
 use crate::road_bed::{RoadBed, FINE_M};
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
-use crate::voxel_city::{NUM_VOXEL_ARCHETYPES};
+use crate::regional::crown_of;
+use crate::voxel_city::NUM_VOXEL_ARCHETYPES;
 
 /// Per-instance GPU payload: 8 floats (32 bytes)
 /// [local_x, local_y, local_z, scale_xz, scale_y, rot_y, seed, kind]
@@ -314,6 +315,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let max_alleys: usize = if mobile { 48 } else { 140 };
     for plan in &plans {
         let neon = plan.hub.is_neon();
+        let culture = plan.hub.culture();
+        neon_lots.culture = if neon { culture as u8 } else { neon_lots.culture };
         for l in &plan.lots().list {
             let bd = plan.dir_at(l.x, l.z);
             if !in_cell(bd) || (mobile && l.row > (plan.hub.tier == SettlementTier::Metropolis) as u8) {
@@ -478,7 +481,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 }
             }
             // Stand on the highest corner; the plinth reaches down on the others
-            let mut lot = NeonLot { x: bx, z: bz, width, height, rot: l.rot, base_h: 0.0, arch: l.arch };
+            let mut lot = NeonLot { x: bx, z: bz, width, height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false };
             let (mut lo, mut hi) = (ground(bd), ground(bd));
             for (x, z) in lot.corners(0.3) {
                 let h = ground(dir_of(x, z));
@@ -493,19 +496,29 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let spec = EnterableSpec::from_dims(width, height, l.zone as u8, l.arch);
             let (entry_drop, ramp_len) = compute_entry_ramp(bwp, l.rot, spec.half_d, spec.floor_y);
             let brel = bwp.sub(cell_center);
+            let look = (l.style as u8 as u32 + l.zone as u8 as u32 * 8 + culture as u8 as u32 * 32) as f32;
             out.voxel_buildings[arch].extend_from_slice(&[
                 brel.x as f32, brel.y as f32, brel.z as f32, width as f32, height as f32, l.rot as f32,
-                l.r_size as f32, (l.style as u8) as f32 + ((l.zone as u8) as f32) * 8.0,
+                l.r_size as f32, look,
             ]);
+            let crown = crown_of(culture, neon, l.zone, arch, width, height, l.r_size);
+            if let Some(c) = crown {
+                let top = bd.scale(R_EARTH + anchor_h + c.y).sub(cell_center);
+                out.voxel_buildings[c.arch].extend_from_slice(&[
+                    top.x as f32, top.y as f32, top.z as f32, c.width as f32, c.height as f32, l.rot as f32, l.r_size as f32, look,
+                ]);
+            }
             out.building_count += 1;
             placed_footprints.push((bx, bz, width * if neon { 0.5 } else { 0.70 }));
             if neon {
                 lot.base_h = anchor_h;
+                lot.roofed = crown.is_some();
                 neon_lots.push(lot);
             }
             bldg_colliders.push(BuildingCollider {
                 x: bx as f32, z: bz as f32, width: width as f32, rot: l.rot as f32, base_h: anchor_h as f32,
                 top_h: (anchor_h + height) as f32, zone: l.zone as u8, arch: l.arch, entry_drop: entry_drop as f32, ramp_len: ramp_len as f32,
+                seed: l.r_size as f32,
             });
             // Path from the doorstep to the pavement
             let door_off = spec.half_d + 1.15 + ramp_len - 0.15;

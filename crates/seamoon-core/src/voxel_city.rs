@@ -15,8 +15,11 @@
 pub const VOXEL_VERTEX_STRIDE: usize = 8;
 
 /// Total number of distinct procedural voxel building archetypes.
-pub const NUM_VOXEL_ARCHETYPES: usize = 16;
+pub const NUM_VOXEL_ARCHETYPES: usize = 32;
 /// Archetypes `0..12` have a matching walk-in hero mesh; `12..16` are solid cyberpunk megastructures.
+/// `16..24` are the monuments of the eight cultures, `24..32` the roofs they put on other buildings (see `regional`).
+pub const FIRST_MONUMENT: usize = 16;
+pub const FIRST_CROWN: usize = 24;
 pub const NUM_ENTERABLE_ARCHETYPES: usize = 12;
 
 /// Voxel material IDs (stored as `0.0..6.0` in vertex attribute `aMatAo.x`).
@@ -832,6 +835,9 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill(7, 20, 6, 9, 22, 8, VoxelMat::MetalStack);
             g.to_mesh(2)
         }
+
+        FIRST_MONUMENT..FIRST_CROWN => crate::regional::build_monument(crate::regional::CULTURES[archetype - FIRST_MONUMENT]),
+        FIRST_CROWN..NUM_VOXEL_ARCHETYPES => crate::regional::build_crown(crate::regional::CULTURES[archetype - FIRST_CROWN]),
 
         // 11: Twin Industrial Silos & Processing Control Plant (Industrial)
         _ => {

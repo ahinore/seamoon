@@ -2412,8 +2412,34 @@ float bVal2(vec2 p) {
 }
 
 // Cyberpunk facade dressing shared by the voxel, hero and skyline tiers. `uv` is metres on the wall.
+int gCulture = 0;
+
+// Eight cultures (see `regional.rs`): Eastern, Desert, Stepped, Northern, Southern, Western, Savanna, Oceanic
+const vec3 CUL_WALL_A[8] = vec3[8](vec3(0.80, 0.77, 0.71), vec3(0.80, 0.67, 0.48), vec3(0.62, 0.56, 0.46), vec3(0.60, 0.20, 0.15),
+                                   vec3(0.78, 0.50, 0.34), vec3(0.58, 0.31, 0.23), vec3(0.62, 0.38, 0.23), vec3(0.82, 0.79, 0.72));
+const vec3 CUL_WALL_B[8] = vec3[8](vec3(0.56, 0.24, 0.17), vec3(0.88, 0.82, 0.72), vec3(0.72, 0.36, 0.24), vec3(0.72, 0.66, 0.48),
+                                   vec3(0.84, 0.74, 0.52), vec3(0.70, 0.66, 0.58), vec3(0.76, 0.56, 0.36), vec3(0.50, 0.34, 0.22));
+const vec3 CUL_ACC[8]    = vec3[8](vec3(0.24, 0.12, 0.09), vec3(0.90, 0.86, 0.76), vec3(0.46, 0.41, 0.34), vec3(0.84, 0.83, 0.79),
+                                   vec3(0.58, 0.27, 0.18), vec3(0.72, 0.69, 0.62), vec3(0.32, 0.20, 0.12), vec3(0.34, 0.23, 0.15));
+const vec3 CUL_ROOF_A[8] = vec3[8](vec3(0.17, 0.21, 0.27), vec3(0.10, 0.42, 0.52), vec3(0.50, 0.45, 0.37), vec3(0.15, 0.20, 0.24),
+                                   vec3(0.66, 0.44, 0.24), vec3(0.24, 0.28, 0.33), vec3(0.50, 0.40, 0.22), vec3(0.46, 0.36, 0.22));
+const vec3 CUL_ROOF_B[8] = vec3[8](vec3(0.15, 0.31, 0.25), vec3(0.72, 0.52, 0.16), vec3(0.56, 0.25, 0.17), vec3(0.16, 0.40, 0.32),
+                                   vec3(0.74, 0.60, 0.26), vec3(0.24, 0.42, 0.36), vec3(0.40, 0.29, 0.16), vec3(0.74, 0.75, 0.72));
+const vec3 CUL_TRIM[8]   = vec3[8](vec3(0.68, 0.16, 0.10), vec3(0.08, 0.36, 0.62), vec3(0.16, 0.50, 0.44), vec3(0.72, 0.56, 0.16),
+                                   vec3(0.20, 0.50, 0.56), vec3(0.20, 0.36, 0.28), vec3(0.78, 0.42, 0.12), vec3(0.72, 0.24, 0.14));
+// Main, second and accent colour of the lights of a neon city
+const vec3 CUL_NEON[24] = vec3[24](
+  vec3(1.0, 0.06, 0.36), vec3(1.0, 0.30, 0.06), vec3(0.04, 0.74, 1.0),
+  vec3(1.0, 0.52, 0.10), vec3(0.06, 0.86, 0.82), vec3(0.20, 0.30, 1.0),
+  vec3(0.10, 1.0, 0.50), vec3(1.0, 0.40, 0.06), vec3(1.0, 0.10, 0.22),
+  vec3(0.16, 0.56, 1.0), vec3(0.52, 0.30, 1.0), vec3(0.80, 0.94, 1.0),
+  vec3(1.0, 0.36, 0.04), vec3(1.0, 0.06, 0.56), vec3(1.0, 0.80, 0.20),
+  vec3(1.0, 0.06, 0.48), vec3(0.04, 0.74, 1.0), vec3(0.46, 0.16, 1.0),
+  vec3(1.0, 0.24, 0.05), vec3(1.0, 0.70, 0.12), vec3(0.20, 0.90, 0.36),
+  vec3(0.06, 0.92, 0.76), vec3(0.10, 0.50, 1.0), vec3(0.92, 0.20, 0.80));
+
 vec3 neonHue(float h) {
-  return (h < 0.40) ? vec3(1.0, 0.06, 0.48) : ((h < 0.80) ? vec3(0.04, 0.74, 1.0) : ((h < 0.92) ? vec3(0.46, 0.16, 1.0) : vec3(1.0, 0.46, 0.08)));
+  return CUL_NEON[gCulture * 3 + ((h < 0.46) ? 0 : ((h < 0.84) ? 1 : 2))];
 }
 
 vec3 cyberFacade(vec2 uv, float seed, float pxM, bool windows, bool far, inout vec3 albedo, inout float glass) {
@@ -2503,7 +2529,9 @@ void main() {
   int matId = int(floor(vMatAo.x + 0.5));
   float voxelAo = clamp(vMatAo.y, 0.35, 1.0);
   int style = int(floor(mod(vStyleZone + 0.5, 8.0)));
-  int zone  = int(floor((vStyleZone + 0.5) / 8.0));
+  int zone  = int(mod(floor((vStyleZone + 0.5) / 8.0), 4.0));
+  int culture = clamp(int(floor((vStyleZone + 0.5) / 32.0)), 0, 7);
+  gCulture = culture;
   float s2 = fract(vSeed * 13.71 + 0.19);
 
   // Face-tangent 2D coordinates (NEVER evaluates floor() along the face's normal axis -> 100% ZERO wall flicker!)
@@ -2571,6 +2599,23 @@ void main() {
     colTrim  = mix(vec3(0.18, 0.36, 0.26), vec3(0.56, 0.20, 0.16), step(0.5, vSeed));
   }
 
+  if (zone != 3) {
+    vec3 cw = mix(CUL_WALL_A[culture], CUL_WALL_B[culture], step(0.55, fract(vSeed * 7.7 + 0.3)));
+    vec3 cr = mix(CUL_ROOF_A[culture], CUL_ROOF_B[culture], step(0.55, fract(vSeed * 5.3 + 0.1)));
+    if (style == 6) {
+      // The stone, plaster or timber of the region shows by day; at night the lights take over
+      colWall = mix(colWall, cw * mix(0.36, 0.72, s2), 0.82);
+      colAcc  = mix(colAcc, CUL_ACC[culture] * 0.62, 0.80);
+      // Flat roofs stay asphalt: the colour belongs to domes, eaves and spires
+      colRoof = mix(colRoof, cr * 1.05, 0.94 * (1.0 - smoothstep(0.93, 0.99, ln.y)));
+      colTrim = mix(colTrim, CUL_TRIM[culture] * 0.90, 0.80);
+    } else {
+      colWall = mix(colWall, cw * (0.92 + 0.16 * s2), 0.74);
+      colAcc  = mix(colAcc, CUL_ACC[culture], 0.80);
+      colRoof = mix(colRoof, cr, 0.80);
+      colTrim = mix(colTrim, CUL_TRIM[culture], 0.70);
+    }
+  }
   if (style == 6) {
     // Megacity towers keep one palette across zones
   } else if (zone == 0) {
@@ -2739,6 +2784,94 @@ void main() {
       vec3 backing = neonHue * 0.14 + vec3(0.04, 0.045, 0.055);
       albedo = mix(backing, mix(neonHue, vec3(1.0, 0.96, 0.86), 0.32), glyph);
       emissive = mix(neonHue * 0.10, neonHue * 1.15 + vec3(0.18), glyph) * mix(0.28, 2.55, nightS);
+    }
+  } else if (matId >= 12) {
+    indoorBounce = 1.0;
+    // Everything on the shelves and desks: patterns in the plane of the face, plain on top
+    vec2 q = surfUv + vec2(vSeed * 7.0, 0.0);
+    bool side = absLn.y < 0.55;
+    if (matId == 12) {
+      // Packets, tins and bottles
+      float shelf = floor(vLocal.y / 0.36);
+      float w = 0.09 + 0.07 * bHash(vec2(floor(q.x / 1.3), shelf));
+      vec2 c = vec2(floor(q.x / w), shelf);
+      float h = bHash(c + 3.7), k = bHash(vec2(floor(c.x / 3.0), shelf + 9.1));
+      vec3 a = 0.5 + 0.5 * cos(6.2832 * (k + vec3(0.0, 0.33, 0.67)));
+      a = mix(a, vec3(0.92, 0.90, 0.84), step(0.72, k) * 0.8) * (0.75 + 0.35 * h);
+      float f = fract(q.x / w), y = fract(vLocal.y / 0.36);
+      float label = step(0.30, y) * step(y, 0.62);
+      a = mix(vec3(dot(a, vec3(0.33))), a, 0.68);
+      albedo = mix(a, mix(vec3(0.95), 1.0 - a, 0.35), label * 0.75 * step(0.15, f) * step(f, 0.85));
+      albedo *= mix(0.25, 1.0, smoothstep(0.0, 0.10, min(f, 1.0 - f)));
+      if (!side) albedo = a * 0.8;
+      glossMask = 0.25;
+    } else if (matId == 13) {
+      // A screen with rows of text and a few charts
+      vec2 g = q * vec2(26.0, 34.0);
+      vec2 c = floor(g);
+      float text = step(0.35, fract(g.y)) * step(bHash(vec2(floor(q.x * 5.0), c.y)), 0.72) * step(0.25, bHash(c + floor(uPlanetUpTime.w * 0.25)));
+      vec3 hue = mix(vec3(0.20, 0.55, 0.95), vec3(0.25, 0.85, 0.65), step(0.5, bHash(floor(q * 2.3) + 1.3)));
+      albedo = vec3(0.03, 0.05, 0.08);
+      emissive = mix(vec3(0.05, 0.10, 0.18), hue * 1.05, text * 0.8);
+      glossMask = 0.4;
+    } else if (matId == 14) {
+      albedo = vec3(0.80, 0.80, 0.78) * (1.0 + fineGrain * 0.4);
+      glossMask = 0.18;
+    } else if (matId == 15) {
+      // Garments side by side; cushions and covers are one or two of them
+      float c = floor(q.x / 0.11);
+      float h = bHash(vec2(c, floor(vLocal.y / 1.9) + 2.0)), k = bHash(vec2(floor(c / 4.0), 5.5));
+      vec3 a = 0.5 + 0.5 * cos(6.2832 * (k + 0.12 * h + vec3(0.05, 0.38, 0.70)));
+      a = mix(a, vec3(dot(a, vec3(0.33))), 0.45) * (0.55 + 0.5 * h);
+      float f = fract(q.x / 0.11);
+      albedo = a * mix(0.45, 1.0, smoothstep(0.0, 0.25, min(f, 1.0 - f)));
+      if (!side) albedo = a;
+    } else if (matId == 16) {
+      // Fruit and vegetables, one kind to a crate
+      vec2 p = side ? q : vec2(vLocal.x, vLocal.z);
+      float crate = floor(p.x / 0.46);
+      float k = bHash(vec2(crate, 3.0 + floor(vLocal.y / 0.2)));
+      vec3 a = k < 0.2 ? vec3(0.75, 0.10, 0.07) : k < 0.4 ? vec3(0.92, 0.46, 0.06) : k < 0.6 ? vec3(0.22, 0.48, 0.12) : k < 0.8 ? vec3(0.90, 0.74, 0.16) : vec3(0.36, 0.12, 0.30);
+      vec2 g = fract(p / 0.092 + vec2(0.5 * mod(floor(p.y / 0.092), 2.0), 0.0)) - 0.5;
+      float r = dot(g, g) * 4.0;
+      albedo = a * mix(1.15, 0.30, smoothstep(0.15, 1.0, r)) * (0.85 + 0.3 * bHash(floor(p / 0.092)));
+      float e = abs(fract(p.x / 0.46) - 0.5);
+      albedo = mix(albedo, vec3(0.42, 0.29, 0.17), step(0.465, e));
+    } else if (matId == 17) {
+      albedo = vec3(0.86, 0.85, 0.82) * (0.95 + 0.08 * bVal2(q * 6.0));
+    } else if (matId == 18) {
+      float s = step(0.5, fract((q.x + q.y) * 3.2));
+      albedo = side ? mix(vec3(0.07), vec3(0.90, 0.62, 0.05), s) : vec3(0.80, 0.55, 0.06);
+      metalMask = 0.2;
+    } else if (matId == 19) {
+      // Cardboard with a strip of tape
+      vec2 c = fract(q / vec2(0.56, 0.42));
+      float edge = min(min(c.x, 1.0 - c.x), min(c.y, 1.0 - c.y));
+      albedo = vec3(0.58, 0.43, 0.27) * (0.85 + 0.25 * bHash(floor(q / vec2(0.56, 0.42)))) * mix(0.55, 1.0, smoothstep(0.0, 0.05, edge));
+      albedo = mix(albedo, vec3(0.74, 0.64, 0.46), step(abs(c.y - 0.5), 0.05));
+    } else if (matId == 20) {
+      vec2 g = abs(fract(q / 4.2) - 0.5);
+      albedo = vec3(0.40, 0.41, 0.42) * (0.88 + 0.20 * bVal2(q * 1.3)) * mix(0.75, 1.0, smoothstep(0.0, 0.01, 0.5 - max(g.x, g.y)));
+      glossMask = 0.2;
+    } else if (matId == 21) {
+      albedo = vec3(0.055, 0.06, 0.07);
+      glossMask = 0.22;
+    } else if (matId == 22) {
+      float n = bVal2(q * 14.0 + absLn.xz * 5.0);
+      albedo = mix(vec3(0.05, 0.16, 0.05), vec3(0.24, 0.44, 0.14), n);
+    } else if (matId == 23) {
+      albedo = vec3(0.30, 0.35, 0.37) * (0.92 + 0.12 * bVal2(vec2(q.x * 2.0, q.y * 40.0)));
+      metalMask = 0.5;
+      glossMask = 0.3;
+    } else {
+      // Books and files
+      float shelf = floor(vLocal.y / 0.36);
+      float c = floor(q.x / 0.043);
+      float h = bHash(vec2(c, shelf));
+      vec3 a = 0.5 + 0.5 * cos(6.2832 * (h * 0.9 + vec3(0.0, 0.25, 0.45)));
+      albedo = mix(a * 0.55, vec3(0.80, 0.76, 0.66), step(0.7, bHash(vec2(shelf, c))));
+      albedo *= mix(0.3, 1.0, smoothstep(0.0, 0.2, fract(q.x / 0.043)));
+      if (!side) albedo = vec3(0.86, 0.85, 0.82);
     }
   } else {
     // Hero Interior (`matId == 11`): Dark walnut / upholstered lounge furniture & shop counters!
@@ -3101,13 +3234,34 @@ vec3 personPose(vec3 p, inout vec3 n, float flag, float code, float pose, float 
   bool arm = flag > -22.5;
   float sgn = (flag > -21.5 || (flag < -23.5)) ? -1.0 : 1.0;
   if (pose > 1.5) {
-    // Passenger: knees bent, hands in the lap
+    // Seated: 2 hands in the lap, 3 typing, 4 eating. On their feet: 5 hands at work, 6 taking things off a shelf
+    int does = int(pose + 0.5);
+    if (does > 4 && !arm) return p;
     bool low = arm ? p.y < 1.0 || (p.y < 1.105 && z0 < 0.056) : p.y < 0.2 || (p.y < 0.425 && z0 < 0.08);
     vec2 top = arm ? vec2(1.34, 0.0) : vec2(0.78, 0.0);
     float a = arm ? -0.25 : -1.5708, joint = arm ? 1.10 : 0.42;
+    float fore = -1.0;
+    if (arm && does > 2) {
+      float t = time + phase * 9.0;
+      if (does == 3) {
+        a = -0.42;
+        fore = -1.50 + 0.05 * sin(t * 13.0 + sgn * 1.7) * step(0.0, sin(t * 0.9));
+      } else if (does == 4) {
+        float bite = sgn > 0.0 ? smoothstep(0.2, 0.9, sin(t * 1.1)) : 0.0;
+        a = -0.45 - 0.35 * bite;
+        fore = -1.35 - 0.95 * bite;
+      } else if (does == 5) {
+        a = -0.40 + 0.10 * sin(t * 1.7 + sgn);
+        fore = -1.30 + 0.22 * sin(t * 2.6 + sgn * 1.3);
+      } else {
+        float take = sgn > 0.0 ? smoothstep(-0.3, 0.7, sin(t * 0.8)) : 0.0;
+        a = -0.15 - 1.15 * take;
+        fore = (sgn > 0.0 ? -0.35 : -1.35) - 1.20 * take;
+      }
+    }
     if (low) {
       top += vec2(cos(a), sin(a)) * (joint - top.x);
-      a = arm ? -1.0 : 0.0;
+      a = arm ? fore : 0.0;
     }
     float c = cos(a), s = sin(a), d = p.y - (low ? joint : top.x);
     // Down to the floor
@@ -3304,6 +3458,8 @@ void main() {
   vMorphGlow = morphGlow;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  // In a lit room, brighter from above
+  if (person && personBits(iUpPad.w, 21, 1) == 1) vAmbSky = vAmbSky * 0.45 + vec3(0.36, 0.315, 0.255) * (0.80 + 0.30 * dot(wNorm, up0));
   gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
 "#

@@ -188,7 +188,9 @@ impl WalkerState {
     }
 
     /// `(position, view direction, up)`. The camera behind the walker moves in where something is in its way.
-    pub fn camera<FS, FO>(&mut self, dt: f64, third_person: bool, on_moon: bool, center: DVec3, surface: &FS, obstacle: &FO) -> (DVec3, DVec3, DVec3)
+    /// `back`: seen from behind, at this many times the usual distance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn camera<FS, FO>(&mut self, dt: f64, back: Option<f64>, on_moon: bool, center: DVec3, surface: &FS, obstacle: &FO) -> (DVec3, DVec3, DVec3)
     where
         FS: Fn(DVec3, f64) -> SurfaceHit,
         FO: Fn(DVec3, f64, f64, bool) -> Option<(DVec3, DVec3)>,
@@ -196,13 +198,14 @@ impl WalkerState {
         let (c, r) = if on_moon { (center, R_MOON) } else { (DVec3::ZERO, R_EARTH) };
         let up = self.pos_abs.sub(c).normalize();
         let view = self.heading.scale(self.pitch.cos()).add(up.scale(self.pitch.sin()));
-        if !third_person {
+        let Some(back) = back else {
             return (self.pos_abs.add(up.scale(EYE_M)).add(self.heading.scale(0.08)), view, up);
-        }
+        };
+        let far = CAM_M * back;
         let head = self.pos_abs.add(up.scale(1.52));
         let mut free = 0.3;
-        while free < CAM_M {
-            let d = free + 0.3;
+        while free < far {
+            let d = (free + if free < 6.0 { 0.3 } else { 0.5 }).min(far);
             let q = head.sub(view.scale(d));
             let alt = q.dist(c) - r;
             let hit = surface(q, alt);
@@ -214,7 +217,7 @@ impl WalkerState {
             }
             free = d;
         }
-        self.cam_dist = free.min(self.cam_dist + 4.0 * dt);
+        self.cam_dist = free.min(self.cam_dist + (4.0 + 2.0 * self.cam_dist) * dt);
         (head.sub(view.scale(self.cam_dist)), view, up)
     }
 }
@@ -275,7 +278,7 @@ mod tests {
             secs += 1.0 / 60.0;
         }
         assert!((f.alt - 50.0).abs() < 1e-6 && (18.0..25.0).contains(&secs), "fell for {secs} s to {}", f.alt);
-        let (cam, view, _) = w.camera(1.0, true, false, DVec3::ZERO, &g, &none);
+        let (cam, view, _) = w.camera(1.0, Some(1.0), false, DVec3::ZERO, &g, &none);
         assert!(cam.x < w.pos_abs.x - 3.0 && view.x > 0.9);
     }
 }

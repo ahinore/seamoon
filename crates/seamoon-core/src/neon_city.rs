@@ -22,6 +22,8 @@ pub struct NeonLot {
     pub rot: f64,
     pub base_h: f64,
     pub arch: u8,
+    /// Carries the roof of its culture, so there is no room for a sign up there.
+    pub roofed: bool,
 }
 
 impl NeonLot {
@@ -85,6 +87,8 @@ const WALK_H: f64 = 6.6;
 pub struct LotGrid {
     pub lots: Vec<NeonLot>,
     pub walks: Vec<WalkDeck>,
+    /// Culture of the city, which has its favourite colours.
+    pub culture: u8,
     buckets: std::collections::HashMap<(i32, i32), Vec<u32>>,
 }
 
@@ -125,6 +129,9 @@ fn facade_band(arch: u8) -> Option<(f64, f64, f64, f64)> {
         12 => Some((0.357, 0.357, 0.22, 0.60)),
         13 => Some((0.417, 0.417, 0.10, 0.84)),
         15 => Some((0.500, 0.500, 0.08, 0.26)),
+        // Monuments with a plain shaft
+        19 => Some((0.460, 0.460, 0.05, 0.28)),
+        21 => Some((0.476, 0.476, 0.05, 0.32)),
         _ => None,
     }
 }
@@ -139,6 +146,17 @@ const NEON: [[f32; 3]; 6] = [
 ];
 
 /// Emission ids understood by `prop_fs`.
+/// Two colours dominate in every culture, the others are accents.
+const NEON_TASTE: [[usize; 10]; 8] = [
+    [0, 5, 0, 1, 5, 3, 0, 1, 4, 5],
+    [3, 1, 3, 1, 3, 1, 2, 3, 4, 3],
+    [4, 3, 4, 3, 5, 4, 3, 0, 4, 1],
+    [1, 2, 1, 2, 1, 2, 1, 0, 2, 5],
+    [3, 0, 3, 0, 5, 3, 0, 2, 3, 0],
+    [0, 1, 0, 1, 2, 3, 0, 1, 4, 5],
+    [3, 5, 3, 5, 3, 4, 5, 3, 0, 4],
+    [4, 1, 4, 1, 1, 4, 2, 4, 1, 0],
+];
 const EMIS_TUBE: f32 = 9.0;
 const EMIS_BEACON: f32 = 8.0;
 const EMIS_SCREEN: f32 = 15.0;
@@ -302,8 +320,7 @@ pub fn build_neon_megastructures(
         let (_, az) = lot.axes();
         let (o, right, up, fwd) = frame(lot.x, lot.z, lot.base_h, az);
         let mut m = LmBuilder { verts: &mut out.verts, indices: &mut out.indices, lights: &mut out.lights, origin: o, right, up, fwd };
-        // Magenta and cyan dominate; amber, violet, jade and red are accents
-        let pick = |v: f64| [0usize, 1, 0, 1, 2, 3, 0, 1, 4, 5][(v * 10.0) as usize % 10];
+        let pick = |v: f64| NEON_TASTE[grid.culture as usize % 8][(v * 10.0) as usize % 10];
         let (pal, pal2) = (pick(rnd(1)), pick(rnd(2)));
 
         if pass == 1 {
@@ -404,7 +421,7 @@ pub fn build_neon_megastructures(
             let mast = 9.0 + lot.height * 0.09;
             m.add_box(-0.22, 0.22, lot.height * 0.97, lot.height + mast, -0.22, 0.22, steel, 0.0);
             m.add_box(-0.5, 0.5, lot.height + mast, lot.height + mast + 1.0, -0.5, 0.5, [1.0, 0.08, 0.05], EMIS_BEACON);
-        } else if matches!(lot.arch, 2 | 3 | 7 | 13) && rnd(14) < 0.5 {
+        } else if !lot.roofed && matches!(lot.arch, 2 | 3 | 7 | 13) && rnd(14) < 0.5 {
             let sh = 2.6 + 2.8 * rnd(15);
             let sw = hx * 0.8;
             for x in [-sw, 0.0, sw] {
@@ -424,7 +441,7 @@ mod tests {
     use super::*;
 
     fn lot(x: f64, z: f64, width: f64, rot: f64) -> NeonLot {
-        NeonLot { x, z, width, height: 80.0, rot, base_h: 40.0, arch: 13 }
+        NeonLot { x, z, width, height: 80.0, rot, base_h: 40.0, arch: 13, roofed: false }
     }
 
     #[test]

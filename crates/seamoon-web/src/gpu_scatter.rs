@@ -23,7 +23,7 @@ use seamoon_core::scatter::{
 use seamoon_core::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use seamoon_core::terrain::{terrain_height, R_EARTH};
 use seamoon_core::voxel_city::{
-    build_all_voxel_archetypes, build_far_building_unit_mesh, NUM_ENTERABLE_ARCHETYPES, NUM_VOXEL_ARCHETYPES,
+    build_all_voxel_archetypes, build_far_building_unit_mesh, FIRST_CROWN, FIRST_MONUMENT, NUM_ENTERABLE_ARCHETYPES, NUM_VOXEL_ARCHETYPES,
     VOXEL_VERTEX_STRIDE,
 };
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
@@ -476,6 +476,8 @@ pub struct GpuScatterSystem {
     pub buildings: Vec<BatchedInstMesh>,
     /// Ultra-light 10-triangle Far City Skyline LOD batch (1 single draw call for 1.5..9.5 km!)
     pub far_buildings: BatchedInstMesh,
+    /// Monuments and roofs of the eight cultures in the skyline.
+    pub far_shapes: Vec<BatchedInstMesh>,
     /// Cells in view this frame: `(key, origin-relative centre, distance)`, nearest first.
     visible_cells: Vec<(TileKey, [f32; 3], f64)>,
     /// Cells delivered by a worker since the last frame.
@@ -505,6 +507,7 @@ pub struct GpuScatterSystem {
     hero_pending: bool,
 }
 
+use seamoon_core::regional::build_far_shape;
 use seamoon_core::cabin::{Carrier, SITTING};
 
 impl GpuScatterSystem {
@@ -519,6 +522,11 @@ impl GpuScatterSystem {
         }
         let (fbv, fbi) = build_far_building_unit_mesh();
         let far_buildings = BatchedInstMesh::new(gl, &fbv, &fbi, false, 4096)?;
+        let mut far_shapes = Vec::with_capacity(16);
+        for k in 0..NUM_VOXEL_ARCHETYPES - FIRST_MONUMENT {
+            let (v, i) = build_far_shape(k);
+            far_shapes.push(BatchedInstMesh::new(gl, &v, &i, false, 256)?);
+        }
         let actor_meshes = build_all_actor_meshes();
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
@@ -534,6 +542,7 @@ impl GpuScatterSystem {
             hero_buildings: HeroBuildings::default(),
             buildings,
             far_buildings,
+            far_shapes,
             visible_cells: Vec::new(),
             arrived: 0,
             city: [0.0; 2],
@@ -611,6 +620,7 @@ impl GpuScatterSystem {
             b.begin_frame();
         }
         self.far_buildings.begin_frame();
+        self.far_shapes.iter_mut().for_each(|b| b.begin_frame());
         self.visible_cells.clear();
         self.city[0] = 0.0;
         self.has_packed = false;
@@ -849,7 +859,7 @@ impl GpuScatterSystem {
             }
             lives.step(sim.cam_abs, sim.sim_time, player);
             for t in &lives.towns {
-                t.emit(sim.cam_abs, sim.origin, self.mobile, &mut self.actor_scratch);
+                t.emit(sim.cam_abs, sim.cam_fwd(), sim.origin, self.mobile, &mut self.actor_scratch);
             }
 
             // 2. Trains, one per route, station to station
@@ -894,6 +904,7 @@ impl GpuScatterSystem {
             }
         }
         self.player_ped = None;
+        let roofed = lives.indoors(sim.walker.pos_abs);
         let seat = sim.ride.and_then(|r| r.seat);
         let in_car = sim.ride.is_some_and(|r| !seamoon_core::cabin::cabin(r.kind).unwrap().roomy);
         if sim.third_person && sim.mode == FlightMode::Walk && sim.walker.cam_dist > 0.7 && !in_car {
@@ -903,7 +914,7 @@ impl GpuScatterSystem {
             let up = sim.local_up();
             let sink = if seat.is_some() { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else { 0.0 };
             push_actor_instance_full(
-                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code, l.top, if seat.is_some() { 2.0 } else { -2.0 - w.swing as f32 },
+                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + if roofed { seamoon_core::person::INDOORS } else { 0.0 }, l.top, if seat.is_some() { 2.0 } else { -2.0 - w.swing as f32 },
             );
         }
         // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)
@@ -1214,6 +1225,7 @@ impl GpuScatterSystem {
         let b_near_max2 = ((b_out as f64) + 95.0).powi(2);
         let b_far_min2 = ((b_in as f64) - 95.0).max(0.0).powi(2);
         let max_near_bldgs = if self.mobile { 800 } else if quality == 0 { 1800 } else { 3600 };
+        let (crown_reach, max_far_shapes) = if self.mobile { (3200.0, 700usize) } else { (6500.0, 3000usize) };
         let max_far_bldgs = if self.mobile { 2600 } else if quality == 0 { 7000 } else { 14_000 };
 
         let mut seen: HashSet<TileKey> = HashSet::with_capacity(128);
@@ -1336,6 +1348,7 @@ impl GpuScatterSystem {
                 b.begin_frame();
             }
             self.far_buildings.begin_frame();
+            self.far_shapes.iter_mut().for_each(|b| b.begin_frame());
             let mut near_bldg_total = 0usize;
 
             let cam_rel = cam_abs.sub(origin);
@@ -1472,9 +1485,11 @@ impl GpuScatterSystem {
                     if cell.data.building_count > 0 && cell_dist < 9500.0 {
                         // Fast far-only city bypass: dump entire far cell directly into 1-draw-call 10-tri skyline batch!
                         if cell_dist > (b_out as f64) + 1150.0 {
-                            for a in 0..NUM_VOXEL_ARCHETYPES {
-                                if !cell.data.voxel_buildings[a].is_empty() {
-                                    self.far_buildings.push_tile(&cell.data.voxel_buildings[a], rel, max_far_bldgs);
+                            for (a, src) in cell.data.voxel_buildings.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+                                if a < FIRST_MONUMENT {
+                                    self.far_buildings.push_tile(src, rel, max_far_bldgs);
+                                } else if a < FIRST_CROWN || cell_dist < crown_reach {
+                                    self.far_shapes[a - FIRST_MONUMENT].push_tile(src, rel, max_far_shapes);
                                 }
                             }
                         } else {
@@ -1503,12 +1518,26 @@ impl GpuScatterSystem {
                                         }
                                         continue;
                                     }
+                                    if a >= FIRST_CROWN {
+                                        // Roofs come on top of the budget: a house must not lose its own
+                                        if d2 <= b_near_max2 {
+                                            self.buildings[a].push_one(src, b, rel, max_near_bldgs);
+                                        }
+                                        if d2 >= b_far_min2 && cell_dist < crown_reach {
+                                            self.far_shapes[a - FIRST_MONUMENT].push_one(src, b, rel, max_far_shapes);
+                                        }
+                                        continue;
+                                    }
                                     if d2 <= b_near_max2 && near_bldg_total < max_near_bldgs {
                                         self.buildings[a].push_one(src, b, rel, max_near_bldgs);
                                         near_bldg_total += 1;
                                     }
                                     if d2 >= b_far_min2 {
-                                        self.far_buildings.push_one(src, b, rel, max_far_bldgs);
+                                        if a < FIRST_MONUMENT {
+                                            self.far_buildings.push_one(src, b, rel, max_far_bldgs);
+                                        } else {
+                                            self.far_shapes[a - FIRST_MONUMENT].push_one(src, b, rel, max_far_shapes);
+                                        }
                                     }
                                 }
                             }
@@ -1533,6 +1562,7 @@ impl GpuScatterSystem {
                 b.upload(gl);
             }
             self.far_buildings.upload(gl);
+            self.far_shapes.iter().for_each(|b| b.upload(gl));
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;

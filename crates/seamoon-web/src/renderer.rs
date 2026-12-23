@@ -1193,15 +1193,11 @@ impl WebGlRenderer {
                 gl.uniform4f(self.u_bldg_lod.as_ref(), b_in, b_out, 0.0, 0.0);
                 gl.uniform1f(self.u_bldg_far.as_ref(), 1.0);
                 gl.uniform2f(self.u_bldg_hero_fade.as_ref(), 0.0, 0.0);
-                gl.bind_vertex_array(Some(&self.scatter.far_buildings.vao));
-                gl.draw_elements_instanced_with_i32(
-                    GL::TRIANGLES,
-                    self.scatter.far_buildings.index_count,
-                    GL::UNSIGNED_SHORT,
-                    0,
-                    self.scatter.far_buildings.inst_count,
-                );
-                draw_calls += 1;
+                for far in std::iter::once(&self.scatter.far_buildings).chain(&self.scatter.far_shapes).filter(|b| b.inst_count > 0) {
+                    gl.bind_vertex_array(Some(&far.vao));
+                    gl.draw_elements_instanced_with_i32(GL::TRIANGLES, far.index_count, GL::UNSIGNED_SHORT, 0, far.inst_count);
+                    draw_calls += 1;
+                }
             }
         }
 

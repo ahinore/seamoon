@@ -187,9 +187,12 @@ async function boot() {
     }
   });
 
+  // Seen from behind a craft or a walker, the wheel moves the camera; flying freely, it sets the speed
+  const chasing = () => engine.third_person() && ([MODE.walk, MODE.buggy, MODE.plane] as number[]).includes(engine.mode_id());
   window.addEventListener('wheel', (e) => {
-    if (inPanel(e)) return;
-    engine.adjust_speed_mult(e.deltaY < 0 ? 1.25 : 0.8);
+    if (inPanel(e) || e.deltaY === 0) return;
+    if (chasing()) ui.zoomBy(Math.exp(Math.max(-1, Math.min(1, e.deltaY / 100)) * 0.13));
+    else engine.adjust_speed_mult(e.deltaY < 0 ? 1.25 : 0.8);
   }, { passive: true });
 
   // Left Analog Stick
@@ -240,13 +243,27 @@ async function boot() {
   let lookId: number | null = null;
   let lastLookX = 0;
   let lastLookY = 0;
+  // A second finger: pinch to set the distance of the camera
+  let pinch: { id: number; x: number; y: number } | null = null;
+  const spread = () => (pinch ? Math.hypot(pinch.x - lastLookX, pinch.y - lastLookY) : 0);
   canvas.addEventListener('pointerdown', (e) => {
-    if (!isTouchDevice || lookId !== null) return;
+    if (!isTouchDevice) return;
+    if (lookId !== null) {
+      if (!pinch) pinch = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      return;
+    }
     lookId = e.pointerId;
     lastLookX = e.clientX;
     lastLookY = e.clientY;
   });
   canvas.addEventListener('pointermove', (e) => {
+    if (pinch && (e.pointerId === pinch.id || e.pointerId === lookId)) {
+      const before = spread();
+      if (e.pointerId === pinch.id) { pinch.x = e.clientX; pinch.y = e.clientY; }
+      else { lastLookX = e.clientX; lastLookY = e.clientY; }
+      if (chasing()) ui.zoomBy(Math.max(before, 20) / Math.max(spread(), 20));
+      return;
+    }
     if (e.pointerId !== lookId) return;
     const dx = e.clientX - lastLookX;
     const dy = e.clientY - lastLookY;
@@ -254,7 +271,15 @@ async function boot() {
     lastLookY = e.clientY;
     engine.add_look(dx * 0.0055, dy * 0.0055);
   });
-  const endLook = (e: PointerEvent) => { if (e.pointerId === lookId) lookId = null; };
+  const endLook = (e: PointerEvent) => {
+    if (e.pointerId === pinch?.id) pinch = null;
+    else if (e.pointerId === lookId) {
+      // The finger that stays goes on looking around
+      lookId = pinch?.id ?? null;
+      if (pinch) { lastLookX = pinch.x; lastLookY = pinch.y; }
+      pinch = null;
+    }
+  };
   canvas.addEventListener('pointerup', endLook);
   canvas.addEventListener('pointercancel', endLook);
 

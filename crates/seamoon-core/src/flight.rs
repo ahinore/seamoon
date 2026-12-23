@@ -235,6 +235,10 @@ pub struct FlightSim {
     pub ride: Option<Ride>,
     pub aero: AeroAircraftState,
     pub third_person: bool,
+    /// How far behind the camera follows, as set by the player (1 = the usual distance).
+    pub cam_zoom: f64,
+    /// Width of the picture over its height; narrow ones need more distance.
+    pub aspect: f64,
     /// Smooth Buggy (`0.0`) ⇄ Airplane (`1.0`) 3D mechanical transformation morph factor!
     pub transform_morph: f64,
     transform_target: f64,
@@ -294,6 +298,8 @@ impl FlightSim {
             ride: None,
             aero: AeroAircraftState::default(),
             third_person: true,
+            cam_zoom: 1.0,
+            aspect: 1.6,
             transform_morph: 0.0,
             transform_target: 0.0,
             chase_spring: ChaseCameraSpring::default(),
@@ -650,7 +656,7 @@ impl FlightSim {
         self.ride = None;
         self.voyage = None;
         self.walker.reset_at(from, fwd, on_moon, mc, surface_fn);
-        let (pos, view, up) = self.walker.camera(1.0, self.third_person, on_moon, mc, surface_fn, &|_: DVec3, _: f64, _: f64, _: bool| None);
+        let (pos, view, up) = self.walker.camera(1.0, self.third_person.then(|| self.cam_scale_on_foot()), on_moon, mc, surface_fn, &|_: DVec3, _: f64, _: f64, _: bool| None);
         self.cam_abs = pos;
         self.look_along(view, up);
         self.refresh_altitude();
@@ -667,8 +673,9 @@ impl FlightSim {
         }
         let w = walk_input(inp);
         let (third, on_moon, mc) = (self.third_person, self.on_moon, self.moon_center);
+        let back = third.then(|| self.cam_scale_on_foot());
         self.walker.step(dt, &w, third, on_moon, mc, surface_fn, obstacle_fn);
-        let (pos, view, up) = self.walker.camera(dt, third, on_moon, mc, surface_fn, obstacle_fn);
+        let (pos, view, up) = self.walker.camera(dt, back, on_moon, mc, surface_fn, obstacle_fn);
         self.cam_abs = pos;
         self.look_along(view, up);
     }
@@ -695,6 +702,7 @@ impl FlightSim {
         ride.last = c.pos;
         let (r, _, f) = c.axes();
         let way = |a: f64| r.scale(a.sin()).add(f.scale(a.cos()));
+        let far = self.cam_scale();
         let floor = crate::cabin::cabin(ride.kind).map_or(0.0, |k| k.floor);
         let w = &mut self.walker;
         w.pos_abs = c.world([ride.at[0], floor + ride.at[1], ride.at[2]]);
@@ -707,7 +715,7 @@ impl FlightSim {
         let v = ride.walking();
         w.stride = (w.stride + v * dt * 3.9).rem_euclid(std::f64::consts::TAU);
         w.swing += ((v / 1.7).min(1.2) * 0.5 - w.swing) * (1.0 - (-10.0 * dt).exp());
-        let (pos, view, up, back) = ride.camera(c, self.third_person);
+        let (pos, view, up, back) = ride.camera(c, self.third_person, far);
         w.cam_dist = back;
         self.cam_abs = pos;
         self.look_along(view, up);
@@ -1004,6 +1012,17 @@ impl FlightSim {
         x * x * (3.0 - 2.0 * x)
     }
 
+    /// Distance of the camera behind a vehicle relative to its usual one: on a tall screen the same craft would
+    /// fill the whole width.
+    pub fn cam_scale(&self) -> f64 {
+        self.cam_zoom * (1.3 / self.aspect.clamp(0.35, 1.3)).powf(0.9)
+    }
+
+    /// The same for somebody on foot, who is slim.
+    pub fn cam_scale_on_foot(&self) -> f64 {
+        self.cam_zoom * (1.3 / self.aspect.clamp(0.35, 1.3)).powf(0.75)
+    }
+
     fn buggy_chase_anchor(&self, morph_eased: f64) -> (DVec3, DVec3, DVec3, DVec3) {
         let body_center = if self.on_moon { self.moon_center } else { DVec3::ZERO };
         let up = self.vehicle.pos_abs.sub(body_center).normalize();
@@ -1016,7 +1035,8 @@ impl FlightSim {
         let dist = buggy_dist + (18.0 - buggy_dist) * morph_eased;
         let lift = buggy_lift + (4.8 - buggy_lift) * morph_eased;
         let look_ahead = 2.2 + (12.0 - 2.2) * morph_eased;
-        let anchor = self.vehicle.pos_abs.sub(trail_dir.scale(dist)).add(up.scale(lift));
+        let k = self.cam_scale();
+        let anchor = self.vehicle.pos_abs.sub(trail_dir.scale(dist * k)).add(up.scale(lift * k));
         let look = self.vehicle.pos_abs.add(up.scale(1.55)).add(self.vehicle.fwd.scale(look_ahead));
         let vel_3d = self.vehicle.vel_horiz.add(up.scale(self.vehicle.vel_up));
         (anchor, look, up, vel_3d)
@@ -1034,7 +1054,8 @@ impl FlightSim {
         let dist = buggy_dist + (aero_dist - buggy_dist) * morph_eased;
         let lift = 3.35 + (4.8 - 3.35) * morph_eased;
         let look_ahead = 2.2 + (14.0 - 2.2) * morph_eased;
-        let anchor = self.aero.pos_abs.sub(fwd.scale(dist)).add(target_up.scale(lift));
+        let k = self.cam_scale();
+        let anchor = self.aero.pos_abs.sub(fwd.scale(dist * k)).add(target_up.scale(lift * k));
         let look = self.aero.pos_abs.add(fwd.scale(look_ahead)).add(up_p.scale(1.2));
         (anchor, look, target_up, self.aero.vel)
     }

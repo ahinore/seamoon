@@ -34,6 +34,7 @@ pub fn archetype_envelope(arch: u8) -> (f64, f64, f64) {
         13 => (1.000, 1.000, 0.900), // Stacked tenement
         14 => (1.000, 0.572, 0.930), // Linked twin towers
         15 => (1.000, 1.000, 0.900), // Terraced arcology
+        16..=23 => (0.920, 0.920, 0.900), // Monuments of the cultures
         _ => (1.000, 0.833, 0.615), // Twin Silo & Industrial Plant
     }
 }
@@ -586,8 +587,7 @@ pub fn build_hero_building_mesh(
     arch: u8,
 ) -> HeroBuildingMesh {
     let up = bldg_abs.normalize();
-    let _style = ((packed_style_zone + 0.5) as i32).rem_euclid(8) as u8;
-    let zone = (((packed_style_zone + 0.5) as i32) / 8).clamp(0, 3) as u8;
+    let zone = (((packed_style_zone + 0.5) as i32) / 8).rem_euclid(4) as u8;
     let spec = EnterableSpec::from_dims(width, height, zone, arch);
     let mut b = MeshBuilder::new(up, rot_y, seed, packed_style_zone);
 
@@ -612,7 +612,7 @@ pub fn build_hero_building_mesh(
     let floor_mat = match zone {
         0 | 1 => 8.0, // Polished marble / terrazzo tiles
         2 => 9.0,     // Warm oak hardwood planks
-        _ => 0.0,     // Industrial concrete bay floor
+        _ => 20.0,    // Painted concrete
     };
     let ext_wall_mat = if is_glass_office { 6.0 } else { 1.0 };
     let int_wall_mat = if zone == 3 { 1.0 } else { 7.0 };
@@ -853,55 +853,14 @@ pub fn build_hero_building_mesh(
     // =========================================================================
     // 4. ZONE-THEMED 3D INTERIOR FURNITURE & ARCHITECTURE DETAILS!
     // =========================================================================
-    match zone {
-        0 => {
-            // CBD Grand Lobby: Marble & Oak Reception Desk + Lounge Benches + Coffee Table!
-            let desk_w = (hw * 0.42).clamp(2.2, 4.2);
-            let desk_z = (-hd * 0.32).max(-hd + wt + 2.2);
-            b.add_box(-desk_w * 0.5, fy, desk_z - 0.45, desk_w * 0.5, fy + 1.08, desk_z + 0.45, 9.0, 0.82, 0.98);
-            b.add_box(-desk_w * 0.54, fy + 1.08, desk_z - 0.52, desk_w * 0.54, fy + 1.18, desk_z + 0.52, 8.0, 0.92, 1.0);
-            // Warm backlit accent logo panel behind reception!
-            b.add_box(-desk_w * 0.38, fy + 1.5, -hd + wt, desk_w * 0.38, fy + 3.1, -hd + wt + 0.14, 10.0, 1.0, 1.0);
-            // Left-side lounge sofa & low coffee table
-            let lx = -hw + wt + 1.35;
-            if lx < -dw - 0.2 {
-                b.add_box(lx - 0.45, fy, -0.8, lx + 0.45, fy + 0.46, 1.8, 11.0, 0.82, 0.96);
-                b.add_box(lx - 0.45, fy + 0.46, -0.8, lx - 0.22, fy + 0.92, 1.8, 11.0, 0.86, 0.96);
-                b.add_box(lx + 0.85, fy, -0.3, lx + 1.75, fy + 0.42, 1.3, 9.0, 0.84, 0.98);
-            }
-        }
-        1 => {
-            // Commercial Shop / Cafe: Long Oak Checkout Counter + Display Shelving + Cafe Tables!
-            let cx = -hw + wt + 1.4;
-            b.add_box(cx - 0.5, fy, -hd + wt + 1.2, cx + 0.5, fy + 1.02, 0.8, 9.0, 0.82, 0.98);
-            b.add_box(-hw + wt, fy, -hd + wt + 1.2, -hw + wt + 0.5, fy + 2.4, 0.8, 11.0, 0.80, 0.96);
-            // Center display island
-            b.add_box(-1.3, fy, -2.4, 1.3, fy + 0.92, -0.8, 11.0, 0.84, 0.98);
-            b.add_box(-1.1, fy + 0.92, -2.2, 1.1, fy + 1.28, -1.0, 5.0, 0.90, 1.0);
-        }
-        2 => {
-            // Residential Home: Cozy Living Room Sofa, Oak Dining Table & Kitchen Counter!
-            let kx0 = -hw + wt + 0.3;
-            let kx1 = (kx0 + 3.4).min(spec.stair_x0 - 0.8);
-            let kz = -hd + wt + 0.45;
-            b.add_box(kx0, fy, kz - 0.4, kx1, fy + 0.92, kz + 0.45, 9.0, 0.82, 0.98);
-            b.add_box(kx0, fy + 0.92, kz - 0.42, kx1, fy + 1.00, kz + 0.50, 8.0, 0.90, 1.0);
-            // Cozy living sofa & coffee table on left
-            let sx = -hw + wt + 0.95;
-            b.add_box(sx - 0.42, fy, -0.4, sx + 0.42, fy + 0.45, 1.9, 11.0, 0.84, 0.96);
-            b.add_box(sx - 0.42, fy + 0.45, -0.4, sx - 0.20, fy + 0.88, 1.9, 11.0, 0.86, 0.96);
-            b.add_box(sx + 0.85, fy, 0.0, sx + 1.75, fy + 0.44, 1.4, 9.0, 0.84, 0.98);
-        }
-        _ => {
-            // Industrial Hall / Garage: Steel Roof Trusses + Stacked Cargo Crates along side wall!
-            let lx = -hw + wt + 1.2;
-            b.add_box(lx - 0.8, fy, -2.6, lx + 0.8, fy + 1.5, -1.0, 9.0, 0.80, 0.96);
-            b.add_box(lx - 0.7, fy + 1.5, -2.4, lx + 0.7, fy + 2.7, -1.1, 11.0, 0.86, 0.98);
-            b.add_box(lx - 0.8, fy, 0.4, lx + 0.8, fy + 1.3, 2.0, 11.0, 0.80, 0.96);
-            // Overhead steel truss beams
-            for &tz in &[-hd * 0.45, 0.0, hd * 0.45] {
-                b.add_box(-hw + wt, spec.interior_top - 0.45, tz - 0.16, hw - wt, spec.interior_top, tz + 0.16, 6.0, 0.86, 0.96);
-            }
+    for q in &crate::interior::Interior::plan(&spec, zone, arch, seed).bricks {
+        // Undersides are hardly ever seen
+        b.add_box_faces(q.a[0], q.a[1], q.a[2], q.b[0], q.b[1], q.b[2], [q.mat, q.mat, q.mat, if q.a[1] > spec.floor_y + 1.2 { q.mat } else { -1.0 }, q.mat, q.mat], 0.84, 0.98);
+    }
+    if zone == 3 {
+        // Overhead steel truss beams
+        for &tz in &[-hd * 0.45, 0.0, hd * 0.45] {
+            b.add_box(-hw + wt, spec.interior_top - 0.45, tz - 0.16, hw - wt, spec.interior_top, tz + 0.16, 6.0, 0.86, 0.96);
         }
     }
 

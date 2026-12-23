@@ -24,6 +24,7 @@ use crate::settlement::{cached, settlement, settlements_around, CityHubInfo};
 use crate::skyway::{self, SkyLine};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
+use crate::regional::{local_form, local_home, slenderness};
 use crate::voxel_city::{classify_region_style, pick_cyber_building, pick_voxel_building, RegionStyle, UrbanZone};
 
 use std::f64::consts::{PI, TAU};
@@ -208,6 +209,11 @@ pub struct CityPlan {
     pub skyway: Vec<SkyLine>,
     roads: SegGrid,
     tracks: SegGrid,
+    /// Bearing of the industrial district: towards the lowest ground, if the town reaches out there.
+    works: f64,
+    /// Towns so close that both could want the same land: where they are, and how far towards them this one may
+    /// build (0..1).
+    rivals: Vec<(f64, f64, f64)>,
     /// Roads across town that are to become expressways.
     across: Vec<Across>,
     lots: OnceCell<Lots>,
@@ -643,7 +649,7 @@ pub fn plans_near(p: DVec3, reach: f64) -> Vec<Rc<CityPlan>> {
 }
 
 fn extent_of(h: &CityHubInfo) -> f64 {
-    h.radius * 1.42 + 140.0
+    h.radius * (h.shape.longest() * 1.10).clamp(1.42, crate::town_shape::MAX_REACH) + 140.0
 }
 
 /// Residents and jobs of one building, from its floor space.
@@ -654,7 +660,7 @@ fn capacity(arch: u8, zone: UrbanZone, width: f64, height: f64, r: f64) -> (u32,
         (3, _) => (3 + (floors / 160.0) as u32, 2 + (floors / 90.0) as u32),
         (_, UrbanZone::Residential) => ((floors / 27.0) as u32, (floors / 900.0) as u32),
         // Neon towers mix flats into the upper storeys
-        (12 | 13 | 14, _) => ((floors * 0.5 / 27.0) as u32, (floors * 0.5 / 24.0) as u32),
+        (12 | 13 | 14 | 16..=23, _) => ((floors * 0.5 / 27.0) as u32, (floors * 0.5 / 24.0) as u32),
         (_, UrbanZone::Industrial) => (0, (floors / 45.0) as u32 + 6),
         _ => (0, (floors / 24.0) as u32 + 4),
     }
@@ -812,11 +818,14 @@ impl CityPlan {
             skyway: Vec::new(),
             roads: SegGrid::default(),
             tracks: SegGrid::default(),
+            works: hub.industrial_angle,
+            rivals: Vec::new(),
             across: Vec::new(),
             lots: OnceCell::new(),
         };
         p.survey();
-        p.spread();
+        p.meet_neighbours();
+        p.spread(&[]);
         p.zone();
         // The railway comes first: it bends least
         p.stations = stations_of(hub);
@@ -827,6 +836,21 @@ impl CityPlan {
         }
         p.site_landmarks();
         p.lay_streets();
+        // Land behind a river that no street got across: the town grows somewhere else instead
+        let lost = p.cut_off();
+        if lost.len() as f64 * step * step > 0.10 * PI * hub.radius * hub.radius {
+            p.spread(&lost);
+            p.zone();
+            p.nodes.clear();
+            p.edges.clear();
+            p.gates.clear();
+            p.landmarks.clear();
+            p.across.clear();
+            p.skyway.clear();
+            p.roads = SegGrid::default();
+            p.site_landmarks();
+            p.lay_streets();
+        }
         p.connect_spurs();
         p.site_harbour();
         p.set_signals();
@@ -834,12 +858,21 @@ impl CityPlan {
         p
     }
 
+    /// Cells inside the town limits, but far from every street.
+    fn cut_off(&self) -> Vec<usize> {
+        let at = |i: usize| i as f64 * self.step - self.extent;
+        (0..self.zones.len())
+            .filter(|&k| self.zones[k] != MapZone::None && self.roads.clear(at(k % self.dim), at(k / self.dim), 150.0))
+            .collect()
+    }
+
     /// Land no street reaches, mostly along the railway, becomes parkland; at the rim it stays country.
     fn green_gaps(&mut self) {
         for k in 0..self.zones.len() {
             let at = |i: usize| i as f64 * self.step - self.extent;
             if self.zones[k] != MapZone::None && self.roads.clear(at(k % self.dim), at(k / self.dim), 39.0) {
-                self.zones[k] = if self.ring[k] > 0.84 { MapZone::None } else { MapZone::Park };
+                let remote = self.ring[k] > 0.84 || self.roads.clear(at(k % self.dim), at(k / self.dim), 170.0);
+                self.zones[k] = if remote { MapZone::None } else { MapZone::Park };
             }
         }
     }
@@ -882,8 +915,29 @@ impl CityPlan {
             .collect();
     }
 
+    /// Share the land with towns whose outlines may touch this one.
+    fn meet_neighbours(&mut self) {
+        let hub = self.hub;
+        self.rivals = settlements_around(tile_of(&hub), 2)
+            .iter()
+            .filter(|o| o.id != hub.id && o.dir.dist(hub.dir) * R_EARTH < self.extent + extent_of(o) + 500.0)
+            .map(|o| {
+                let (x, z) = self.local(o.dir);
+                (x, z, hub.radius / (hub.radius + o.radius))
+            })
+            .collect();
+    }
+
+    /// Is this spot on our side of the border with every neighbour, by at least `margin` metres?
+    fn ours(&self, x: f64, z: f64, margin: f64) -> bool {
+        self.rivals.iter().all(|r| {
+            let l = r.0.hypot(r.1);
+            (x * r.0 + z * r.1) / l < l * r.2 - margin
+        })
+    }
+
     /// Spread from the centre over the cheapest ground until the town has the land it needs.
-    fn spread(&mut self) {
+    fn spread(&mut self, barred: &[usize]) {
         let n = self.dim;
         let mut cost = vec![f64::INFINITY; n * n];
         let mid = (n / 2, n / 2);
@@ -899,6 +953,30 @@ impl CityPlan {
         };
         cost[start] = 0.0;
         let mut open = BinaryHeap::from([(std::cmp::Reverse(0u64), start)]);
+        let r = self.hub.radius;
+        let shape = self.hub.shape;
+        let place = |k: usize| ((k % n) as f64 * self.step - self.extent, (k / n) as f64 * self.step - self.extent);
+        let mut taste: Vec<f64> = (0..n * n)
+            .map(|k| {
+                let (x, z) = place(k);
+                if !self.ours(x, z, 52.0) {
+                    return f64::INFINITY;
+                }
+                // No straight cut at the edge of the survey
+                let rim = 1.0 + 5.0 * smoothstep(self.extent - 330.0, self.extent - 60.0, x.hypot(z));
+                shape.toll(x / r, z / r) * crate::town_shape::patchiness(self.dir_at(x, z), r) * rim
+            })
+            .collect();
+        for &k in barred {
+            taste[k] = f64::INFINITY;
+        }
+        // Second centres start a little later than the first
+        for c in shape.cores() {
+            if let Some(k) = self.cell(c.0 * r, c.1 * r).filter(|&k| self.ground[k].buildable() && taste[k].is_finite()) {
+                cost[k] = r * (0.20 - 0.2 * (c.2 - 0.30));
+                open.push((std::cmp::Reverse((cost[k] * 100.0) as u64), k));
+            }
+        }
         while let Some((std::cmp::Reverse(c), k)) = open.pop() {
             if c as f64 * 0.01 > cost[k] + 0.02 {
                 continue;
@@ -911,10 +989,10 @@ impl CityPlan {
                 }
                 let m = b as usize * n + a as usize;
                 let g = &self.ground[m];
-                if g.h < 1.0 {
+                if g.h < 1.0 || !taste[m].is_finite() {
                     continue;
                 }
-                let toll = if g.buildable() { 1.0 + 5.0 * g.slope } else { 4.5 };
+                let toll = if g.buildable() { (1.0 + 5.0 * g.slope) * taste[m] } else { 4.5 };
                 let next = cost[k] + self.step * (di as f64).hypot(dj as f64) * toll;
                 if next < cost[m] {
                     cost[m] = next;
@@ -923,17 +1001,24 @@ impl CityPlan {
             }
         }
         // Every cell counts by how far out it lies
-        let r = self.hub.radius;
         let mut land: Vec<f64> = (0..n * n).filter(|&k| self.ground[k].buildable() && cost[k].is_finite()).map(|k| cost[k]).collect();
         land.sort_by(f64::total_cmp);
-        let want = (PI * r * r * 0.92 / (self.step * self.step)) as usize;
-        let limit = land[want.min(land.len()) - 1].clamp(r * 0.5, r * 1.40);
+        let want = (PI * r * r * shape.area / (self.step * self.step)) as usize;
+        let limit = land[want.min(land.len()) - 1].clamp(r * 0.5, r * 1.75);
         self.ring = (0..n * n).map(|k| if self.ground[k].buildable() { cost[k] / limit } else { f64::INFINITY }).collect();
     }
 
     fn zone(&mut self) {
         let n = self.dim;
         let tier = self.hub.tier;
+        let rim: Vec<f64> = (0..n * n)
+            .filter(|&k| (0.64..=1.0).contains(&self.ring[k]))
+            .map(|k| ((k / n) as f64 * self.step - self.extent).atan2((k % n) as f64 * self.step - self.extent))
+            .collect();
+        let town = self.ring.iter().filter(|q| **q <= 1.0).count();
+        let room = |a: f64| rim.iter().filter(|r| angle_gap(**r, a) < 0.54).count();
+        let ways = [0.0, 0.45, -0.45, 0.9, -0.9, 1.4, -1.4, 1.9, -1.9, 2.5, -2.5, PI].map(|w| self.hub.industrial_angle + w);
+        self.works = ways.into_iter().find(|&a| room(a) * 100 >= town * 7).or_else(|| ways.into_iter().max_by_key(|&a| room(a))).unwrap();
         self.zones = (0..n * n)
             .map(|k| {
                 let q = self.ring[k];
@@ -941,7 +1026,7 @@ impl CityPlan {
                     return MapZone::None;
                 }
                 let (x, z) = (-self.extent + (k % n) as f64 * self.step, -self.extent + (k / n) as f64 * self.step);
-                let off = angle_gap(z.atan2(x), self.hub.industrial_angle);
+                let off = angle_gap(z.atan2(x), self.works);
                 match tier {
                     SettlementTier::Village if q < 0.24 => MapZone::CommercialStrip,
                     SettlementTier::Village => MapZone::OuterResidential,
@@ -965,7 +1050,7 @@ impl CityPlan {
 
     fn site_landmarks(&mut self) {
         let (r, seed) = (self.hub.radius, self.hub.seed());
-        let ia = self.hub.industrial_angle;
+        let ia = self.works;
         let rnd = |k: i32| hash3a(k, 3, 29, seed);
         let side = if self.stations.first().map_or(true, |s| (s.z.atan2(s.x) - ia).sin() > 0.0) { 1.0 } else { -1.0 };
         // (slot, bearing, distance, radius): sight, stadium, heavy industry, outlying facility
@@ -990,10 +1075,12 @@ impl CityPlan {
         for (slot, ang, dist, radius) in slots {
             let spot = (0..17).find_map(|t| {
                 let ta = t as f64 * 0.785 + slot as f64;
+                let dist = dist * self.hub.shape.reach(ang).clamp(0.55, 1.5);
                 let tr = if t == 0 { 0.0 } else { 40.0 + ((t - 1) / 8) as f64 * 50.0 };
                 let (x, z) = (ang.cos() * dist + ta.cos() * tr, ang.sin() * dist + ta.sin() * tr);
                 let g = self.ground_at(x, z)?;
                 (g.buildable()
+                    && self.ours(x, z, radius + 20.0)
                     && self.rail_dist(x, z) >= radius + 12.0
                     && self.stations.iter().all(|s| (s.x - x).hypot(s.z - z) > radius + 52.0)
                     && self.landmarks.iter().all(|l| (l.x - x).hypot(l.z - z) > radius + l.radius + 110.0))
@@ -1209,7 +1296,14 @@ impl CityPlan {
             return;
         }
         let r = hub.radius * RING_AT;
+        // Along the length of the town first, then across it
+        let along = |a: f64| hub.shape.reach(a).min(hub.shape.reach(a + PI));
         let a0 = hub.industrial_angle + 0.62;
+        let best = |from: f64, half: f64| {
+            (-6..=6).map(|i| from + half * i as f64 / 6.0).max_by(|a, b| (along(*a) - 0.05 * (a - from).abs()).total_cmp(&(along(*b) - 0.05 * (b - from).abs()))).unwrap()
+        };
+        let first = best(a0, PI * 0.5);
+        let axes = [first, best(first + PI * 0.5, 0.6)];
         let raw = |x: f64, z: f64| {
             let d = self.dir_at(x, z);
             terrain_height(d.x, d.y, d.z, 5.45)
@@ -1220,8 +1314,7 @@ impl CityPlan {
         let mut taken: Vec<usize> = Vec::new();
         let mut across = Vec::new();
         let size = hang_together(nodes.len(), edges).len();
-        for k in 0..2 {
-            let axis = a0 + k as f64 * PI * 0.5;
+        for axis in axes {
             'turn: for turn in [0.0, 0.16, -0.16, 0.32, -0.32] {
                 let mut left = edges.clone();
                 let mut ends = Vec::new();
@@ -1547,11 +1640,14 @@ impl CityPlan {
             let gate = order.into_iter().take(24).find_map(|i| {
                 let n = &self.nodes[i];
                 let ang = (tz - n.z).atan2(tx - n.x);
-                let far = (n.x + ang.cos() * self.hub.radius.min(700.0), n.z + ang.sin() * self.hub.radius.min(700.0));
+                // Clear of the other quarters, also where the road bends a little
+                let run = (l * 0.5).min(self.extent * 1.3);
+                let far = (n.x + ang.cos() * run, n.z + ang.sin() * run);
+                let fan = [-0.13, 0.0, 0.13].map(|w| (n.x + (ang + w).cos() * run, n.z + (ang + w).sin() * run));
                 let ok = n.arms.len() < 6
                     && n.arms.iter().all(|a| angle_gap(a.angle, ang) > 0.86)
                     && low.iter().all(|s| cross_at((n.x, n.z), far, s.0, s.1).is_none())
-                    && lines.iter().all(|s| s.2 == i as u32 || s.3 == i as u32 || cross_at((n.x, n.z), far, s.0, s.1).is_none())
+                    && lines.iter().all(|s| s.2 == i as u32 || s.3 == i as u32 || fan.iter().all(|f| cross_at((n.x, n.z), *f, s.0, s.1).is_none()))
                     && self.stations.iter().all(|s| seg_dist((n.x, n.z), far, s.x, s.z).0 > 60.0)
                     && self.landmarks.iter().all(|s| seg_dist((n.x, n.z), far, s.x, s.z).0 > s.radius + 14.0);
                 ok.then_some((i, ang))
@@ -1776,6 +1872,9 @@ impl CityPlan {
             return false;
         }
         let c = lot.corners(0.0);
+        if !self.ours(lot.x, lot.z, lot.width * 0.7 + 8.0) {
+            return false;
+        }
         let free = |x: f64, z: f64, half: f64| {
             self.roads.clear(x, z, half + road_gap) && self.tracks.clear(x, z, half + 7.4)
         };
@@ -1789,6 +1888,7 @@ impl CityPlan {
 
     fn allot(&self) -> Lots {
         let hub = &self.hub;
+        let culture = hub.culture();
         let seed = hub.seed();
         let neon = hub.is_neon();
         let mut out = Lots::default();
@@ -1796,7 +1896,7 @@ impl CityPlan {
             return out;
         }
         let mut taken = LotGrid::default();
-        let block = |x: f64, z: f64, w: f64| NeonLot { x, z, width: w, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0 };
+        let block = |x: f64, z: f64, w: f64| NeonLot { x, z, width: w, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0, roofed: false };
         for s in &self.stations {
             taken.push(block(s.x, s.z, 56.0));
         }
@@ -1975,6 +2075,16 @@ impl CityPlan {
                         } else {
                             pick_voxel_building(zone, style, 0.45, r_type, r_size)
                         };
+                        let form = local_form(culture, neon, zone, arch, r_size);
+                        let (arch, width, height) = if form != arch && !neon {
+                            // The one tall building of a small town
+                            (form, width * 0.9, height.max(15.0) * 1.35)
+                        } else if !neon && zone == UrbanZone::Residential {
+                            let (a, w, h) = local_home(culture, arch, r_type);
+                            (a, width * w, height * h)
+                        } else {
+                            (form, width, height.min(width * slenderness(form)))
+                        };
                         let front = match (neon, zone) {
                             (true, _) => 1.4 + 1.8 * r_use,
                             (_, UrbanZone::Residential) => if hub.tier == SettlementTier::Village { 6.0 } else { 3.6 },
@@ -1990,7 +2100,7 @@ impl CityPlan {
                         let (cx, cz, tx, tz) = e.at(mid.min(e.len));
                         let r = (hw + width * 0.5 + front + depth) * side;
                         let (x, z) = (cx - tz * r, cz + tx * r);
-                        let lot = NeonLot { x, z, width, height, rot: lot_rot(tx, tz, side), base_h: 0.0, arch: arch as u8 };
+                        let lot = NeonLot { x, z, width, height, rot: lot_rot(tx, tz, side), base_h: 0.0, arch: arch as u8, roofed: false };
                         if !self.plot_free(&lot, &taken, 0.9, if neon { 0.9 } else { 1.6 }) {
                             continue;
                         }
@@ -2045,7 +2155,7 @@ impl CityPlan {
                     (3usize, 10.5 + 3.5 * r_s, 10.0 + 6.0 * r_s)
                 };
                 let rot = rot + (rnd(4) * 4.0).floor() * PI * 0.5;
-                let lot = NeonLot { x, z, width, height, rot, base_h: 0.0, arch: arch as u8 };
+                let lot = NeonLot { x, z, width, height, rot, base_h: 0.0, arch: arch as u8, roofed: false };
                 if !self.plot_free(&lot, &taken, 0.9, 0.9) {
                     continue;
                 }
@@ -2299,7 +2409,7 @@ impl CityPlan {
                 (_, UrbanZone::Industrial) => [132 + shade, 140 + shade, 148 + shade, 130],
                 _ => [156 + shade, 112 + shade, 92 + shade, 150],
             };
-            let n = NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch };
+            let n = NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false };
             quad(n.corners(0.0), col);
         }
         let mut line = |a: (f64, f64), b: (f64, f64), hw: f64, col: [u8; 4]| {
@@ -2410,7 +2520,11 @@ mod tests {
     #[test]
     fn the_land_is_worked() {
         let mut n: HashMap<String, usize> = HashMap::new();
-        let hubs = sample();
+        let mut hubs = sample();
+        // Two stretches of coast as well
+        for (lat, lon) in [(-28.276, -72.889), (43.771, -109.586)] {
+            hubs.extend(settlements_around(tile_of(&city_near(lat, lon)), 2));
+        }
         let mut coastal = 0;
         for h in &hubs {
             let p = plan_of(h);

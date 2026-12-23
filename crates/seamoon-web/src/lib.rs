@@ -75,7 +75,8 @@ impl SeamoonEngine {
         let renderer = WebGlRenderer::new(gl, w, h, mobile, force_forward_z)
             .map_err(|e| JsValue::from_str(&e))?;
 
-        let sim = FlightSim::new();
+        let mut sim = FlightSim::new();
+        sim.aspect = w as f64 / h as f64;
         let last_stats = RenderStats {
             earth_tiles: 0,
             earth_tris: 0,
@@ -118,6 +119,7 @@ impl SeamoonEngine {
     }
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<(), JsValue> {
+        self.sim.aspect = width as f64 / height.max(1) as f64;
         self.renderer.resize(width, height).map_err(|e| JsValue::from_str(&e))
     }
 
@@ -268,6 +270,17 @@ impl SeamoonEngine {
 
     pub fn third_person(&self) -> bool {
         self.sim.third_person
+    }
+
+    /// How far behind the craft the camera follows; 1 is the usual distance for the shape of the screen.
+    pub fn cam_zoom(&self) -> f64 {
+        self.sim.cam_zoom
+    }
+
+    pub fn set_cam_zoom(&mut self, k: f64) {
+        if k.is_finite() {
+            self.sim.cam_zoom = k.clamp(0.55, 5.0);
+        }
     }
 
     pub fn toggle_voyage(&mut self) -> bool {

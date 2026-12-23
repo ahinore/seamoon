@@ -16,9 +16,12 @@ use std::f64::consts::TAU;
 use crate::cabin::{Carrier, RideId};
 use crate::station::WAIT_X;
 use crate::city_plan::LotKind;
+use crate::indoors::Room;
+use crate::interior::Act;
 use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
 use crate::math::DVec3;
 use crate::noise::hash3a;
+use crate::person::INDOORS;
 use crate::road_net::{tangent_to_dir, RoadKind, SettlementTier};
 use crate::rural::Rural;
 use crate::settlement::CityHubInfo;
@@ -38,6 +41,8 @@ const CROWD_M: f64 = 170.0;
 
 /// Real seconds per hour of town life, by day.
 pub const HOUR_S: f64 = 150.0;
+/// How far from the player the buildings have people in them.
+const ROOM_M: f64 = 38.0;
 const WALK_MAX_M: f64 = 460.0;
 const CAR_COLORS: [[f32; 3]; 8] = [
     [0.86, 0.20, 0.18], [0.18, 0.44, 0.84], [0.92, 0.93, 0.94], [0.64, 0.68, 0.72],
@@ -310,6 +315,12 @@ pub struct TownLife {
     claim: Vec<(u32, u32, u32, f64, f64)>,
     /// By arm: when somebody last grew tired of waiting to cross it.
     wish: Vec<f64>,
+    /// When a driver who has waited very long last asked for a gap between the people on a crossing.
+    plea: Vec<f64>,
+    /// Lane, distance and time of drivers who have long wanted to cross it into or out of a car park.
+    let_in: Vec<(u32, f64, f64)>,
+    /// Per lane: who has waited very long for room on it, when they last asked, and how long they had waited.
+    due: Vec<(u32, f64, f64)>,
     /// Who works at which outdoor place.
     hands: Vec<(u32, u32)>,
     /// Free entries of `people`, left by guests.
@@ -335,6 +346,9 @@ pub struct TownLife {
     /// Lamp posts, trees and the like near the viewer: `[x, z, radius, foot, top]`, by square of 4 m.
     posts: HashMap<(i32, i32), Vec<[f32; 5]>>,
     room: usize,
+    /// The buildings around the player, with everybody inside.
+    rooms: Vec<Room>,
+    mobile: bool,
     rng: u32,
 }
 
@@ -397,6 +411,9 @@ impl TownLife {
             conflicts: Default::default(),
             claim: vec![(NONE, 0, 0, -1e9, 0.0); sheet.nodes.len()],
             wish: vec![-1e9; sheet.arms.len()],
+            plea: vec![-1e9; sheet.arms.len()],
+            let_in: Vec::new(),
+            due: vec![(NONE, -1e9, 0.0); sheet.links.len() * 2],
             spare: Vec::new(),
             hands: Vec::new(),
             inside: vec![Vec::new(); sheet.nodes.len()],
@@ -415,7 +432,9 @@ impl TownLife {
             traffic: 0,
             settled: 0,
             posts: HashMap::new(),
-            room: (sheet.links.iter().map(|l| if l.b == NONE { 0.0 } else { l.len }).sum::<f64>() / 100.0) as usize + 6,
+            room: (sheet.links.iter().map(|l| if l.b == NONE { 0.0 } else { l.len }).sum::<f64>() / 112.0) as usize + 6,
+            rooms: Vec::new(),
+            mobile,
             rng: (hub.seed() as u32) | 1,
             sheet,
         };
@@ -1195,6 +1214,13 @@ impl TownLife {
             let p = self.at_work_outdoors(id, lot).0;
             path.push(Stop { x: p[0], z: p[1], h: p[2], gate: 0 });
         }
+        if let (Some(r), true) = (self.rooms.iter().find(|r| r.lot == lot), self.people[id as usize].at == Place::Lot(lot)) {
+            let l = &self.sheet.lots[lot as usize];
+            path.extend(r.way_out(id).into_iter().map(|p| {
+                let q = l.from_inside(p);
+                Stop { x: q[0], z: q[1], h: q[2], gate: 0 }
+            }));
+        }
         path.push(self.door(lot));
         path.extend(self.vias(lot).iter().rev().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
     }
@@ -1257,6 +1283,10 @@ impl TownLife {
         let Some(legs) = self.legs(id, at, dest) else { return false };
         let (p, scale) = match at {
             Place::Lot(l) if self.yard_kind(at).is_some() => (self.at_work_outdoors(id, l).0, 1.0),
+            Place::Lot(l) if self.rooms.iter().any(|r| r.lot == l) => match legs.front() {
+                Some(Leg::Walk { path, .. }) => ([path[0].x, path[0].z, path[0].h], 1.0),
+                _ => (self.sheet.lots[l as usize].door, 0.0),
+            },
             Place::Lot(l) => (self.sheet.lots[l as usize].door, 0.0),
             _ => ([0.0; 3], 0.0),
         };
@@ -1264,6 +1294,9 @@ impl TownLife {
             dest, legs, t: self.t, waited: 0.0, crossing: NONE, pos: p, dir: (1.0, 0.0), pitch: 0.0, scale, braking: false, idle: true, aside: (0.0, 0.0), pace: 1.0,
         }));
         self.movers.push(id);
+        if let Some(r) = self.rooms.iter_mut().find(|r| Place::Lot(r.lot) == at) {
+            r.leave(id);
+        }
         true
     }
 
@@ -1631,6 +1664,7 @@ impl TownLife {
                 self.zebra[c as usize] = self.zebra[c as usize].saturating_add(1);
             }
         }
+        self.let_in.retain(|q| sim_time - q.2 < 3.5);
         self.pulling.clear();
         self.walkers.clear();
         for &m in &self.movers {
@@ -1665,6 +1699,14 @@ impl TownLife {
             if done {
                 self.people[id as usize].at = trip.dest;
                 self.people[id as usize].since = self.t;
+                if let Place::Lot(l) = trip.dest {
+                    let above = self.lives_above(id, l);
+                    let (dress, hour) = (self.people[id as usize].dress, self.day_hour());
+                    let staff = self.people[id as usize].work == trip.dest;
+                    if let Some(r) = self.rooms.iter_mut().find(|r| r.lot == l) {
+                        r.enter(id, dress, staff, above, hour);
+                    }
+                }
                 self.movers.swap_remove(k);
                 if matches!(self.people[id as usize].role, Role::Guest { .. }) && !matches!(trip.dest, Place::Lot(_)) {
                     // Back in their own town
@@ -1680,6 +1722,52 @@ impl TownLife {
             }
         }
         self.make_way(dt, eye, player);
+    }
+
+    /// The buildings one can look into from `eye` at height `h`, with the people in them.
+    pub fn look_inside(&mut self, eye: P2, h: f64, dt: f64, player: Option<Player>) {
+        let mobile = self.mobile;
+        let far = |l: &crate::town_sheet::SheetLot| ((l.x - eye.0).hypot(l.z - eye.1) - l.width * 0.5).max(0.0) + (h - l.base_h - 9.0).max(0.0);
+        self.rooms.retain(|r| far(&self.sheet.lots[r.lot as usize]) < ROOM_M + 14.0);
+        if self.settled as usize >= self.people.len() && self.rooms.len() < if mobile { 3 } else { 6 } {
+            let lots = &self.sheet.lots;
+            let nearest = (0..lots.len() as u32)
+                .filter(|&i| lots[i as usize].walk_in() && !self.rooms.iter().any(|r| r.lot == i))
+                .map(|i| (far(&lots[i as usize]), i))
+                .filter(|q| q.0 < ROOM_M)
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, lot)) = nearest {
+                let mut room = Room::new(lot, lots[lot as usize].interior(), if mobile { 12 } else { 24 });
+                let inside: Vec<_> = (0..self.people.len() as u32)
+                    .filter(|&i| {
+                        let p = &self.people[i as usize];
+                        p.at == Place::Lot(lot) && p.trip.is_none() && p.abroad.is_none() && p.role != Role::Nobody && !self.lives_above(i, lot)
+                    })
+                    .map(|i| (i, self.people[i as usize].dress, self.people[i as usize].work == Place::Lot(lot)))
+                    .collect();
+                room.fill(inside.into_iter(), self.day_hour(), self.t);
+                self.rooms.push(room);
+            }
+        }
+        let (t, hour) = (self.t, self.day_hour());
+        for r in &mut self.rooms {
+            let l = &self.sheet.lots[r.lot as usize];
+            r.step(dt, t, hour, player.filter(|p| p[3] < 1.0).map(|p| l.to_inside([p[0], p[1], p[2]])));
+        }
+    }
+
+    /// Is this point, in the town's coordinates, in one of those buildings?
+    fn under_roof(&self, p: &[f64; 3]) -> bool {
+        self.rooms.iter().any(|r| {
+            let (q, half) = (self.sheet.lots[r.lot as usize].to_inside(*p), r.plan.half());
+            q[0].abs() < half.0 && q[2].abs() < half.1 && (-0.5..9.0).contains(&q[1])
+        })
+    }
+
+    /// At home in a building whose ground floor is something else.
+    fn lives_above(&self, id: u32, lot: u32) -> bool {
+        let p = &self.people[id as usize];
+        p.home == lot && p.work != Place::Lot(lot) && !matches!(self.sheet.lots[lot as usize].arch, 5 | 6 | 8)
     }
 
     /// Things people have to walk round, `[x, z, radius, foot, top]`.
@@ -1869,7 +1957,7 @@ impl TownLife {
     fn advance(&mut self, id: u32, trip: &mut Trip, dt: f64, player: Option<Player>) -> bool {
         let Some(mut leg) = trip.legs.pop_front() else { return true };
         // Nobody vanishes into a door out in the fields
-        let last = trip.legs.is_empty() && self.yard_kind(trip.dest).is_none();
+        let last = trip.legs.is_empty() && self.yard_kind(trip.dest).is_none() && !self.rooms.iter().any(|r| Place::Lot(r.lot) == trip.dest);
         // No way into the bay for a long time, perhaps because somebody opposite wants to turn as well
         if let Leg::Pull { started: false, out: false, lane, s, bay, .. } = leg {
             if trip.waited > 35.0 + (id % 16) as f64 {
@@ -1899,7 +1987,7 @@ impl TownLife {
                 if !*started {
                     trip.waited += dt;
                     let tired = trip.waited > 25.0;
-                    let (back, front) = if tired { (4.0, 3.0) } else { (13.0, 6.0) };
+                    let (back, front) = if trip.waited > 70.0 { (2.0, 1.5) } else if tired { (4.0, 3.0) } else { (13.0, 6.0) };
                     let way = |u: f64| bezier(curve, u).0;
                     // Somebody may be about to come round the corner
                     let corner = |lane: u32, s: f64| s < 16.0 && {
@@ -1913,6 +2001,15 @@ impl TownLife {
                             let p = way(i as f64 / 4.0);
                             (p.0 - o.1.p.0).hypot(p.1 - o.1.p.1) > 7.0
                         }));
+                    // Only for a while, and only if nothing else is in the way: the street must not wait for ever
+                    let ready = !*out || self.gap_at(lane, s, back, front);
+                    if !clear && *crosses && ready && trip.waited > 18.0 && (trip.waited - 18.0) % 40.0 < if *out { 12.0 } else if trip.waited > 60.0 { 40.0 } else { 28.0 } {
+                        let ask = (lane ^ 1, other, self.t);
+                        match self.let_in.iter_mut().find(|q| q.0 == ask.0 && (q.1 - ask.1).abs() < 1.0) {
+                            Some(q) => *q = ask,
+                            None => self.let_in.push(ask),
+                        }
+                    }
                     if clear {
                         *started = true;
                         trip.waited = 0.0;
@@ -2016,7 +2113,7 @@ impl TownLife {
                 let clear = match self.sheet.arms[arm as usize].signal {
                     Some(p) => walk_green(p, self.t),
                     None => trip.waited > 7.0 || !self.car_coming(arm),
-                } && !self.arm_busy(arm);
+                } && !self.arm_busy(arm) && self.t - self.plea[arm as usize] > 1.5;
                 if !clear {
                     if trip.waited > 5.0 {
                         self.wish[arm as usize] = self.t;
@@ -2123,6 +2220,11 @@ impl TownLife {
             if !car_green(p, self.t, v > 5.0) {
                 return Go::Stop;
             }
+        }
+        // A full street: whoever has waited very long for room on it goes first
+        let due = self.due[next as usize];
+        if due.0 != id && self.t - due.1 < 3.0 && waited < due.2 {
+            return Go::Stop;
         }
         // Never block the junction
         let half = self.car_half[id as usize] as f64;
@@ -2336,6 +2438,13 @@ impl TownLife {
                 }
             }
             cap = cap.min(tail);
+            // Leave a gap for somebody who has long wanted to cross
+            for q in self.let_in.iter().filter(|q| q.0 == lane && self.t - q.2 < 3.0) {
+                let room = q.1 - s - half - 4.5;
+                if room > 0.0 && room < 30.0 {
+                    cap = cap.min(brake_to(room)).min(room * 0.9 / dt.max(0.02));
+                }
+            }
             if on_last {
                 if link.b != NONE || lane & 1 == 1 {
                     cap = cap.min((dr.end_v * dr.end_v + 2.0 * 3.0 * (dr.end_s - s).max(0.0)).sqrt());
@@ -2358,6 +2467,17 @@ impl TownLife {
                         }
                     } else {
                         cap = cap.min(brake_to(left - 0.4));
+                        if first && trip.waited > 50.0 {
+                            let due = self.due[next as usize];
+                            if due.0 == id || self.t - due.1 > 3.0 || trip.waited > due.2 {
+                                self.due[next as usize] = (id, self.t, trip.waited);
+                            }
+                        }
+                        if first && trip.waited > 35.0 {
+                            for arm in [self.lane_end[lane as usize], self.lane_start[next as usize]] {
+                                self.plea[arm as usize] = self.t;
+                            }
+                        }
                         let c = self.claim[node];
                         if go == Go::Yield && trip.waited > 6.0 && (c.0 == id || self.t - c.3 > 1.5 || trip.waited > c.4 + 3.0) {
                             self.claim[node] = (id, lane, next, self.t, trip.waited);
@@ -2620,14 +2740,17 @@ impl TownLife {
     // ------------------------------------------------------------------------------------------- Drawing
 
     /// Add everything near the camera to the instance buckets.
-    pub fn emit(&self, cam_abs: DVec3, origin: DVec3, mobile: bool, out: &mut [Vec<f32>; NUM_ACTOR_KINDS]) {
+    /// `view`: direction of the camera; what is far behind it is left out.
+    pub fn emit(&self, cam_abs: DVec3, view: DVec3, origin: DVec3, mobile: bool, out: &mut [Vec<f32>; NUM_ACTOR_KINDS]) {
         let (car_d, ped_d) = if mobile { (290.0, 145.0) } else { (540.0, 260.0) };
         let hub = &self.hub;
         let eye = crate::city_plan::dir_to_tangent(hub.dir, hub.east, hub.north, cam_abs.normalize());
         let up_h = cam_abs.len() - R_EARTH;
+        let v = (view.dot(hub.east), view.dot(hub.north), view.dot(cam_abs.normalize()));
         let near = |p: &[f64; 3], r: f64| {
             let (dx, dz, dh) = (p[0] - eye.0, p[1] - eye.1, p[2] - up_h);
-            dx * dx + dz * dz + dh * dh < r * r
+            let d2 = dx * dx + dz * dz + dh * dh;
+            d2 < r * r && (d2 < 45.0 * 45.0 || dx * v.0 + dz * v.1 + dh * v.2 > 0.3 * d2.sqrt())
         };
         let mut put = |kind: ActorKind, p: [f64; 3], dir: P2, pitch: f64, scale: f64, phase: f32, tint: [f32; 3], pose: f32, code: f32| {
             let up = tangent_to_dir(hub.dir, hub.east, hub.north, p[0], p[1]);
@@ -2661,6 +2784,7 @@ impl TownLife {
                 Some(Leg::Walk { .. } | Leg::Train { .. }) => {
                     if trip.scale > 0.05 && near(&trip.pos, ped_d) {
                         let p = [trip.pos[0] + trip.aside.0, trip.pos[1] + trip.aside.1, trip.pos[2]];
+                        let code = if self.under_roof(&trip.pos) { code + INDOORS } else { code };
                         put(ActorKind::Pedestrian, p, trip.dir, 0.0, trip.scale * tall, phase, coat, if trip.idle { -1.0 } else { 0.0 }, code);
                     }
                 }
@@ -2677,6 +2801,40 @@ impl TownLife {
                     }
                 }
                 None => {}
+            }
+        }
+        // In the buildings
+        for r in &self.rooms {
+            let l = &self.sheet.lots[r.lot as usize];
+            for f in &r.folk {
+                let mut p = l.from_inside([f.p[0] + f.aside.0, f.p[1], f.p[2] + f.aside.1]);
+                if f.scale < 0.05 || !near(&p, ped_d) {
+                    continue;
+                }
+                let act = r.act(f);
+                let tall = f.dress.height as f64;
+                let phase = f.dress.code.rem_euclid(628.0) * 0.01;
+                let (mut pitch, mut pose, mut dir) = (0.0, 0.0, l.turn(f.dir));
+                if !f.walking() {
+                    pose = match act {
+                        Act::Type => 3.0,
+                        Act::Eat => 4.0,
+                        Act::Meet | Act::Rest => 2.0,
+                        Act::Serve | Act::Cook | Act::Operate | Act::Pay => 5.0,
+                        Act::Browse => 6.0,
+                        Act::Sleep | Act::Lift => -1.0,
+                    };
+                    if act.seated() {
+                        // Hips on the seat
+                        p[2] += 0.52 - 0.78 * tall;
+                    } else if act == Act::Sleep {
+                        // On the back, head on the pillow
+                        p[2] += 0.68;
+                        pitch = 9.0;
+                        dir = l.turn((0.0, 1.0));
+                    }
+                }
+                put(ActorKind::Pedestrian, p, dir, pitch, f.scale * tall, phase, f.dress.top, pose, f.dress.code + INDOORS);
             }
         }
         // At work in the open
@@ -2889,6 +3047,14 @@ impl TownLives {
         self.towns.iter().min_by(|a, b| a.hub.dir.dist(d).total_cmp(&b.hub.dir.dist(d)))
     }
 
+    /// Is the player in a lit room?
+    pub fn indoors(&self, p: DVec3) -> bool {
+        self.towns.iter().any(|t| {
+            let (x, z) = crate::city_plan::dir_to_tangent(t.hub.dir, t.hub.east, t.hub.north, p.normalize());
+            t.under_roof(&[x, z, p.len() - R_EARTH])
+        })
+    }
+
     pub fn vehicle_of(&self, town: TownId, person: u32) -> Option<Carrier> {
         self.towns.iter().find(|t| t.hub.id == town)?.vehicle_of(person)
     }
@@ -2917,7 +3083,9 @@ impl TownLives {
                 let (x, z) = local(p);
                 [x, z, p.len() - R_EARTH, r]
             });
+            let dt = (sim_time - t.t).clamp(0.0, 0.5);
             t.step(sim_time, local(d), p);
+            t.look_inside(local(d), cam_abs.len() - R_EARTH, dt, p);
         }
         let gone: Vec<Crossing> = self.towns.iter_mut().flat_map(|t| t.outbox.drain(..)).collect();
         for c in &gone {
@@ -3053,6 +3221,70 @@ mod tests {
             bad.iter().step_by((bad.len() / 6).max(1)).take(6).for_each(|b| println!("   {:.2} m {}", b.0, b.1));
         }
         assert!(all.iter().all(|a| a.2.len() * 5000 <= a.1), "people walk through the ground");
+    }
+
+    /// Residents go in by the door, do something inside, and come out again the way they went.
+    #[test]
+    fn people_are_seen_indoors() {
+        let mut t = town(44.365, -120.595);
+        t.settle(usize::MAX / 2);
+        // In front of the busiest shop one can enter
+        let at = |t: &TownLife, l: u32| t.people.iter().filter(|p| p.at == Place::Lot(l) || p.next == Place::Lot(l)).count();
+        let lots: Vec<u32> = (0..t.sheet.lots.len() as u32).filter(|&l| t.sheet.lots[l as usize].walk_in()).collect();
+        let shop = *lots.iter().filter(|&&l| t.sheet.lots[l as usize].arch == 3).max_by_key(|&&l| at(&t, l)).unwrap();
+        println!("INDOORS {} of {} plots can be entered", lots.len(), t.sheet.lots.len());
+        let l = t.sheet.lots[shop as usize];
+        let (mut seen, mut most, mut jump) = (std::collections::HashSet::new(), 0, 0.0f64);
+        let mut was: HashMap<u32, [f64; 3]> = HashMap::new();
+        for k in 0..6000 {
+            t.step(1000.0 + k as f64 * 0.05, (l.front[0], l.front[1]), None);
+            t.look_inside((l.front[0], l.front[1]), l.base_h + 2.0, 0.05, None);
+            most = most.max(t.rooms.len());
+            let Some(r) = t.rooms.iter().find(|r| r.lot == shop) else { continue };
+            r.check();
+            let mut now = HashMap::new();
+            for f in r.folk.iter().filter(|f| f.id != NONE) {
+                seen.insert(f.id);
+                now.insert(f.id, l.from_inside(f.p));
+            }
+            for &m in &t.movers {
+                let q = t.people[m as usize].trip.as_ref().unwrap();
+                if matches!(q.legs.front(), Some(Leg::Walk { .. })) && (q.pos[0] - l.x).hypot(q.pos[1] - l.z) < 40.0 {
+                    now.insert(m, q.pos);
+                }
+            }
+            // Nobody leaps when they pass from the street to the room or back
+            for (id, p) in &now {
+                if let Some(q) = was.get(id) {
+                    jump = jump.max((p[0] - q[0]).hypot(p[1] - q[1])).max((p[2] - q[2]).abs());
+                }
+            }
+            was = now;
+        }
+        println!("INDOORS {} residents seen in the shop, {most} rooms, longest step {jump:.2} m", seen.len());
+        assert!(seen.len() >= 3 && most >= 3);
+        assert!(jump < 0.6, "somebody leaps {jump:.2} m");
+    }
+
+    /// The people's idea of a building agrees with the one that is drawn.
+    #[test]
+    fn floors_agree_with_the_buildings() {
+        let c = city_near(35.0, 139.0);
+        let t = TownLife::new(c, TownSheet::draw(&c), 1000.0, 9.0, false);
+        let (mut n, mut worst) = (0, 0.0f64);
+        for l in t.sheet.lots.iter().filter(|l| l.walk_in()).step_by(40).take(6) {
+            let d = tangent_to_dir(c.dir, c.east, c.north, l.x, l.z);
+            let cell = crate::scatter::build_tile_scatter(crate::tiles::sphere_dir_to_tile_key(d, crate::scatter::SCATTER_LEVEL), false).1;
+            let k = &cell.collider;
+            let (x, z) = crate::city_plan::dir_to_tangent(k.up, k.east, k.north, d);
+            if let Some(b) = k.buildings.iter().find(|b| (b.x as f64 - x).hypot(b.z as f64 - z) < 0.5) {
+                n += 1;
+                worst = worst.max((b.base_h as f64 - l.base_h).abs());
+                assert_eq!((b.arch, b.seed), (l.arch, l.seed));
+            }
+        }
+        println!("FLOORS {n} buildings, off by up to {worst:.3} m");
+        assert!(n >= 3 && worst < 0.05);
     }
 
     /// Half way between two towns both are alive, and people drive over and come home again.
@@ -3284,7 +3516,11 @@ mod tests {
         let t = town(30.7, -109.9);
         let cam = t.hub.dir.scale(R_EARTH + t.sheet.nodes[0].h + 10.0);
         let mut out: [Vec<f32>; NUM_ACTOR_KINDS] = std::array::from_fn(|_| Vec::new());
-        t.emit(cam, cam, false, &mut out);
+        // What is behind the camera is left out, what is before it is not
+        t.emit(cam, t.hub.east, cam, false, &mut out);
+        let ahead: usize = out.iter().map(|o| o.len()).sum();
+        t.emit(cam, t.hub.east.neg(), cam, false, &mut out);
+        assert!(ahead > 0 && ahead < out.iter().map(|o| o.len()).sum());
         let n = |k: ActorKind| out[k as usize].len() / crate::living_city::ACTOR_INSTANCE_STRIDE;
         println!("AROUND cars={} people={}", n(ActorKind::Sedan), n(ActorKind::Pedestrian));
         assert!(n(ActorKind::Sedan) > 40 && n(ActorKind::Pedestrian) > 40);

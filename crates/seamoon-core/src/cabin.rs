@@ -823,7 +823,7 @@ impl Ride {
     }
 
     /// `(eye, view direction, up, distance of the camera behind the head)`.
-    pub fn camera(&self, c: &Carrier, third_person: bool) -> (DVec3, DVec3, DVec3, f64) {
+    pub fn camera(&self, c: &Carrier, third_person: bool, zoom: f64) -> (DVec3, DVec3, DVec3, f64) {
         let room = cabin(self.kind).unwrap();
         let (r, u, f) = c.axes();
         let h = heading(self.yaw);
@@ -834,9 +834,10 @@ impl Ride {
             // From behind the car
             let up = c.up;
             let view = view.sub(up.scale(0.12)).normalize();
-            let eye = c.pos.add(up.scale(2.0)).sub(view.scale(7.0));
+            let back = 7.0 * zoom;
+            let eye = c.pos.add(up.scale(2.0)).sub(view.scale(back));
             let low = c.pos.dot(up) + 0.7 - eye.dot(up);
-            return (eye.add(up.scale(low.max(0.0))), view, up, 7.0);
+            return (eye.add(up.scale(low.max(0.0))), view, up, back);
         }
         let eye = match self.seat {
             Some(i) => [self.at[0], room.seats[i].eye, self.at[2]],
@@ -897,7 +898,7 @@ mod tests {
         // The camera stays in the car
         for yaw in 0..12 {
             ride.yaw = yaw as f64 * 0.52;
-            let p = c.local(ride.camera(&c, true).0);
+            let p = c.local(ride.camera(&c, true, 1.0).0);
             assert!(p[0].abs() < 1.22 && p[2].abs() < 4.35 && (1.1..3.1).contains(&p[1]), "{p:?}");
         }
         ride.yaw = -std::f64::consts::FRAC_PI_2;

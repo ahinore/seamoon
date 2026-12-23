@@ -12,8 +12,9 @@ use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_net::{classify_settlement_tier, tangent_to_dir, SettlementTier};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
+use crate::town_shape::{in_belt, Shape};
 use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
-use crate::voxel_city::{classify_region_style, RegionStyle};
+use crate::regional::Culture;
 
 /// One settlement.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +32,8 @@ pub struct CityHubInfo {
     pub population: u32,
     /// Bearing of the industrial district in the hub's `(east, north)` frame: the lowest level ground around.
     pub industrial_angle: f64,
+    /// Outline on open ground.
+    pub shape: Shape,
     water: Water,
     elev: f64,
 }
@@ -187,6 +190,11 @@ fn survey(id: TileId) -> Option<Site> {
 /// No village or town stands closer than this to a city, nor closer than `TOWN_GAP_M` to a better-placed town.
 const GREEN_BELT_M: f64 = 3200.0;
 const TOWN_GAP_M: f64 = 2300.0;
+/// In the belts cities stand as close as this, and towns nestle up to them.
+const BELT_GAP_M: f64 = 3000.0;
+const BELT_TOWN_M: f64 = 2550.0;
+/// Cities of a belt within this distance grow towards each other.
+const BELT_REACH_M: f64 = 6000.0;
 
 /// Class of a site after competing with its neighbours: a plain does not turn into one endless city.
 fn tier_of(id: TileId) -> Option<SettlementTier> {
@@ -205,6 +213,15 @@ fn tier_of(id: TileId) -> Option<SettlementTier> {
                 p
             } else if p >= SettlementTier::City && leads(1) {
                 SettlementTier::City
+            } else if p >= SettlementTier::City && in_belt(s.dir) && {
+                // One of a chain of cities, if the greater ones leave it room
+                (-1..=1).all(|dy| (-1..=1).all(|dx| {
+                    (dx, dy) == (0, 0) || site((id.0, id.1 + dx, id.2 + dy)).map_or(true, |o| {
+                        o.rank < s.rank || o.potential() < SettlementTier::City || o.dir.dist(s.dir) * R_EARTH > BELT_GAP_M
+                    })
+                }))
+            } {
+                SettlementTier::City
             } else {
                 p.min(SettlementTier::Town)
             }
@@ -220,9 +237,47 @@ pub fn settlement(id: TileId) -> Option<CityHubInfo> {
     cached!(16384, TileId, id, Option<CityHubInfo>, found(id))
 }
 
+/// Radius (m), residents per km2 and place on the urban scale.
+fn size_of(tier: SettlementTier, q: f64) -> (f64, f64, f64) {
+    match tier {
+        SettlementTier::Metropolis => (1130.0 + 620.0 * (q - 0.72).max(0.0), 27_000.0, 0.70 + 0.2 * q),
+        SettlementTier::City => (800.0 + 420.0 * (q - 0.50).clamp(0.0, 0.5), 20_000.0, 0.46 + 0.14 * q),
+        SettlementTier::Town => (400.0 + 420.0 * (q - 0.24).clamp(0.0, 0.45), 4_300.0, 0.28 + 0.12 * q),
+        SettlementTier::Village => (190.0 + 420.0 * q.min(0.24), 1_150.0, 0.15 + 0.3 * q.min(0.24)),
+    }
+}
+
+/// The nearest cities of the belt, as far as they lie in different directions: bearing, and distance to the
+/// border with them in own radii.
+fn links_of(id: TileId, s: &Site, tier: SettlementTier, radius: f64) -> Vec<(f64, f64)> {
+    let mut links: Vec<(f64, f64)> = Vec::new();
+    if tier < SettlementTier::Town || !in_belt(s.dir) {
+        return links;
+    }
+    let (east, north) = hub_frame(s.dir);
+    let mut near: Vec<(f64, f64, f64)> = (0..25)
+        .filter_map(|i| {
+            let o = (id.0, id.1 + i % 5 - 2, id.2 + i / 5 - 2);
+            let (os, ot) = (site(o)?, tier_of(o)?);
+            let (x, z) = crate::city_plan::dir_to_tangent(s.dir, east, north, os.dir);
+            let d = x.hypot(z);
+            // `city_plan` draws the border in proportion to the radii
+            (o != id && ot >= SettlementTier::City && d < BELT_REACH_M).then(|| (d, z.atan2(x), d / (radius + size_of(ot, os.score()).0)))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, a, far) in near {
+        if links.iter().all(|l| (l.0 - a).cos() < 0.45) {
+            links.push((a, far));
+        }
+    }
+    links
+}
+
 fn found(id: TileId) -> Option<CityHubInfo> {
     let s = site(id)?;
     let tier = tier_of(id)?;
+    let belt = in_belt(s.dir);
     if tier < SettlementTier::City {
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -232,23 +287,21 @@ fn found(id: TileId) -> Option<CityHubInfo> {
                 }
                 let (Some(os), Some(ot)) = (site(o), tier_of(o)) else { continue };
                 let gap = os.dir.dist(s.dir) * R_EARTH;
-                if gap < if ot >= SettlementTier::City { GREEN_BELT_M } else if os.rank > s.rank { TOWN_GAP_M } else { 0.0 } {
+                if gap < if ot >= SettlementTier::City { if belt { BELT_TOWN_M } else { GREEN_BELT_M } } else if os.rank > s.rank { TOWN_GAP_M } else { 0.0 } {
                     return None;
                 }
             }
         }
     }
     let q = s.score();
-    let (radius, density, urban) = match tier {
-        SettlementTier::Metropolis => (1130.0 + 620.0 * (q - 0.72).max(0.0), 27_000.0, 0.70 + 0.2 * q),
-        SettlementTier::City => (800.0 + 420.0 * (q - 0.50).clamp(0.0, 0.5), 20_000.0, 0.46 + 0.14 * q),
-        SettlementTier::Town => (400.0 + 420.0 * (q - 0.24).clamp(0.0, 0.45), 4_300.0, 0.28 + 0.12 * q),
-        SettlementTier::Village => (190.0 + 420.0 * q.min(0.24), 1_150.0, 0.15 + 0.3 * q.min(0.24)),
-    };
+    let (radius, density, urban) = size_of(tier, q);
     debug_assert_eq!(classify_settlement_tier(urban), tier);
-    let people = std::f64::consts::PI * (radius * 1e-3).powi(2) * density * (0.6 + 0.4 * s.land) * (0.88 + 0.24 * hash3a(id.1, id.2, 71, 5));
+    // What they build towards each other comes on top
+    let shape = Shape::of(CityHubInfo::seed_of(id), tier as usize, s.industrial_angle, s.water == Water::Coast, &links_of(id, &s, tier, radius));
+    let people = shape.area / 0.92 * std::f64::consts::PI * (radius * 1e-3).powi(2) * density * (0.6 + 0.4 * s.land) * (0.88 + 0.24 * hash3a(id.1, id.2, 71, 5));
     let (east, north) = hub_frame(s.dir);
     Some(CityHubInfo {
+        shape,
         id,
         dir: s.dir,
         east,
@@ -265,12 +318,26 @@ fn found(id: TileId) -> Option<CityHubInfo> {
 
 impl CityHubInfo {
     pub fn seed(&self) -> i32 {
-        (self.id.0 as i32).wrapping_mul(73_856_093) ^ self.id.1.wrapping_mul(19_349_663) ^ self.id.2.wrapping_mul(83_492_791)
+        Self::seed_of(self.id)
+    }
+
+    fn seed_of(id: TileId) -> i32 {
+        (id.0 as i32).wrapping_mul(73_856_093) ^ id.1.wrapping_mul(19_349_663) ^ id.2.wrapping_mul(83_492_791)
+    }
+
+    /// Radius of the built-up area on open ground in one direction of the hub's `(east, north)` frame.
+    pub fn radius_towards(&self, angle: f64) -> f64 {
+        self.radius * self.shape.reach(angle)
     }
 
     /// Cities grow as neon megacities; towns and villages keep regional architecture.
     pub fn is_coastal(&self) -> bool {
         self.water == Water::Coast
+    }
+
+    /// The cultural sphere the settlement belongs to.
+    pub fn culture(&self) -> crate::regional::Culture {
+        crate::regional::culture_at(self.dir, hash3a(self.id.1, self.id.2, 88, self.seed()))
     }
 
     pub fn is_neon(&self) -> bool {
@@ -294,9 +361,7 @@ impl CityHubInfo {
     /// Name with the usual suffix: kanji place names in the Far East, transliterated ones elsewhere.
     pub fn name(&self) -> String {
         let r = |k: i32, n: usize| ((hash3a(self.id.1, self.id.2, k, self.seed()) * n as f64) as usize).min(n - 1);
-        let lat = self.dir.y.clamp(-1.0, 1.0).asin().to_degrees();
-        let lon = self.dir.z.atan2(self.dir.x).to_degrees();
-        let style = classify_region_style(lat, lon, self.elev, terrain_moisture(self.dir.x, self.dir.y, self.dir.z));
+        let culture = self.culture();
         let pick = |k: i32, words: &str| -> String {
             let w: Vec<&str> = words.split(' ').collect();
             w[r(k, w.len())].to_string()
@@ -306,7 +371,7 @@ impl CityHubInfo {
             SettlementTier::Town => "町",
             SettlementTier::Village => "村",
         };
-        if matches!(style, RegionStyle::EastAsian | RegionStyle::CyberNeon) {
+        if culture == Culture::Eastern {
             let tail = match self.water {
                 Water::Coast => "浜 浦 崎 津 湊 磯 潮 島",
                 Water::River => "川 瀬 橋 沢 江 淵 渡 洲",
@@ -317,16 +382,36 @@ impl CityHubInfo {
             let mid = if r(2, 10) < 4 { pick(3, "見 ヶ 之 井 美 沼 戸 倉 城 石 岩 尾") } else { String::new() };
             return format!("{head}{mid}{}{end}", pick(4, tail));
         }
-        let (a, b, c) = match style {
-            RegionStyle::Nordic | RegionStyle::AlpineHighland => (
+        let (a, b, c) = match culture {
+            Culture::Northern => (
                 "ヴァル ノル リン ハル スヴェ エル フィヨ グラン トル オス ベル ヘル ケル アル ロス ビョル",
                 "デ ム ン リ ゲ ダ ス",
                 "ハイム ベルク ストラ ヴィーク ダール フェルト ブルク ホルム ネス ヘイム",
             ),
-            RegionStyle::Mediterranean | RegionStyle::AridOasis => (
-                "サン アル カサ モン ラ・ ベラ マル ファ タジ ザ カル オア ミラ パル トレ シラ",
+            Culture::Desert => (
+                "アル ファ タジ ザ カル マル シラ ナジ サマ バス ハム ラシ イス ティム ダマ ケル",
                 "ラ ジ ディ ル マ リ ナ",
-                "ノーヴァ ザード ビア ドーラ マール ヴェント ネッロ バード リーナ カント",
+                "ザード バード ファーン カンド ディーン マーン ハーラ スーク アーバ ジール",
+            ),
+            Culture::Stepped => (
+                "テオ チチ トラ パレ ウシュ ティカ コパ クス マチ ショチ カラ オル ヤシュ シバ メシ トゥル",
+                "カ ティ ル マ チャ",
+                "ワカン イツァ テペック ンケ マル カル トラン パン ルコ チトラン",
+            ),
+            Culture::Southern => (
+                "マド タン ヴァラ カン ハイ デ チェン プラ ナガ スリ ラジ マハ インド ボロ ジャイ アナ",
+                "ラ ダ ニ ジャ ヴァ",
+                "プーラム ナガル プール ガンジ パッティ ジャヤ バード プトラ コタ プラム",
+            ),
+            Culture::Savanna => (
+                "トン ジェ ガオ ワガ ザン バマ クマ キン カノ ルサ ンゴ モプ アシャ マラ ウガ ビン",
+                "ブ ン バ ワ ド",
+                "クトゥ ンネ ドゥグ バブエ シ ビル ンバ サカ ラレ ボロ",
+            ),
+            Culture::Oceanic => (
+                "ワイ アオ トンガ ロト パペ ハナ マウ ラロ タウ ホノ コナ ウル ヌク ファレ ナン カイ",
+                "ロ ラ ア キ ナ",
+                "テア ランギ ルル キキ マトル ロア トンガ ポ モアナ アロファ",
             ),
             _ => (
                 "ウェスト イースト リバー ノース グリーン ストーン オーク メイプル レイク ブルー クリア シルバー サマー ハイ フォレ ブライト ゴールド レッド",
@@ -367,7 +452,14 @@ pub fn nearest_hub(hubs: &[CityHubInfo], p: DVec3) -> Option<(&CityHubInfo, f64)
 pub fn density_from_afar(hubs: &[CityHubInfo], p: DVec3, spacing: f64) -> f64 {
     hubs.iter()
         .map(|h| {
-            let t = h.dir.dist(p) * R_EARTH / (h.radius + spacing * 0.6);
+            let far = h.dir.dist(p) * R_EARTH;
+            let r = if far < h.radius * 3.0 {
+                let rel = p.sub(h.dir);
+                h.radius_towards(rel.dot(h.north).atan2(rel.dot(h.east)))
+            } else {
+                h.radius
+            };
+            let t = far / (r + spacing * 0.6);
             let peak = [0.35, 0.55, 0.85, 1.0][h.tier as usize];
             peak * (1.0 - crate::math::smoothstep(0.35, 1.25, t))
         })

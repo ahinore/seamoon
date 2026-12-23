@@ -1014,23 +1014,38 @@ pub fn stations_of(hub: &CityHubInfo) -> Vec<Station> {
             let (lo, hi) = hs.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
             lo > 23.0 && hi < 880.0 && hi - lo < 4.5
         };
-        let find = |ang: f64, dists: [f64; 4]| {
+        let find = |ang: f64, dists: [f64; 4], ok: &dyn Fn((f64, f64)) -> bool| {
             dists.iter().find_map(|&f| {
                 [0.0, 0.14, -0.14, 0.28, -0.28].iter().find_map(|da| {
+                    let r = if f > 0.5 && city { r * hub.shape.reach(ang + da).max(0.6) } else { r };
                     let (x, z) = ((ang + da).cos() * r * f, (ang + da).sin() * r * f);
-                    fits(x, z).then_some((x, z))
+                    (fits(x, z) && ok((x, z))).then_some((x, z))
                 })
             })
         };
         let near = if city { [0.14, 0.18, 0.11, 0.24] } else { [0.34, 0.42, 0.28, 0.52] };
-        let central = find(ind + std::f64::consts::FRAC_PI_2 * side, near).or_else(|| find(ind - std::f64::consts::FRAC_PI_2 * side, near));
+        let central = find(ind + std::f64::consts::FRAC_PI_2 * side, near, &|_| true).or_else(|| find(ind - std::f64::consts::FRAC_PI_2 * side, near, &|_| true));
         let Some(c) = central else { return Vec::new() };
         let dir = |a: (f64, f64), b: (f64, f64)| {
             let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-6);
             ((b.0 - a.0) / l, (b.1 - a.1) / l)
         };
+        // An outer station must not lie on the way of the trunk lines through Central
+        let off_line = |axis: (f64, f64), p: (f64, f64)| {
+            lines.iter().all(|g| {
+                let q = dir_to_tangent(hub.dir, hub.east, hub.north, g.dir);
+                let way = if hub.id < g.id {
+                    build_station_aligned_track(c, Some(axis), q, None, trunk_bow(hub, g))
+                } else {
+                    build_station_aligned_track(q, None, c, Some(axis), trunk_bow(g, hub))
+                };
+                way.iter().all(|w| (w.0 - p.0).hypot(w.1 - p.1) > 130.0)
+            })
+        };
         let (works, outer) = if city {
-            (find(ind, [0.84, 0.76, 0.92, 0.68]), find(ind + std::f64::consts::PI * 1.08, [0.62, 0.70, 0.54, 0.78]))
+            let works = find(ind, [0.84, 0.76, 0.92, 0.68], &|p| off_line(dir(c, p), p));
+            let outer = find(ind + std::f64::consts::PI * 1.08, [0.62, 0.70, 0.54, 0.78], &|p| off_line(dir(c, works.unwrap_or(p)), p));
+            (works, outer)
         } else {
             (None, None)
         };

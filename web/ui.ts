@@ -31,6 +31,10 @@ interface Item {
   choices: Choice[];
 }
 
+/** Camera distances offered in the menu, relative to the usual one. */
+const ZOOMS: [string, number][] = [['近い', 0.7], ['標準', 1], ['遠い', 1.7], ['とても遠い', 3]];
+const ZOOM_KEY = 'seamoon.camera';
+
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] => {
   const e = document.createElement(tag);
@@ -43,15 +47,15 @@ const distance = (km: number) => `${km < 100 ? km.toFixed(1) : Math.round(km).to
 
 const HELP: Record<number, [string, string][]> = {
   [MODE.fly]: [['W A S D', '前後左右に移動'], ['E / Q', '上昇・下降'], ['Shift', '加速'], ['ホイール', '速さの倍率'], ['Z / X', '傾ける'], ['クリック', 'マウスで見回す(Escで解除)']],
-  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ・段差を登る'], ['O', '車やバスに乗る・座る・降りる'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)']],
-  [MODE.buggy]: [['W / S', 'アクセル・ブレーキと後退'], ['A / D', 'ハンドル'], ['Space', 'ドリフト'], ['Shift', 'ターボ']],
-  [MODE.plane]: [['W / S', '機首を下げる・上げる'], ['A / D', '傾けて旋回'], ['E / Q', '推力を増やす・減らす'], ['Z / X', 'ラダー'], ['Shift', 'アフターバーナー']],
+  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ・段差を登る'], ['O', '車やバスに乗る・座る・降りる'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)'], ['ホイール , .', 'カメラの距離']],
+  [MODE.buggy]: [['W / S', 'アクセル・ブレーキと後退'], ['A / D', 'ハンドル'], ['Space', 'ドリフト'], ['Shift', 'ターボ'], ['ホイール , .', 'カメラの距離']],
+  [MODE.plane]: [['W / S', '機首を下げる・上げる'], ['A / D', '傾けて旋回'], ['E / Q', '推力を増やす・減らす'], ['Z / X', 'ラダー'], ['Shift', 'アフターバーナー'], ['ホイール , .', 'カメラの距離']],
 };
 const TOUCH_HELP: Record<number, [string, string][]> = {
   [MODE.fly]: [['左の円', '前後左右に移動'], ['画面をなぞる', '見回す'], ['右のボタン', '上昇・下降・加速']],
-  [MODE.walk]: [['左の円', '歩く'], ['画面をなぞる', '見回す'], ['右のボタン', 'ジャンプ・走る'], ['下に出るボタン', '乗る・座る・降りる']],
-  [MODE.buggy]: [['左の円', 'アクセルとハンドル'], ['右のボタン', 'ドリフト・ブレーキ・ターボ']],
-  [MODE.plane]: [['左の円', '機首の上下と旋回'], ['右のボタン', '推力・アフターバーナー']],
+  [MODE.walk]: [['左の円', '歩く'], ['画面をなぞる', '見回す'], ['右のボタン', 'ジャンプ・走る'], ['下に出るボタン', '乗る・座る・降りる'], ['2本指でつまむ', 'カメラの距離']],
+  [MODE.buggy]: [['左の円', 'アクセルとハンドル'], ['右のボタン', 'ドリフト・ブレーキ・ターボ'], ['2本指でつまむ', 'カメラの距離']],
+  [MODE.plane]: [['左の円', '機首の上下と旋回'], ['右のボタン', '推力・アフターバーナー'], ['2本指でつまむ', 'カメラの距離']],
 };
 const HINT: Record<number, string> = {
   [MODE.fly]: 'WASD 移動 ・ E/Q 上昇下降 ・ Shift 加速 ・ クリックで見回す',
@@ -78,6 +82,10 @@ export class Ui {
 
   constructor(private readonly host: UiHost) {
     this.pad = host.touch;
+    try {
+      const k = Number(localStorage.getItem(ZOOM_KEY));
+      if (k > 0) host.engine.set_cam_zoom(k);
+    } catch { /* no storage: start at the usual distance */ }
     document.body.classList.toggle('show-pad', this.pad);
     this.buildMenu();
     for (const b of document.querySelectorAll<HTMLButtonElement>('#modes button')) {
@@ -122,6 +130,16 @@ export class Ui {
     });
   }
 
+  /** Move the camera behind the craft nearer (below 1) or farther away. */
+  zoomBy(f: number) { this.zoomTo(this.host.engine.cam_zoom() * f); }
+
+  private zoomTo(k: number) {
+    this.host.engine.set_cam_zoom(k);
+    try {
+      localStorage.setItem(ZOOM_KEY, this.host.engine.cam_zoom().toFixed(3));
+    } catch { /* only for this visit then */ }
+  }
+
   private setMode(m: number) {
     const { engine } = this.host;
     const now = engine.mode_id();
@@ -162,7 +180,7 @@ export class Ui {
         { label: '車', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
         { label: '飛行機', key: 'C', code: 'KeyC', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.plane, run: swap(MODE.plane) }] },
         { label: '車と飛行機を切り替え', key: 'G', code: 'KeyG', choices: [{ label: '変形', run: () => { if (!this.travelling) e.transform_craft(); } }] },
-        { label: '移動の速さ', key: 'ホイール', choices: [
+        { label: '自由飛行の速さ', key: 'ホイール', choices: [
           { label: '半分', run: () => e.adjust_speed_mult(0.5) },
           { label: '2倍', run: () => e.adjust_speed_mult(2) },
         ] },
@@ -172,6 +190,12 @@ export class Ui {
           { label: '後ろから', on: () => e.third_person(), run: () => { if (!e.third_person()) e.toggle_third_person(); } },
           { label: '本人の目', on: () => !e.third_person(), run: () => { if (e.third_person()) e.toggle_third_person(); } },
         ] },
+        { label: '後ろからの距離', key: ', .', choices: ZOOMS.map(([label, k]) => ({
+          label,
+          // The nearest one on offer
+          on: () => ZOOMS.reduce((a, b) => (Math.abs(Math.log(b[1] / e.cam_zoom())) < Math.abs(Math.log(a[1] / e.cam_zoom())) ? b : a))[1] === k,
+          run: () => { if (!e.third_person()) e.toggle_third_person(); this.zoomTo(k); },
+        })) },
         { label: '地図', key: 'M', code: 'KeyM', cycle: () => h.navMap.toggle(), choices: ['なし', '小', '大'].map((label, i) => ({
           label, on: () => h.navMap.mapSize() === i, run: () => h.navMap.setSize(i),
         })) },
@@ -221,6 +245,11 @@ export class Ui {
     if (code === 'Escape' || code === 'Tab') {
       if (code === 'Escape' && !this.open) return false;
       this.show(this.open ? null : 'menu');
+      return true;
+    }
+    if (code === 'Comma' || code === 'Period') {
+      this.zoomBy(code === 'Comma' ? 0.8 : 1.25);
+      this.sync();
       return true;
     }
     const it = this.items.find((i) => i.code === code);

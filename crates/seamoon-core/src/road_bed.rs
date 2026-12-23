@@ -258,6 +258,8 @@ mod tests {
             let worst = over.iter().copied().fold(f64::MIN, f64::max);
             println!("BURIED {name} L{level}: {:.2}% of {}, worst {worst:.2} m, {} tiles", n * 100.0, over.len(), drawn.0.len());
             if n > share || worst > depth {
+                let i = over.iter().position(|o| *o == worst).unwrap();
+                println!("  worst at {:.6},{:.6}", pts[i].0.y.asin().to_degrees(), pts[i].0.z.atan2(pts[i].0.x).to_degrees());
                 bad.push(format!("{name} at L{level}: {:.2}% buried, up to {worst:.2} m", n * 100.0));
             }
         }
