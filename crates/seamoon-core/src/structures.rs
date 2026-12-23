@@ -28,6 +28,7 @@ mod mat {
     pub const SOLAR: f32 = 6.0;
     pub const CITY_FLOOR: f32 = 7.0;
     pub const BEACON: f32 = 8.0;
+    /// This and above: signs, see `Sign::code`.
     pub const TEXT: f32 = 16.0;
 }
 
@@ -520,11 +521,11 @@ impl Structure {
                             b.add_box(xs - 0.2, xs + 0.2, y, y + 5.0, zc - 14.0, zc + 14.0, [0.95, 0.62, 0.30], mat::GLOW);
                         }
                     } else {
-                        let word = (r.at(300 + i, s as i32) * 16.0) as usize % 16;
-                        let len = crate::neon_city::SIGN_WORDS[word].chars().count() as f64;
+                        let s1 = crate::signs::Sign::new(crate::interior::Facility::Market, crate::signs::Place::Screen, 0, true, [r.at(300 + i, s as i32) * 0.6, 0.0, r.at(301 + i, 5)]);
+                        let len = s1.chars();
                         let half = (3.2 * len).min(15.0);
-                        let id = 1000.0 + 10.0 * word as f32 + (r.at(301 + i, 5) * 6.0).floor() as f32;
-                        b.add_panel(s * (w - 0.5), zc, 17.0, 17.0 + 2.0 * half / len, nrm, half, id, mat::TEXT);
+                        let (id, look) = s1.code(true);
+                        b.add_panel(s * (w - 0.5), zc, 17.0, 17.0 + 2.0 * half / len, nrm, half, id, look);
                     }
                     // Cargo stacked under the mezzanine
                     for c in 0..3 {

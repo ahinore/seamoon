@@ -46,6 +46,9 @@ pub struct TileScatter {
     pub neon_seed: i32,
     /// Continuous 3D railway track polylines inside this cell for running articulated voxel trains!
     pub rail_tracks: Vec<RailTrackPath>,
+    /// Street furniture, garden and roof items (see `furniture`), sorted into blocks.
+    pub items: Vec<f32>,
+    pub item_blocks: Vec<crate::furniture::ItemBlock>,
     /// 3D dynamic night light emitters (`[rel_x, rel_y, rel_z, kind_pack]`) relative to `cell_center`!
     pub prop_lights: Vec<[f32; 4]>,
     /// Compact 3D road deck, viaduct guardrail & building collider for Buggy physics!
@@ -57,11 +60,11 @@ pub struct TileScatter {
 impl TileScatter {
     /// Build this cell's sign / skybridge / cable mesh; also registers its street-level neon lights.
     pub fn build_neon(&mut self, cell_center: DVec3, mobile: bool) -> (Vec<f32>, Vec<u32>) {
-        if self.neon_lots.lots.is_empty() {
+        if self.neon_lots.lots.is_empty() && self.neon_lots.plain.is_empty() {
             return Default::default();
         }
         let c = &self.collider;
-        let max_verts = if mobile { 16_000 } else { 90_000 };
+        let max_verts = if mobile { 45_000 } else { 150_000 };
         let m = build_neon_megastructures(&self.neon_lots, c.up, cell_center, c.east, c.north, self.neon_seed, max_verts);
         self.prop_lights.extend(m.lights);
         self.neon_lots = LotGrid::default();
@@ -83,6 +86,8 @@ impl Default for TileScatter {
             neon_lots: LotGrid::default(),
             neon_seed: 0,
             rail_tracks: Vec::new(),
+            items: Vec::new(),
+            item_blocks: Vec::new(),
             prop_lights: Vec::new(),
             collider: CellRoadCollider::default(),
             tree_count: 0,
@@ -310,13 +315,18 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let plans = terrain_cache.plans.clone();
     let mut neon_lots = LotGrid::default();
     let mut placed_footprints = lm_footprints.clone();
+    let mut sites: Vec<crate::furniture::Site> = Vec::new();
+    let mut parks: Vec<crate::furniture::ParkSite> = Vec::new();
+    let mut park_trees: Vec<(f64, f64)> = Vec::new();
     // `(door x, z, parent street)`
     let mut pending_alleys: Vec<(f64, f64, Kerb)> = Vec::new();
     let max_alleys: usize = if mobile { 48 } else { 140 };
     for plan in &plans {
         let neon = plan.hub.is_neon();
         let culture = plan.hub.culture();
-        neon_lots.culture = if neon { culture as u8 } else { neon_lots.culture };
+        if neon || neon_lots.lots.is_empty() {
+            neon_lots.culture = culture as u8;
+        }
         for l in &plan.lots().list {
             let bd = plan.dir_at(l.x, l.z);
             if !in_cell(bd) || (mobile && l.row > (plan.hub.tier == SettlementTier::Metropolis) as u8) {
@@ -387,6 +397,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     continue;
                 }
                 LotKind::Park => {
+                    parks.push([bx, bz, fwd_x, fwd_z]);
+                    road_net.add_lawn(cell_center, cd, bx, bz, (fwd_x, fwd_z), 8.4);
                     for pi in 0..if mobile { 2 } else { 4 } {
                         let rnd = |k: i32| hash3a((l.x * 7.0) as i32, (l.z * 7.0) as i32, pi * 16 + k, seed_base);
                         let (x, z) = (bx + (rnd(0) - 0.5) * 15.0, bz + (rnd(1) - 0.5) * 15.0);
@@ -409,6 +421,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         ]);
                         out.tree_count += 1;
                         placed_footprints.push((x, z, 4.2));
+                        park_trees.push((x, z));
                         cyl_colliders.push(CylinderCollider {
                             x: x as f32, z: z as f32, radius: (crown_w * 0.10).clamp(0.45, 1.05) as f32,
                             base_h: (th - 1.5) as f32, top_h: (th + trunk_h) as f32,
@@ -481,7 +494,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 }
             }
             // Stand on the highest corner; the plinth reaches down on the others
-            let mut lot = NeonLot { x: bx, z: bz, width, height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false };
+            let mut lot = NeonLot { x: bx, z: bz, width, height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false, zone: l.zone as u8, seed: l.r_size as f32, drop: 0.0 };
             let (mut lo, mut hi) = (ground(bd), ground(bd));
             for (x, z) in lot.corners(0.3) {
                 let h = ground(dir_of(x, z));
@@ -492,6 +505,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 continue;
             }
             let anchor_h = hi + 0.06;
+            {
+                let f = width * 0.5 + 0.6;
+                lot.drop = (anchor_h - ground(dir_of(bx + fwd_x * f, bz + fwd_z * f))).max(0.0);
+            }
             let bwp = bd.scale(R_EARTH + anchor_h);
             let spec = EnterableSpec::from_dims(width, height, l.zone as u8, l.arch);
             let (entry_drop, ramp_len) = compute_entry_ramp(bwp, l.rot, spec.half_d, spec.floor_y);
@@ -510,10 +527,18 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             }
             out.building_count += 1;
             placed_footprints.push((bx, bz, width * if neon { 0.5 } else { 0.70 }));
+            lot.base_h = anchor_h;
+            sites.push(crate::furniture::Site {
+                lot,
+                neon,
+                hull: [spec.half_w, spec.half_d, spec.half_d + 1.15 + ramp_len],
+                deck: crate::regional::deck(arch).filter(|_| crown.is_none()).map(|(y, w)| (height * y, width * w * 0.5)),
+            });
             if neon {
-                lot.base_h = anchor_h;
                 lot.roofed = crown.is_some();
                 neon_lots.push(lot);
+            } else if (l.arch as usize) < crate::voxel_city::NUM_ENTERABLE_ARCHETYPES && !matches!(l.arch, 5 | 6 | 8) {
+                neon_lots.plain.push(lot);
             }
             bldg_colliders.push(BuildingCollider {
                 x: bx as f32, z: bz as f32, width: width as f32, rot: l.rot as f32, base_h: anchor_h as f32,
@@ -531,6 +556,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         }
     }
 
+    let mut decked = vec![false; road_net.lot_edges.len()];
     if !neon_lots.lots.is_empty() {
         // Raised pedestrian decks above the pavements of the busiest streets
         for (i, e) in road_net.lot_edges.iter().enumerate() {
@@ -547,6 +573,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             if under_skyway || hash3a(i as i32, 3, 17, seed_base) > 0.88 {
                 continue;
             }
+            decked[i] = true;
             neon_lots.walks.push(crate::neon_city::WalkDeck {
                 a: [e.x0, e.z0, ground(dir_of(e.x0, e.z0))],
                 b: [e.x1, e.z1, ground(dir_of(e.x1, e.z1))],
@@ -554,9 +581,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 crossing: hash3a(i as i32, 4, 19, seed_base) < 0.4,
             });
         }
-        out.neon_lots = neon_lots;
-        out.neon_seed = seed_base;
     }
+    out.neon_lots = neon_lots;
+    out.neon_seed = seed_base;
 
     for (x0, z0, k) in pending_alleys {
         let (x1, z1) = k.walk();
@@ -715,7 +742,50 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         out.prop_verts = pv;
         out.prop_indices = pi;
         out.prop_lights.extend(pl);
+        // Car parks, stations and the like keep their ground; so do the signs just set up
+        let mut solids = lm_footprints.clone();
+        solids.extend(p_cols.iter().map(|c| (c.x as f64, c.z as f64, 0.5)));
         cyl_colliders.extend(p_cols);
+        let zone_at = |x: f64, z: f64| {
+            let d = dir_of(x, z);
+            let zone = crate::street_props::prop_zone(&terrain_cache, d).filter(|_| in_cell(d))?;
+            Some((zone as u8, terrain_cache.town(d).2.is_some_and(|p| p.hub.is_neon())))
+        };
+        // Natural heights come from a grid filled in as needed: most of the work would be asking for them
+        let side = (half_cell_m * 2.4 / FINE_M) as usize + 2;
+        let heights = vec![std::cell::Cell::new(f32::NAN); side * side];
+        let soil = |x: f64, z: f64| {
+            let (u, v) = (x / FINE_M + side as f64 * 0.5, z / FINE_M + side as f64 * 0.5);
+            let (i, j) = ((u.max(0.0) as usize).min(side - 2), (v.max(0.0) as usize).min(side - 2));
+            let node = |i: usize, j: usize| {
+                let c = &heights[j * side + i];
+                if c.get().is_nan() {
+                    let d = dir_of((i as f64 - side as f64 * 0.5) * FINE_M, (j as f64 - side as f64 * 0.5) * FINE_M);
+                    c.set(terrain_height(d.x, d.y, d.z, FINE_M) as f32);
+                }
+                c.get() as f64
+            };
+            let (a, b) = (u - i as f64, v - j as f64);
+            let raw = (node(i, j) * (1.0 - a) + node(i + 1, j) * a) * (1.0 - b) + (node(i, j + 1) * (1.0 - a) + node(i + 1, j + 1) * a) * b;
+            bed.grade(x, z, raw, FINE_M)
+        };
+        
+        let f = crate::furniture::furnish(
+            &road_net, cd, cell_center, seed_base, mobile, &soil, &zone_at, &sites, &parks, &solids, &park_trees, &|i| decked[i],
+            &|x, z, r| rail.is_clear_of_rails(x, z, r, 1.0),
+        );
+        out.items = f.items;
+        out.item_blocks = f.blocks;
+        out.prop_lights.extend(f.lights);
+        cyl_colliders.extend(f.colliders);
+        for (i, &[x, z, h, tall]) in f.trees.iter().enumerate() {
+            let d = dir_of(x, z);
+            let p = d.scale(R_EARTH + h - 0.15).sub(cell_center);
+            let v = hash3a(i as i32, 9, 91, seed_base);
+            out.trees.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, (tall * (0.62 + 0.12 * v)) as f32, tall as f32, (v * 6.28) as f32, (0.3 + 0.7 * v) as f32, 0.0]);
+            out.tree_count += 1;
+            cyl_colliders.push(CylinderCollider { x: x as f32, z: z as f32, radius: 0.3, base_h: (h - 1.5) as f32, top_h: (h + tall) as f32 });
+        }
     }
 
     // Merge railway pier / catenary / crossing-mast cylinders, station boxes, Mall OBBs & track barriers!

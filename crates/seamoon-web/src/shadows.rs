@@ -19,7 +19,7 @@ use web_sys::{
 use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
 use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart};
 use crate::gpu_tiles::GpuTileLayer;
-use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_terrain_vs};
+use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_item_vs, shadow_terrain_vs};
 
 pub const CASCADE_COUNT: usize = 3;
 pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
@@ -44,6 +44,8 @@ pub struct ShadowCascades {
     u_hero_offset: Option<WebGlUniformLocation>,
     actor_prog: WebGlProgram,
     u_actor_vp: Option<WebGlUniformLocation>,
+    item_prog: WebGlProgram,
+    u_item_vp: Option<WebGlUniformLocation>,
 
     saved_snap_body: [DVec3; CASCADE_COUNT],
     saved_sun: [DVec3; CASCADE_COUNT],
@@ -120,6 +122,9 @@ impl ShadowCascades {
         let hero_prog = link_program(gl, &hero_shadow_vs(), &fs, "shadow_hero")?;
         let actor_prog = link_program(gl, &shadow_actor_vs(), &fs, "shadow_actor")?;
         bind_ubo_block(gl, &actor_prog, "FrameUBO", 0);
+        let item_prog = link_program(gl, &shadow_item_vs(), &fs, "shadow_items")?;
+        bind_ubo_block(gl, &item_prog, "FrameUBO", 0);
+        let u_item_vp = gl.get_uniform_location(&item_prog, "uLightVP");
 
         let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
         let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
@@ -148,6 +153,8 @@ impl ShadowCascades {
             u_hero_offset,
             actor_prog,
             u_actor_vp,
+            item_prog,
+            u_item_vp,
             saved_snap_body: [DVec3::ZERO; CASCADE_COUNT],
             saved_sun: [DVec3::Y; CASCADE_COUNT],
             saved_l_right: [DVec3::X; CASCADE_COUNT],
@@ -367,6 +374,11 @@ impl ShadowCascades {
                             draw_calls += scatter.hero_buildings.draw(gl, HeroPart::Opaque, None, self.u_hero_offset.as_ref());
                         }
                         draw_calls += scatter.draw_cells(gl, CellLayer::Landmarks, self.u_hero_offset.as_ref(), r + 1300.0, None);
+                    }
+                    if c == 0 && quality >= 1 && scatter.items.count > 0 {
+                        gl.use_program(Some(&self.item_prog));
+                        gl.uniform_matrix4fv_with_f32_array(self.u_item_vp.as_ref(), false, &l_vp_draw.0);
+                        draw_calls += scatter.items.draw_shadow(gl);
                     }
                     let near_trees = scatter.total_tree_count() > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;

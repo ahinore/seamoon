@@ -189,6 +189,8 @@ pub fn encode_cell(b: &CellBuild) -> Vec<u8> {
     w.slice(&d.trees);
     d.voxel_buildings.iter().for_each(|v| w.slice(v));
     w.slice(&d.prop_lights);
+    w.slice(&d.items);
+    w.slice(&d.item_blocks);
     w.one(d.rail_tracks.len());
     for t in &d.rail_tracks {
         w.one((t.route_id, t.total_len, t.stop_start_m, t.stop_end_m, t.is_freight, t.run));
@@ -221,6 +223,8 @@ pub unsafe fn decode_cell(bytes: &[u8]) -> CellBuild {
         *v = r.vec();
     }
     data.prop_lights = r.vec();
+    data.items = r.vec();
+    data.item_blocks = r.vec();
     for _ in 0..r.one::<usize>() {
         let (route_id, total_len, stop_start_m, stop_end_m, is_freight, run) = r.one();
         data.rail_tracks.push(RailTrackPath { route_id, total_len, stop_start_m, stop_end_m, is_freight, run, pts: r.vec() });
@@ -263,6 +267,7 @@ pub fn encode_town(t: &TownSheet) -> Vec<u8> {
     w.slice(&t.lots);
     w.slice(&t.vias);
     w.slice(&t.yards);
+    w.slice(&t.lawns);
     w.slice(&t.bays);
     w.slice(&t.stations);
     w.slice(&t.lines);
@@ -287,6 +292,7 @@ pub unsafe fn decode_town(bytes: &[u8]) -> TownSheet {
         lots: r.vec(),
         vias: r.vec(),
         yards: r.vec(),
+        lawns: r.vec(),
         bays: r.vec(),
         stations: r.vec(),
         lines: r.vec(),
@@ -320,6 +326,7 @@ mod tests {
         assert!(a.is_city && b.is_city && a.center == b.center);
         assert_eq!(a.data.voxel_buildings, b.data.voxel_buildings);
         assert_eq!(a.data.prop_lights, b.data.prop_lights);
+        assert!(a.data.items == b.data.items && a.data.items.len() > 8 * 1000 && a.data.item_blocks.len() == b.data.item_blocks.len());
         assert_eq!(a.data.rail_tracks.len(), b.data.rail_tracks.len());
         let (c, d) = (&a.data.collider, &b.data.collider);
         assert_eq!(c.segments.len(), d.segments.len());

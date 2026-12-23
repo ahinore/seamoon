@@ -202,6 +202,8 @@ pub struct WebGlRenderer {
     hero_glass_prog: WebGlProgram,
     road_prog: WebGlProgram,
     prop_prog: WebGlProgram,
+    item_prog: WebGlProgram,
+    u_item_fade: Option<WebGlUniformLocation>,
     structures: crate::gpu_structures::GpuStructures,
     actor_prog: WebGlProgram,
     dust_prog: WebGlProgram,
@@ -343,7 +345,8 @@ impl WebGlRenderer {
         let hero_bldg_prog = link_program(&gl, &hero_vs_src, &bldg_fs_src, "hero_buildings")?;
         let hero_glass_prog = link_program(&gl, &hero_vs_src, &hero_glass_fs(), "hero_glass")?;
         let road_prog = link_program(&gl, &road_vs(), &road_fs(), "roads")?;
-        let prop_prog = link_program(&gl, &prop_vs(), &prop_fs(), "street_props")?;
+        let prop_prog = link_program(&gl, &prop_vs(false), &prop_fs(), "street_props")?;
+        let item_prog = link_program(&gl, &prop_vs(true), &prop_fs(), "street_items")?;
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
         let dust_prog = link_program(&gl, &dust_vs(), &dust_fs(), "tire_dust")?;
@@ -358,15 +361,15 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
-        for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog] {
+        for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &actor_prog] {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
@@ -389,7 +392,9 @@ impl WebGlRenderer {
         set_samplers(&hero_glass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
         set_samplers(&road_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&ap_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
-        set_samplers(&prop_prog, &[("uSignAtlas", 9), ("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        for p in [&prop_prog, &item_prog] {
+            set_samplers(p, &[("uSignAtlas", 9), ("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        }
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
@@ -428,6 +433,7 @@ impl WebGlRenderer {
         let u_road_offset = gl.get_uniform_location(&road_prog, "uCellOffset");
         let u_sea_wave = gl.get_uniform_location(&sea_prog, "uWave");
         let u_prop_fade = gl.get_uniform_location(&prop_prog, "uFadeRange");
+        let u_item_fade = gl.get_uniform_location(&item_prog, "uFadeRange");
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
@@ -438,7 +444,7 @@ impl WebGlRenderer {
 
         let frame_ubo = gl.create_buffer().ok_or("create_buffer FrameUBO failed")?;
         let ap_rt = RgbaRenderTarget::new(&gl, 1024, 96, &caps)?;
-        let sign_atlas = build_sign_atlas(&gl, &seamoon_core::neon_city::SIGN_WORDS)?;
+        let sign_atlas = build_sign_atlas(&gl)?;
         let ubo_data = [0.0f32; 56];
         upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &frame_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 0, Some(&frame_ubo));
@@ -563,6 +569,8 @@ impl WebGlRenderer {
             hero_glass_prog,
             road_prog,
             prop_prog,
+            item_prog,
+            u_item_fade,
             structures,
             actor_prog,
             dust_prog,
@@ -717,6 +725,7 @@ impl WebGlRenderer {
         let t_frame_start = js_sys::Date::now();
         self.governor.begin_frame(t_frame_start);
 
+        let walking = (sim.mode == FlightMode::Walk && sim.ride.is_none() && !sim.on_moon).then_some(sim.walker.pos_abs);
         let gl = &self.gl;
         let w = self.scene_rt.width;
         let h = self.scene_rt.height;
@@ -968,6 +977,10 @@ impl WebGlRenderer {
         }
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.city_light_ubo, &self.city_light_ubo_data);
 
+        let view = ViewCull::new(cam_rel, right, cam_up, fwd, fov_y, aspect);
+        let item_scale = if self.mobile { 0.65 } else { 1.0 };
+        self.scatter.gather_items(gl, cam_rel.to_f32(), item_scale, &view);
+
         // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(
             gl,
@@ -1125,7 +1138,6 @@ impl WebGlRenderer {
         }
 
         // 4d0. Static per-cell meshes: streets & viaducts, streetscape props, landmarks, neon megastructures
-        let view = ViewCull::new(cam_rel, right, cam_up, fwd, fov_y, aspect);
         gl.use_program(Some(&self.road_prog));
         draw_calls += self.scatter.draw_cells(gl, CellLayer::Roads, self.u_road_offset.as_ref(), 9500.0, Some(&view));
         gl.use_program(Some(&self.prop_prog));
@@ -1138,6 +1150,9 @@ impl WebGlRenderer {
             gl.uniform2f(self.u_prop_fade.as_ref(), near * s, far * s);
             draw_calls += self.scatter.draw_cells(gl, layer, self.u_prop_offset.as_ref(), far as f64 * s as f64, Some(&view));
         }
+
+        gl.use_program(Some(&self.item_prog));
+        draw_calls += self.scatter.items.draw(gl, self.u_item_fade.as_ref(), item_scale);
 
         // 4d0c. Instanced Living-City Voxel Cars, Buses, Trucks, Multi-Car Trains, Walking Pedestrians
         //       & 3rd-Person Player Voxel Buggy / Voxel Airplane!
@@ -1164,6 +1179,7 @@ impl WebGlRenderer {
         if self.scatter.total_building_count() > 0 {
             let (h_in, h_out) = GpuScatterSystem::hero_lod_dist(self.mobile, self.quality);
             if self.scatter.hero_buildings.count() > 0 {
+                self.scatter.hero_buildings.follow(gl, walking);
                 gl.use_program(Some(&self.hero_bldg_prog));
                 gl.uniform1f(self.u_hero_bldg_far.as_ref(), -1.0); // complementary IGN mask `[1 - heroAlpha, 1)`!
                 gl.uniform2f(self.u_hero_bldg_fade.as_ref(), h_in, h_out);

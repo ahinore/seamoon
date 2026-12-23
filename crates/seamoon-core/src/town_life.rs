@@ -16,7 +16,7 @@ use std::f64::consts::TAU;
 use crate::cabin::{Carrier, RideId};
 use crate::station::WAIT_X;
 use crate::city_plan::LotKind;
-use crate::indoors::Room;
+use crate::indoors::{uniform, Room};
 use crate::interior::Act;
 use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
 use crate::math::DVec3;
@@ -105,6 +105,8 @@ pub struct Resident {
     /// When they came there.
     since: f64,
     next: Place,
+    /// The hour they move on; older entries of the queue are void.
+    wake: f64,
     dress: crate::person::Look,
     /// Guests: their town and number there.
     origin: Option<(TownId, u32)>,
@@ -551,10 +553,17 @@ impl TownLife {
             };
             // `rnd` has 24 good bits
             let look = ((self.rnd() * 65536.0) as u32) << 16 | (self.rnd() * 65536.0) as u32;
-            let dress = crate::person::dress(look, matches!(role, Role::Worker { .. }), role == Role::Home && !has_car && look % 3 == 0);
+            let mut dress = crate::person::dress(look, matches!(role, Role::Worker { .. }), role == Role::Home && !has_car && look % 3 == 0);
+            if let (Role::Worker { .. }, Place::Lot(w)) = (role, work) {
+                let l = &self.sheet.lots[w as usize];
+                if l.walk_in() {
+                    dress = uniform(l.facility(), dress);
+                }
+            }
+
             self.people.push(Resident {
                 home, work, role, look, dress,
-                at: Place::Lot(home), since: -1e3, next: Place::Lot(home),
+                at: Place::Lot(home), since: -1e3, next: Place::Lot(home), wake: 0.0,
                 car: if driver { CarAt::Road } else { bay.map_or(CarAt::None, CarAt::Bay) }, trip: None, origin: None, abroad: None,
             });
             self.new_car(half);
@@ -767,7 +776,12 @@ impl TownLife {
         self.people[id as usize].next = next;
         // Arriving in the middle of things, not everybody has just come in
         let stay = if first && stay < 3.0 && at != work { stay * q } else { stay };
-        self.queue.push(Wake(self.hour + stay.max(0.01), id));
+        self.wake(id, self.hour + stay.max(0.01));
+    }
+
+    fn wake(&mut self, id: u32, hour: f64) {
+        self.people[id as usize].wake = hour;
+        self.queue.push(Wake(hour, id));
     }
 
     /// Somewhere in another town: by car if there is one, else by train.
@@ -1183,11 +1197,18 @@ impl TownLife {
         [l.x + l.fwd.1 * r + l.fwd.0 * f, l.z - l.fwd.0 * r + l.fwd.1 * f, y.height(r, f) + 0.17]
     }
 
-    /// Somebody at work outdoors: position, heading, and whether they are walking.
+    /// Height of a park's ground.
+    fn lawn(&self, lot: u32, x: f64, z: f64) -> f64 {
+        let l = &self.sheet.lots[lot as usize];
+        let q = l.to_inside([x, z, 0.0]);
+        self.sheet.lawns[l.lawn as usize].at(q[0], q[2])
+    }
+
+    /// Somebody at work outdoors, or strolling in a park: position, heading, and whether they are walking.
     fn at_work_outdoors(&self, id: u32, lot: u32) -> ([f64; 3], P2, bool) {
         const TURN_S: f64 = 38.0;
         let l = &self.sheet.lots[lot as usize];
-        let kind = self.sheet.yards[l.yard as usize].kind;
+        let kind = (l.yard != NONE).then(|| self.sheet.yards[l.yard as usize].kind);
         let me = &self.people[id as usize];
         // Everybody at their own rhythm
         let t = ((self.t - me.since) / TURN_S).max(0.0) * (0.8 + 0.4 * (me.look & 255) as f64 / 255.0);
@@ -1196,30 +1217,46 @@ impl TownLife {
             if k < 0 {
                 // In through the gate
                 self.sheet.lots[lot as usize].door
-            } else {
+            } else if let Some(kind) = kind {
                 let (r, f) = kind.work_point(id, k);
                 self.in_yard(l.yard, r, f)
+            } else {
+                // Under the trees, on the side towards the street
+                let h = |s: i32| hash3a(id as i32, k, s, 77);
+                l.from_inside([9.0 * (h(1) - 0.5), 0.0, 5.5 * h(2)])
             }
         };
         let (a, b) = (point(n as i32 - 1), point(n as i32));
         let u = ((t - n) / 0.7).min(1.0);
         let d = unit(b[0] - a[0] + 1e-4, b[1] - a[1]);
-        ([lerp(a[0], b[0], u), lerp(a[1], b[1], u), lerp(a[2], b[2], u)], d, u < 1.0)
+        let (x, z) = (lerp(a[0], b[0], u), lerp(a[1], b[1], u));
+        ([x, z, if kind.is_some() { lerp(a[2], b[2], u) } else { self.lawn(lot, x, z) }], d, u < 1.0)
     }
 
     /// From where somebody is on a plot to the pavement.
     fn step_out(&self, id: u32, lot: u32, path: &mut Vec<Stop>) {
         let l = &self.sheet.lots[lot as usize];
-        if l.yard != NONE && self.people[id as usize].at == Place::Lot(lot) {
+        let here = self.people[id as usize].at == Place::Lot(lot);
+        if here && self.outdoors(lot) {
             let p = self.at_work_outdoors(id, lot).0;
             path.push(Stop { x: p[0], z: p[1], h: p[2], gate: 0 });
+            if l.kind == LotKind::Park {
+                // Over the grass, up and down with it
+                let n = ((l.door[0] - p[0]).hypot(l.door[1] - p[1]) / 1.5).ceil() as i32;
+                path.extend((1..n).map(|i| {
+                    let u = i as f64 / n as f64;
+                    let (x, z) = (lerp(p[0], l.door[0], u), lerp(p[1], l.door[1], u));
+                    Stop { x, z, h: self.lawn(lot, x, z), gate: 0 }
+                }));
+            }
         }
-        if let (Some(r), true) = (self.rooms.iter().find(|r| r.lot == lot), self.people[id as usize].at == Place::Lot(lot)) {
-            let l = &self.sheet.lots[lot as usize];
-            path.extend(r.way_out(id).into_iter().map(|p| {
+        if let (Some(r), true) = (self.rooms.iter().find(|r| r.lot == lot && r.storey == 0), here) {
+            path.extend(r.way_out(id).0.into_iter().map(|p| {
                 let q = l.from_inside(p);
                 Stop { x: q[0], z: q[1], h: q[2], gate: 0 }
             }));
+        } else if !self.outdoors(lot) {
+            path.extend(l.hide.iter().rev().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
         }
         path.push(self.door(lot));
         path.extend(self.vias(lot).iter().rev().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
@@ -1228,6 +1265,15 @@ impl TownLife {
     fn step_in(&self, lot: u32, path: &mut Vec<Stop>) {
         path.extend(self.vias(lot).iter().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
         path.push(self.door(lot));
+        if !self.outdoors(lot) {
+            path.extend(self.sheet.lots[lot as usize].hide.iter().map(|q| Stop { x: q[0], z: q[1], h: q[2], gate: 0 }));
+        }
+    }
+
+    /// Whoever is there stays in sight: fields, harbours and parks.
+    fn outdoors(&self, lot: u32) -> bool {
+        let l = &self.sheet.lots[lot as usize];
+        l.yard != NONE || l.kind == LotKind::Park
     }
 
     fn vias(&self, lot: u32) -> &[[f64; 3]] {
@@ -1281,20 +1327,28 @@ impl TownLife {
             return false;
         }
         let Some(legs) = self.legs(id, at, dest) else { return false };
-        let (p, scale) = match at {
-            Place::Lot(l) if self.yard_kind(at).is_some() => (self.at_work_outdoors(id, l).0, 1.0),
-            Place::Lot(l) if self.rooms.iter().any(|r| r.lot == l) => match legs.front() {
-                Some(Leg::Walk { path, .. }) => ([path[0].x, path[0].z, path[0].h], 1.0),
-                _ => (self.sheet.lots[l as usize].door, 0.0),
-            },
-            Place::Lot(l) => (self.sheet.lots[l as usize].door, 0.0),
-            _ => ([0.0; 3], 0.0),
-        };
+        // From where they are, looking and stepping aside as they do
+        let (mut p, mut dir, mut aside) = ([0.0; 3], (1.0, 0.0), (0.0, 0.0));
+        if let Place::Lot(l) = at {
+            let lot = &self.sheet.lots[l as usize];
+            p = lot.hide[1];
+            dir = lot.fwd;
+            if let Some(Leg::Walk { path, .. }) = legs.front() {
+                p = [path[0].x, path[0].z, path[0].h];
+            }
+            if self.outdoors(l) {
+                dir = self.at_work_outdoors(id, l).1;
+            } else if let Some(r) = self.rooms.iter().find(|r| r.lot == l && r.storey == 0) {
+                let (_, d, a) = r.way_out(id);
+                (dir, aside) = (lot.turn(d), lot.turn(a));
+            }
+        }
+        let scale = matches!(at, Place::Lot(_)) as u32 as f64;
         self.people[id as usize].trip = Some(Box::new(Trip {
-            dest, legs, t: self.t, waited: 0.0, crossing: NONE, pos: p, dir: (1.0, 0.0), pitch: 0.0, scale, braking: false, idle: true, aside: (0.0, 0.0), pace: 1.0,
+            dest, legs, t: self.t, waited: 0.0, crossing: NONE, pos: p, dir, pitch: 0.0, scale, braking: false, idle: true, aside, pace: 1.0,
         }));
         self.movers.push(id);
-        if let Some(r) = self.rooms.iter_mut().find(|r| Place::Lot(r.lot) == at) {
+        for r in self.rooms.iter_mut().filter(|r| Place::Lot(r.lot) == at) {
             r.leave(id);
         }
         true
@@ -1635,16 +1689,23 @@ impl TownLife {
             if self.queue.peek().is_none_or(|w| w.0 > self.hour) {
                 break;
             }
-            let Wake(_, id) = self.queue.pop().unwrap();
+            let Wake(due, id) = self.queue.pop().unwrap();
+            if due != self.people[id as usize].wake {
+                continue;
+            }
             let next = self.people[id as usize].next;
             // Heard on the radio that the streets are full: leave a little later
             if self.people[id as usize].trip.is_some() || self.people[id as usize].role == Role::Nobody || self.people[id as usize].abroad.is_some() {
                 continue;
             }
+            if let Some(later) = self.held(id) {
+                self.wake(id, self.hour + later);
+                continue;
+            }
             let drives = self.people[id as usize].car != CarAt::None;
             if drives && self.traffic >= self.room {
                 let later = 0.05 + 0.15 * self.rnd();
-                self.queue.push(Wake(self.hour + later, id));
+                self.wake(id, self.hour + later);
                 continue;
             }
             if !self.set_out(id, next) {
@@ -1703,8 +1764,11 @@ impl TownLife {
                     let above = self.lives_above(id, l);
                     let (dress, hour) = (self.people[id as usize].dress, self.day_hour());
                     let staff = self.people[id as usize].work == trip.dest;
-                    if let Some(r) = self.rooms.iter_mut().find(|r| r.lot == l) {
-                        r.enter(id, dress, staff, above, hour);
+                    let lot = &self.sheet.lots[l as usize];
+                    if let Some(r) = self.rooms.iter_mut().find(|r| r.lot == l && r.storey == 0) {
+                        // `turn` is its own inverse but for the sides
+                        let back = |d: P2| (d.1 * lot.fwd.0 - d.0 * lot.fwd.1, d.0 * lot.fwd.0 + d.1 * lot.fwd.1);
+                        r.enter(id, dress, staff, above, hour, lot.to_inside(trip.pos), back(trip.aside), back(trip.dir));
                     }
                 }
                 self.movers.swap_remove(k);
@@ -1728,39 +1792,167 @@ impl TownLife {
     pub fn look_inside(&mut self, eye: P2, h: f64, dt: f64, player: Option<Player>) {
         let mobile = self.mobile;
         let far = |l: &crate::town_sheet::SheetLot| ((l.x - eye.0).hypot(l.z - eye.1) - l.width * 0.5).max(0.0) + (h - l.base_h - 9.0).max(0.0);
-        self.rooms.retain(|r| far(&self.sheet.lots[r.lot as usize]) < ROOM_M + 14.0);
-        if self.settled as usize >= self.people.len() && self.rooms.len() < if mobile { 3 } else { 6 } {
-            let lots = &self.sheet.lots;
-            let nearest = (0..lots.len() as u32)
-                .filter(|&i| lots[i as usize].walk_in() && !self.rooms.iter().any(|r| r.lot == i))
-                .map(|i| (far(&lots[i as usize]), i))
-                .filter(|q| q.0 < ROOM_M)
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, lot)) = nearest {
-                let mut room = Room::new(lot, lots[lot as usize].interior(), if mobile { 12 } else { 24 });
-                let inside: Vec<_> = (0..self.people.len() as u32)
-                    .filter(|&i| {
-                        let p = &self.people[i as usize];
-                        p.at == Place::Lot(lot) && p.trip.is_none() && p.abroad.is_none() && p.role != Role::Nobody && !self.lives_above(i, lot)
-                    })
-                    .map(|i| (i, self.people[i as usize].dress, self.people[i as usize].work == Place::Lot(lot)))
-                    .collect();
-                room.fill(inside.into_iter(), self.day_hour(), self.t);
-                self.rooms.push(room);
+        // The storey the viewer is on, if they are inside
+        let mine = self.sheet.lots.iter().position(|l| {
+            let q = l.to_inside([eye.0, eye.1, h - 1.4]);
+            q[0].abs().max(q[2].abs()) < l.width * 0.5 && q[1] > 6.0 && q[1] < l.height && l.walk_in()
+        });
+        let up = mine.and_then(|i| {
+            let k = self.sheet.lots[i].tower()?.storey_at(h - 1.4 - self.sheet.lots[i].base_h);
+            (k > 0).then_some((i as u32, k))
+        });
+        self.rooms.retain(|r| if r.storey == 0 { far(&self.sheet.lots[r.lot as usize]) < ROOM_M + 14.0 } else { up == Some((r.lot, r.storey)) });
+        if (self.settled as usize) < self.people.len() {
+            return;
+        }
+        let most = if mobile { 12 } else { 24 };
+        let want = match up {
+            Some(u) if !self.rooms.iter().any(|r| (r.lot, r.storey) == u) => Some(u),
+            _ if self.rooms.len() < if mobile { 3 } else { 6 } => {
+                let lots = &self.sheet.lots;
+                (0..lots.len() as u32)
+                    .filter(|&i| lots[i as usize].walk_in() && !self.rooms.iter().any(|r| r.lot == i && r.storey == 0))
+                    .map(|i| (far(&lots[i as usize]), i))
+                    .filter(|q| q.0 < ROOM_M)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|q| (q.1, 0))
             }
+            _ => None,
+        };
+        if let Some((lot, k)) = want {
+            let l = &self.sheet.lots[lot as usize];
+            let plan = if k == 0 { l.interior() } else { crate::interior::Interior::storey(&l.tower().unwrap(), k, l.zone as u8, l.arch, l.seed) };
+            self.open_room(Room::new(lot, k, plan, most));
         }
         let (t, hour) = (self.t, self.day_hour());
         for r in &mut self.rooms {
             let l = &self.sheet.lots[r.lot as usize];
             r.step(dt, t, hour, player.filter(|p| p[3] < 1.0).map(|p| l.to_inside([p[0], p[1], p[2]])));
         }
+        self.come_and_go();
+    }
+
+    /// Whoever is there when the player comes near, and those one would expect at this hour.
+    fn open_room(&mut self, mut room: Room) {
+        let (lot, hour) = (room.lot, self.day_hour());
+        let seen = |id: u32| self.rooms.iter().any(|r| r.lot == lot && r.folk.iter().any(|f| f.id == id));
+        let inside: Vec<_> = (0..self.people.len() as u32)
+            .filter(|&i| {
+                let p = &self.people[i as usize];
+                p.at == Place::Lot(lot) && p.trip.is_none() && p.abroad.is_none() && p.role != Role::Nobody && self.lives_above(i, lot) == (room.storey > 0) && !seen(i)
+            })
+            .map(|i| (i, self.people[i as usize].dress, self.people[i as usize].work == Place::Lot(lot)))
+            .collect();
+        room.fill(inside.into_iter(), hour, self.t);
+        let (staff, others) = room.missing(hour);
+        let mut more = Vec::new();
+        for staff in std::iter::repeat_n(true, staff).chain(std::iter::repeat_n(false, others)) {
+            let Some(id) = self.find_somebody(lot, staff, false) else { continue };
+            self.people[id as usize].at = Place::Lot(lot);
+            self.people[id as usize].since = self.t;
+            self.engage(id, lot, staff, room.plan.facility);
+            self.plan_next(id, true);
+            more.push((id, self.people[id as usize].dress, staff));
+        }
+        room.fill(more.into_iter(), hour, self.t);
+        self.rooms.push(room);
+    }
+
+    fn engage(&mut self, id: u32, lot: u32, staff: bool, at: crate::interior::Facility) {
+        if staff {
+            let p = &mut self.people[id as usize];
+            p.work = Place::Lot(lot);
+            p.dress = uniform(at, crate::person::dress(p.look, true, false));
+        }
+    }
+
+    /// Somebody who is out of sight and has time for a visit to `lot`, or could work there. `near`: within a walk.
+    fn find_somebody(&mut self, lot: u32, staff: bool, near: bool) -> Option<u32> {
+        let (x, z) = self.spot(Place::Lot(lot));
+        let n = self.people.len();
+        let first = self.pick(n);
+        let hour = self.day_hour();
+        (0..n).map(|k| ((first + k * 7) % n) as u32).take(if near { n } else { 4000 }).find(|&id| {
+            let p = &self.people[id as usize];
+            let Place::Lot(at) = p.at else { return false };
+            if p.trip.is_some() || p.abroad.is_some() || at == lot || p.home == lot || self.outdoors(at) || self.rooms.iter().any(|r| r.lot == at) {
+                return false;
+            }
+            let fits = match p.role {
+                Role::Worker { start, end } if staff => self.on_shift(p.role) && p.at == p.work && p.car == CarAt::None && (end - hour).rem_euclid(24.0) > 0.7 && (start - hour).rem_euclid(24.0) > 1.0,
+                Role::Worker { start, .. } => !staff && !self.on_shift(p.role) && (start - hour).rem_euclid(24.0) > 2.0,
+                Role::Home => !staff,
+                _ => false,
+            };
+            fits && (!near || {
+                let q = self.spot(p.at);
+                (45.0..240.0).contains(&(q.0 - x).hypot(q.1 - z))
+            })
+        })
+    }
+
+    /// Must somebody stay where they are? Then for how long, in hours.
+    fn held(&mut self, id: u32) -> Option<f64> {
+        let hour = self.day_hour();
+        for r in &mut self.rooms {
+            if self.people[id as usize].at != Place::Lot(r.lot) {
+                continue;
+            }
+            if r.busy(id, hour) {
+                return Some(0.08);
+            }
+            // Down with the lift first
+            if r.storey > 0 && r.to_lift(id) {
+                return Some(0.03);
+            }
+        }
+        None
+    }
+
+    /// Customers who are done go on their way; others are asked in from the houses around.
+    fn come_and_go(&mut self) {
+        let hour = self.day_hour();
+        for k in 0..self.rooms.len() {
+            let (lot, storey) = (self.rooms[k].lot, self.rooms[k].storey);
+            if let Some(&id) = self.rooms[k].ready.first() {
+                if storey > 0 {
+                    self.rooms[k].ready.remove(0);
+                    self.rooms[k].to_lift(id);
+                    self.wake(id, self.hour + 0.1);
+                } else {
+                    let next = self.people[id as usize].next;
+                    let home = Place::Lot(self.people[id as usize].home);
+                    if !self.set_out(id, next) && !self.set_out(id, home) {
+                        self.rooms[k].stay(id, self.t);
+                    }
+                }
+            }
+            let dest = Place::Lot(lot);
+            let coming = if storey > 0 { 0 } else {
+                self.movers.iter().filter(|&&m| self.people[m as usize].trip.as_ref().is_some_and(|t| t.dest == dest)).count()
+            };
+            let Some(staff) = self.rooms[k].calls(coming, hour, self.t) else { continue };
+            // A storey up they step out of the lift
+            let Some(id) = self.find_somebody(lot, staff, storey == 0) else { continue };
+            let what = self.rooms[k].plan.facility;
+            if storey > 0 {
+                self.engage(id, lot, staff, what);
+                self.people[id as usize].at = dest;
+                self.people[id as usize].since = self.t;
+                self.plan_next(id, false);
+                let dress = self.people[id as usize].dress;
+                self.rooms[k].emerge(id, dress, staff, hour);
+            } else if self.set_out(id, dest) {
+                self.engage(id, lot, staff, what);
+            }
+        }
     }
 
     /// Is this point, in the town's coordinates, in one of those buildings?
     fn under_roof(&self, p: &[f64; 3]) -> bool {
-        self.rooms.iter().any(|r| {
+        self.rooms.iter().filter(|r| r.storey == 0).any(|r| {
             let (q, half) = (self.sheet.lots[r.lot as usize].to_inside(*p), r.plan.half());
-            q[0].abs() < half.0 && q[2].abs() < half.1 && (-0.5..9.0).contains(&q[1])
+            q[0].abs() < half.0 && q[2].abs() < half.1 && (-0.5..90.0).contains(&q[1])
         })
     }
 
@@ -1956,8 +2148,8 @@ impl TownLife {
 
     fn advance(&mut self, id: u32, trip: &mut Trip, dt: f64, player: Option<Player>) -> bool {
         let Some(mut leg) = trip.legs.pop_front() else { return true };
-        // Nobody vanishes into a door out in the fields
-        let last = trip.legs.is_empty() && self.yard_kind(trip.dest).is_none() && !self.rooms.iter().any(|r| Place::Lot(r.lot) == trip.dest);
+        // Behind the door the room takes over, if there is one to be seen
+        let last = trip.legs.is_empty() && matches!(leg, Leg::Walk { .. }) && self.rooms.iter().any(|r| r.storey == 0 && Place::Lot(r.lot) == trip.dest);
         // No way into the bay for a long time, perhaps because somebody opposite wants to turn as well
         if let Leg::Pull { started: false, out: false, lane, s, bay, .. } = leg {
             if trip.waited > 35.0 + (id % 16) as f64 {
@@ -2105,6 +2297,9 @@ impl TownLife {
             }
         }
         while *i + 1 < path.len() {
+            if last && *i + 3 >= path.len() {
+                return true;
+            }
             let (a, b) = (path[*i], path[*i + 1]);
             let l = (b.x - a.x).hypot(b.z - a.z);
             if a.gate != 0 && *d <= 0.0 {
@@ -2142,10 +2337,7 @@ impl TownLife {
                 let (tx, tz) = unit(b.x - a.x, b.z - a.z);
                 let k = (dt * 7.0).min(1.0);
                 trip.dir = unit(lerp(trip.dir.0, tx, k) + 1e-5, lerp(trip.dir.1, tz, k));
-                // People come out of the first door and vanish into the last
-                let left = if last && *i + 2 == path.len() { l - *d } else { 9.0 };
-                let grown = trip.scale + dt * 2.0;
-                trip.scale = grown.min((left / 0.8).clamp(0.05, 1.0)).min(1.0);
+                trip.scale = (trip.scale + dt * 2.0).min(1.0);
                 return false;
             }
             go -= l - *d;
@@ -2670,7 +2862,7 @@ impl TownLife {
                 });
                 let who = Resident {
                     home: first, work: Place::Lot(first), role: Role::Guest { errands: (c.look >> 5) as u8 % 3, back: away }, look: c.look,
-                    dress: crate::person::dress(c.look, false, false), origin: c.home, abroad: None, at: away, since: self.t, next: Place::Lot(first),
+                    dress: crate::person::dress(c.look, false, false), origin: c.home, abroad: None, at: away, since: self.t, next: Place::Lot(first), wake: 0.0,
                     car: if gate.is_some() { CarAt::Road } else { CarAt::None }, trip: None,
                 };
                 if id as usize == self.people.len() { self.people.push(who) } else { self.people[id as usize] = who }
@@ -2808,7 +3000,7 @@ impl TownLife {
             let l = &self.sheet.lots[r.lot as usize];
             for f in &r.folk {
                 let mut p = l.from_inside([f.p[0] + f.aside.0, f.p[1], f.p[2] + f.aside.1]);
-                if f.scale < 0.05 || !near(&p, ped_d) {
+                if !near(&p, ped_d) {
                     continue;
                 }
                 let act = r.act(f);
@@ -2822,6 +3014,7 @@ impl TownLife {
                         Act::Meet | Act::Rest => 2.0,
                         Act::Serve | Act::Cook | Act::Operate | Act::Pay => 5.0,
                         Act::Browse => 6.0,
+                        Act::Run => 0.0,
                         Act::Sleep | Act::Lift => -1.0,
                     };
                     if act.seated() {
@@ -2834,7 +3027,16 @@ impl TownLife {
                         dir = l.turn((0.0, 1.0));
                     }
                 }
-                put(ActorKind::Pedestrian, p, dir, pitch, f.scale * tall, phase, f.dress.top, pose, f.dress.code + INDOORS);
+                put(ActorKind::Pedestrian, p, dir, pitch, tall, phase, f.dress.top, pose, f.dress.code + INDOORS);
+            }
+        }
+        // In the parks
+        for (id, me) in self.people.iter().enumerate() {
+            let Place::Lot(lot) = me.at else { continue };
+            let l = &self.sheet.lots[lot as usize];
+            if l.kind == LotKind::Park && me.trip.is_none() && me.abroad.is_none() && me.role != Role::Nobody && near(&l.door, ped_d) {
+                let (p, dir, walking) = self.at_work_outdoors(id as u32, lot);
+                put(ActorKind::Pedestrian, p, dir, 0.0, me.dress.height as f64, (me.look % 628) as f32 * 0.01, me.dress.top, if walking { 0.0 } else { -1.0 }, me.dress.code);
             }
         }
         // At work in the open
@@ -3027,6 +3229,17 @@ fn near_enough(h: &CityHubInfo, sheet: &TownSheet, d: DVec3, slack: f64) -> bool
     }
 }
 
+/// The lift of a building with upper storeys.
+pub struct Lift {
+    town: usize,
+    lot: usize,
+    /// Number and trade of each floor; `*` marks the one it is on.
+    pub floors: Vec<String>,
+    heights: Vec<f64>,
+    /// Where its doors are, up to the gallery and above.
+    back: [f64; 2],
+}
+
 impl TownLives {
     /// Is the player close enough to see the people of this town, or its cars on the country roads?
     pub fn in_reach(h: &CityHubInfo, sheet: &TownSheet, cam_abs: DVec3) -> bool {
@@ -3059,6 +3272,50 @@ impl TownLives {
         self.towns.iter().find(|t| t.hub.id == town)?.vehicle_of(person)
     }
 
+    /// The lift somebody at `p` stands in front of.
+    pub fn lift_near(&self, p: DVec3) -> Option<Lift> {
+        self.towns.iter().enumerate().find_map(|(town, t)| {
+            let (x, z) = crate::city_plan::dir_to_tangent(t.hub.dir, t.hub.east, t.hub.north, p.normalize());
+            let h = p.len() - R_EARTH;
+            t.sheet.lots.iter().enumerate().find_map(|(lot, l)| {
+                if (l.x - x).abs().max((l.z - z).abs()) > 30.0 || !l.walk_in() || h < l.base_h - 1.0 || h > l.base_h + l.height {
+                    return None;
+                }
+                let q = l.to_inside([x, z, h]);
+                let tower = l.tower()?;
+                let spec = crate::hero_building::EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch);
+                let here = if q[1] < tower.base - 0.8 { 0 } else { 1 + tower.storey_at(q[1]) };
+                // Towers that step back have it nearer to the front higher up
+                let below = crate::interior::back_wall(&spec, l.facility() == crate::interior::Facility::Home);
+                let back = |k: usize| if k < 2 { below } else { tower.back };
+                if q[0].abs() > 1.1 || !(back(here) - 0.2..back(here) + 1.7).contains(&q[2]) {
+                    return None;
+                }
+                let floors = (0..tower.storeys.len() + 2)
+                    .map(|k| {
+                        let what = if k < 2 { l.facility() } else { crate::interior::tenant(l.zone as u8, l.arch, l.seed, k - 1) };
+                        format!("{}{}階 {}", if k == here { "*" } else { "" }, k + 1, what.label())
+                    })
+                    .collect();
+                let heights = [spec.floor_y, tower.base].into_iter().chain(tower.storeys.iter().map(|s| s.y)).collect();
+                Some(Lift { town, lot, floors, heights, back: [below, tower.back] })
+            })
+        })
+    }
+
+    /// Where one steps out of it, and which way one looks then.
+    pub fn lift_exit(&self, lift: &Lift, floor: usize) -> Option<(DVec3, DVec3)> {
+        let t = self.towns.get(lift.town)?;
+        let l = &t.sheet.lots[lift.lot];
+        let at = |z: f64| {
+            let q = l.from_inside([0.0, *lift.heights.get(floor)? + 0.1, z]);
+            Some(tangent_to_dir(t.hub.dir, t.hub.east, t.hub.north, q[0], q[1]).scale(R_EARTH + q[2]))
+        };
+        let back = lift.back[(floor > 1) as usize];
+        let (a, b) = (at(back + 0.75)?, at(back + 1.75)?);
+        Some((a, b.sub(a).normalize()))
+    }
+
     pub fn vehicle_near(&self, p: DVec3, reach: f64) -> Option<Carrier> {
         self.towns.iter().filter_map(|t| t.vehicle_near(p, reach)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|c| c.1)
     }
@@ -3085,7 +3342,9 @@ impl TownLives {
             });
             let dt = (sim_time - t.t).clamp(0.0, 0.5);
             t.step(sim_time, local(d), p);
-            t.look_inside(local(d), cam_abs.len() - R_EARTH, dt, p);
+            // From where the player stands: the camera behind them may be outside
+            let (eye, h) = p.filter(|p| p[3] < 1.0).map_or((local(d), cam_abs.len() - R_EARTH), |p| ((p[0], p[1]), p[2] + 1.4));
+            t.look_inside(eye, h, dt, p);
         }
         let gone: Vec<Crossing> = self.towns.iter_mut().flat_map(|t| t.outbox.drain(..)).collect();
         for c in &gone {
@@ -3196,6 +3455,12 @@ mod tests {
                             if !matches!(trip.legs.front(), Some(Leg::Walk { .. })) || trip.scale < 0.9 {
                                 continue;
                             }
+                            // Behind the front of a building they are out of sight
+                            let Some(Leg::Walk { path, i, .. }) = trip.legs.front() else { continue };
+                            let houses = |p: Place| matches!(p, Place::Lot(l) if !t.outdoors(l));
+                            if *i < 2 && houses(t.people[m as usize].at) || trip.legs.len() == 1 && *i + 3 >= path.len() && houses(trip.dest) {
+                                continue;
+                            }
                             let q = trip.pos;
                             let d = tangent_to_dir(hub.dir, hub.east, hub.north, q[0], q[1]);
                             let g = bed.grade(q[0], q[1], crate::terrain::terrain_height(d.x, d.y, d.z, crate::road_bed::FINE_M), crate::road_bed::FINE_M).0;
@@ -3235,15 +3500,17 @@ mod tests {
         println!("INDOORS {} of {} plots can be entered", lots.len(), t.sheet.lots.len());
         let l = t.sheet.lots[shop as usize];
         let (mut seen, mut most, mut jump) = (std::collections::HashSet::new(), 0, 0.0f64);
+        let (mut popped, mut in_out) = (Vec::new(), 0);
+        let mut open = false;
         let mut was: HashMap<u32, [f64; 3]> = HashMap::new();
         for k in 0..6000 {
             t.step(1000.0 + k as f64 * 0.05, (l.front[0], l.front[1]), None);
             t.look_inside((l.front[0], l.front[1]), l.base_h + 2.0, 0.05, None);
             most = most.max(t.rooms.len());
-            let Some(r) = t.rooms.iter().find(|r| r.lot == shop) else { continue };
+            let Some(r) = t.rooms.iter().find(|r| r.lot == shop && r.storey == 0) else { continue };
             r.check();
             let mut now = HashMap::new();
-            for f in r.folk.iter().filter(|f| f.id != NONE) {
+            for f in &r.folk {
                 seen.insert(f.id);
                 now.insert(f.id, l.from_inside(f.p));
             }
@@ -3253,6 +3520,23 @@ mod tests {
                     now.insert(m, q.pos);
                 }
             }
+            // Nobody comes from nowhere or goes there, but in the back rooms or at the edge of view
+            if open {
+                for (a, b, how) in [(&now, &was, "appears"), (&was, &now, "vanishes")] {
+                    for (id, p) in a.iter().filter(|q| !b.contains_key(q.0)) {
+                        in_out += 1;
+                        let q = l.to_inside(*p);
+                        let edge = (p[0] - l.x).hypot(p[1] - l.z) > 38.0;
+                        let hidden = |r: &crate::town_sheet::SheetLot| r.hide.iter().any(|h| (h[0] - p[0]).hypot(h[1] - p[1]) < 0.7);
+                        let own_door = t.sheet.lots.iter().any(|r| (r.x - p[0]).hypot(r.z - p[1]) < 40.0 && hidden(r));
+                        let car = t.people[*id as usize].trip.as_ref().is_some_and(|t| !matches!(t.legs.front(), Some(Leg::Walk { .. }))) || t.people[*id as usize].car != CarAt::None;
+                        if !edge && !own_door && !car && q[2] > crate::interior::back_wall(&crate::hero_building::EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch), false) {
+                            popped.push((how, *id, *p, t.people[*id as usize].at, t.people[*id as usize].role));
+                        }
+                    }
+                }
+            }
+            open = true;
             // Nobody leaps when they pass from the street to the room or back
             for (id, p) in &now {
                 if let Some(q) = was.get(id) {
@@ -3264,6 +3548,73 @@ mod tests {
         println!("INDOORS {} residents seen in the shop, {most} rooms, longest step {jump:.2} m", seen.len());
         assert!(seen.len() >= 3 && most >= 3);
         assert!(jump < 0.6, "somebody leaps {jump:.2} m");
+        println!("INDOORS {in_out} came into view or left it, {} of them in the open", popped.len());
+        assert!(in_out > 0 && popped.is_empty(), "{:?}", &popped[..popped.len().min(8)]);
+    }
+
+    /// From the lift one gets to every floor, and on foot from the gallery up the stairs to the storey above and
+    /// down again, by the same surfaces and walls as in the game.
+    #[test]
+    fn upper_storeys_can_be_reached() {
+        let c = city_near(35.0, 139.0);
+        let t = TownLife::new(c, TownSheet::draw(&c), 1000.0, 9.0, false);
+        let at = t.sheet.lots.iter().filter(|l| l.tower().is_some_and(|t| t.storeys.len() > 2)).step_by(50).take(6).copied().collect::<Vec<_>>();
+        let mut lives = TownLives::default();
+        lives.towns.push(t);
+        let (mut tried, mut climbed) = (0, 0);
+        for l in at {
+            let h = lives.towns[0].hub;
+            let abs = |q: [f64; 3]| {
+                let q = l.from_inside(q);
+                tangent_to_dir(h.dir, h.east, h.north, q[0], q[1]).scale(R_EARTH + q[2])
+            };
+            let tower = l.tower().unwrap();
+            let lift = lives.lift_near(abs([0.0, tower.base, crate::interior::back_wall(&crate::hero_building::EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch), false) + 0.8])).expect("no lift on the gallery");
+            assert_eq!(lift.floors.len(), tower.storeys.len() + 2);
+            assert!(lift.floors[1].starts_with('*') && lift.floors.iter().filter(|f| f.starts_with('*')).count() == 1);
+            let d = abs([0.0; 3]).normalize();
+            let cell = crate::scatter::build_tile_scatter(crate::tiles::sphere_dir_to_tile_key(d, crate::scatter::SCATTER_LEVEL), false).1;
+            let k = &cell.collider;
+            let local = |p: DVec3| crate::city_plan::dir_to_tangent(k.up, k.east, k.north, p.normalize());
+            let (bx, bz) = local(abs([0.0; 3]));
+            if !k.buildings.iter().any(|b| (b.x as f64 - bx).hypot(b.z as f64 - bz) < 0.5) {
+                continue;
+            }
+            tried += 1;
+            for f in 0..lift.floors.len() {
+                let p = lives.lift_exit(&lift, f).unwrap().0;
+                let hit = k.query_road_deck(p, p.len() - R_EARTH).0.expect("nothing to stand on").0;
+                let want = l.base_h + lift.heights[f];
+                assert!((hit - want).abs() < 0.12, "floor {f}: {hit:.2} instead of {want:.2}");
+                assert!(lives.lift_near(p).unwrap().floors[f].starts_with('*'), "floor {f} takes itself for another");
+            }
+            // Up the right flight, round the landing, up the left one
+            let m = (tower.x0 + tower.x1) * 0.5;
+            let (r, s) = ((m + tower.x1) * 0.5, (m + tower.x0) * 0.5);
+            let way = [(r, tower.front + 0.5), (r, tower.back + 0.55), (s, tower.back + 0.55), (s, tower.front + 0.5)];
+            let mut y = tower.base;
+            let walk = |a: (f64, f64), b: (f64, f64), y: &mut f64| {
+                for i in 1..=40 {
+                    let f = i as f64 / 40.0;
+                    let p = abs([a.0 + (b.0 - a.0) * f, *y, a.1 + (b.1 - a.1) * f]);
+                    let alt = l.base_h + *y;
+                    let off = k.resolve_obstacles(p, alt, crate::walker::BODY_R, false).map_or(0.0, |q| q.0.len());
+                    assert!(off < 0.15, "pushed {off:.2} m on the stairs at {:.2}", *y);
+                    *y = k.query_road_deck(p, alt).0.expect("nothing to stand on").0 - l.base_h;
+                }
+            };
+            for w in way.windows(2) {
+                walk(w[0], w[1], &mut y);
+            }
+            assert!((y - tower.storeys[0].y).abs() < 0.05, "ended at {y:.2} instead of {:.2}", tower.storeys[0].y);
+            for w in way.windows(2).rev() {
+                walk(w[1], w[0], &mut y);
+            }
+            assert!((y - tower.base).abs() < 0.05, "came down to {y:.2}");
+            climbed += 1;
+        }
+        println!("UP {climbed} of {tried} staircases climbed");
+        assert!(tried >= 3);
     }
 
     /// The people's idea of a building agrees with the one that is drawn.

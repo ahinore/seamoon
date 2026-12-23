@@ -4,7 +4,7 @@
 //! Ribbons share mitred vertices at every bend, every road meeting at a point takes the same height there, and
 //! ribbons end exactly at the sockets of the junction prefabs, so nothing gaps, overlaps or z-fights.
 
-use crate::hero_building::EnterableSpec;
+use crate::hero_building::{EnterableSpec, Tower};
 use crate::math::DVec3;
 use crate::city_plan::{dir_to_tangent, gate_trunk, plans_near, trunks_near, ArmTo, CityPlan, MapZone};
 use crate::road_bed::{RoadBed, FINE_M};
@@ -428,6 +428,20 @@ impl CellRoadCollider {
             let lz = -dx * sn - dz * cs;
             let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone, b.arch);
             let base_h = b.base_h as f64;
+            if ref_alt_m > base_h + spec.interior_top - 0.6 || lx < 0.0 && ref_alt_m > base_h + spec.mezz_y {
+                // On the stairs to the upper storeys, or up there
+                if let Some(t) = Tower::of(&spec, (b.top_h - b.base_h) as f64, b.zone, b.arch) {
+                    let y = ref_alt_m - base_h;
+                    let s = t.storeys[t.storey_at(y - 0.3).max(1) - 1];
+                    let within = lx.abs() < s.hw && lz.abs() < s.hd && y < t.storeys[t.storeys.len() - 1].top;
+                    if within && (y > spec.interior_top - 0.6 || t.on_stairs(lx, lz)) {
+                        let (foot, head) = t.footing(lx, y - 0.3, lz);
+                        best = Some((base_h + foot, false, 0.0));
+                        ceiling = Some(base_h + head);
+                        continue;
+                    }
+                }
+            }
             let floor_abs = base_h + spec.floor_y;
             let ceil_abs = base_h + spec.interior_top;
             let porch_z = spec.half_d + 1.15;
@@ -588,7 +602,35 @@ impl CellRoadCollider {
             let mut b_hit = false;
 
             let walk_in = (b.arch as usize) < crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
-            if walk_in && car_alt_m < base_h + spec.interior_top {
+            let height = (b.top_h - b.base_h) as f64;
+            let y = car_alt_m - base_h;
+            let tower = if on_foot && walk_in && y > spec.mezz_y - 0.8 && lx.abs() < hw && lz.abs() < hd { Tower::of(&spec, height, b.zone, b.arch) } else { None };
+            let k = tower.as_ref().map_or(0, |t| t.storey_at(y - 0.3));
+            let up = tower.as_ref().filter(|t| (k > 0 || t.on_stairs(lx, lz) && y > spec.interior_top - 0.9) && { let s = t.storeys[k.max(1) - 1]; lx.abs() < s.hw && lz.abs() < s.hd && y < s.top + 0.5 });
+            if let Some(t) = up {
+                let s = t.storeys[k.max(1) - 1];
+                let mut test = |x0: f64, z0: f64, x1: f64, z1: f64| {
+                    if let Some((x, z)) = push_circle_aabb(lx + loc_px, lz + loc_pz, car_radius, x0, z0, x1, z1) {
+                        loc_px += x;
+                        loc_pz += z;
+                        b_hit = true;
+                    }
+                };
+                test(-hw, -hd, hw, -s.hd);
+                test(-hw, s.hd, hw, hd);
+                test(-hw, -hd, -s.hw, hd);
+                test(s.hw, -hd, hw, hd);
+                for w in t.walls(k) {
+                    test(w[0], w[1], w[2], w[3]);
+                }
+                if k > 0 && !t.on_stairs(lx, lz) {
+                    for q in &crate::interior::cached(&spec, height, b.zone, b.arch, b.seed, k).blocks {
+                        if q.y0 < y + 1.2 && q.y1 > y + 0.4 {
+                            test(q.x0, q.z0, q.x1, q.z1);
+                        }
+                    }
+                }
+            } else if walk_in && car_alt_m < base_h + spec.interior_top {
                 // Hollow 4-wall architectural perimeter with OPEN front doorway (`x in (-door_half_w, +door_half_w)`)!
                 let door_open = car_alt_m < base_h + spec.floor_y + spec.door_h - 0.15;
                 let mut test_wall = |x0: f64, z0: f64, x1: f64, z1: f64| {
@@ -611,9 +653,16 @@ impl CellRoadCollider {
                     test_wall(-hw, hd - wt, hw, hd);
                 }
                 if on_foot && lx.abs() < hw && lz.abs() < hd {
+                    // The foot of the stairs that go on from the gallery
+                    if let Some(t) = &tower {
+                        if y > t.base - 0.6 {
+                            for w in t.walls(0) {
+                                test_wall(w[0], w[1], w[2], w[3]);
+                            }
+                        }
+                    }
                     // Furniture
-                    let y = car_alt_m - base_h;
-                    for q in &crate::interior::Interior::plan(&spec, b.zone, b.arch, b.seed).blocks {
+                    for q in &crate::interior::cached(&spec, height, b.zone, b.arch, b.seed, 0).blocks {
                         if q.y0 < y + 1.2 && q.y1 > y + 0.4 {
                             test_wall(q.x0, q.z0, q.x1, q.z1);
                         }
@@ -1300,6 +1349,44 @@ impl CellRoadNetwork {
                     self.indices
                         .extend_from_slice(&[sb, sb + 1, sb + 2, sb, sb + 2, sb + 3]);
                 }
+            }
+        }
+    }
+
+    /// Mown grass of a park with a path in from the street (`shader_id = 10`); `f` points to the street. The shader
+    /// is given metres across and ahead of the middle.
+    pub fn add_lawn(&mut self, cell_center: DVec3, cell_dir: DVec3, x: f64, z: f64, f: (f64, f64), half: f64) {
+        const N: usize = 4;
+        let at = |i: usize| half * (2.0 * i as f64 / N as f64 - 1.0);
+        let base = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+        let mut pts = Vec::with_capacity((N + 1) * (N + 1));
+        for j in 0..=N {
+            for i in 0..=N {
+                let (a, b) = (at(i), at(j));
+                let (px, pz) = (x + f.1 * a + f.0 * b, z - f.0 * a + f.1 * b);
+                let d = tangent_to_dir(cell_dir, self.east, self.north, px, pz);
+                pts.push(d.scale(R_EARTH + self.ground(d, px, pz) + 0.09).sub(cell_center));
+            }
+        }
+        let p = |i: usize, j: usize| pts[j * (N + 1) + i];
+        for j in 0..=N {
+            for i in 0..=N {
+                let across = p((i + 1).min(N), j).sub(p(i.max(1) - 1, j));
+                let ahead = p(i, (j + 1).min(N)).sub(p(i, j.max(1) - 1));
+                let n = across.cross(ahead).normalize();
+                let n = if n.dot(self.up) < 0.0 { n.neg() } else { n };
+                let q = p(i, j);
+                self.verts.extend_from_slice(&[
+                    q.x as f32, q.y as f32, q.z as f32, n.x as f32, n.y as f32, n.z as f32, at(i) as f32, at(j) as f32, 10.0,
+                ]);
+            }
+        }
+        let ccw = p(1, 0).sub(p(0, 0)).cross(p(0, 1).sub(p(0, 0))).dot(self.up) >= 0.0;
+        for j in 0..N as u32 {
+            for i in 0..N as u32 {
+                let a = base + j * (N as u32 + 1) + i;
+                let (b, c, d) = (a + 1, a + N as u32 + 2, a + N as u32 + 1);
+                self.indices.extend_from_slice(&if ccw { [a, b, c, a, c, d] } else { [a, c, b, a, d, c] });
             }
         }
     }

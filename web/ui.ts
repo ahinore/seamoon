@@ -69,7 +69,7 @@ export class Ui {
   private readonly items: Item[] = [];
   private readonly refresh: (() => void)[] = [];
   private readonly rows = new Map<number, { row: HTMLButtonElement; far: HTMLElement; name: string; tier: number; pop: number; km: number }>();
-  private open: 'menu' | 'towns' | null = null;
+  private open: 'menu' | 'towns' | 'lift' | null = null;
   private tier = -1;
   private byPeople = false;
   private exploring = true;
@@ -117,7 +117,7 @@ export class Ui {
     // Never move a row away from under a finger
     $('town-list').addEventListener('pointerdown', () => { this.pressed = true; });
     for (const e of ['pointerup', 'pointercancel']) window.addEventListener(e, () => { this.pressed = false; });
-    this.onClick($('ride'), () => this.host.engine.ride_button());
+    this.onClick($('ride'), () => this.ride());
     this.sync();
   }
 
@@ -128,6 +128,28 @@ export class Ui {
       if (e.detail > 0) b.blur();
       this.sync();
     });
+  }
+
+  /** Get on or off; in front of a lift, ask for the floor. */
+  private ride() {
+    const { engine } = this.host;
+    const floors = engine.lift_floors();
+    if (!floors) {
+      engine.ride_button();
+      return;
+    }
+    if (this.open === 'lift') return this.show(null);
+    // Top floor first, as on the panel in a cabin
+    $('lift-list').replaceChildren(...floors.split('\n').map((f, i) => {
+      const here = f.startsWith('*');
+      const b = el('button', '', here ? f.slice(1) : f) as HTMLButtonElement;
+      b.type = 'button';
+      if (here) b.setAttribute('aria-current', 'true');
+      this.onClick(b, () => { engine.lift_to(i); this.show(null); });
+      return b;
+    }).reverse());
+    this.show('lift');
+    $('lift-list').querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
   }
 
   /** Move the camera behind the craft nearer (below 1) or farther away. */
@@ -176,7 +198,7 @@ export class Ui {
       ]],
       ['乗り物', [
         { label: '歩く', key: 'R', code: 'KeyR', choices: [{ label: '歩く', on: () => e.mode_id() === MODE.walk, run: swap(MODE.walk) }] },
-        { label: '車やバスに乗る・降りる', key: 'O', code: 'KeyO', choices: [{ label: '乗る・座る・降りる', run: () => e.ride_button() }] },
+        { label: '車やバスに乗る・降りる', key: 'O', code: 'KeyO', choices: [{ label: '乗る・座る・降りる', run: () => this.ride() }] },
         { label: '車', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
         { label: '飛行機', key: 'C', code: 'KeyC', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.plane, run: swap(MODE.plane) }] },
         { label: '車と飛行機を切り替え', key: 'G', code: 'KeyG', choices: [{ label: '変形', run: () => { if (!this.travelling) e.transform_craft(); } }] },
@@ -260,10 +282,11 @@ export class Ui {
     return true;
   }
 
-  show(what: 'menu' | 'towns' | null) {
+  show(what: 'menu' | 'towns' | 'lift' | null) {
     this.open = what;
     $('menu').hidden = what !== 'menu';
     $('towns').hidden = what !== 'towns';
+    $('lift').hidden = what !== 'lift';
     $('btn-menu').setAttribute('aria-expanded', String(what === 'menu'));
     $('btn-towns').setAttribute('aria-expanded', String(what === 'towns'));
     document.body.classList.toggle('panel-open', what !== null);
@@ -367,6 +390,7 @@ export class Ui {
     const ride = mode === MODE.walk ? engine.ride_label() : '';
     $('ride').hidden = !ride;
     if (ride) $('ride-text').textContent = ride;
+    if (this.open === 'lift' && !engine.lift_floors()) this.show(null);
     if (mode === this.lastMode) return;
     this.lastMode = mode;
     document.body.dataset.mode = String(mode);

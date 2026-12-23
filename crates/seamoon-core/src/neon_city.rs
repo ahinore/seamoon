@@ -10,7 +10,11 @@ use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_net::tangent_to_dir;
+use crate::hero_building::{canopy_height, EnterableSpec};
+use crate::interior::{tenant_over, Facility};
+use crate::signs::{purpose, Form, Place, Sign};
 use crate::terrain::R_EARTH;
+use crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
 
 /// One placed tower in cell-tangent coordinates (`x` = east, `z` = north, metres).
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +28,11 @@ pub struct NeonLot {
     pub arch: u8,
     /// Carries the roof of its culture, so there is no room for a sign up there.
     pub roofed: bool,
+    /// Together with `arch` they decide on the trade.
+    pub zone: u8,
+    pub seed: f32,
+    /// How far the pavement in front lies below its floor.
+    pub drop: f64,
 }
 
 impl NeonLot {
@@ -86,6 +95,8 @@ const WALK_H: f64 = 6.6;
 #[derive(Default)]
 pub struct LotGrid {
     pub lots: Vec<NeonLot>,
+    /// Buildings of the smaller towns: they get their signs, but no megastructures.
+    pub plain: Vec<NeonLot>,
     pub walks: Vec<WalkDeck>,
     /// Culture of the city, which has its favourite colours.
     pub culture: u8,
@@ -159,25 +170,125 @@ const NEON_TASTE: [[usize; 10]; 8] = [
 ];
 const EMIS_TUBE: f32 = 9.0;
 const EMIS_BEACON: f32 = 8.0;
-const EMIS_SCREEN: f32 = 15.0;
-const EMIS_TEXT: f32 = 16.0;
-
-/// Shop names lettered into the runtime sign atlas (one word per atlas row, at most 8 characters).
-pub const SIGN_WORDS: [&str; 16] = [
-    "ネオン酒場", "ラーメン", "電脳街", "カラオケ", "ホテル月海", "薬局", "サイバー", "居酒屋",
-    "質屋", "義体修理", "銭湯", "麻雀荘", "シームーン", "寿司", "夜市", "量子通信",
-];
-/// `id = palette + 10 * word + 1000 * horizontal`, decoded by `prop_fs`.
-fn sign_id(pal: usize, word: usize, horizontal: bool) -> f32 {
-    (pal + 10 * word + if horizontal { 1000 } else { 0 }) as f32
-}
-
 #[derive(Default)]
 pub struct NeonMesh {
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub lights: Vec<[f32; 4]>,
     pub bridges: usize,
+}
+
+/// Text on a wall: centre `(x, z)`, lower edge `y`, height `h` of the letters. Vertical words need `h` as their width.
+fn letter(m: &mut LmBuilder, s: &Sign, horizontal: bool, x: f64, z: f64, y: f64, h: f64, n: DVec3) {
+    let (id, look) = s.code(horizontal);
+    let (hw, tall) = if horizontal { (h * s.chars() * 0.5, h) } else { (h * 0.5, h * s.chars()) };
+    m.add_panel(x, z, y, y + tall, n, hw, id, look);
+}
+
+/// What hangs at the ground floor of a building one can walk into, named after its trade.
+fn shop_signs(m: &mut LmBuilder, lot: &NeonLot, culture: u8, neon: bool, lean: bool, rnd: &dyn Fn(i32) -> f64) {
+    let spec = EnterableSpec::from_dims(lot.width, lot.height, lot.zone, lot.arch);
+    let of = purpose(lot.zone, lot.arch, lot.seed);
+    if of == Facility::Home {
+        return;
+    }
+    let sign = |p: Place, k: i32| Sign::new(of, p, culture, neon, [rnd(200 + k), rnd(210 + k), rnd(220 + k)]);
+    let (hw, hd, canopy) = (spec.half_w, spec.half_d, canopy_height(&spec));
+    let (right, fwd) = (m.right, m.fwd);
+    let dark = [0.10, 0.10, 0.12];
+    let shop = matches!(lot.arch, 2..=4);
+    let gf_top = spec.floor_y + spec.gf_h;
+    let s = sign(Place::Fascia, 0);
+    if shop {
+        // On the board above the awning
+        let (y0, y1) = (canopy + 0.42, (canopy + 1.21).min(gf_top + 0.31));
+        let h = (y1 - y0).min(((hw * 0.72).clamp(3.2, 8.5) - 0.1) * 2.0 / s.chars());
+        letter(m, &s, true, 0.0, hd + 0.30, (y0 + y1 - h) * 0.5, h, fwd);
+        if spec.half_w > 6.5 {
+            let c = sign(Place::Mark, 1);
+            for x in [-1.0, 1.0] {
+                let x = x * ((hw * 0.72).clamp(3.2, 8.5) - 0.5);
+                if x.abs() > h * s.chars() * 0.5 + h * 0.6 {
+                    letter(m, &c, true, x, hd + 0.30, (y0 + y1 - h) * 0.5, h, fwd);
+                }
+            }
+        }
+    } else {
+        let y = canopy + if lot.zone == 3 { 0.62 } else { 0.46 };
+        let h = (spec.body_top - 0.15 - y).min(if lot.zone == 3 { 1.3 } else { 0.8 }).min(hw * 1.5 / s.chars());
+        if h < 0.45 || rnd(237) < 0.6 {
+            // Standing on the edge of the canopy, where the roof is low or simply to be seen from below
+            let half = spec.door_half_w + if lot.zone == 3 { 1.1 } else { 0.8 };
+            let h = (half * 2.0 / s.chars()).min(if lot.zone == 3 { 1.1 } else { 0.8 });
+            let (w, y, z) = (h * s.chars() * 0.5, canopy + 0.44, hd + 1.8);
+            m.add_box(-w - 0.05, w + 0.05, y - 0.05, y + h + 0.05, z - 0.08, z, dark, 0.0);
+            for x in [-w * 0.7, w * 0.7].into_iter().filter(|_| !lean) {
+                m.add_box(x - 0.04, x + 0.04, canopy + 0.3, y, z - 0.07, z - 0.01, dark, 0.0);
+            }
+            letter(m, &s, true, 0.0, z + 0.03, y, h, fwd);
+        } else {
+            letter(m, &s, true, 0.0, hd + 0.14, y, h, fwd);
+        }
+    }
+    if s.shines() && (neon || shop) {
+        m.push_light(0.0, canopy + 0.6, hd + 1.4, s.glow());
+    }
+    // Cloth in the doorway
+    if matches!(of, Facility::Restaurant | Facility::Bar | Facility::Cafe | Facility::Hotel) && shop && rnd(230) < if culture == 0 { 0.75 } else { 0.3 } {
+        let c = sign(Place::Door, 2);
+        let h = (spec.door_half_w * 1.5 / c.chars()).min(0.72);
+        for (z, n) in [(0.03, fwd), (-0.03, fwd.neg())] {
+            letter(m, &c, true, 0.0, hd - 0.2 + z, spec.floor_y + spec.door_h - h, h, n);
+        }
+    }
+    // Sticking out over the pavement: words where the wall is high enough, else a single character
+    if matches!(of, Facility::Lobby | Facility::Factory | Facility::Warehouse) || !shop && rnd(231) > 0.5 {
+        return;
+    }
+    let side = if rnd(232) < 0.5 { -1.0 } else { 1.0 };
+    let low = canopy + 0.5;
+    let high = (spec.body_top - 0.3).min(if neon { 8.4 } else { 14.0 });
+    let c = sign(Place::Blade, 3);
+    let w = (0.62 + 0.4 * rnd(233)).min((high - low) / c.chars());
+    let (c, w) = if w < 0.5 || rnd(234) < 0.25 { (sign(Place::Mark, 4), (0.8 + 0.3 * rnd(235)).min(high - low)) } else { (c, w) };
+    if w < 0.4 {
+        return;
+    }
+    let tall = w * c.chars();
+    let (x, z, y) = (side * (hw - 0.4), hd + 0.12 + w * 0.5, low + (high - low - tall) * rnd(236) * 0.5);
+    if c.form != Form::Disc {
+        m.add_box(x - 0.09, x + 0.09, y - 0.04, y + tall + 0.04, z - w * 0.5 - 0.04, z + w * 0.5 + 0.04, dark, 0.0);
+    }
+    for f in [0.2, 0.8].into_iter().filter(|_| !lean) {
+        m.add_box(x - 0.03, x + 0.03, y + tall * f - 0.03, y + tall * f + 0.03, hd - 0.05, z, dark, 0.0);
+    }
+    for s in [-1.0, 1.0] {
+        letter(m, &c, false, x + s * 0.11, z, y, w, right.scale(s));
+    }
+    if c.shines() {
+        m.push_light(x, y + 0.6, z + w, c.glow());
+    }
+}
+
+/// Lit way in through the front of a tower that is solid otherwise.
+fn entrance(m: &mut LmBuilder, lot: &NeonLot, lean: bool) {
+    let z = lot.width * 0.5;
+    let (frame, glass) = ([0.16, 0.17, 0.20], [0.95, 0.80, 0.56]);
+    let w = (lot.width * 0.12).clamp(1.5, 3.4);
+    // Down to the pavement, in front of the plinth
+    let y = -lot.drop;
+    let z = z + if lot.drop > 0.1 { 0.45 } else { 0.0 };
+    m.add_box(-w, w, y, 2.9, lot.width * 0.5 - 0.1, z + 0.05, glass, 0.35);
+    for x in [-w, 0.0, w].into_iter().filter(|_| !lean) {
+        m.add_box(x - 0.09, x + 0.09, y, 2.9, z, z + 0.14, frame, 0.0);
+    }
+    for x in [-0.62, 0.14] {
+        m.add_box(x, x + 0.48, y, y + 2.35, z, z + 0.07, [0.03, 0.03, 0.04], 0.0);
+    }
+    m.add_box(-w - 0.5, w + 0.5, 2.9, 3.15, z - 0.1, z + 1.7, frame, 0.0);
+    if !lean {
+        m.add_box(-w, w, 2.86, 2.9, z + 0.3, z + 1.4, glass, 1.0);
+    }
 }
 
 /// Build all facade megastructures for one L13 cell. `max_verts` bounds memory on phones.
@@ -203,9 +314,31 @@ pub fn build_neon_megastructures(
         (up.scale(R_EARTH + h).sub(cell_center), fwd.cross(up).normalize(), up, fwd)
     };
 
-    // 0. Pedestrian decks: slab, lit edge, parapet and columns, following the street gradient.
+    // 0. What tells people where they are comes first: every building gets its shop sign or its way in.
+    let lean = max_verts < 60_000;
+    for (neon, set, salt) in [(true, lots, 31), (false, &grid.plain, 37)] {
+        for (i, lot) in set.iter().enumerate() {
+            if out.verts.len() / stride + 300 > max_verts {
+                break;
+            }
+            let rnd = |k: i32| hash3a(i as i32, k, salt, seed);
+            let (_, az) = lot.axes();
+            let (o, right, up, fwd) = frame(lot.x, lot.z, lot.base_h, az);
+            let mut m = LmBuilder { verts: &mut out.verts, indices: &mut out.indices, lights: &mut out.lights, origin: o, right, up, fwd };
+            if (lot.arch as usize) < NUM_ENTERABLE_ARCHETYPES {
+                shop_signs(&mut m, lot, grid.culture, neon, lean, &rnd);
+            } else {
+                entrance(&mut m, lot, lean);
+            }
+        }
+    }
+    // The rest shares what is left: a third for the decks, a third for the bridges, then the towers
+    let left = max_verts.saturating_sub(out.verts.len() / stride);
+    let (deck_verts, bridge_verts) = (max_verts - left * 2 / 3, max_verts - left / 3);
+
+    // 1. Pedestrian decks: slab, lit edge, parapet and columns, following the street gradient.
     for (i, w) in grid.walks.iter().enumerate() {
-        if out.verts.len() / stride + 700 > max_verts / 3 {
+        if out.verts.len() / stride + 700 > deck_verts {
             break;
         }
         let (dx, dz) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
@@ -232,7 +365,7 @@ pub fn build_neon_megastructures(
             for k in 0..=n {
                 let z = -half + 2.0 * half * k as f64 / n as f64;
                 let (x, y) = (side * w.off, grade * z);
-                m.add_box(x - 0.22, x + 0.22, y - 1.0, y + WALK_H - 0.4, z - 0.22, z + 0.22, steel, 0.0);
+                m.add_box(x - 0.22, x + 0.22, y - 3.0, y + WALK_H - 0.4, z - 0.22, z + 0.22, steel, 0.0);
             }
         }
         if w.crossing {
@@ -245,7 +378,7 @@ pub fn build_neon_megastructures(
         }
     }
 
-    // 1. Skybridges first (they define the skyline connectivity and must never be starved of budget).
+    // 2. Skybridges.
     for i in 0..lots.len() {
         let a = &lots[i];
         if a.height < 34.0 || facade_band(a.arch).is_none() {
@@ -253,7 +386,7 @@ pub fn build_neon_megastructures(
         }
         let mut links = 0;
         for (j, b) in grid.near(a.x, a.z, 74.0).filter(|&(j, _)| j > i) {
-            if links >= 2 || out.verts.len() / stride + 600 > max_verts {
+            if links >= 2 || out.verts.len() / stride + 600 > bridge_verts {
                 break;
             }
             if b.height < 34.0 || facade_band(b.arch).is_none() {
@@ -280,6 +413,18 @@ pub fn build_neon_megastructures(
             if blocked {
                 continue;
             }
+            // It ends at the walls, and meets those of rooms one can enter squarely
+            let reach = |l: &NeonLot| {
+                let (ax, az) = l.axes();
+                let (u, v) = (((dx * ax[0] + dz * ax[1]) / d).abs(), ((dx * az[0] + dz * az[1]) / d).abs());
+                let f = facade_band(l.arch).unwrap();
+                let solid = l.arch as usize >= NUM_ENTERABLE_ARCHETYPES;
+                (l.width * (f.0 / u.max(1e-6)).min(f.1 / v.max(1e-6)) - if solid { 1.5 } else { 0.05 }, solid || u.min(v) < 0.2)
+            };
+            let (ra, rb) = (reach(a), reach(b));
+            if !(ra.1 && rb.1) {
+                continue;
+            }
             let low_top = |l: &NeonLot| l.base_h + l.height * facade_band(l.arch).map_or(0.0, |f| f.3);
             let lo = a.base_h.max(b.base_h) + 13.0;
             let hi = low_top(a).min(low_top(b)) - 5.0;
@@ -289,17 +434,17 @@ pub fn build_neon_megastructures(
             let (o, right, up, fwd) = frame(a.x + dx * 0.5, a.z + dz * 0.5, 0.0, [dx / d, dz / d]);
             let mut m = LmBuilder { verts: &mut out.verts, indices: &mut out.indices, lights: &mut out.lights, origin: o, right, up, fwd };
             let levels = 1 + ((hi - lo) / 26.0).min(2.0) as usize;
-            let half = d * 0.5;
+            let (z0, z1) = (ra.0 - d * 0.5, d * 0.5 - rb.0);
             for l in 0..levels {
                 let y = lo + (hi - lo) * ((l as f64 + 0.15 + 0.5 * r) / levels as f64);
                 let col = NEON[(i + j + l) % NEON.len()];
-                m.add_box(-1.9, 1.9, y, y + 0.55, -half, half, steel, 0.0);
-                m.add_box(-1.75, 1.75, y + 3.1, y + 3.4, -half, half, steel, 0.0);
-                m.add_box(-1.6, 1.6, y + 0.9, y + 2.7, -half, half, [0.15, 0.24, 0.36], 0.45);
-                m.add_box(-2.0, -1.86, y + 0.12, y + 0.34, -half, half, col, EMIS_TUBE);
-                m.add_box(1.86, 2.0, y + 0.12, y + 0.34, -half, half, col, EMIS_TUBE);
+                m.add_box(-1.9, 1.9, y, y + 0.55, z0, z1, steel, 0.0);
+                m.add_box(-1.75, 1.75, y + 3.1, y + 3.4, z0, z1, steel, 0.0);
+                m.add_box(-1.6, 1.6, y + 0.9, y + 2.7, z0, z1, [0.15, 0.24, 0.36], 0.45);
+                m.add_box(-2.0, -1.86, y + 0.12, y + 0.34, z0, z1, col, EMIS_TUBE);
+                m.add_box(1.86, 2.0, y + 0.12, y + 0.34, z0, z1, col, EMIS_TUBE);
                 if l == 0 && y - lo < 22.0 {
-                    m.push_light(0.0, y - 1.0, 0.0, 3.0 + ((i + j) % 6) as f32);
+                    m.push_light(0.0, y - 1.0, (z0 + z1) * 0.5, 3.0 + ((i + j) % 6) as f32);
                 }
             }
             links += 1;
@@ -307,21 +452,33 @@ pub fn build_neon_megastructures(
         }
     }
 
-    // 2. Per-tower dressing: signs for every tower first, then clutter with whatever budget is left.
-    for (pass, (i, lot)) in (0..2).flat_map(|p| lots.iter().enumerate().map(move |l| (p, l))) {
-        if out.verts.len() / stride + 300 > max_verts {
+    // 3. Per-tower dressing: signs up the tower first, then clutter with whatever budget is left.
+    // The tallest are seen from furthest away.
+    let mut by_height: Vec<usize> = (0..lots.len()).collect();
+    by_height.sort_by(|&a, &b| lots[b].height.total_cmp(&lots[a].height));
+    for (pass, i) in (0..2).flat_map(|p| by_height.iter().map(move |&i| (p, i))) {
+        let lot = &lots[i];
+        // The most one tower can take
+        if out.verts.len() / stride + 1500 > max_verts {
             break;
         }
-        let Some((fx, fz, f0, f1)) = facade_band(lot.arch) else { continue };
         let rnd = |k: i32| hash3a(i as i32, k, 31, seed);
-        let (hx, hz) = (lot.width * fx, lot.width * fz);
-        let (y0, y1) = ((lot.height * f0).max(8.5), lot.height * f1);
-        let span = y1 - y0;
         let (_, az) = lot.axes();
         let (o, right, up, fwd) = frame(lot.x, lot.z, lot.base_h, az);
         let mut m = LmBuilder { verts: &mut out.verts, indices: &mut out.indices, lights: &mut out.lights, origin: o, right, up, fwd };
+        let Some((fx, fz, f0, f1)) = facade_band(lot.arch) else { continue };
+        let (hx, hz) = (lot.width * fx, lot.width * fz);
+        let of = purpose(lot.zone, lot.arch, lot.seed);
+        // Every storey has its own tenant, and each of them a sign
+        let sign = |p: Place, k: i32, storey: usize| {
+            let who = if storey == 0 { of } else { tenant_over(of, lot.seed, storey) };
+            Sign::new(who, p, grid.culture, true, [rnd(k + 300), rnd(k + 320), rnd(k + 340)])
+        };
+        let homes = of == Facility::Lobby;
+        let (y0, y1) = ((lot.height * f0).max(8.5), lot.height * f1);
+        let span = y1 - y0;
         let pick = |v: f64| NEON_TASTE[grid.culture as usize % 8][(v * 10.0) as usize % 10];
-        let (pal, pal2) = (pick(rnd(1)), pick(rnd(2)));
+        let pal2 = pick(rnd(2));
 
         if pass == 1 {
             for k in 0..2 {
@@ -341,26 +498,26 @@ pub fn build_neon_megastructures(
         // lettering, so characters stay square whatever the tower height.
         if span > 4.0 {
             for (side, k) in [(-1.0, 3), (1.0, 4), (-1.0, 5), (1.0, 6)] {
-                if rnd(k + 100) > 0.74 {
+                if rnd(k + 100) > if homes { 0.16 } else { 0.74 } {
                     continue;
                 }
-                let word = (rnd(k + 30) * 16.0) as usize % 16;
-                let chars = SIGN_WORDS[word].chars().count() as f64;
+                let s = sign(Place::Blade, k, 1 + (rnd(k + 30) * 9.0) as usize);
+                let chars = s.chars();
                 let w = (1.5 + 1.9 * rnd(k + 10) * (span / 40.0).min(1.0)).min(span * 0.92 / chars);
                 let len = w * chars * 1.04;
                 // Bias towards street level, where people actually read them
                 let b = y0 + (span - len) * rnd(k + 20).powi(2) * 0.85;
                 let x = side * if k >= 5 { hx * 0.32 } else { hx - 0.4 };
                 let zc = hz + 0.35 + w * 0.5;
-                m.add_box(x - 0.13, x + 0.13, b + len, b + len + 0.16, hz, zc + w * 0.5 + 0.08, steel, 0.0);
-                let id = sign_id(if k == 3 { pal } else { pal2 }, word, false);
-                for s in [-1.0, 1.0] {
-                    m.add_panel(x + s * 0.17, zc, b, b + len, right.scale(s), w * 0.5, id, EMIS_TEXT);
+                if matches!(s.form, Form::Letters | Form::Board | Form::Plate) {
+                    m.add_box(x - 0.13, x + 0.13, b, b + len, hz, zc + w * 0.5, steel, 0.0);
                 }
-                if b < 26.0 {
-                    // Palette index -> matching light kind in `collect_nearest_city_lights`
-                    let light = [4.0f32, 1.0, 4.0, 2.0, 3.0, 0.0][if k == 3 { pal } else { pal2 }];
-                    m.push_light(x, b + 1.0, zc + w * 0.5 + 1.0, 3.0 + light);
+                m.add_box(x - 0.13, x + 0.13, b + len, b + len + 0.16, hz, zc + w * 0.5 + 0.08, steel, 0.0);
+                for side in [-1.0, 1.0] {
+                    letter(&mut m, &s, false, x + side * 0.17, zc, b, len / chars, right.scale(side));
+                }
+                if b < 26.0 && s.shines() {
+                    m.push_light(x, b + 1.0, zc + w * 0.5 + 1.0, s.glow());
                 }
             }
         }
@@ -372,8 +529,16 @@ pub fn build_neon_megastructures(
                 }
                 let y = y0 + span * (0.25 + 0.27 * k as f64 + 0.2 * rnd(84 + k));
                 let (tx, tz) = (hx + 2.0 + 1.4 * rnd(88 + k), hz + 2.0 + 1.4 * rnd(88 + k));
-                m.add_box(-tx, tx, y, y + 0.55, -tz, tz, [0.15, 0.16, 0.19], 0.0);
-                m.add_box(-tx - 0.06, tx + 0.06, y + 0.16, y + 0.36, -tz - 0.06, tz + 0.06, NEON[pal2], EMIS_TUBE);
+                // A ring: there may be rooms inside
+                for (a, b, c, d) in [(-tx, tx, hz - 0.1, tz), (-tx, tx, -tz, 0.1 - hz), (-tx, 0.1 - hx, -hz, hz), (hx - 0.1, tx, -hz, hz)] {
+                    m.add_box(a, b, y, y + 0.55, c, d, [0.15, 0.16, 0.19], 0.0);
+                }
+                for z in [-tz, tz] {
+                    m.add_box(-tx - 0.06, tx + 0.06, y + 0.16, y + 0.36, z - 0.06, z + 0.06, NEON[pal2], EMIS_TUBE);
+                }
+                for x in [-tx, tx] {
+                    m.add_box(x - 0.06, x + 0.06, y + 0.16, y + 0.36, -tz, tz, NEON[pal2], EMIS_TUBE);
+                }
                 for (sx, sz) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                     let (cx, cz) = (sx * (tx - 1.0), sz * (tz - 1.0));
                     m.add_box(cx - 0.8, cx + 0.8, y + 0.5, y + 1.7 + rnd(92 + k), cz - 0.8, cz + 0.8, [0.05, 0.17, 0.07], 0.0);
@@ -381,24 +546,27 @@ pub fn build_neon_megastructures(
             }
         }
         // Animated billboard screens on the front and one flank
-        if span > 10.0 && rnd(6) < 0.58 {
+        if span > 10.0 && !homes && rnd(6) < 0.58 {
             let bw = hx * (0.55 + 0.35 * rnd(7));
             let bh = (bw * (1.0 + 1.3 * rnd(8))).min(span * 0.8);
             let b = y0 + (span - bh) * (0.25 + 0.6 * rnd(9));
-            let id = sign_id(pal2, (rnd(16) * 16.0) as usize % 16, false);
+            let (id, look) = sign(Place::Screen, 8, 0).code(true);
             m.add_box(-bw - 0.3, bw + 0.3, b - 0.3, b + bh + 0.3, hz - 0.1, hz + 0.45, steel, 0.0);
-            m.add_panel(0.0, hz + 0.5, b, b + bh, fwd, bw, id, EMIS_SCREEN);
+            m.add_panel(0.0, hz + 0.5, b, b + bh, fwd, bw, id, look);
             if rnd(12) < 0.55 {
                 let s = if rnd(13) < 0.5 { -1.0 } else { 1.0 };
-                let id = sign_id(pal, (rnd(17) * 16.0) as usize % 16, false);
-                m.add_panel(s * (hx + 0.35), 0.0, b, b + bh, right.scale(s), hz * 0.6, id, EMIS_SCREEN);
+                let (id, look) = sign(Place::Screen, 9, 2).code(true);
+                m.add_panel(s * (hx + 0.35), 0.0, b, b + bh, right.scale(s), hz * 0.6, id, look);
             }
         }
-        // Shopfront fascia at street level
-        if rnd(18) < 0.6 {
-            let word = (rnd(19) * 16.0) as usize % 16;
-            let w = (hx * 0.8).min(1.05 * SIGN_WORDS[word].chars().count() as f64 * 0.5);
-            m.add_panel(0.0, lot.width * 0.5 + 0.12, 3.6, 4.7, fwd, w, sign_id(pal, word, true), EMIS_TEXT);
+        // Name of the house over the entrance
+        if (lot.arch as usize) >= NUM_ENTERABLE_ARCHETYPES {
+            let s = sign(Place::Fascia, 10, 0);
+            let h = (hx * 1.7 / s.chars()).min(1.15);
+            letter(&mut m, &s, true, 0.0, lot.width * 0.5 + 0.12, 3.45, h, fwd);
+            if s.shines() {
+                m.push_light(0.0, 3.2, lot.width * 0.5 + 1.6, s.glow());
+            }
         }
         // Sagging service cables to the nearest tower across the gap
         if let Some(o) = grid.near(lot.x, lot.z, 74.0).filter(|&(j, _)| j > i).map(|(_, o)| o).find(|o| (10.0..46.0).contains(&((o.x - lot.x).hypot(o.z - lot.z) - 0.4 * (o.width + lot.width)))) {
@@ -427,10 +595,13 @@ pub fn build_neon_megastructures(
             for x in [-sw, 0.0, sw] {
                 m.add_box(x - 0.12, x + 0.12, top - 0.6, top + sh + 1.2, hz - 1.0, hz - 0.76, steel, 0.0);
             }
-            let word = [2usize, 0, 7, 9, 15, 14][(rnd(21) * 6.0) as usize % 6];
-            let tw = (sh * 0.5 * SIGN_WORDS[word].chars().count() as f64).min(sw * 1.2);
-            m.add_box(-tw - 0.2, tw + 0.2, top + 1.0, top + 1.4 + sh, hz - 0.74, hz - 0.5, steel, 0.0);
-            m.add_panel(0.0, hz - 0.44, top + 1.2, top + 1.2 + sh, fwd, tw, sign_id(pal, word, true), EMIS_TEXT);
+            let s = sign(Place::Roof, 11, 0);
+            let sh = sh.min(sw * 2.4 / s.chars());
+            let tw = sh * s.chars() * 0.5;
+            if s.form != Form::Letters {
+                m.add_box(-tw - 0.2, tw + 0.2, top + 1.0, top + 1.4 + sh, hz - 0.74, hz - 0.5, steel, 0.0);
+            }
+            letter(&mut m, &s, true, 0.0, hz - 0.44, top + 1.2, sh, fwd);
         }
     }
     out
@@ -441,7 +612,7 @@ mod tests {
     use super::*;
 
     fn lot(x: f64, z: f64, width: f64, rot: f64) -> NeonLot {
-        NeonLot { x, z, width, height: 80.0, rot, base_h: 40.0, arch: 13, roofed: false }
+        NeonLot { x, z, width, height: 80.0, rot, base_h: 40.0, arch: 13, roofed: false, zone: 0, seed: (x * 0.013 + z * 0.0071).fract() as f32, drop: 0.0 }
     }
 
     #[test]
@@ -463,6 +634,5 @@ mod tests {
         assert!(m.bridges >= 3, "only {} skybridges", m.bridges);
         assert!(m.verts.len() / crate::street_props::PROP_VERTEX_STRIDE <= 9_000);
         assert!(m.verts.iter().all(|v| v.is_finite()) && !m.lights.is_empty());
-        assert!(SIGN_WORDS.iter().all(|w| (1..=8).contains(&w.chars().count())));
     }
 }

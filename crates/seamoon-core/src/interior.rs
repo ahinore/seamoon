@@ -4,7 +4,10 @@
 //! Building coordinates: `x` along the front, `z` towards the street, `y` up from the base. A lane along `x = 0`
 //! from the door to the back stays free; every place is reached from it across a gap between two rows.
 
-use crate::hero_building::EnterableSpec;
+use crate::hero_building::{EnterableSpec, Tower};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Facility {
@@ -18,6 +21,16 @@ pub enum Facility {
     Lobby,
     Factory,
     Warehouse,
+    Cafe,
+    Books,
+    Salon,
+    Bar,
+    Arcade,
+    Gym,
+    Clinic,
+    School,
+    Hotel,
+    Gallery,
 }
 
 /// What somebody does at a place.
@@ -35,6 +48,8 @@ pub enum Act {
     Operate,
     /// Off to the storeys above, or into the back rooms.
     Lift,
+    /// On a treadmill.
+    Run,
 }
 
 impl Act {
@@ -86,6 +101,9 @@ pub struct Interior {
     floors: [f64; 2],
     door_z: f64,
     half_w: f64,
+    /// Inside the lift, or the back rooms: where people are out of sight.
+    pub back: [f64; 3],
+    pub floor_mat: f32,
     /// Middle of the stairs, their foot and their head.
     stairs: Option<(f64, f64, f64)>,
 }
@@ -94,7 +112,7 @@ pub struct Interior {
 const OAK: f32 = 9.0;
 const MARBLE: f32 = 8.0;
 const PLASTER: f32 = 7.0;
-const LAMP: f32 = 10.0;
+const LAMP: f32 = 31.0;
 const FABRIC: f32 = 11.0;
 const GOODS: f32 = 12.0;
 const SCREEN: f32 = 13.0;
@@ -109,40 +127,145 @@ const BLACK: f32 = 21.0;
 const LEAF: f32 = 22.0;
 const STEEL: f32 = 23.0;
 const BOOKS: f32 = 24.0;
+const ART: f32 = 25.0;
+const CARPET: f32 = 26.0;
+const MIRROR: f32 = 27.0;
+const GLOW: f32 = 28.0;
+/// Laid according to the seed: timber, tiles or carpet.
+const FLOOR: f32 = 29.0;
+const GAME: f32 = 30.0;
 
 /// Half the width of the lane kept free.
 const LANE: f64 = 0.85;
 const MAX_BRICKS: usize = 560;
 
+fn roll(seed: f32, k: usize, salt: f64) -> f64 {
+    ((seed as f64 * 71.31 + k as f64 * 7.137 + salt).sin() * 4375.85).rem_euclid(1.0)
+}
+
+/// Something out of a list of `(share, what)`.
+fn draw(p: f64, of: &[(f64, Facility)]) -> Facility {
+    let mut q = p * of.iter().map(|f| f.0).sum::<f64>();
+    for f in of {
+        q -= f.0;
+        if q < 0.0 {
+            return f.1;
+        }
+    }
+    of[0].1
+}
+
 pub fn facility(zone: u8, arch: u8, seed: f32) -> Facility {
+    use Facility::*;
     let p = (seed as f64 * 71.31).fract();
     match arch {
-        9 | 11 => Facility::Factory,
-        10 => Facility::Warehouse,
-        2 | 4 => Facility::Market,
-        3 => if p < 0.36 { Facility::Grocery } else if p < 0.56 { Facility::Boutique } else { Facility::Restaurant },
-        5 | 6 | 8 => Facility::Home,
-        7 => Facility::Lobby,
-        _ if zone == 1 => Facility::Market,
-        _ if zone == 2 => Facility::Lobby,
-        _ => if p < 0.72 { Facility::Office } else { Facility::Bank },
+        9 | 11 => Factory,
+        10 => Warehouse,
+        2 => draw(p, &[(0.50, Market), (0.18, Arcade), (0.16, Books), (0.16, Gym)]),
+        4 => draw(p, &[(0.42, Market), (0.24, Gallery), (0.20, School), (0.14, Clinic)]),
+        3 => draw(p, &[(0.18, Grocery), (0.13, Boutique), (0.22, Restaurant), (0.16, Cafe), (0.10, Books), (0.08, Salon), (0.08, Bar), (0.05, Arcade)]),
+        5 | 6 | 8 => Home,
+        7 => Lobby,
+        _ if zone == 1 => draw(p, &[(0.55, Market), (0.25, Cafe), (0.20, Arcade)]),
+        _ if zone == 2 => Lobby,
+        _ => draw(p, &[(0.50, Office), (0.16, Bank), (0.14, Hotel), (0.10, Gallery), (0.10, Clinic)]),
+    }
+}
+
+/// Who has storey `k` (from 1) above the gallery.
+pub fn tenant(zone: u8, arch: u8, seed: f32, k: usize) -> Facility {
+    tenant_over(facility(zone, arch, seed), seed, k)
+}
+
+/// The same, given the trade on the ground floor.
+pub fn tenant_over(below: Facility, seed: f32, k: usize) -> Facility {
+    use Facility::*;
+    // Two storeys often go together
+    let p = roll(seed, k / 2, 1.7);
+    match below {
+        Lobby => Home,
+        Hotel => if k == 1 { Restaurant } else { Hotel },
+        Bank => draw(p, &[(0.8, Office), (0.2, Bank)]),
+        Office => draw(p, &[(0.62, Office), (0.08, Clinic), (0.08, School), (0.07, Gym), (0.09, Cafe), (0.06, Gallery)]),
+        Clinic => draw(p, &[(0.7, Clinic), (0.3, Office)]),
+        School => School,
+        Gallery => draw(p, &[(0.5, Gallery), (0.5, Office)]),
+        _ => draw(p, &[(0.14, Restaurant), (0.10, Cafe), (0.10, Boutique), (0.10, Books), (0.11, Salon), (0.12, Bar), (0.10, Arcade), (0.08, Gym), (0.08, Clinic), (0.07, School), (0.10, Office)]),
     }
 }
 
 impl Facility {
-    /// Hours at which strangers are about: `(open, close)`.
+    /// Hours at which customers and staff are about: `(open, close)`.
     pub fn hours(self) -> Option<(f64, f64)> {
         match self {
             Facility::Office => Some((7.6, 19.5)),
-            Facility::Bank => Some((8.2, 18.0)),
+            Facility::Bank | Facility::Clinic => Some((8.2, 18.0)),
+            Facility::School => Some((8.0, 20.0)),
             Facility::Grocery => Some((5.0, 24.0)),
-            Facility::Boutique => Some((9.0, 21.0)),
+            Facility::Boutique | Facility::Salon => Some((9.0, 21.0)),
+            Facility::Books | Facility::Gallery => Some((9.0, 20.5)),
             Facility::Restaurant => Some((6.5, 23.4)),
+            Facility::Cafe => Some((6.0, 22.0)),
+            Facility::Bar => Some((11.0, 24.0)),
+            Facility::Arcade => Some((9.0, 24.0)),
+            Facility::Gym => Some((6.0, 23.5)),
             Facility::Market => Some((6.5, 21.5)),
+            Facility::Hotel => Some((0.0, 24.0)),
             Facility::Factory | Facility::Warehouse => Some((6.0, 21.0)),
             Facility::Home | Facility::Lobby => None,
         }
     }
+
+    /// Share of the places that are taken at `hour`.
+    pub fn bustle(self, staff: bool, hour: f64) -> f64 {
+        let meal = (11.0..14.0).contains(&hour) || (17.5..21.0).contains(&hour);
+        match (self, staff) {
+            (Facility::Office | Facility::Bank, true) => 0.6,
+            (Facility::Office | Facility::Bank, false) => 0.45,
+            (Facility::Factory, true) => 0.45,
+            (Facility::Warehouse, true) => 0.16,
+            (_, true) => 1.0,
+            (Facility::Restaurant, _) => if meal { 0.55 } else { 0.28 },
+            (Facility::Cafe, _) => 0.42,
+            (Facility::Bar, _) => if hour > 17.0 { 0.65 } else { 0.25 },
+            (Facility::School, _) => 0.7,
+            (Facility::Salon | Facility::Gym | Facility::Arcade | Facility::Clinic, _) => 0.5,
+            (Facility::Hotel, _) => 0.3,
+            (Facility::Boutique | Facility::Market | Facility::Books | Facility::Gallery, _) => 0.2,
+            _ => 0.14,
+        }
+    }
+
+    /// Name of the trade, for the directory in the lift.
+    pub fn label(self) -> &'static str {
+        match self {
+            Facility::Office => "オフィス",
+            Facility::Bank => "銀行",
+            Facility::Grocery => "食料品店",
+            Facility::Boutique => "洋服店",
+            Facility::Restaurant => "レストラン",
+            Facility::Market => "市場",
+            Facility::Home => "住まい",
+            Facility::Lobby => "玄関ホール",
+            Facility::Factory => "工場",
+            Facility::Warehouse => "倉庫",
+            Facility::Cafe => "カフェ",
+            Facility::Books => "本屋",
+            Facility::Salon => "美容室",
+            Facility::Bar => "酒場",
+            Facility::Arcade => "ゲームセンター",
+            Facility::Gym => "ジム",
+            Facility::Clinic => "診療所",
+            Facility::School => "学校",
+            Facility::Hotel => "ホテル",
+            Facility::Gallery => "展示室",
+        }
+    }
+}
+
+/// Where the back wall of the rooms people see stands; what is behind it stays private.
+pub fn back_wall(spec: &EnterableSpec, home: bool) -> f64 {
+    (-spec.half_d + spec.wall_t + 0.04).max(if home { -5.2 } else { -10.5 })
 }
 
 /// A piece of furniture's own coordinates: `u` to the side, `v` towards whoever uses it.
@@ -164,10 +287,6 @@ impl Frame {
             _ => (self.x - v, self.z + u),
         }
     }
-
-    fn front(&self) -> (f64, f64) {
-        [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][self.q as usize]
-    }
 }
 
 struct Planner {
@@ -175,6 +294,20 @@ struct Planner {
     /// Free rectangle of each floor.
     area: [Option<Block>; 2],
     keep: Vec<Block>,
+}
+
+/// The space to furnish.
+struct Fit {
+    left: f64,
+    right: f64,
+    back: f64,
+    front: f64,
+    y: f64,
+    top: f64,
+    /// Index of the floor.
+    fl: usize,
+    /// Nothing but a wall on the left.
+    open_left: bool,
 }
 
 impl Planner {
@@ -492,6 +625,649 @@ impl Planner {
         true
     }
 
+    /// Two benches with a table between them; people slide in from the ends.
+    fn booth(&mut self, f: Frame) -> bool {
+        if !self.claim(&f, (-0.62, 0.62), (-1.06, 1.06), 1.1) {
+            return false;
+        }
+        self.brick(&f, (-0.62, 0.62), (0.70, 0.75), (-0.36, 0.36), OAK);
+        self.brick(&f, (-0.05, 0.05), (0.0, 0.70), (-0.05, 0.05), BLACK);
+        for s in [-1.0, 1.0] {
+            let v = |a: f64, b: f64| ((s * a).min(s * b), (s * a).max(s * b));
+            self.brick(&f, (-0.62, 0.62), (0.08, 0.44), v(0.50, 0.94), FABRIC);
+            self.brick(&f, (-0.62, 0.62), (0.44, 1.12), v(0.94, 1.06), FABRIC);
+            for u in [-0.30, 0.30] {
+                self.brick(&f, (u - 0.11, u + 0.11), (0.75, 0.775), v(0.10, 0.30), WHITE);
+                self.brick(&f, (u - 0.06, u + 0.06), (0.775, 0.82), v(0.14, 0.26), FRUIT);
+            }
+            let block = self.out.blocks.pop();
+            for u in [-0.30f64, 0.30] {
+                self.spot(&f, u, 0.72 * s, (0.0, -s), (1.0 * u.signum(), 0.72 * s), Act::Eat, false);
+            }
+            self.out.blocks.extend(block);
+        }
+        true
+    }
+
+    fn stool(&mut self, f: &Frame, u: f64, v: f64) {
+        self.brick(f, (u - 0.17, u + 0.17), (0.42, 0.50), (v - 0.17, v + 0.17), FABRIC);
+        self.brick(f, (u - 0.03, u + 0.03), (0.0, 0.42), (v - 0.03, v + 0.03), STEEL);
+    }
+
+    /// Bar with stools in front and bottles behind.
+    fn bar(&mut self, f: Frame, w: f64, gap_u: f64) -> bool {
+        let hw = w * 0.5;
+        if !self.claim(&f, (-hw, hw), (-0.30, 0.30), 1.1) {
+            return false;
+        }
+        self.brick(&f, (-hw, hw), (0.0, 0.86), (-0.26, 0.20), OAK);
+        self.brick(&f, (-hw, hw), (0.86, 0.92), (-0.30, 0.30), MARBLE);
+        self.brick(&f, (-hw, hw), (0.10, 0.16), (0.20, 0.23), GLOW);
+        let n = (w / 0.75) as usize;
+        for i in 0..n {
+            let u = hw * (2.0 * (i as f64 + 0.5) / n as f64 - 1.0);
+            self.stool(&f, u, 0.62);
+            self.brick(&f, (u - 0.04, u + 0.04), (0.92, 1.04), (0.02, 0.10), GOODS);
+            self.spot(&f, u, 0.60, (0.0, -1.0), (u, 1.05), Act::Eat, false);
+        }
+        self.brick(&f, (hw - 0.5, hw - 0.15), (0.92, 1.25), (-0.24, 0.02), STEEL);
+        for u in [-hw * 0.5, hw * 0.5] {
+            self.spot(&f, u, -0.66, (0.0, 1.0), (gap_u, -0.66), Act::Serve, true);
+        }
+        self.spot(&f, gap_u.signum() * (hw - 0.25), 0.72, (0.0, -1.0), (gap_u.signum() * (hw - 0.25), 0.95), Act::Pay, false);
+        true
+    }
+
+    /// Mirror and chair, with room for somebody behind it.
+    fn barber(&mut self, f: Frame) -> bool {
+        if !self.claim(&f, (-0.62, 0.62), (-0.24, 0.24), 2.1) {
+            return false;
+        }
+        self.brick(&f, (-0.60, 0.60), (0.72, 0.78), (-0.20, 0.20), MARBLE);
+        self.brick(&f, (-0.52, 0.52), (0.95, 1.95), (-0.24, -0.20), MIRROR);
+        self.brick(&f, (-0.56, 0.56), (1.95, 2.02), (-0.24, -0.14), LAMP);
+        self.brick(&f, (-0.45, -0.10), (0.78, 0.98), (-0.14, 0.02), GOODS);
+        self.brick(&f, (-0.27, 0.27), (0.36, 0.48), (0.62, 1.12), BLACK);
+        self.brick(&f, (-0.25, 0.25), (0.48, 1.05), (1.06, 1.14), BLACK);
+        self.brick(&f, (-0.06, 0.06), (0.0, 0.36), (0.80, 0.92), STEEL);
+        self.spot(&f, 0.0, 0.84, (0.0, -1.0), (0.0, 1.55), Act::Rest, false);
+        self.spot(&f, 0.10, 1.42, (0.0, -1.0), (0.10, 1.55), Act::Operate, true);
+        true
+    }
+
+    /// A game cabinet with its stool.
+    fn cabinet(&mut self, f: Frame) -> bool {
+        if !self.claim(&f, (-0.38, 0.38), (-0.36, 0.36), 1.8) {
+            return false;
+        }
+        self.brick(&f, (-0.38, 0.38), (0.0, 1.78), (-0.36, -0.05), BLACK);
+        self.brick(&f, (-0.38, 0.38), (0.0, 0.86), (-0.05, 0.30), BLACK);
+        self.brick(&f, (-0.32, 0.32), (0.95, 1.45), (-0.05, -0.04), GAME);
+        self.brick(&f, (-0.38, 0.38), (1.50, 1.74), (-0.05, -0.02), GLOW);
+        self.brick(&f, (-0.12, -0.08), (0.86, 0.98), (0.10, 0.14), HAZARD);
+        self.stool(&f, 0.0, 0.66);
+        self.spot(&f, 0.0, 0.62, (0.0, -1.0), (0.0, 1.05), Act::Type, false);
+        true
+    }
+
+    /// A glass case with prizes.
+    fn claw(&mut self, f: Frame) {
+        if self.claim(&f, (-0.45, 0.45), (-0.45, 0.45), 1.95) {
+            self.brick(&f, (-0.45, 0.45), (0.0, 0.80), (-0.45, 0.45), GLOW);
+            self.brick(&f, (-0.40, 0.40), (0.80, 1.15), (-0.40, 0.40), CLOTHES);
+            for (u, v) in [(-0.45, -0.45), (0.41, -0.45), (-0.45, 0.41), (0.41, 0.41)] {
+                self.brick(&f, (u, u + 0.04), (0.80, 1.80), (v, v + 0.04), WHITE);
+            }
+            self.brick(&f, (-0.45, 0.45), (1.80, 1.95), (-0.45, 0.45), GLOW);
+            self.brick(&f, (-0.02, 0.02), (1.35, 1.80), (-0.02, 0.02), STEEL);
+            self.spot(&f, 0.0, 0.85, (0.0, -1.0), (0.0, 0.95), Act::Operate, false);
+        }
+    }
+
+    fn treadmill(&mut self, f: Frame) {
+        if self.claim(&f, (-0.42, 0.42), (-0.85, 0.80), 0.14) {
+            self.brick(&f, (-0.40, 0.40), (0.0, 0.14), (-0.85, 0.80), BLACK);
+            for u in [-0.40, 0.35] {
+                self.brick(&f, (u, u + 0.05), (0.14, 1.20), (-0.80, -0.72), STEEL);
+                self.brick(&f, (u, u + 0.05), (0.92, 0.97), (-0.72, -0.15), STEEL);
+            }
+            self.brick(&f, (-0.34, 0.34), (1.12, 1.42), (-0.80, -0.75), BLACK);
+            self.brick(&f, (-0.30, 0.30), (1.15, 1.38), (-0.75, -0.745), SCREEN);
+            let block = self.out.blocks.pop();
+            self.spot(&f, 0.0, 0.05, (0.0, -1.0), (0.0, 1.15), Act::Run, false);
+            self.out.blocks.extend(block);
+        }
+    }
+
+    fn weights(&mut self, f: Frame) {
+        if self.claim(&f, (-0.8, 0.8), (-0.26, 0.26), 1.1) {
+            for (y, n) in [(0.28, 5), (0.72, 6)] {
+                self.brick(&f, (-0.8, 0.8), (y - 0.06, y), (-0.26, 0.20), STEEL);
+                for i in 0..n {
+                    let u = -0.8 + 1.6 * (i as f64 + 0.5) / n as f64;
+                    self.brick(&f, (u - 0.09, u + 0.09), (y, y + 0.18), (-0.20, 0.16), if i % 2 == 0 { BLACK } else { GLOW });
+                }
+            }
+            self.patrons(&f, 0.8, 0.70, Act::Operate, false);
+        }
+    }
+
+    /// Couch behind a curtain, and the doctor's stool.
+    fn couch(&mut self, f: Frame) -> bool {
+        if !self.claim(&f, (-0.42, 0.42), (-1.0, 1.0), 0.6) {
+            return false;
+        }
+        self.brick(&f, (-0.40, 0.40), (0.38, 0.50), (-0.98, 0.98), LINEN);
+        self.brick(&f, (-0.36, 0.36), (0.0, 0.38), (-0.85, 0.85), WHITE);
+        self.brick(&f, (-0.26, 0.26), (0.50, 0.60), (-0.94, -0.58), LINEN);
+        self.brick(&f, (-0.72, -0.69), (0.35, 2.05), (-1.0, 0.95), LINEN);
+        let block = self.out.blocks.pop();
+        self.spot(&f, 0.0, 0.80, (0.0, 1.0), (0.0, 1.38), Act::Sleep, false);
+        self.out.blocks.extend(block);
+        self.spot(&f, 0.72, 0.1, (-1.0, 0.0), (0.72, 1.38), Act::Operate, true);
+        true
+    }
+
+    /// Small desk of a pupil, who looks towards `-v`.
+    fn pupil(&mut self, f: Frame) -> bool {
+        if !self.claim(&f, (-0.34, 0.34), (-0.24, 0.24), 0.75) {
+            return false;
+        }
+        self.brick(&f, (-0.34, 0.34), (0.66, 0.70), (-0.24, 0.24), OAK);
+        for u in [-0.32, 0.29] {
+            self.brick(&f, (u, u + 0.03), (0.0, 0.66), (-0.20, 0.20), STEEL);
+        }
+        self.brick(&f, (-0.18, 0.08), (0.70, 0.725), (-0.12, 0.10), BOOKS);
+        self.chair(&f, 0.0, 0.55, (0.0, 1.0), OAK);
+        self.spot(&f, 0.0, 0.50, (0.0, -1.0), (0.0, 0.95), Act::Meet, false);
+        true
+    }
+
+    /// Writing on the wall behind somebody who explains it.
+    fn board(&mut self, f: Frame, w: f64) {
+        self.brick(&f, (-w * 0.5, w * 0.5), (0.85, 2.05), (0.0, 0.04), LEAF);
+        self.brick(&f, (-w * 0.5 - 0.05, w * 0.5 + 0.05), (0.80, 0.85), (0.0, 0.10), OAK);
+        self.spot(&f, 0.0, 0.55, (0.0, 1.0), (0.0, 0.55), Act::Serve, true);
+        self.spot(&f, w * 0.35, 0.55, (0.0, 1.0), (w * 0.35, 0.55), Act::Serve, true);
+    }
+
+    /// Something precious on a plinth.
+    fn exhibit(&mut self, f: Frame, kind: usize) {
+        if self.claim(&f, (-0.40, 0.40), (-0.40, 0.40), 1.9) {
+            self.brick(&f, (-0.36, 0.36), (0.0, 0.85), (-0.36, 0.36), WHITE);
+            match kind % 4 {
+                0 => {
+                    self.brick(&f, (-0.10, 0.10), (0.85, 1.35), (-0.10, 0.10), STEEL);
+                    self.brick(&f, (-0.24, 0.24), (1.20, 1.60), (-0.12, 0.12), STEEL);
+                    self.brick(&f, (-0.10, 0.10), (1.60, 1.86), (-0.10, 0.10), STEEL);
+                }
+                1 => {
+                    self.brick(&f, (-0.16, 0.16), (0.85, 1.20), (-0.16, 0.16), FABRIC);
+                    self.brick(&f, (-0.24, 0.24), (1.00, 1.45), (-0.24, 0.24), FABRIC);
+                    self.brick(&f, (-0.12, 0.12), (1.45, 1.62), (-0.12, 0.12), FABRIC);
+                }
+                2 => {
+                    self.brick(&f, (-0.28, 0.0), (0.85, 1.25), (-0.20, 0.08), GLOW);
+                    self.brick(&f, (-0.06, 0.24), (1.15, 1.60), (-0.10, 0.20), MARBLE);
+                }
+                _ => {
+                    self.brick(&f, (-0.26, 0.26), (0.90, 1.02), (-0.18, 0.18), HAZARD);
+                    self.brick(&f, (-0.06, 0.06), (1.02, 1.75), (-0.06, 0.06), WHITE);
+                    self.brick(&f, (-0.20, 0.20), (1.45, 1.52), (-0.03, 0.03), STEEL);
+                }
+            }
+            self.spot(&f, 0.0, 0.85, (0.0, -1.0), (0.0, 0.95), Act::Browse, false);
+            self.spot(&f, 0.85, 0.0, (-1.0, 0.0), (0.85, 0.95), Act::Browse, false);
+        }
+    }
+
+    /// Folded clothes on a low table.
+    fn heap(&mut self, f: Frame) {
+        if self.claim(&f, (-0.75, 0.75), (-0.42, 0.42), 0.95) {
+            self.brick(&f, (-0.75, 0.75), (0.66, 0.72), (-0.42, 0.42), OAK);
+            self.brick(&f, (-0.70, 0.70), (0.0, 0.66), (-0.05, 0.05), WHITE);
+            for i in 0..4 {
+                let u = -0.54 + 0.36 * i as f64;
+                self.brick(&f, (u - 0.14, u + 0.14), (0.72, 0.80 + 0.05 * (i % 3) as f64), (-0.32, 0.30), CLOTHES);
+            }
+            self.patrons(&f, 0.75, 0.82, Act::Browse, false);
+        }
+    }
+
+    /// Carpet under whatever stands there.
+    fn rug(&mut self, f: Frame, w: f64, d: f64) {
+        self.brick(&f, (-w * 0.5, w * 0.5), (0.0, 0.012), (-d * 0.5, d * 0.5), CARPET);
+    }
+
+    /// Pictures along the side walls, lamps over the middle, plants: every place looks a little different.
+    fn decorate(&mut self, r: &Fit, style: usize) {
+        let quiet = matches!(self.what(), Facility::Factory | Facility::Warehouse);
+        if quiet {
+            return;
+        }
+        let n = ((r.front - r.back) / 2.6) as usize;
+        for i in 0..n {
+            let z = r.back + 1.4 + 2.6 * i as f64;
+            let (w, h) = [(0.5, 0.35), (0.35, 0.5), (0.8, 0.5)][(i + style) % 3];
+            if style % 3 != 1 && r.right < 80.0 {
+                self.brick(&Frame { x: r.right, z, y: r.y, q: 3 }, (-w, w), (1.65 - h, 1.65 + h), (0.0, 0.03), if style % 5 == 4 { MIRROR } else { ART });
+            }
+            if r.open_left {
+                self.brick(&Frame { x: r.left - 0.1, z, y: r.y, q: 1 }, (-w, w), (1.65 - h, 1.65 + h), (0.0, 0.03), ART);
+            }
+        }
+        // Over the lane
+        let top = r.top - r.y;
+        let m = ((r.front - r.back) / 2.2) as usize;
+        for i in 0..m {
+            let z = r.back + 1.2 + 2.2 * i as f64;
+            let f = Frame { x: 0.0, z, y: r.y, q: 0 };
+            match style % 4 {
+                0 if top > 2.9 => {
+                    for u in [-1.4, 1.4] {
+                        self.brick(&f, (u - 0.012, u + 0.012), (2.45, top), (-0.012, 0.012), BLACK);
+                        self.brick(&f, (u - 0.17, u + 0.17), (2.25, 2.45), (-0.17, 0.17), LAMP);
+                    }
+                }
+                1 => self.brick(&f, (-0.05, 0.05), (top - 0.10, top - 0.04), (-0.9, 0.9), LAMP),
+                2 => {
+                    self.brick(&f, (-3.2, 3.2), (top - 0.22, top - 0.02), (-0.09, 0.09), OAK);
+                }
+                _ => {}
+            }
+        }
+        if style % 2 == 0 {
+            self.brick(&Frame { x: 0.0, z: (r.front + r.back) * 0.5, y: r.y, q: 0 }, (-0.62, 0.62), (0.0, 0.012), ((r.back - r.front) * 0.5 + 0.9, (r.front - r.back) * 0.5 - 0.3), CARPET);
+        }
+    }
+
+    /// Furnish a floor. `v` picks between the layouts of each trade.
+    fn fit_out(&mut self, r: &Fit, v: usize) {
+        let what = self.what();
+        let (fl, y, left, right, back, zf) = (r.fl, r.y, r.left, r.right, r.back, r.front);
+        let front = zf - 0.55;
+        let room_l = -LANE - left;
+        let q = move |x: f64, z: f64, q: u8| Frame { x, z, y, q };
+        let home_bed = fl == 0 && self.area[1].is_none();
+        match what {
+            Facility::Office | Facility::Bank => {
+                let w = (room_l - 0.3).min(if what == Facility::Bank { 5.4 } else { 2.8 });
+                let cz = front - if what == Facility::Bank { 3.6 } else { 1.9 };
+                if w > 1.6 {
+                    self.counter(q(-LANE - 0.1 - w * 0.5, cz, 0), w, w * 0.5 + 0.4, ((w / 1.7) as usize).max(1));
+                }
+                if v % 2 == 0 {
+                    self.sofa(q(left + 0.45, front - 0.6, 1), 1.9);
+                    self.sofa(q(right - 0.45, front - 0.6, 3), 1.9);
+                } else {
+                    self.dining(q(right - 1.2, front - 0.9, 0), true);
+                    self.sofa(q(left + 0.45, front - 0.6, 1), 1.9);
+                }
+                self.pot(left + 0.3, zf - 0.3, y);
+                self.pot(right - 0.3, zf - 0.3, y);
+                let z0 = cz - 1.9;
+                match v % 4 {
+                    // Rows, with a meeting table at the back
+                    0 => {
+                        if room_l > 4.2 {
+                            self.meeting(q(left + 1.5, back + 1.4, 0));
+                        }
+                        self.rows(fl, z0, back + 0.4, 2.15, |p, _, z| p.row(fl, 1.62, 6, |p, x| { p.desk(q(x, z, 0)); }));
+                    }
+                    // Teams face to face
+                    1 => self.rows(fl, z0, back + 1.4, 4.3, |p, _, z| {
+                        p.row(fl, 1.56, 7, |p, x| {
+                            if p.desk(q(x, z, 0)) {
+                                p.desk(q(x, z - 0.80, 2));
+                            }
+                        });
+                    }),
+                    // Meeting rooms on one side, desks on the other
+                    2 => self.rows(fl, z0, back + 0.6, 3.3, |p, i, z| {
+                        p.meeting(q(LANE + 1.6, z, 0));
+                        if i % 2 == 1 {
+                            p.meeting(q(LANE + 5.0, z, 0));
+                        }
+                        for k in 0..4 {
+                            p.desk(q(-LANE - 0.9 - 1.62 * k as f64, z, 0));
+                        }
+                    }),
+                    // Along the walls, with a lounge in the middle
+                    _ => {
+                        self.rows(fl, z0, back + 0.8, 1.65, |p, _, z| {
+                            p.desk(q(right - 0.42, z, 3));
+                            p.desk(q(left + 0.42, z, 1));
+                        });
+                        self.rows(fl, z0 - 0.4, back + 1.0, 3.6, |p, i, z| {
+                            if i % 2 == 0 { p.row(fl, 2.4, 2, |p, x| { p.dining(q(x, z, 0), true); }) } else { p.row(fl, 1.62, 3, |p, x| { p.desk(q(x, z, 0)); }) }
+                        });
+                    }
+                }
+                self.shelf(q(right - 0.26, back + 0.9, 3), 1.4, 2.0, BOOKS, true);
+            }
+            Facility::Grocery | Facility::Boutique => {
+                let w = (front - back - 2.0).min(3.4);
+                // Along the left wall, staff behind it
+                self.counter(q(left + 1.45, zf - 0.5 - w * 0.5, 1), w, w * 0.5 + 0.35, 2);
+                let goods = if what == Facility::Grocery { GOODS } else { CLOTHES };
+                self.rows(fl, front - 1.3, back + 2.0, if what == Facility::Grocery { 2.5 } else { 2.0 }, |p, i, z| {
+                    if what == Facility::Grocery {
+                        if v % 2 == 1 && i == 0 {
+                            p.row(fl, 2.1, 3, |p, x| p.stand(q(x, z, 0)));
+                        } else {
+                            for w in [3.8, 2.6, 1.5] {
+                                p.row(fl, w, 2, |p, x| p.gondola(x, z, y, w - 0.1, GOODS));
+                            }
+                        }
+                    } else if (i + v) % 3 == 1 {
+                        p.row(fl, 1.7, 3, |p, x| p.heap(q(x, z, 0)));
+                    } else {
+                        p.row(fl, 1.7, 3, |p, x| p.rack(q(x, z, 0)));
+                    }
+                });
+                self.row(fl, 1.5, 6, |p, x| { p.shelf(q(x, back + 0.26, 0), 1.46, 2.1, goods, false); });
+                self.rows(fl, front, back + 1.0, 1.55, |p, i, z| {
+                    if what == Facility::Boutique && i % 3 == 1 {
+                        p.brick(&q(right, z, 3), (-0.45, 0.45), (0.2, 2.05), (0.0, 0.04), MIRROR);
+                    } else {
+                        p.shelf(q(right - 0.26, z, 3), 1.5, 2.1, goods, false);
+                    }
+                });
+                self.pot(left + 0.3, back + 0.3, y);
+            }
+            Facility::Books => {
+                let w = (front - back - 2.0).min(2.6);
+                self.counter(q(left + 1.45, zf - 0.5 - w * 0.5, 1), w, w * 0.5 + 0.35, 1);
+                let reading = v % 2;
+                self.rows(fl, front - 1.3, back + 1.9, 2.3, |p, i, z| {
+                    if i % 3 == 2 * reading {
+                        p.row(fl, 2.2, 3, |p, x| { p.dining(q(x, z, 0), true); });
+                    } else {
+                        for w in [3.8, 2.6, 1.5] {
+                            p.row(fl, w, 2, |p, x| p.gondola(x, z, y, w - 0.1, BOOKS));
+                        }
+                    }
+                });
+                self.row(fl, 1.5, 7, |p, x| { p.shelf(q(x, back + 0.26, 0), 1.46, 2.3, BOOKS, false); });
+                self.rows(fl, front, back + 1.0, 1.55, |p, _, z| { p.shelf(q(right - 0.26, z, 3), 1.5, 2.3, BOOKS, false); });
+                self.sofa(q(right - 0.45, front - 0.5, 3), 1.6);
+            }
+            Facility::Restaurant | Facility::Cafe => {
+                let cafe = what == Facility::Cafe;
+                let w = (room_l - 0.1).min(if cafe { 3.6 } else { 5.0 });
+                let left_side = self.kitchen(q(left + w * 0.5, back + 0.34, 0), w, true);
+                if left_side {
+                    self.counter(q(left + w * 0.5, back + 2.35, 0), w, w * 0.5 + 0.3, 1);
+                } else {
+                    // Behind the stairs there is no room for it
+                    let w = (right - LANE - 0.5).min(4.4);
+                    self.kitchen(q(right - w * 0.5, back + 0.34, 0), w, true);
+                    self.counter(q(right - w * 0.5, back + 2.35, 0), w, -w * 0.5 - 0.3, 1);
+                }
+                if left_side && v % 3 == 1 {
+                    let bw = (right - LANE - 0.5).min(4.6);
+                    if bw > 2.0 {
+                        self.bar(q(right - bw * 0.5, back + 1.4, 0), bw, -bw * 0.5 - 0.3);
+                    }
+                }
+                if cafe && v % 2 == 0 {
+                    self.sofa(q(right - 0.45, front - 0.8, 3), 2.4);
+                    self.sofa(q(left + 0.45, front - 0.8, 1), 2.4);
+                    self.low_table(q(right - 1.75, front - 0.8, 3));
+                }
+                self.rows(fl, front - 0.8, back + 0.9, 2.75, |p, i, z| match (v + if cafe { i } else { 0 }) % 3 {
+                    0 => p.row(fl, 1.35, 6, |p, x| { p.dining(q(x, z, 0), false); }),
+                    1 => p.row(fl, 2.25, 4, |p, x| { p.booth(q(x, z, 1)); }),
+                    _ => p.row(fl, 2.2, 4, |p, x| { p.dining(q(x, z, 0), true); }),
+                });
+                self.pot(left + 0.3, zf - 0.3, y);
+                self.pot(right - 0.3, zf - 0.3, y);
+            }
+            Facility::Bar => {
+                let w = (front - back - 2.2).min(6.0).min(room_l * 3.0);
+                // Along the right wall with the bottles behind it
+                self.shelf(q(right - 0.26, back + 1.2 + w * 0.5, 3), w, 2.1, GOODS, true);
+                if !self.bar(q(right - 1.75, back + 1.2 + w * 0.5, 3), w, w * 0.5 + 0.35) {
+                    let w = (room_l - 0.5).min(4.0);
+                    self.bar(q(left + w * 0.5, back + 1.4, 0), w, w * 0.5 + 0.35);
+                }
+                self.rows(fl, front - 0.8, back + 1.0, 2.75, |p, i, z| {
+                    if (i + v) % 2 == 0 { p.row(fl, 2.25, 3, |p, x| { p.booth(q(x, z, 1)); }) } else { p.row(fl, 1.35, 5, |p, x| { p.dining(q(x, z, 0), false); }) }
+                });
+                self.brick(&q(left - 0.08, (front + back) * 0.5 + 1.4, 1), (-1.4, 1.4), (1.9, 2.0), (0.0, 0.05), GLOW);
+                self.cabinet(q(left + 0.45, zf - 0.6, 1));
+            }
+            Facility::Salon => {
+                self.counter(q(-LANE - 1.2, front - 1.3, 0), 1.8, -1.35, 1);
+                self.sofa(q(right - 0.45, front - 0.7, 3), 1.9);
+                self.shelf(q(left + 0.26, front - 0.9, 1), 1.4, 1.8, GOODS, false);
+                self.rows(fl, front - 3.0, back + 0.9, 1.75, |p, _, z| {
+                    p.barber(q(right - 0.26, z, 3));
+                    p.barber(q(left + 0.26, z, 1));
+                });
+                self.pot(right - 0.3, zf - 0.3, y);
+            }
+            Facility::Arcade => {
+                self.counter(q(-LANE - 1.2, front - 1.0, 0), 1.8, -1.35, 1);
+                self.rows(fl, front - 0.8, back + 1.0, 2.0, |p, i, z| {
+                    if (i + v) % 3 == 2 {
+                        p.row(fl, 1.3, 7, |p, x| p.claw(q(x, z, 0)));
+                    } else {
+                        p.row(fl, 0.92, 10, |p, x| { p.cabinet(q(x, z, if (i + v) % 2 == 0 { 0 } else { 2 })); });
+                    }
+                });
+                self.rows(fl, front, back + 0.6, 0.95, |p, _, z| { p.cabinet(q(right - 0.40, z, 3)); });
+            }
+            Facility::Gym => {
+                self.counter(q(-LANE - 1.2, front - 1.0, 0), 1.8, -1.35, 1);
+                self.rows(fl, front - 1.2, back + 1.0, 2.7, |p, i, z| {
+                    if (i + v) % 2 == 0 { p.row(fl, 1.15, 8, |p, x| p.treadmill(q(x, z, 2))) } else { p.row(fl, 2.0, 5, |p, x| p.weights(q(x, z, 0))) }
+                });
+                self.brick(&q(right, (front + back) * 0.5, 3), ((back - front) * 0.35, (front - back) * 0.35), (0.3, 2.1), (0.0, 0.03), MIRROR);
+                self.shelf(q(right - 0.26, back + 0.9, 3), 1.4, 1.5, LINEN, true);
+            }
+            Facility::Clinic => {
+                let w = (room_l - 0.3).min(2.6);
+                self.counter(q(-LANE - 0.1 - w * 0.5, front - 1.7, 0), w, w * 0.5 + 0.35, 1);
+                self.sofa(q(right - 0.45, front - 0.8, 3), 2.4);
+                self.sofa(q(left + 0.45, front - 0.6, 1), 1.9);
+                self.rows(fl, front - 4.4, back + 1.15, 3.0, |p, i, z| {
+                    if (i + v) % 3 == 1 { p.row(fl, 1.62, 3, |p, x| { p.desk(q(x, z, 0)); }) } else { p.row(fl, 2.1, 4, |p, x| { p.couch(q(x, z, 0)); }) }
+                });
+                self.shelf(q(right - 0.26, back + 0.9, 3), 1.4, 2.0, GOODS, true);
+                self.pot(right - 0.3, zf - 0.3, y);
+            }
+            Facility::School => {
+                // The class looks at the wall at the back, or at the one on the right
+                let w = (right - LANE - 0.4).min(4.2);
+                self.board(q(LANE + 0.2 + w * 0.5, back - 0.08, 0), w);
+                if room_l > 3.0 {
+                    self.board(q(-LANE - 0.2 - 1.6, back - 0.08, 0), 3.0);
+                }
+                self.rows(fl, front - 0.8, back + 1.8, 1.65, |p, _, z| p.row(fl, if v % 2 == 0 { 0.95 } else { 1.25 }, 8, |p, x| { p.pupil(q(x, z, 0)); }));
+                self.shelf(q(left + 0.26, front - 1.0, 1), 1.8, 1.2, BOOKS, false);
+                self.pot(right - 0.3, zf - 0.3, y);
+            }
+            Facility::Hotel if fl == 0 && self.out.stairs.is_none() => {
+                // Rooms side by side, a partition between them
+                self.rows(fl, front - 1.2, back + 1.2, 4.2, |p, i, z| {
+                    for (s, wall, face) in [(-1.0, left, 1u8), (1.0, right, 3u8)] {
+                        let x = wall - s * 1.1;
+                        p.bed(q(x, z, face), if (i + v) % 2 == 0 { 1.45 } else { 0.95 });
+                        p.television(q(s * (LANE + 0.35), z - 1.3, if s < 0.0 { 3 } else { 1 }));
+                        p.desk(q(wall - s * 0.42, z + 1.6, face));
+                        let (x0, x1) = (wall.min(s * (LANE + 0.35)), wall.max(s * (LANE + 0.35)));
+                        let f = q((x0 + x1) * 0.5, z - 2.15, 0);
+                        let hw = (x1 - x0) * 0.5;
+                        if p.claim(&f, (-hw, hw), (-0.05, 0.05), 2.6) {
+                            p.brick(&f, (-hw, hw), (0.0, r.top - y), (-0.05, 0.05), PLASTER);
+                        }
+                    }
+                });
+            }
+            Facility::Hotel | Facility::Lobby => {
+                let hotel = what == Facility::Hotel;
+                let w = (room_l - 0.3).min(if hotel { 4.4 } else { 2.4 });
+                self.counter(q(-LANE - 0.1 - w * 0.5, back + 1.7, 0), w, w * 0.5 + 0.4, if hotel { 2 } else { 1 });
+                self.sofa(q(left + 0.45, front - 0.6, 1), 2.4);
+                self.sofa(q(right - 0.45, front - 0.6, 3), 1.9);
+                if hotel || v % 2 == 1 {
+                    self.low_table(q(left + 1.75, front - 0.6, 1));
+                    self.rows(fl, front - 3.0, back + 3.4, 2.6, |p, _, z| p.row(fl, 2.2, 2, |p, x| { if x < 0.0 { p.sofa(q(x, z, 0), 1.9); } else { p.dining(q(x, z, 0), true); } }));
+                }
+                if !hotel {
+                    self.shelf(q(right - 0.26, back + 1.6, 3), 2.4, 1.6, WHITE, false);
+                }
+                self.pot(left + 0.3, zf - 0.3, y);
+                self.pot(left + 0.3, 0.9, y);
+                self.pot(-LANE - 0.4, back + 0.3, y);
+            }
+            Facility::Gallery => {
+                self.counter(q(-LANE - 1.2, front - 0.8, 0), 1.8, -1.35, 1);
+                self.rows(fl, front - 1.4, back + 0.8, 2.9, |p, i, z| {
+                    if (i + v) % 3 == 2 {
+                        p.row(fl, 3.2, 3, |p, x| {
+                            let f = q(x, z, 0);
+                            if p.claim(&f, (-1.3, 1.3), (-0.09, 0.09), 2.4) {
+                                p.brick(&f, (-1.3, 1.3), (0.0, 2.4), (-0.08, 0.08), WHITE);
+                                p.brick(&f, (-0.9, 0.9), (1.0, 2.0), (0.08, 0.11), ART);
+                                p.brick(&f, (-0.9, 0.9), (1.0, 2.0), (-0.11, -0.08), ART);
+                                p.patrons(&f, 1.3, 1.0, Act::Browse, false);
+                            }
+                        });
+                    } else {
+                        p.row(fl, 2.4, 4, |p, x| p.exhibit(q(x, z, 0), i + (x.abs() * 1.7) as usize + v));
+                    }
+                });
+            }
+            Facility::Market => {
+                let w = (room_l - 0.3).min(4.6);
+                self.counter(q(-LANE - 0.1 - w * 0.5, front - 1.7, 0), w, w * 0.5 + 0.4, 2);
+                self.rows(fl, front - 0.4, back + 0.6, 2.45, |p, i, z| match (i + v) % 3 {
+                    0 => p.row(fl, 2.1, 4, |p, x| p.stand(q(x, z, 0))),
+                    1 => p.row(fl, 3.0, 2, |p, x| p.gondola(x, z, y, 2.8, if x > 0.0 { CLOTHES } else { GOODS })),
+                    _ => p.row(fl, 1.7, 4, |p, x| if v % 2 == 0 { p.heap(q(x, z, 0)) } else { p.stand(q(x, z, 0)) }),
+                });
+            }
+            Facility::Home => {
+                let w = (room_l - 0.05).min(3.4);
+                match v % 3 {
+                    0 => {
+                        self.kitchen(q(left + w * 0.5, back + 0.34, 0), w, false);
+                        self.sofa(q(left + 0.45, front - 0.75, 1), 1.9);
+                        self.dining(q(-LANE - 0.95, back + 2.55, 0), true);
+                        if room_l > 2.9 {
+                            self.low_table(q(left + 1.75, front - 0.75, 1));
+                        }
+                        self.television(q(right - 0.26, front - 0.2, 3));
+                    }
+                    1 => {
+                        // Kitchen along the side, sofa with its back to the window
+                        let w = (front - back - 2.4).clamp(2.2, 3.4);
+                        self.kitchen(q(left + 0.34, back + w * 0.5 + 0.2, 1), w, false);
+                        self.sofa(q(LANE + 1.3, front, 2), 1.9);
+                        self.television(q(LANE + 1.3, front - 3.2, 0));
+                        self.dining(q(left + 2.0, front - 1.0, 0), true);
+                        self.dining(q(-LANE - 0.95, front - 1.0, 0), true);
+                    }
+                    _ => {
+                        // Study and hobby room with a small kitchen
+                        self.kitchen(q(right - 0.34, back + 1.4, 3), 2.3, false);
+                        self.kitchen(q(left + 1.2, back + 0.34, 0), 2.3, false);
+                        self.desk(q(left + 0.42, front - 0.6, 1));
+                        self.shelf(q(left + 0.26, front - 2.3, 1), 1.6, 2.1, BOOKS, false);
+                        self.booth(q(-LANE - 1.2, back + 3.4, 1));
+                        self.sofa(q(right - 0.45, front - 0.8, 3), 1.9);
+                        self.low_table(q(right - 1.7, front - 0.8, 3));
+                    }
+                }
+                if home_bed {
+                    self.bed(q(right - 0.75, back + 1.1, 0), 1.45);
+                    self.shelf(q(right - 0.26, back + 3.4, 3), 1.2, 1.9, BOOKS, false);
+                    if right > 7.0 {
+                        // A flat takes the whole floor
+                        self.bed(q(right - 2.9, back + 1.1, 0), 0.95);
+                        self.desk(q(right - 4.6, back + 0.6, 0));
+                        self.dining(q(right - 2.2, front - 1.2, 0), true);
+                    }
+                }
+                self.pot(left + 0.3, zf - 0.3, y);
+            }
+            Facility::Factory => {
+                self.rows(fl, front - 0.7, back + 0.75, 3.1, |p, i, z| p.row(fl, 2.7, 4, |p, x| {
+                    if (i + v + (x.abs() / 2.7) as usize) % 3 == 2 { p.bench(q(x, z, 0)) } else { p.machine(q(x, z, 0)); }
+                }));
+                self.rows(fl, front, back + 1.0, 2.2, |p, _, z| p.bench(q(right - 0.45, z, 3)));
+            }
+            Facility::Warehouse => {
+                let h = (r.top - y - 0.5).min(3.4);
+                self.rows(fl, front - 0.4, back + 0.55, 3.0, |p, i, z| {
+                    if i == 0 {
+                        p.row(fl, 2.3, 2, |p, x| p.bench(q(x, z, 0)));
+                    } else {
+                        for w in [6.2, 4.7, 3.2, 1.7] {
+                            p.row(fl, w, 2, |p, x| { p.pallets(q(x, z, 0), w - 0.2, h); });
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Fit out a floor; wherever something is sold, somebody has to be there.
+    fn furnish(&mut self, r: &Fit, v: usize) {
+        let mark = |s: &Self| (s.out.bricks.len(), s.out.blocks.len(), s.out.spots.len());
+        let clean = |s: &mut Self, m: (usize, usize, usize)| {
+            s.out.bricks.truncate(m.0);
+            s.out.blocks.truncate(m.1);
+            s.out.spots.truncate(m.2);
+        };
+        let staffed = |s: &Self| s.what().hours().is_none() || s.out.spots.iter().any(|s| s.staff);
+        let empty = mark(self);
+        self.fit_out(r, v);
+        if staffed(self) {
+            return;
+        }
+        // The counter first, then what still fits round it
+        clean(self, empty);
+        'place: for w in [1.8, 1.3, 1.0] {
+            let mut z = r.front - 1.0;
+            while z > r.back + 0.5 {
+                for s in [1.0, -1.0] {
+                    for (q, u) in [(0u8, -s), (2, s)] {
+                        let f = Frame { x: s * (LANE + 0.45 + w * 0.5), z, y: r.y, q };
+                        self.counter(f, w, u * (w * 0.5 + 0.35), 1);
+                        if staffed(self) {
+                            break 'place;
+                        }
+                        clean(self, empty);
+                    }
+                }
+                z -= 0.25;
+            }
+        }
+        self.fit_out(r, v);
+    }
+
+    /// Doors to the storeys above and the back rooms, open on a dark lobby.
+    fn lift_doors(&mut self, z: f64, y: f64, metal: bool) {
+        let f = Frame { x: 0.0, z, y, q: 0 };
+        self.brick(&f, (-0.60, 0.60), (0.0, 2.15), (0.0, 0.02), BLACK);
+        let m = if metal { STEEL } else { OAK };
+        for u in [-0.72, 0.60] {
+            self.brick(&f, (u, u + 0.12), (0.0, 2.27), (0.0, 0.08), m);
+        }
+        self.brick(&f, (-0.72, 0.72), (2.15, 2.27), (0.0, 0.08), m);
+        if metal {
+            self.brick(&f, (-0.2, 0.2), (2.32, 2.46), (0.0, 0.06), SCREEN);
+            self.brick(&f, (0.80, 0.90), (1.05, 1.25), (0.0, 0.04), SCREEN);
+        }
+    }
+
+    fn what(&self) -> Facility {
+        self.out.facility
+    }
+
     fn pot(&mut self, x: f64, z: f64, y: f64) {
         let f = Frame { x, z, y, q: 0 };
         if self.claim(&f, (-0.25, 0.25), (-0.25, 0.25), 1.4) {
@@ -523,6 +1299,29 @@ impl Planner {
     }
 }
 
+type PlanKey = (u64, u64, u8, u8, u32, usize);
+
+/// The plan of storey `k` (0: the ground floor and its gallery) of a building, kept while somebody is in it.
+pub fn cached(spec: &EnterableSpec, height: f64, zone: u8, arch: u8, seed: f32, k: usize) -> Rc<Interior> {
+    thread_local!(static KEPT: RefCell<VecDeque<(PlanKey, Rc<Interior>)>> = const { RefCell::new(VecDeque::new()) });
+    let key = (spec.half_w.to_bits(), height.to_bits(), zone, arch, seed.to_bits(), k);
+    KEPT.with_borrow_mut(|l| {
+        if let Some(q) = l.iter().find(|q| q.0 == key) {
+            return q.1.clone();
+        }
+        let plan = match Tower::of(spec, height, zone, arch) {
+            Some(t) if k > 0 => Interior::storey(&t, k, zone, arch, seed),
+            _ => Interior::plan(spec, height, zone, arch, seed),
+        };
+        let plan = Rc::new(plan);
+        l.push_back((key, plan.clone()));
+        if l.len() > 6 {
+            l.pop_front();
+        }
+        plan
+    })
+}
+
 /// Does the way from `p` to `q`, along one axis, come within `pad` of the block?
 fn crosses(b: &Block, p: [f64; 3], q: [f64; 3], pad: f64) -> bool {
     p[1].max(q[1]) + 0.3 > b.y0 && p[1].min(q[1]) + 0.1 < b.y1
@@ -531,21 +1330,22 @@ fn crosses(b: &Block, p: [f64; 3], q: [f64; 3], pad: f64) -> bool {
 }
 
 impl Interior {
-    pub fn plan(spec: &EnterableSpec, zone: u8, arch: u8, seed: f32) -> Interior {
+    pub fn plan(spec: &EnterableSpec, height: f64, zone: u8, arch: u8, seed: f32) -> Interior {
         let what = facility(zone, arch, seed);
         let y0 = spec.floor_y;
         let y1 = spec.mezz_y + 0.28;
         let (x0, x1) = (-spec.half_w + spec.wall_t + 0.04, spec.half_w - spec.wall_t - 0.04);
-        let (zb, zf) = (-spec.half_d + spec.wall_t + 0.04, spec.half_d - spec.wall_t - 0.04);
+        let (zb, zf) = (back_wall(spec, false).min(-spec.half_d + spec.wall_t + 0.04), spec.half_d - spec.wall_t - 0.04);
         let top = if spec.has_mezzanine { spec.mezz_y } else { spec.interior_top };
         // Large buildings keep their back rooms to themselves
         let home = what == Facility::Home;
-        let (wx, wz) = if home { (x0.max(-5.0), zb.max(-5.2)) } else { (x0.max(-12.5), zb.max(-10.5)) };
+        let (wx, wz) = if home { (x0.max(-5.0), back_wall(spec, true)) } else { (x0.max(-12.5), back_wall(spec, false)) };
         let far = x1;
         let x1 = if home && !spec.has_mezzanine { x1.min(5.0) } else { x1 };
         let mut p = Planner {
             out: Interior {
-                facility: what, bricks: Vec::with_capacity(400), blocks: Vec::new(), spots: Vec::new(), floors: [y0, y1], door_z: spec.half_d + 0.9, half_w: spec.half_w,
+                facility: what, bricks: Vec::with_capacity(400), blocks: Vec::new(), spots: Vec::new(), floors: [y0, y1], door_z: spec.half_d + 0.9, half_w: spec.half_w, back: [0.0, y0, wz - 0.3],
+                floor_mat: match what { Facility::Factory | Facility::Warehouse => RUG, Facility::Home => OAK, Facility::Bank | Facility::Lobby | Facility::Market | Facility::Grocery => MARBLE, _ => FLOOR },
                 stairs: spec.has_mezzanine.then_some(((spec.stair_x0 + spec.stair_x1) * 0.5, spec.stair_z0 + 0.55, spec.stair_z1 - 0.6)),
             },
             area: [None; 2],
@@ -565,6 +1365,12 @@ impl Interior {
             p.keep.push(block(0.0, spec.stair_z1 - 1.1, x1, spec.stair_z1, y1, y1 + 2.0));
             p.area[1] = Some(block(x0, wz + 0.1, x1, -0.14, y1, y1 + 2.4));
         }
+        let tower = Tower::of(spec, height, zone, arch);
+        if let Some(t) = &tower {
+            // The stairs that go on from the gallery
+            p.keep.push(block(t.x0 - 0.12, t.back - 0.1, t.x1 + 0.12, t.front, y1, y1 + 3.0));
+            p.keep.push(block(t.x0 - 0.12, t.front - 0.01, 0.0, t.front + 1.0, y1, y1 + 2.0));
+        }
         p.area[0] = Some(block(wx + 0.1, wz + 0.1, x1, zf, y0, top));
         for (a, b) in [((x0 - 0.05, zb - 0.05), (far + 0.05, wz)), ((x0 - 0.05, wz), (wx, zf + 0.05)), ((x1, wz), (far + 0.05, zf + 0.05))] {
             if b.0 - a.0 > 0.3 && b.1 - a.1 > 0.3 {
@@ -578,120 +1384,18 @@ impl Interior {
             }
         }
         // To the storeys above and the back rooms
-        let lift = Frame { x: 0.0, z: wz, y: y0, q: 0 };
-        let metal = !matches!(what, Facility::Home | Facility::Restaurant | Facility::Grocery | Facility::Boutique);
-        p.brick(&lift, (-0.66, 0.66), (0.0, 2.25), (0.0, 0.05), if metal { BLACK } else { WHITE });
-        p.brick(&lift, (-0.56, if metal { -0.01 } else { 0.56 }), (0.0, 2.15), (0.05, 0.08), if metal { STEEL } else { OAK });
-        if metal {
-            p.brick(&lift, (0.01, 0.56), (0.0, 2.15), (0.05, 0.08), STEEL);
-            p.brick(&lift, (-0.2, 0.2), (2.3, 2.44), (0.0, 0.06), SCREEN);
-        }
+        p.lift_doors(wz, y0, !matches!(what, Facility::Home | Facility::Restaurant | Facility::Grocery | Facility::Boutique | Facility::Cafe));
         p.out.spots.push(Spot { p: [0.0, y0, wz + 0.42], face: (0.0, -1.0), gap: wz + 0.42, act: Act::Lift, staff: false });
-
-        let left = wx + 0.1;
-        let room_l = -LANE - left;
-        let back = wz + 0.1;
-        let up = spec.has_mezzanine;
-        let front = zf - 0.55;
-        let q = |x: f64, z: f64, q: u8| Frame { x, z, y: y0, q };
-        match what {
-            Facility::Office | Facility::Bank => {
-                let w = (room_l - 0.3).min(if what == Facility::Bank { 5.4 } else { 2.8 });
-                let cz = front - if what == Facility::Bank { 3.6 } else { 1.9 };
-                p.counter(q(-LANE - 0.1 - w * 0.5, cz, 0), w, w * 0.5 + 0.4, ((w / 1.7) as usize).max(1));
-                p.sofa(q(left + 0.45, front - 0.6, 1), 1.9);
-                p.sofa(q(x1 - 0.45, front - 0.6, 3), 1.9);
-                p.pot(left + 0.3, zf - 0.3, y0);
-                p.pot(x1 - 0.3, zf - 0.3, y0);
-                if room_l > 4.2 && what == Facility::Office {
-                    p.meeting(q(left + 1.5, back + 1.4, 0));
-                }
-                p.rows(0, cz - 1.9, back + 0.4, 2.15, |p, _, z| p.row(0, 1.62, 4, |p, x| { p.desk(q(x, z, 0)); }));
+        let style = (roll(seed, 0, 5.3) * 60.0) as usize;
+        let ground = Fit { left: wx + 0.1, right: x1, back: wz + 0.1, front: zf, y: y0, top, fl: 0, open_left: true };
+        p.furnish(&ground, style);
+        p.decorate(&ground, style / 3);
+        if spec.has_mezzanine {
+            if tower.is_some() {
+                p.lift_doors(wz, y1, true);
             }
-            Facility::Grocery | Facility::Boutique => {
-                let w = (front - back - 2.0).min(3.4);
-                // Along the left wall, staff behind it
-                p.counter(q(left + 1.45, zf - 0.5 - w * 0.5, 1), w, w * 0.5 + 0.35, 2);
-                let goods = if what == Facility::Grocery { GOODS } else { CLOTHES };
-                p.rows(0, front - 1.3, back + 2.0, if what == Facility::Grocery { 2.5 } else { 2.0 }, |p, _, z| {
-                    if what == Facility::Grocery {
-                        for w in [3.8, 2.6, 1.5] {
-                            p.row(0, w, 2, |p, x| p.gondola(x, z, y0, w - 0.1, GOODS));
-                        }
-                    } else {
-                        p.row(0, 1.7, 3, |p, x| p.rack(q(x, z, 0)));
-                    }
-                });
-                p.row(0, 1.5, 6, |p, x| { p.shelf(q(x, back + 0.26, 0), 1.46, 2.1, goods, false); });
-                p.rows(0, front, back + 1.0, 1.55, |p, _, z| { p.shelf(q(x1 - 0.26, z, 3), 1.5, 2.1, goods, false); });
-                p.pot(left + 0.3, back + 0.3, y0);
-            }
-            Facility::Restaurant => {
-                let w = (room_l - 0.1).min(5.0);
-                p.kitchen(q(left + w * 0.5, back + 0.34, 0), w, true);
-                p.counter(q(left + w * 0.5, back + 2.35, 0), w, w * 0.5 + 0.3, 1);
-                p.rows(0, front - 0.6, back + 0.9, 2.65, |p, _, z| p.row(0, 1.35, 5, |p, x| { p.dining(q(x, z, 0), false); }));
-                p.pot(left + 0.3, zf - 0.3, y0);
-                p.pot(x1 - 0.3, zf - 0.3, y0);
-            }
-            Facility::Market => {
-                let w = (room_l - 0.3).min(4.6);
-                p.counter(q(-LANE - 0.1 - w * 0.5, front - 1.7, 0), w, w * 0.5 + 0.4, 2);
-                p.rows(0, front - 0.4, back + 0.6, 2.45, |p, i, z| {
-                    if i % 2 == 0 {
-                        p.row(0, 2.1, 4, |p, x| p.stand(q(x, z, 0)));
-                    } else {
-                        p.row(0, 3.0, 2, |p, x| p.gondola(x, z, y0, 2.8, if x > 0.0 { CLOTHES } else { GOODS }));
-                    }
-                });
-            }
-            Facility::Home => {
-                let w = (room_l - 0.05).min(3.4);
-                p.kitchen(q(left + w * 0.5, back + 0.34, 0), w, false);
-                p.sofa(q(left + 0.45, front - 0.75, 1), 1.9);
-                p.dining(q(-LANE - 0.95, back + 2.55, 0), true);
-                if room_l > 2.9 {
-                    p.low_table(Frame { x: left + 1.75, z: front - 0.75, y: y0, q: 1 });
-                }
-                p.television(q(x1 - 0.26, front - 0.2, 3));
-                if !up {
-                    p.bed(q(x1 - 0.75, back + 1.1, 0), 1.45);
-                    p.shelf(q(x1 - 0.26, back + 3.4, 3), 1.2, 1.9, BOOKS, false);
-                }
-                p.pot(left + 0.3, zf - 0.3, y0);
-            }
-            Facility::Lobby => {
-                let w = (room_l - 0.3).min(2.4);
-                p.counter(q(-LANE - 0.1 - w * 0.5, back + 1.7, 0), w, w * 0.5 + 0.4, 1);
-                p.sofa(q(left + 0.45, front - 0.6, 1), 2.4);
-                p.sofa(q(x1 - 0.45, front - 0.6, 3), 1.9);
-                p.shelf(q(x1 - 0.26, back + 1.6, 3), 2.4, 1.6, WHITE, false);
-                p.pot(left + 0.3, zf - 0.3, y0);
-                p.pot(left + 0.3, 0.9, y0);
-                p.pot(-LANE - 0.4, back + 0.3, y0);
-            }
-            Facility::Factory => {
-                p.rows(0, front - 0.7, back + 0.75, 3.1, |p, i, z| p.row(0, 2.7, 4, |p, x| {
-                    if (i + (x.abs() / 2.7) as usize) % 3 == 2 { p.bench(q(x, z, 0)) } else { p.machine(q(x, z, 0)); }
-                }));
-                p.rows(0, front, back + 1.0, 2.2, |p, _, z| p.bench(q(x1 - 0.45, z, 3)));
-            }
-            Facility::Warehouse => {
-                let h = (top - y0 - 0.5).min(3.4);
-                p.rows(0, front - 0.4, back + 0.55, 3.0, |p, i, z| {
-                    if i == 0 {
-                        p.row(0, 2.3, 2, |p, x| p.bench(q(x, z, 0)));
-                    } else {
-                        for w in [6.2, 4.7, 3.2, 1.7] {
-                            p.row(0, w, 2, |p, x| { p.pallets(q(x, z, 0), w - 0.2, h); });
-                        }
-                    }
-                });
-            }
-        }
-        if up {
+            let (back, xl) = (wz + 0.1, x0);
             let u = |x: f64, z: f64, q: u8| Frame { x, z, y: y1, q };
-            let xl = x0;
             match what {
                 Facility::Home => {
                     p.bed(u(xl + 0.8, back + 1.1, 0), 1.45);
@@ -700,26 +1404,62 @@ impl Interior {
                     p.desk(u(-LANE - 0.85, -0.6 - 1.1, 0));
                     p.shelf(u(xl + 0.26, -1.0, 1), 1.3, 1.9, BOOKS, false);
                 }
-                Facility::Restaurant => p.rows(1, -1.6, back + 0.9, 2.65, |p, _, z| p.row(1, 1.35, 5, |p, x| { p.dining(u(x, z, 0), false); })),
-                Facility::Boutique => p.rows(1, -1.4, back + 0.4, 2.0, |p, _, z| p.row(1, 1.7, 4, |p, x| p.rack(u(x, z, 0)))),
-                Facility::Grocery | Facility::Market => p.rows(1, -1.5, back + 0.6, 2.5, |p, i, z| {
+                Facility::Market => p.rows(1, -1.5, back + 0.6, 2.5, |p, i, z| {
                     if i % 2 == 0 {
-                        p.row(1, 3.0, 2, |p, x| p.gondola(x, z, y1, 2.8, if what == Facility::Market { CLOTHES } else { GOODS }));
+                        p.row(1, 3.0, 2, |p, x| p.gondola(x, z, y1, 2.8, CLOTHES));
                     } else {
                         p.row(1, 1.35, 5, |p, x| { p.dining(u(x, z, 0), false); });
                     }
                 }),
-                Facility::Lobby => {
+                Facility::Lobby | Facility::Hotel => {
                     p.sofa(u(xl + 0.45, -1.9, 1), 2.4);
                     p.shelf(u(-LANE - 0.9, back + 0.26, 0), 1.6, 2.0, BOOKS, false);
                     p.dining(u(-LANE - 1.0, -1.7, 0), true);
+                    p.dining(u(LANE + 1.2, -1.7, 0), true);
                 }
-                _ => {
+                Facility::Office | Facility::Bank | Facility::Factory | Facility::Warehouse => {
                     p.rows(1, -1.75, back + 0.4, 2.15, |p, _, z| p.row(1, 1.62, 4, |p, x| { p.desk(u(x, z, 0)); }));
                     p.shelf(u(xl + 0.26, back + 0.9, 1), 1.4, 2.0, BOOKS, true);
                 }
+                // More of the same
+                _ => p.fit_out(&Fit { left: xl, right: x1, back, front: -0.14, y: y1, top: spec.interior_top, fl: 1, open_left: true }, style + 1),
             }
         }
+        p.out
+    }
+
+    /// Storey `k` (from 1) of a building with a staircase. The lane leads from the lift to the front windows.
+    pub fn storey(t: &Tower, k: usize, zone: u8, arch: u8, seed: f32) -> Interior {
+        let what = tenant(zone, arch, seed, k);
+        let s = &t.storeys[k - 1];
+        let (wx, x1, zf) = ((-s.hw).max(-12.5), s.hw.min(12.5), s.hd - 0.04);
+        let wz = t.back;
+        let block = |x0: f64, z0: f64, x1: f64, z1: f64, y0: f64, y1: f64| Block { x0, z0, x1, z1, y0, y1 };
+        let mut p = Planner {
+            out: Interior {
+                facility: what, bricks: Vec::with_capacity(400), blocks: Vec::new(), spots: Vec::new(), floors: [s.y; 2], door_z: s.hd + 0.9, half_w: s.hw,
+                back: [0.0, s.y, wz - 0.3], floor_mat: if what == Facility::Home { OAK } else { FLOOR }, stairs: None,
+            },
+            area: [Some(block(wx + 0.1, wz + 0.1, x1 - 0.1, zf, s.y, s.top)), None],
+            keep: vec![
+                block(t.x0 - 0.12, t.back - 0.1, t.x1 + 0.12, t.front, s.y, s.top),
+                block(t.x0 - 0.12, t.front - 0.01, 0.0, t.front + 1.0, s.y, s.y + 2.0),
+            ],
+        };
+        for (a, b) in [((-s.hw, -s.hd), (s.hw, wz)), ((-s.hw, wz), (wx, zf)), ((x1, wz), (s.hw, zf))] {
+            if b.0 - a.0 > 0.3 && b.1 - a.1 > 0.1 {
+                p.out.blocks.push(block(a.0, a.1, b.0, b.1, s.y, s.top));
+                let (sx, sz) = if b.1 == wz { ((a.0, b.0), (wz - 0.12, wz)) } else if a.0 == x1 { ((x1, x1 + 0.12), (a.1, b.1)) } else { ((wx - 0.12, wx), (a.1, b.1)) };
+                p.out.bricks.push(Brick { a: [sx.0, s.y, sz.0], b: [sx.1, s.top, sz.1], mat: PLASTER });
+            }
+        }
+        p.lift_doors(wz, s.y, true);
+        p.out.spots.push(Spot { p: [0.0, s.y, wz + 0.42], face: (0.0, -1.0), gap: wz + 0.42, act: Act::Lift, staff: false });
+        let style = (roll(seed, k, 5.3) * 60.0) as usize;
+        let fit = Fit { left: wx + 0.1, right: x1 - 0.1, back: wz + 0.1, front: zf, y: s.y, top: s.top, fl: 0, open_left: false };
+        p.furnish(&fit, style);
+        // Pictures only where there is no window behind them
+        p.decorate(&Fit { right: if x1 < s.hw { x1 } else { 90.0 }, ..fit }, style / 3);
         p.out
     }
 
@@ -801,9 +1541,9 @@ mod tests {
                 let width = 10.5 + (i % 10) as f64 * 3.1;
                 let height = 8.0 + (i / 10) as f64 * 7.0;
                 let spec = EnterableSpec::from_dims(width, height, zone, arch);
-                let r = Interior::plan(&spec, zone, arch, (i as f32 * 0.317).fract());
+                let r = Interior::plan(&spec, height, zone, arch, (i as f32 * 0.317).fract());
                 let what = format!("{:?} {width:.1} x {height:.1}", r.facility);
-                assert!(r.bricks.len() > 14 && r.bricks.len() < 760, "{what}: {} bricks", r.bricks.len());
+                assert!(r.bricks.len() > 14 && r.bricks.len() < 820, "{what}: {} bricks", r.bricks.len());
                 assert!(r.spots.len() >= 4, "{what}: {} places", r.spots.len());
                 assert!(r.facility.hours().is_none() || r.spots.iter().any(|s| s.staff), "{what}: no staff");
                 for b in &r.bricks {
@@ -816,7 +1556,7 @@ mod tests {
                     for path in [out, back] {
                         for w in path.windows(2) {
                             // Beds and sofas are got onto
-                            let own = matches!(r.spots[s].act, Act::Sleep | Act::Rest) && (w[0] == r.spots[s].p || w[1] == r.spots[s].p);
+                            let own = matches!(r.spots[s].act, Act::Sleep | Act::Rest | Act::Eat | Act::Run) && (w[0] == r.spots[s].p || w[1] == r.spots[s].p);
                             let hit = r.blocks.iter().find(|b| crosses(b, w[0], w[1], 0.05));
                             assert!(own || hit.is_none(), "{what}: {:?} through {hit:?} on {w:?}", r.spots[s]);
                         }
@@ -832,6 +1572,59 @@ mod tests {
         for (f, n, staff, others) in &seen {
             println!("ROOM {f:?}: {n} plans, {:.1} places for staff, {:.1} for others", *staff as f64 / *n as f64, *others as f64 / *n as f64);
         }
-        assert_eq!(seen.len(), 10);
+        assert!(seen.len() >= 18, "{}", seen.len());
+    }
+
+    /// Every storey of a tall building is furnished; the stairs lead from floor to floor without a gap.
+    #[test]
+    fn storeys_are_furnished_and_reached() {
+        let (mut n, mut kinds, mut steepest) = (0, Vec::new(), 0.0f64);
+        for (arch, zone) in [(0u8, 0u8), (1, 0), (2, 1), (3, 1), (4, 1), (7, 2)] {
+            for i in 0..24 {
+                let (width, height, seed) = (15.0 + (i % 6) as f64 * 4.0, 20.0 + (i / 6) as f64 * 17.0, (i as f32 * 0.317).fract());
+                let spec = EnterableSpec::from_dims(width, height, zone, arch);
+                let Some(t) = Tower::of(&spec, height, zone, arch) else { continue };
+                n += 1;
+                for k in 1..=t.storeys.len() {
+                    let s = t.storeys[k - 1];
+                    let r = Interior::storey(&t, k, zone, arch, seed);
+                    let what = format!("{:?} arch {arch} {width:.0} x {height:.0} storey {k}", r.facility);
+                    if !kinds.contains(&r.facility) {
+                        kinds.push(r.facility);
+                    }
+                    assert!(s.top - s.y > 2.3 && s.head > s.sill + 0.8, "{what}: {s:?}");
+                    assert!(r.spots.len() >= 4, "{what}: {} places", r.spots.len());
+                    assert!(r.facility.hours().is_none() || r.facility == Facility::Hotel || r.spots.iter().any(|s| s.staff), "{what}: no staff");
+                    for b in &r.bricks {
+                        assert!(b.a[0] >= -s.hw - 0.13 && b.b[0] <= s.hw + 0.13 && b.a[2] >= -s.hd - 0.13 && b.b[2] <= s.hd + 0.01, "{what}: through the wall {b:?}");
+                    }
+                    for i in 0..r.spots.len() {
+                        for w in r.way(r.back, &[], Some(i), 0.3).windows(2).skip(1) {
+                            let own = matches!(r.spots[i].act, Act::Sleep | Act::Rest | Act::Eat | Act::Run) && w[1] == r.spots[i].p;
+                            let hit = r.blocks.iter().find(|b| crosses(b, w[0], w[1], 0.05));
+                            assert!(own || hit.is_none(), "{what}: {:?} through {hit:?}", r.spots[i]);
+                        }
+                    }
+                }
+                // Walk up from the gallery to the top, round and round
+                let m = (t.x0 + t.x1) * 0.5;
+                let (r, l) = ((m + t.x1) * 0.5, (m + t.x0) * 0.5);
+                let mut y = t.base;
+                for k in 0..t.storeys.len() {
+                    for (a, b) in [((r, t.front + 0.3), (r, t.back + 0.5)), ((r, t.back + 0.5), (l, t.back + 0.5)), ((l, t.back + 0.5), (l, t.front + 0.3)), ((l, t.front + 0.3), (r, t.front + 0.3))] {
+                        for j in 0..=60 {
+                            let f = j as f64 / 60.0;
+                            let (foot, head) = t.footing(a.0 + (b.0 - a.0) * f, y, a.1 + (b.1 - a.1) * f);
+                            steepest = steepest.max((foot - y).abs());
+                            assert!(head > foot + 1.85, "arch {arch}: only {:.2} m above the stairs", head - foot);
+                            y = foot;
+                        }
+                    }
+                    assert!((y - t.floor(k + 1)).abs() < 1e-6, "arch {arch} storey {k}: at {y:.2}, not {:.2}", t.floor(k + 1));
+                }
+            }
+        }
+        println!("STOREYS {n} towers, {kinds:?}, highest step {steepest:.2} m");
+        assert!(n > 80 && kinds.len() >= 14 && steepest < 0.25);
     }
 }

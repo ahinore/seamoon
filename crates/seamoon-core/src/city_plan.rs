@@ -1896,7 +1896,7 @@ impl CityPlan {
             return out;
         }
         let mut taken = LotGrid::default();
-        let block = |x: f64, z: f64, w: f64| NeonLot { x, z, width: w, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0, roofed: false };
+        let block = |x: f64, z: f64, w: f64| NeonLot { x, z, width: w, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
         for s in &self.stations {
             taken.push(block(s.x, s.z, 56.0));
         }
@@ -2100,7 +2100,7 @@ impl CityPlan {
                         let (cx, cz, tx, tz) = e.at(mid.min(e.len));
                         let r = (hw + width * 0.5 + front + depth) * side;
                         let (x, z) = (cx - tz * r, cz + tx * r);
-                        let lot = NeonLot { x, z, width, height, rot: lot_rot(tx, tz, side), base_h: 0.0, arch: arch as u8, roofed: false };
+                        let lot = NeonLot { x, z, width, height, rot: lot_rot(tx, tz, side), base_h: 0.0, arch: arch as u8, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
                         if !self.plot_free(&lot, &taken, 0.9, if neon { 0.9 } else { 1.6 }) {
                             continue;
                         }
@@ -2155,7 +2155,7 @@ impl CityPlan {
                     (3usize, 10.5 + 3.5 * r_s, 10.0 + 6.0 * r_s)
                 };
                 let rot = rot + (rnd(4) * 4.0).floor() * PI * 0.5;
-                let lot = NeonLot { x, z, width, height, rot, base_h: 0.0, arch: arch as u8, roofed: false };
+                let lot = NeonLot { x, z, width, height, rot, base_h: 0.0, arch: arch as u8, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
                 if !self.plot_free(&lot, &taken, 0.9, 0.9) {
                     continue;
                 }
@@ -2409,7 +2409,7 @@ impl CityPlan {
                 (_, UrbanZone::Industrial) => [132 + shade, 140 + shade, 148 + shade, 130],
                 _ => [156 + shade, 112 + shade, 92 + shade, 150],
             };
-            let n = NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false };
+            let n = NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
             quad(n.corners(0.0), col);
         }
         let mut line = |a: (f64, f64), b: (f64, f64), hw: f64, col: [u8; 4]| {

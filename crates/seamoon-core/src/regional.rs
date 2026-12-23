@@ -114,7 +114,7 @@ pub struct Crown {
 }
 
 /// Flat top of an archetype that can carry a crown: `(height, width)` as fractions of the building's.
-fn deck(arch: usize) -> Option<(f64, f64)> {
+pub(crate) fn deck(arch: usize) -> Option<(f64, f64)> {
     Some(match arch {
         0 => (0.818, 0.68),
         1 => (0.950, 0.67),

@@ -4,7 +4,7 @@
 //! Everything is in metres in the hub's `(east, north)` plane; heights are above sea level.
 
 use crate::city_plan::{gate_trunk, plan_of, ArmTo, LotKind, PARKING_HALF_DEPTH};
-use crate::hero_building::{compute_entry_ramp, EnterableSpec};
+use crate::hero_building::{compute_entry_ramp, EnterableSpec, Tower};
 use crate::living_city::Timetable;
 use crate::station::{way_in, FLOOR_Y, LIFT_M, PLAZA_X, WAIT_X};
 use crate::neon_city::{LotGrid, NeonLot};
@@ -85,6 +85,10 @@ pub struct SheetLot {
     pub height: f64,
     pub base_h: f64,
     pub seed: f32,
+    /// From the door to where people are out of sight inside.
+    pub hide: [[f64; 3]; 2],
+    /// Index into `lawns` for parks, else `NONE`.
+    pub lawn: u32,
 }
 
 impl SheetLot {
@@ -94,7 +98,17 @@ impl SheetLot {
     }
 
     pub fn interior(&self) -> crate::interior::Interior {
-        crate::interior::Interior::plan(&EnterableSpec::from_dims(self.width, self.height, self.zone as u8, self.arch), self.zone as u8, self.arch, self.seed)
+        crate::interior::Interior::plan(&EnterableSpec::from_dims(self.width, self.height, self.zone as u8, self.arch), self.height, self.zone as u8, self.arch, self.seed)
+    }
+
+    /// Its storeys above the gallery, if one can get there.
+    pub fn tower(&self) -> Option<Tower> {
+        self.walk_in().then(|| Tower::of(&EnterableSpec::from_dims(self.width, self.height, self.zone as u8, self.arch), self.height, self.zone as u8, self.arch)).flatten()
+    }
+
+    /// The trade on the ground floor.
+    pub fn facility(&self) -> crate::interior::Facility {
+        crate::interior::facility(self.zone as u8, self.arch, self.seed)
     }
 
     /// From building coordinates to the town's.
@@ -110,6 +124,27 @@ impl SheetLot {
 
     pub fn turn(&self, d: (f64, f64)) -> (f64, f64) {
         (d.1 * self.fwd.0 - d.0 * self.fwd.1, d.0 * self.fwd.0 + d.1 * self.fwd.1)
+    }
+}
+
+/// Heights of a park from its middle to the gate, on a grid of 5 across and 13 along.
+#[derive(Clone, Copy, Debug)]
+pub struct Lawn {
+    pub len: f64,
+    pub h: [[f32; 13]; 5],
+}
+
+impl Lawn {
+    /// Half the width people stroll on.
+    pub const HALF_W: f64 = 5.0;
+
+    /// `r` across, `f` towards the gate.
+    pub fn at(&self, r: f64, f: f64) -> f64 {
+        let (u, v) = (((r / Self::HALF_W + 1.0) * 2.0).clamp(0.0, 4.0), (f / self.len * 12.0).clamp(0.0, 12.0));
+        let (i, j) = ((u as usize).min(3), (v as usize).min(11));
+        let (a, b) = (u - i as f64, v - j as f64);
+        let h = |i: usize, j: usize| self.h[i][j] as f64;
+        (h(i, j) * (1.0 - a) + h(i + 1, j) * a) * (1.0 - b) + (h(i, j + 1) * (1.0 - a) + h(i + 1, j + 1) * a) * b
     }
 }
 
@@ -178,6 +213,7 @@ pub struct TownSheet {
     pub lots: Vec<SheetLot>,
     pub vias: Vec<[f64; 3]>,
     pub yards: Vec<SheetYard>,
+    pub lawns: Vec<Lawn>,
     pub bays: Vec<SheetBay>,
     pub stations: Vec<SheetStation>,
     pub lines: Vec<SheetLine>,
@@ -249,7 +285,7 @@ impl TownSheet {
         let mut grid = LotGrid::default();
         for l in &p.lots().list {
             if !matches!(l.kind, LotKind::Park | LotKind::Parking(_) | LotKind::Rural(_)) {
-                grid.push(NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false });
+                grid.push(NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false, zone: 0, seed: 0.0, drop: 0.0 });
             }
         }
         for l in &p.lots().list {
@@ -269,7 +305,7 @@ impl TownSheet {
             let mut base_h = 0.0;
             let mut ramp = (0.0, 0.0, 0.0, 0.0);
             if walk_in {
-                let lot = NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false };
+                let lot = NeonLot { x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
                 base_h = lot.corners(0.3).iter().map(|c| ground(c.0, c.1)).fold(ground(l.x, l.z), f64::max) + 0.06;
                 let spec = EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch);
                 let (drop, len) = compute_entry_ramp(p.dir_at(l.x, l.z).scale(R_EARTH + base_h), l.rot, spec.half_d, spec.floor_y);
@@ -292,12 +328,43 @@ impl TownSheet {
                 || (0..n).all(|i| {
                     let f = i as f64 / n as f64;
                     let (x, z) = (dx + (wx - dx) * f, dz + (wz - dz) * f);
-                    let me = NeonLot { x, z, width: 0.5, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0, roofed: false };
+                    let me = NeonLot { x, z, width: 0.5, height: 0.0, rot: 0.0, base_h: 0.0, arch: 0, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
                     grid.near(x, z, 40.0).all(|(_, o)| (o.x == l.x && o.z == l.z) || !me.overlaps(o, 0.0))
                 });
             let id = t.lots.len() as u32;
             // Up and down with the ground between the pavement and the door
             let first_via = t.vias.len() as u32;
+            let door_h = if walk_in { base_h + ramp.0 } else { ground(dx, dz) + 0.06 };
+            let hide = {
+                let at = |r: f64, f: f64| {
+                    let (x, z) = out(f);
+                    [x + fwd.1 * r, z - fwd.0 * r, door_h]
+                };
+                match l.kind {
+                    LotKind::Building if walk_in => {
+                        let home = crate::interior::facility(l.zone as u8, l.arch, l.r_size as f32) == crate::interior::Facility::Home;
+                        [at(0.0, crate::interior::back_wall(&EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch), home) - 0.3); 2]
+                    }
+                    LotKind::Building => [at(0.0, l.width.min(48.0) * 0.5 - 1.2); 2],
+                    LotKind::Mall => [at(0.0, 0.6); 2],
+                    // Off the lane into one of the bars
+                    LotKind::Yokocho => { let s = if l.x.to_bits() & 1 == 0 { 1.0 } else { -1.0 }; [at(0.0, 4.2), at(3.4 * s, 4.2)] }
+                    _ => [at(0.0, 0.0); 2],
+                }
+            };
+            let mut lawn = NONE;
+            if l.kind == LotKind::Park {
+                let len = (dx - l.x).hypot(dz - l.z).max(6.0);
+                let mut h = [[0.0f32; 13]; 5];
+                for (i, row) in h.iter_mut().enumerate() {
+                    for (j, q) in row.iter_mut().enumerate() {
+                        let (r, f) = ((i as f64 * 0.5 - 1.0) * Lawn::HALF_W, len * j as f64 / 12.0);
+                        *q = ground(l.x - r * fwd.1 + f * fwd.0, l.z + r * fwd.0 + f * fwd.1) as f32 + 0.06;
+                    }
+                }
+                lawn = t.lawns.len() as u32;
+                t.lawns.push(Lawn { len, h });
+            }
             let steps = ((wx - dx).hypot(wz - dz) / 1.6).ceil() as usize;
             for i in 1..steps {
                 let f = i as f64 / steps as f64;
@@ -352,7 +419,7 @@ impl TownSheet {
                 }
             }
             t.lots.push(SheetLot {
-                kind: l.kind, zone: l.zone, x: l.x, z: l.z, door: [dx, dz, if walk_in { base_h + ramp.0 } else { ground(dx, dz) + 0.06 }], front: [fx, fz, ground(fx, fz) + 0.05],
+                kind: l.kind, zone: l.zone, x: l.x, z: l.z, door: [dx, dz, door_h], hide, lawn, front: [fx, fz, ground(fx, fz) + 0.05],
                 fwd, link: l.edge, s: l.s, side: l.side, homes: l.homes, jobs: l.jobs, open, via, yard,
                 arch: l.arch, width: l.width, height: l.height, base_h, seed: l.r_size as f32,
             });

@@ -1332,6 +1332,18 @@ pub fn build_cell_rail_network(
                 let [x0, x1, y0, y1, z0, z1] = p.b;
                 rb.add_box(x0, x1, y0, y1, z0, z1, p.col, p.glow);
             }
+            for l in &shape.labels {
+                let sign = crate::signs::Sign::board(l.text);
+                let (id, look) = sign.code(true);
+                let (w, h) = (l.size * sign.chars() * 0.5 * l.to, l.size * 0.5);
+                let base = (rb.verts.len() / PROP_VERTEX_STRIDE) as u32;
+                let n = rb.right.scale(l.to);
+                for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    let p = rb.pt(l.x, l.y + (v * 2.0 - 1.0) * h, l.z + (u * 2.0 - 1.0) * w);
+                    rb.verts.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, n.x as f32, n.y as f32, n.z as f32, u as f32, v as f32, id, look]);
+                }
+                rb.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
             for l in &shape.lamps {
                 let p = rb.pt(l[0], l[1], l[2]);
                 rb.lights.push([p.x as f32, p.y as f32, p.z as f32, 1.0]);

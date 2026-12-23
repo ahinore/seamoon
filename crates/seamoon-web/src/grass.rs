@@ -87,6 +87,8 @@ pub struct GpuGrassField {
     last_eco_cam: DVec3,
     last_origin: DVec3,
     has_built: bool,
+    /// Share of the grass left by the paving of a big city at the last build.
+    bare: f64,
     has_eco: bool,
     eco_has_grass: bool,
     eco_origin_x: f64,
@@ -146,6 +148,7 @@ impl GpuGrassField {
             last_eco_cam: DVec3::ZERO,
             last_origin: DVec3::ZERO,
             has_built: false,
+            bare: 1.0,
             has_eco: false,
             eco_has_grass: false,
             eco_origin_x: 0.0,
@@ -196,10 +199,14 @@ impl GpuGrassField {
         let known = scatter.ground_known(cam_dir);
         let origin_changed = origin.dist(self.last_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_build_cam);
-        if self.has_built && !origin_changed && moved < 5.5 && self.eco_cells == known {
+        // The ground of a big city is paved
+        let bare = (1.0 - 1.5 * scatter.city[0] as f64).max(0.0);
+        let paved = (bare - self.bare).abs() > 0.08 || (bare == 0.0 && self.bare > 0.0);
+        if self.has_built && !origin_changed && moved < 5.5 && self.eco_cells == known && !paved {
             return;
         }
 
+        self.bare = bare;
         self.last_build_cam = cam_abs;
         self.last_origin = origin;
         self.has_built = true;
@@ -391,7 +398,7 @@ impl GpuGrassField {
         }
 
         // Fast bypass when driving inside a city, desert, snowfield, or over ocean!
-        if !self.eco_has_grass {
+        if !self.eco_has_grass || bare == 0.0 {
             self.inst_count = 0;
             return;
         }
@@ -446,7 +453,7 @@ impl GpuGrassField {
                         continue;
                     }
                     let keep_rnd = g_hash2(ix, iz, salt + 37);
-                    if keep_rnd > lush {
+                    if keep_rnd > lush * bare {
                         continue;
                     }
 

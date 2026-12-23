@@ -124,6 +124,179 @@ impl EnterableSpec {
     }
 }
 
+/// Height of the canopy over the door; the sign goes above it.
+pub fn canopy_height(spec: &EnterableSpec) -> f64 {
+    (spec.floor_y + spec.door_h + 0.16).min(spec.floor_y + spec.gf_h - 0.20)
+}
+
+/// One tier of the facade above the ground floor and its gallery.
+#[derive(Clone, Copy, Debug)]
+pub struct UpperBlock {
+    pub hw: f64,
+    pub hd: f64,
+    pub y0: f64,
+    pub y1: f64,
+    pub story_h: f64,
+    pub bays: (usize, usize),
+    /// As in `add_upper_facade_block`.
+    pub mode: u8,
+    /// Podium under a glass shaft: walls of stone.
+    pub podium: bool,
+}
+
+impl UpperBlock {
+    fn stories(&self) -> usize {
+        (((self.y1 - self.y0) / self.story_h).round() as usize).max(1)
+    }
+}
+
+pub fn upper_blocks(spec: &EnterableSpec, height: f64, arch: u8) -> Vec<UpperBlock> {
+    let (hw, hd) = (spec.half_w, spec.half_d);
+    let start = spec.interior_top + 0.26;
+    let body_top = spec.body_top.max(start);
+    let nx = ((hw * 2.0 / 3.9).round() as usize).clamp(3, 7);
+    let nz = ((hd * 2.0 / 3.9).round() as usize).clamp(2, 6);
+    if body_top <= start + 1.8 {
+        return Vec::new();
+    }
+    let tier = |f: f64, y0: f64, y1: f64, most: (usize, usize), mode: u8, podium: bool| {
+        let (w, d) = (hw * f, hd * f);
+        let bays = if f == 1.0 { most } else { (((w * 2.0 / 3.9).round() as usize).clamp(2, most.0), ((d * 2.0 / 3.9).round() as usize).clamp(2, most.1)) };
+        UpperBlock { hw: w, hd: d, y0, y1, story_h: if arch == 0 || arch == 1 { 3.6 } else { 3.5 }, bays, mode, podium }
+    };
+    if arch == 0 && height > 28.0 {
+        let lower_top = (height * 0.50).max(start + 2.0).min(body_top - 2.0);
+        let a = tier(0.833, start + 0.28, lower_top, (nx, nz), 0, false);
+        vec![a, tier(0.667, lower_top + 0.28, body_top, a.bays, 0, false)]
+    } else if arch == 1 && height > 22.0 {
+        let pod_top = (height * 0.19).max(start).min(body_top - 3.0);
+        let mut l = Vec::new();
+        if pod_top > start + 1.2 {
+            l.push(tier(1.0, start, pod_top, (nx, nz), 0, true));
+        }
+        l.push(tier(0.667, pod_top + 0.30, body_top, (nx, nz), 1, false));
+        l
+    } else {
+        let mode = if arch == 1 { 1 } else if arch == 7 { 2 } else { 0 };
+        vec![UpperBlock { story_h: 3.5, ..tier(1.0, start, body_top, (nx, nz), mode, false) }]
+    }
+}
+
+/// One floor above the gallery.
+#[derive(Clone, Copy, Debug)]
+pub struct Storey {
+    /// What people stand on, and the underside of the ceiling.
+    pub y: f64,
+    pub top: f64,
+    /// Inside of its walls.
+    pub hw: f64,
+    pub hd: f64,
+    /// Where the windows begin and end.
+    pub sill: f64,
+    pub head: f64,
+    pub bays: (usize, usize),
+    pub mode: u8,
+}
+
+/// The storeys one can climb to, round a staircase that runs through all of them.
+#[derive(Clone, Debug)]
+pub struct Tower {
+    pub storeys: Vec<Storey>,
+    /// Staircase: `x0, x1`, and its back and open front.
+    pub x0: f64,
+    pub x1: f64,
+    pub back: f64,
+    pub front: f64,
+    /// Floor of the gallery, where it starts.
+    pub base: f64,
+}
+
+/// Depth of the landing half way up, and of the flights from the front edge.
+const LANDING: f64 = 1.1;
+const LIP: f64 = 0.15;
+
+impl Tower {
+    pub fn of(spec: &EnterableSpec, height: f64, zone: u8, arch: u8) -> Option<Tower> {
+        if !spec.has_mezzanine || zone == 3 || matches!(arch, 5 | 6 | 8) {
+            return None;
+        }
+        let blocks = upper_blocks(spec, height, arch);
+        // Bands too low to stand in end the way up
+        let usable = |b: &UpperBlock| b.y1 - b.y0 >= 2.7;
+        let n = blocks.iter().take_while(|b| usable(b)).count();
+        let (hw, hd) = blocks[..n].iter().fold((f64::MAX, f64::MAX), |a, b| (a.0.min(b.hw), a.1.min(b.hd)));
+        let back = (0.5 - hd).max(crate::interior::back_wall(spec, false));
+        if n == 0 || hw < 4.2 || back > -4.9 {
+            return None;
+        }
+        let mut storeys = Vec::new();
+        for b in &blocks[..n] {
+            let k = b.stories();
+            let sh = (b.y1 - b.y0) / k as f64;
+            let recess = if b.mode == 1 { 0.18 } else { 0.28 };
+            let band = if b.mode == 1 { 0.39 } else { 0.48 };
+            for s in 0..k {
+                let y = b.y0 + s as f64 * sh;
+                storeys.push(Storey {
+                    y, top: y + sh - if s + 1 == k { 0.04 } else { 0.24 }, hw: b.hw - recess - 0.10, hd: b.hd - recess - 0.10,
+                    sill: y + if s == 0 { 0.31 } else { band } + 0.09, head: y + sh - band, bays: b.bays, mode: b.mode,
+                });
+            }
+        }
+        Some(Tower { storeys, x0: -3.45, x1: -0.95, back, front: back + 3.6, base: spec.mezz_y + 0.28 })
+    }
+
+    /// Floor of storey `k`, 0 being the gallery.
+    pub fn floor(&self, k: usize) -> f64 {
+        if k == 0 { self.base } else { self.storeys[k - 1].y }
+    }
+
+    /// Is this point on the staircase?
+    pub fn on_stairs(&self, x: f64, z: f64) -> bool {
+        x > self.x0 && x < self.x1 && z > self.back && z < self.front
+    }
+
+    /// Heights of the flight up from storey `k` at `(x, z)`.
+    fn flight(&self, k: usize, x: f64, z: f64) -> f64 {
+        let (a, b) = (self.floor(k), self.floor(k + 1));
+        let mid = (a + b) * 0.5;
+        let u = ((z - self.back - LANDING) / (self.front - LIP - self.back - LANDING)).clamp(0.0, 1.0);
+        if x > (self.x0 + self.x1) * 0.5 { mid + (a - mid) * u } else { mid + (b - mid) * u }
+    }
+
+    /// What somebody whose feet are at `y` stands on at `(x, z)`, and what is above them.
+    pub fn footing(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+        let n = self.storeys.len();
+        let stairs = self.on_stairs(x, z);
+        let (mut foot, mut head) = (f64::MIN, f64::MAX);
+        let mut offer = |h: f64, thick: f64| {
+            if h <= y + 0.7 { foot = foot.max(h) } else { head = head.min(h - thick) }
+        };
+        offer(self.base, 0.28);
+        for k in 0..=n {
+            if stairs {
+                if k < n { offer(self.flight(k, x, z), 0.2) }
+            } else if k > 0 {
+                offer(self.storeys[k - 1].y, 0.24);
+            }
+        }
+        (foot, head.min(self.storeys[n - 1].top))
+    }
+
+    /// The storey whose floor is next below `y`, 0 for the gallery and what is under it.
+    pub fn storey_at(&self, y: f64) -> usize {
+        self.storeys.iter().take_while(|s| s.y <= y + 0.9).count()
+    }
+
+    /// Walls round the stairs at the level of storey `k`, `x0, z0, x1, z1`.
+    pub fn walls(&self, k: usize) -> impl Iterator<Item = [f64; 4]> {
+        let m = (self.x0 + self.x1) * 0.5;
+        let (x0, x1, a, b) = (self.x0, self.x1, self.back, self.front);
+        let shut = if k == 0 { Some([x0, b - 0.1, m, b]) } else if k == self.storeys.len() { Some([m, b - 0.1, x1, b]) } else { None };
+        [[x0 - 0.1, a, x0, b], [x1, a, x1 + 0.1, b], [m - 0.05, a + LANDING, m + 0.05, b], [x0, a - 0.1, x1, a]].into_iter().chain(shut)
+    }
+}
+
 /// Generated Hero Building mesh stored relative to the building's base `pos_abs` (zero float32 jitter!).
 pub struct HeroBuildingMesh {
     pub opaque_verts: Vec<f32>,
@@ -145,13 +318,16 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
-    fn new(up: DVec3, rot_y: f64, seed: f32, style_zone: f32) -> Self {
+    fn axes(up: DVec3, rot_y: f64) -> (DVec3, DVec3) {
         let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
         let east = ref_a.cross(up).normalize();
         let south = east.cross(up);
         let (sn, cs) = rot_y.sin_cos();
-        let rx = east.scale(cs).add(south.scale(sn));
-        let rz = east.scale(-sn).add(south.scale(cs));
+        (east.scale(cs).add(south.scale(sn)), east.scale(-sn).add(south.scale(cs)))
+    }
+
+    fn new(up: DVec3, rot_y: f64, seed: f32, style_zone: f32) -> Self {
+        let (rx, rz) = Self::axes(up, rot_y);
         Self {
             rx,
             up,
@@ -163,6 +339,10 @@ impl MeshBuilder {
             glass_verts: Vec::with_capacity(180 * HERO_VERTEX_STRIDE),
             glass_indices: Vec::with_capacity(270),
         }
+    }
+
+    fn done(self) -> HeroBuildingMesh {
+        HeroBuildingMesh { opaque_verts: self.opaque_verts, opaque_indices: self.opaque_indices, glass_verts: self.glass_verts, glass_indices: self.glass_indices }
     }
 
     #[inline]
@@ -265,6 +445,52 @@ impl MeshBuilder {
         if mats[5] >= 0.0 {
             self.push_quad(false, [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], [0.0, 0.0, -1.0], mats[5], [ao_bot, ao_bot, ao_top, ao_top]);
         }
+    }
+
+    /// A slab round the opening `hole` (`x0, z0, x1, z1`).
+    fn add_slab(&mut self, a: [f64; 3], b: [f64; 3], mats: [f32; 6], hole: Option<[f64; 4]>, ao: (f32, f32)) {
+        let Some([x0, z0, x1, z1]) = hole else {
+            self.add_box_faces(a[0], a[1], a[2], b[0], b[1], b[2], mats, ao.0, ao.1);
+            return;
+        };
+        for (p, q) in [((a[0], a[2]), (b[0], z0)), ((a[0], z1), (b[0], b[2])), ((a[0], z0), (x0, z1)), ((x1, z0), (b[0], z1))] {
+            self.add_box_faces(p.0, a[1], p.1, q.0, b[1], q.1, mats, ao.0, ao.1);
+        }
+    }
+
+    /// Stairs from storey `k` to the next, with the walls round them.
+    fn add_flight(&mut self, t: &Tower, k: usize) {
+        let (y0, m) = (t.floor(k), (t.x0 + t.x1) * 0.5);
+        let up = k < t.storeys.len();
+        let y1 = if up { t.floor(k + 1) } else { t.storeys[k - 1].top };
+        for [a, b, c, d] in t.walls(k) {
+            self.add_box(a, y0, b, c, y1, d, 7.0, 0.80, 0.96);
+        }
+        if !up {
+            return;
+        }
+        let mid = (y0 + y1) * 0.5;
+        self.add_box(t.x0, mid - 0.16, t.back, t.x1, mid, t.back + LANDING, 20.0, 0.84, 0.96);
+        let (za, zb) = (t.front - LIP, t.back + LANDING);
+        let n = 9;
+        let (dz, dy) = ((za - zb) / n as f64, (mid - y0) / n as f64);
+        for i in 0..n {
+            let f = i as f64;
+            let y = y0 + dy * (f + 1.0);
+            self.add_box(m + 0.05, y - dy - 0.12, za - dz * (f + 1.0), t.x1, y, za - dz * f, 20.0, 0.84, 0.98);
+            let y = mid + dy * (f + 1.0);
+            self.add_box(t.x0, y - dy - 0.12, zb + dz * f, m - 0.05, y, zb + dz * (f + 1.0), 20.0, 0.84, 0.98);
+        }
+        self.add_box(t.x0, y1 - 0.24, za, m - 0.05, y1, t.front, 20.0, 0.84, 0.98);
+        // Handrails, and a lamp over the landing
+        for (x, a, b) in [(t.x1 - 0.07, y0, mid), (t.x0 + 0.02, y1, mid)] {
+            for i in 0..6 {
+                let (u0, u1) = (i as f64 / 6.0, (i + 1) as f64 / 6.0);
+                let y = a + (b - a) * (u0 + u1) * 0.5 + 0.92;
+                self.add_box(x, y - 0.03, za + (zb - za) * u1, x + 0.05, y + 0.03, za + (zb - za) * u0, 23.0, 0.9, 0.98);
+            }
+        }
+        self.add_box(m - 0.35, mid + 2.2, t.back + 0.01, m + 0.35, mid + 2.36, t.back + 0.05, 31.0, 1.0, 1.0);
     }
 
     #[inline]
@@ -419,6 +645,7 @@ impl MeshBuilder {
         acc_mat: f32,
         trim_mat: f32,
         facade_mode: u8,
+        hole: Option<[f64; 4]>,
     ) {
         let total_h = y1 - y0;
         if total_h <= 0.01 {
@@ -439,9 +666,10 @@ impl MeshBuilder {
         self.add_box_faces(
             -hw + recess, y0, -hd + recess,
             hw - recess, y1, hd - recess,
-            [3.0, 3.0, 4.0, -1.0, 3.0, 3.0],
+            [3.0, 3.0, -1.0, -1.0, 3.0, 3.0],
             0.84, 0.98,
         );
+        self.add_slab([-hw + recess, y1 - 0.02, -hd + recess], [hw - recess, y1, hd - recess], [-1.0, -1.0, 4.0, -1.0, -1.0, -1.0], hole, (0.84, 0.98));
 
         let n_stories = ((total_h / story_h).round() as usize).max(1);
         let sh = total_h / (n_stories as f64);
@@ -590,6 +818,8 @@ pub fn build_hero_building_mesh(
     let zone = (((packed_style_zone + 0.5) as i32) / 8).rem_euclid(4) as u8;
     let spec = EnterableSpec::from_dims(width, height, zone, arch);
     let mut b = MeshBuilder::new(up, rot_y, seed, packed_style_zone);
+    let tower = Tower::of(&spec, height, zone, arch);
+    let hole = tower.as_ref().map(|t| [t.x0, t.back, t.x1, t.front]);
 
     let hw = spec.half_w;
     let hd = spec.half_d;
@@ -609,11 +839,8 @@ pub fn build_hero_building_mesh(
     let is_warehouse = arch == 10;
     let is_silo_plant = arch == 11;
 
-    let floor_mat = match zone {
-        0 | 1 => 8.0, // Polished marble / terrazzo tiles
-        2 => 9.0,     // Warm oak hardwood planks
-        _ => 20.0,    // Painted concrete
-    };
+    let plan = crate::interior::Interior::plan(&spec, height, zone, arch, seed);
+    let floor_mat = plan.floor_mat;
     let ext_wall_mat = if is_glass_office { 6.0 } else { 1.0 };
     let int_wall_mat = if zone == 3 { 1.0 } else { 7.0 };
     let trim_mat = if is_glass_office { 6.0 } else { 2.0 };
@@ -709,7 +936,7 @@ pub fn build_hero_building_mesh(
     b.add_box(dw - 0.04, fy, hd - wt - 0.04, dw + 0.14, trans_y0 + 0.14, hd + 0.12, trim_mat, 0.84, 0.96);
 
     // Archetype-specific Entrance Portico, Striped Shop Awning, Glowing Signboard, or Industrial Loading Canopy!
-    let canopy_y = (trans_y0 + 0.16).min(gf_top - 0.20);
+    let canopy_y = canopy_height(&spec);
     if is_shop || is_arcade {
         // Full-width colorful striped storefront awning (`matId = 5`) + glowing shop fascia signboard (`matId = 10`)!
         let awn_w = hw + 0.30;
@@ -717,17 +944,7 @@ pub fn build_hero_building_mesh(
         // Illuminated commercial storefront fascia signboard above awning!
         let sign_w = (hw * 0.72).clamp(3.2, 8.5);
         b.add_box(-sign_w, canopy_y + 0.38, hd, sign_w, (canopy_y + 1.25).min(gf_top + 0.35), hd + 0.26, 2.0, 0.88, 0.98);
-        b.add_box(-sign_w + 0.16, canopy_y + 0.48, hd + 0.22, sign_w - 0.16, (canopy_y + 1.15).min(gf_top + 0.28), hd + 0.32, 10.0, 1.0, 1.0);
-        // Protruding vertical illuminated Neon/Shop Signboard (`袖看板`) mounted on iron brackets!
-        if spec.body_top > fy + 5.0 {
-            let s_top = (spec.body_top - 0.6).min(fy + 10.5);
-            let s_bot = (fy + 3.6).min(s_top - 1.4);
-            if s_top > s_bot + 1.0 {
-                let sx = if seed > 0.5 { hw - 0.45 } else { -hw + 0.45 };
-                b.add_box(sx - 0.12, s_bot, hd + 0.02, sx + 0.12, s_top, hd + 0.68, 6.0, 0.84, 0.96);
-                b.add_box(sx - 0.16, s_bot + 0.14, hd + 0.12, sx + 0.16, s_top - 0.14, hd + 0.62, 10.0, 1.0, 1.0);
-            }
-        }
+        // The lettering and the signs sticking out come with the street: `neon_city::shop_signs`
         // Arcade columns on Department Store / Market Hall
         if is_arcade {
             for &cx in &[-hw + 0.8, -dw - 0.5, dw + 0.5, hw - 0.8] {
@@ -743,7 +960,7 @@ pub fn build_hero_building_mesh(
         let canopy_d = if is_house { 1.95 } else { 2.40 };
         let canopy_mat = if is_house { 4.0 } else if is_glass_office { 6.0 } else { 2.0 };
         b.add_box(-dw - 0.90, canopy_y, hd, dw + 0.90, canopy_y + 0.34, hd + canopy_d, canopy_mat, 0.84, 0.98);
-        b.add_box(-dw * 0.45, canopy_y - 0.05, hd + 0.55, dw * 0.45, canopy_y, hd + canopy_d - 0.55, 10.0, 1.0, 1.0);
+        b.add_box(-dw * 0.45, canopy_y - 0.05, hd + 0.55, dw * 0.45, canopy_y, hd + canopy_d - 0.55, 31.0, 1.0, 1.0);
         let col_z = hd + canopy_d - 0.42;
         for &sx in &[-1.0, 1.0] {
             let cx = sx * (dw + 0.54);
@@ -834,26 +1051,28 @@ pub fn build_hero_building_mesh(
         b.add_box(spec.stair_x0 - 0.22, fy, mz_z - 0.44, spec.stair_x0 + 0.22, mz_y, mz_z, 2.0, 0.80, 0.94);
 
         let under_z = 0.5 * (-hd + wt + mz_z);
-        b.add_box(-hw * 0.48, mz_y - 0.06, under_z - 0.55, -hw * 0.12, mz_y, under_z + 0.55, 10.0, 1.0, 1.0);
-        b.add_box(hw * 0.05, mz_y - 0.06, under_z - 0.55, (spec.stair_x0 - 0.8).max(hw * 0.15), mz_y, under_z + 0.55, 10.0, 1.0, 1.0);
+        b.add_box(-hw * 0.48, mz_y - 0.06, under_z - 0.55, -hw * 0.12, mz_y, under_z + 0.55, 31.0, 1.0, 1.0);
+        b.add_box(hw * 0.05, mz_y - 0.06, under_z - 0.55, (spec.stair_x0 - 0.8).max(hw * 0.15), mz_y, under_z + 0.55, 31.0, 1.0, 1.0);
     }
 
     // FULL-WIDTH Sealed Interior Ceiling Slab (`-hw..hw, -hd..hd` -> ZERO horizontal gap between 2F & 3F!)
-    b.add_box_faces(
-        -hw - 0.02, spec.interior_top, -hd - 0.02,
-        hw + 0.02, spec.interior_top + 0.26, hd + 0.02,
-        [ext_wall_mat, ext_wall_mat, 4.0, 7.0, ext_wall_mat, ext_wall_mat],
-        0.90, 0.98,
+    b.add_slab(
+        [-hw - 0.02, spec.interior_top, -hd - 0.02], [hw + 0.02, spec.interior_top + 0.26, hd + 0.02],
+        [ext_wall_mat, ext_wall_mat, 4.0, 7.0, ext_wall_mat, ext_wall_mat], hole, (0.90, 0.98),
     );
+    if let Some(t) = &tower {
+        b.add_flight(t, 0);
+    }
     let light_half_x = (hw * 0.26).clamp(0.75, 2.1);
     for &lz in &[hd * 0.42, -hd * 0.38] {
-        b.add_box(-light_half_x, spec.interior_top - 0.07, lz - 0.65, light_half_x, spec.interior_top, lz + 0.65, 10.0, 1.0, 1.0);
+        let light_x0 = if tower.as_ref().is_some_and(|t| lz < t.front + 0.8) { -0.8 } else { -light_half_x };
+        b.add_box(light_x0, spec.interior_top - 0.07, lz - 0.65, light_half_x, spec.interior_top, lz + 0.65, 31.0, 1.0, 1.0);
     }
 
     // =========================================================================
     // 4. ZONE-THEMED 3D INTERIOR FURNITURE & ARCHITECTURE DETAILS!
     // =========================================================================
-    for q in &crate::interior::Interior::plan(&spec, zone, arch, seed).bricks {
+    for q in &plan.bricks {
         // Undersides are hardly ever seen
         b.add_box_faces(q.a[0], q.a[1], q.a[2], q.b[0], q.b[1], q.b[2], [q.mat, q.mat, q.mat, if q.a[1] > spec.floor_y + 1.2 { q.mat } else { -1.0 }, q.mat, q.mat], 0.84, 0.98);
     }
@@ -876,56 +1095,20 @@ pub fn build_hero_building_mesh(
     let has_spire = arch == 0 && height > 30.0;
     let mut roof_y = upper_start;
 
-    let facade_mode: u8 = if is_glass_office {
-        1 // Modern Glass Curtain Wall with sleek vertical aluminum fins
-    } else if is_apartment {
-        2 // Residential Apartment Block with protruding 3D balconies on front (+Z)
-    } else {
-        0 // Classic Masonry / Brick / Stone with 3D sills, lintels & mullions
-    };
-
     if body_top > upper_start + 1.8 {
-        if arch == 0 && height > 28.0 {
-            // Arch 0: Matches Voxel 3-tier Stepped Skyscraper (lobby 1.00 -> lower 0.833 -> mid 0.667 -> crown -> spire)!
-            let lower_top = (height * 0.50).max(upper_start + 2.0).min(body_top - 2.0);
-            let s1_hw = hw * 0.833;
-            let s1_hd = hd * 0.833;
-            let s1_bx = ((s1_hw * 2.0 / 3.9).round() as usize).clamp(2, n_bays_x);
-            let s1_bz = ((s1_hd * 2.0 / 3.9).round() as usize).clamp(2, n_bays_z);
-            b.add_box(-hw - 0.10, upper_start, -hd - 0.10, hw + 0.10, upper_start + 0.28, hd + 0.10, 4.0, 0.86, 0.98);
-            b.add_upper_facade_block(s1_hw, s1_hd, upper_start + 0.28, lower_top, 3.6, s1_bx, s1_bz, ext_wall_mat, trim_mat, trim_mat, 0);
-
-            let s2_hw = hw * 0.667;
-            let s2_hd = hd * 0.667;
-            let s2_bx = ((s2_hw * 2.0 / 3.9).round() as usize).clamp(2, s1_bx);
-            let s2_bz = ((s2_hd * 2.0 / 3.9).round() as usize).clamp(2, s1_bz);
-            b.add_box(-s1_hw - 0.10, lower_top, -s1_hd - 0.10, s1_hw + 0.10, lower_top + 0.28, s1_hd + 0.10, 4.0, 0.86, 0.98);
-            b.add_upper_facade_block(s2_hw, s2_hd, lower_top + 0.28, body_top, 3.6, s2_bx, s2_bz, ext_wall_mat, trim_mat, 5.0, 0);
-            roof_hw = s2_hw;
-            roof_hd = s2_hd;
-            roof_y = body_top;
-        } else if arch == 1 && height > 22.0 {
-            // Arch 1: Matches Voxel Podium (`0..19%`) + Centered Glass Curtain-Wall Shaft (`0.667×0.667`, `19%..90.5%`)!
-            let pod_top = (height * 0.19).max(upper_start).min(body_top - 3.0);
-            if pod_top > upper_start + 1.2 {
-                b.add_upper_facade_block(hw, hd, upper_start, pod_top, 3.6, n_bays_x, n_bays_z, 1.0, trim_mat, trim_mat, 0);
+        let blocks = upper_blocks(&spec, height, arch);
+        // The stairs only pass through what one can climb to
+        let climbs = |y: f64| hole.filter(|_| tower.as_ref().is_some_and(|t| t.storeys.iter().any(|s| s.y > y - 0.05)));
+        let mut under = (hw, hd, upper_start);
+        for u in &blocks {
+            if u.y0 > under.2 + 0.01 {
+                b.add_slab([-under.0 - 0.10, under.2, -under.1 - 0.10], [under.0 + 0.10, u.y0, under.1 + 0.10], [4.0; 6], climbs(u.y0), (0.86, 0.98));
             }
-            let s_hw = hw * 0.667;
-            let s_hd = hd * 0.667;
-            let s_bx = ((s_hw * 2.0 / 3.9).round() as usize).clamp(2, n_bays_x);
-            let s_bz = ((s_hd * 2.0 / 3.9).round() as usize).clamp(2, n_bays_z);
-            b.add_box(-hw - 0.10, pod_top, -hd - 0.10, hw + 0.10, pod_top + 0.30, hd + 0.10, 4.0, 0.86, 0.98);
-            b.add_upper_facade_block(s_hw, s_hd, pod_top + 0.30, body_top, 3.6, s_bx, s_bz, ext_wall_mat, trim_mat, 5.0, 1);
-            roof_hw = s_hw;
-            roof_hd = s_hd;
-            roof_y = body_top;
-        } else {
-            b.add_upper_facade_block(
-                hw, hd, upper_start, body_top, 3.5, n_bays_x, n_bays_z,
-                ext_wall_mat, trim_mat, if is_apartment { 5.0 } else { trim_mat }, facade_mode,
-            );
-            roof_y = body_top;
+            let top_trim = if u.podium { trim_mat } else if is_apartment || blocks.len() > 1 && u.y1 >= body_top - 1e-6 || arch == 1 && height > 22.0 { 5.0 } else { trim_mat };
+            b.add_upper_facade_block(u.hw, u.hd, u.y0, u.y1, u.story_h, u.bays.0, u.bays.1, if u.podium { 1.0 } else { ext_wall_mat }, trim_mat, top_trim, u.mode, climbs(u.y1 + 0.2));
+            under = (u.hw, u.hd, u.y1);
         }
+        (roof_hw, roof_hd, roof_y) = (under.0, under.1, body_top);
     } else if body_top > upper_start + 0.01 {
         // Seal any short attic/frieze band (`0.01..1.8m`) between interior ceiling and roof eave -> ZERO floating roofs!
         b.add_box_faces(
@@ -1073,12 +1256,56 @@ pub fn build_hero_building_mesh(
         }
     }
 
-    HeroBuildingMesh {
-        opaque_verts: b.opaque_verts,
-        opaque_indices: b.opaque_indices,
-        glass_verts: b.glass_verts,
-        glass_indices: b.glass_indices,
+    b.done()
+}
+
+/// `p` in the coordinates of a building: to its right, up, and towards its front.
+pub fn local_in_building(bldg_abs: DVec3, rot_y: f64, p: DVec3) -> [f64; 3] {
+    let b = MeshBuilder::axes(bldg_abs.normalize(), rot_y);
+    let d = p.sub(bldg_abs);
+    [d.dot(b.0), d.dot(bldg_abs.normalize()), d.dot(b.1)]
+}
+
+/// The inside of storey `k` (from 1) of a building, to go with its outer mesh, whose panes cannot be seen from within.
+#[allow(clippy::too_many_arguments)]
+pub fn build_storey_mesh(bldg_abs: DVec3, width: f64, height: f64, rot_y: f64, seed: f32, packed_style_zone: f32, arch: u8, k: usize) -> Option<HeroBuildingMesh> {
+    let zone = (((packed_style_zone + 0.5) as i32) / 8).rem_euclid(4) as u8;
+    let spec = EnterableSpec::from_dims(width, height, zone, arch);
+    let t = Tower::of(&spec, height, zone, arch)?;
+    let s = *t.storeys.get(k.checked_sub(1)?)?;
+    // Every storey in its own colours
+    let mut b = MeshBuilder::new(bldg_abs.normalize(), rot_y, (seed + k as f32 * 0.377).fract(), packed_style_zone);
+    let plan = crate::interior::Interior::storey(&t, k, zone, arch, seed);
+    let hole = Some([t.x0, t.back, t.x1, t.front]);
+    b.add_slab([-s.hw, s.y - 0.20, -s.hd], [s.hw, s.y, s.hd], [-1.0, -1.0, plan.floor_mat, -1.0, -1.0, -1.0], hole, (0.84, 0.98));
+    b.add_slab([-s.hw, s.top, -s.hd], [s.hw, s.top + 0.02, s.hd], [-1.0, -1.0, -1.0, 7.0, -1.0, -1.0], hole.filter(|_| k < t.storeys.len()), (0.9, 0.98));
+    b.add_flight(&t, k);
+    // Lining of the outer walls, open at the windows
+    let pier = if s.mode == 1 { 0.30 } else { 0.62 };
+    for sg in [-1.0, 1.0] {
+        let (a, c) = if sg > 0.0 { (s.hd - 0.02, s.hd + 0.10) } else { (-s.hd - 0.10, -s.hd + 0.02) };
+        b.add_box(-s.hw, s.y, a, s.hw, s.sill, c, 7.0, 0.82, 0.94);
+        b.add_box(-s.hw, s.head, a, s.hw, s.top, c, 7.0, 0.90, 0.96);
+        for i in 0..=s.bays.0 {
+            let x = -s.hw + 2.0 * s.hw * i as f64 / s.bays.0 as f64;
+            b.add_box((x - pier * 0.5).max(-s.hw), s.sill, a, (x + pier * 0.5).min(s.hw), s.head, c, 7.0, 0.86, 0.96);
+        }
+        let (a, c) = if sg > 0.0 { (s.hw - 0.02, s.hw + 0.10) } else { (-s.hw - 0.10, -s.hw + 0.02) };
+        b.add_box(a, s.y, -s.hd, c, s.sill, s.hd, 7.0, 0.82, 0.94);
+        b.add_box(a, s.head, -s.hd, c, s.top, s.hd, 7.0, 0.90, 0.96);
+        for i in 0..=s.bays.1 {
+            let z = -s.hd + 2.0 * s.hd * i as f64 / s.bays.1 as f64;
+            b.add_box(a, s.sill, (z - pier * 0.5).max(-s.hd), c, s.head, (z + pier * 0.5).min(s.hd), 7.0, 0.86, 0.96);
+        }
     }
+    let lw = (s.hw * 0.3).clamp(0.8, 1.8);
+    for z in [s.hd * 0.55, 0.0, -s.hd * 0.45] {
+        b.add_box(if z < t.front + 0.4 { -0.8 } else { -lw }, s.top - 0.05, z - 0.22, lw, s.top, z + 0.22, 31.0, 1.0, 1.0);
+    }
+    for q in &plan.bricks {
+        b.add_box_faces(q.a[0], q.a[1], q.a[2], q.b[0], q.b[1], q.b[2], [q.mat, q.mat, q.mat, if q.a[1] > s.y + 1.2 { q.mat } else { -1.0 }, q.mat, q.mat], 0.84, 0.98);
+    }
+    Some(b.done())
 }
 
 #[cfg(test)]

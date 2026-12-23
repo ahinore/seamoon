@@ -2,6 +2,8 @@
 //! up to a footbridge over the track. Coordinates: `x` to the right of the track, `z` along it, `y` above the
 //! origin, which lies `LIFT_M` above the natural ground at the middle.
 
+use crate::signs::Board;
+
 /// Origin of the station above the ground.
 pub const LIFT_M: f64 = 0.35;
 /// Floor of the hall and the platforms.
@@ -27,8 +29,22 @@ pub struct Part {
     pub glow: f32,
 }
 
+/// Lettering on a wall across `x`.
+#[derive(Clone, Copy, Debug)]
+pub struct Label {
+    pub x: f64,
+    /// Which way it faces.
+    pub to: f64,
+    /// Middle and height of the letters.
+    pub y: f64,
+    pub z: f64,
+    pub size: f64,
+    pub text: Board,
+}
+
 #[derive(Default)]
 pub struct StationShape {
+    pub labels: Vec<Label>,
     pub parts: Vec<Part>,
     /// What nobody can walk through; their tops can be stood on.
     pub solids: Vec<[f64; 6]>,
@@ -92,6 +108,10 @@ pub fn station_shape(is_central: bool) -> StationShape {
         let nz = -half_l * 0.5;
         s.see(put(4.26, 4.54, 3.7, 4.5, nz - 2.0, nz + 2.0), blue, 1.0);
         s.see(put(4.22, 4.58, 3.92, 4.26, nz - 1.5, nz + 1.5), [0.98, 0.98, 0.96], 1.0);
+        for to in [-1.0, 1.0] {
+            let text = if m < 0.0 { Board::PlatformOne } else { Board::PlatformTwo };
+            s.labels.push(Label { x: m * 4.4 + to * 0.19, to, y: 4.09, z: nz, size: 0.34, text });
+        }
         for z in [nz - 1.7, nz + 1.7] {
             s.see(put(4.37, 4.43, 4.5, 5.2, z - 0.03, z + 0.03), steel, 0.0);
         }
@@ -155,9 +175,24 @@ pub fn station_shape(is_central: bool) -> StationShape {
     s.see([x0 - 0.7, x1 + 0.4, roof, roof + if is_central { 1.4 } else { 0.7 }, -bz - 0.7, bz + 0.7], if is_central { steel } else { blue }, 0.0);
     if is_central {
         s.see([x0 - 0.12, x0, ceil + 0.7, roof - 0.9, -bz + 2.0, bz - 2.0], [0.76, 0.90, 0.98], 1.0);
+        // Tall windows towards the tracks as well, and round the ends
+        let bays = ((bz * 2.0 - 3.0) / 4.0).floor();
+        for k in 0..bays as i32 {
+            let z = (k as f64 + 0.5 - bays * 0.5) * 4.0;
+            s.see([x1, x1 + 0.05, ceil + 0.9, roof - 1.1, z - 1.3, z + 1.3], [0.42, 0.56, 0.66], 0.0);
+            s.see([x1, x1 + 0.10, ceil + 0.9, roof - 1.1, z - 0.06, z + 0.06], steel, 0.0);
+        }
+        for (z0, z1) in [(-bz - 0.05, -bz), (bz, bz + 0.05)] {
+            s.see([x0 + 1.4, x1 - 1.4, ceil + 0.9, roof - 1.1, z0, z1], [0.42, 0.56, 0.66], 0.0);
+        }
         s.see([x0 - 0.7, x0 + 0.1, 12.6, 14.6, -6.5, 6.5], blue, 1.0);
-        s.see([x0 - 1.0, x0 - 0.3, 12.9, 14.3, -1.2, 1.2], [1.0, 0.94, 0.72], 1.0);
+        s.see([x0 - 1.0, x0 - 0.3, 12.8, 14.4, -2.6, 2.6], [1.0, 0.94, 0.72], 1.0);
+        s.labels.push(Label { x: x0 - 1.02, to: -1.0, y: 13.6, z: 0.0, size: 1.5, text: Board::Central });
     }
+    s.see([x0 - 0.22, x0, FLOOR_Y + 3.2, FLOOR_Y + 4.0, -1.6, 1.6], blue, 0.0);
+    s.labels.push(Label { x: x0 - 0.24, to: -1.0, y: FLOOR_Y + 3.6, z: 0.0, size: 0.66, text: Board::Entrance });
+    s.see([x0 + 0.3, x0 + 0.42, FLOOR_Y + 3.15, FLOOR_Y + 3.65, -0.8, 0.8], blue, 0.0);
+    s.labels.push(Label { x: x0 + 0.44, to: 1.0, y: FLOOR_Y + 3.4, z: 0.0, size: 0.42, text: Board::Exit });
     // Lights in rows
     let mut z = -bz + 2.2;
     while z < bz - 1.0 {

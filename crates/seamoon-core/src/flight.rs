@@ -726,6 +726,12 @@ impl FlightSim {
     }
 
     /// Out of the vehicle, which may be gone already.
+    /// Step out somewhere else, as from a lift.
+    pub fn appear_at<F: Fn(DVec3, f64) -> SurfaceHit>(&mut self, p: DVec3, look: DVec3, surface_fn: &F) {
+        self.walker.reset_at(p, look, false, self.moon_center, surface_fn);
+        self.walker.cam_dist = 0.6;
+    }
+
     pub fn get_off<F>(&mut self, c: Option<&Carrier>, surface_fn: &F)
     where
         F: Fn(DVec3, f64) -> SurfaceHit,

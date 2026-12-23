@@ -3,6 +3,7 @@
 mod atmosphere;
 mod dust;
 mod gl_utils;
+mod gpu_items;
 mod gpu_scatter;
 mod gpu_structures;
 mod gpu_tiles;
@@ -525,6 +526,9 @@ impl SeamoonEngine {
         if self.train_door().is_some() {
             return "電車に乗る".into();
         }
+        if self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).is_some() {
+            return "エレベーターに乗る".into();
+        }
         match self.renderer.towns.lives.vehicle_near(self.sim.walker.pos_abs, REACH_M).map(|c| c.kind) {
             Some(ActorKind::Bus) => "バスに乗る".into(),
             Some(ActorKind::Truck) => "トラックに乗る".into(),
@@ -533,7 +537,22 @@ impl SeamoonEngine {
         }
     }
 
+    /// The floors the lift in front of the player goes to, one per line, that of the player marked with `*`.
+    pub fn lift_floors(&self) -> String {
+        if self.sim.mode != FlightMode::Walk || self.sim.on_moon || self.sim.ride.is_some() {
+            return String::new();
+        }
+        self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).map_or(String::new(), |l| l.floors.join("\n"))
+    }
+
+    pub fn lift_to(&mut self, floor: usize) {
+        let Some((p, look)) = self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).and_then(|l| self.renderer.towns.lives.lift_exit(&l, floor)) else { return };
+        let renderer = &self.renderer;
+        self.sim.appear_at(p, look, &|p, alt| renderer.query_earth_foothold(p, alt));
+    }
+
     pub fn ride_button(&mut self) {
+
         if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
             return;
         }
@@ -549,6 +568,8 @@ impl SeamoonEngine {
             }
         } else if let Some((c, door)) = self.train_door() {
             self.sim.get_on(Ride::board(&c, door, self.sim.walker.pitch), &c);
+        } else if self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).is_some() {
+            // The page asks for the floor
         } else if let Some(c) = self.renderer.towns.lives.vehicle_near(self.sim.walker.pos_abs, REACH_M) {
             if let Some(r) = Ride::climb_in(&c, self.sim.walker.pitch) {
                 self.sim.get_on(r, &c);

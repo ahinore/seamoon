@@ -990,12 +990,21 @@ void main() {
       }
     }
 
+    vec3 cityGround = vec3(0.0);
     // 4c. Megacity ground: no lawns between towers, just grimy slab paving
     if (uCity.x > 0.02 && urbanW > 0.02 && beachW < 0.5) {
       vec2 slab = abs(fract(surfXY / 2.4) - 0.5);
       float joint = 1.0 - 0.35 * smoothstep(0.47, 0.495, max(slab.x, slab.y)) * w1;
-      vec3 paving = vec3(0.085, 0.090, 0.102) * joint * (0.80 + 0.40 * n16.x);
-      float pv = smoothstep(0.08, 0.30, urbanW) * uCity.x;
+      // Slabs differ a little; some courts are asphalt, some are lighter, with weeds in the joints
+      vec2 slabId = floor(surfXY / 2.4);
+      float slabTone = 0.86 + 0.28 * fract(sin(dot(slabId, vec2(12.9898, 78.233))) * 43758.5453);
+      float court = smoothstep(0.46, 0.54, n64.x);
+      vec3 paving = mix(vec3(0.225, 0.228, 0.232) * mix(1.0, joint, 0.35), vec3(0.295, 0.285, 0.265) * joint * mix(1.0, slabTone, w1), court) * (0.88 + 0.24 * n16.x);
+      paving *= 1.0 - 0.13 * smoothstep(0.62, 0.82, n4.x) * w4;
+      float weeds = smoothstep(0.455, 0.49, max(slab.x, slab.y)) * smoothstep(0.52, 0.66, n4.x) * w1 * court;
+      paving = mix(paving, vec3(0.115, 0.140, 0.075), weeds * 0.55);
+      float pv = smoothstep(0.03, 0.18, urbanW) * uCity.x;
+      cityGround = paving;
       albedo = mix(albedo, paving, pv * 0.94);
       rough = mix(rough, 0.42, pv);
       normalGain = mix(normalGain, 0.10, pv);
@@ -1067,6 +1076,7 @@ void main() {
                     * (1.0 + (n4.x - 0.5) * 0.16 * w4);
       float corePave = smoothstep(0.45, 0.80, urbanPlanetary);
       vec3 nearUCol = mix(mix(yardLawn, concrete, 0.24), concrete, corePave);
+      nearUCol = mix(nearUCol, cityGround, uCity.x * step(0.001, cityGround.r));
       albedo = mix(albedo, nearUCol, urbanW * 0.82);
 
       // Aerial 2D City Map Far-View (dissolves seamlessly from 3D skyline -> crisp 2D metropolitan plan!)
@@ -2068,8 +2078,10 @@ void main() {
     return;
   }
 
-  float lodIn  = (uLodParams.y > uLodParams.x) ? smoothstep(uLodParams.x, uLodParams.y, instDist) : 1.0;
-  float lodOut = (uLodParams.w > uLodParams.z) ? (1.0 - smoothstep(uLodParams.z, uLodParams.w, instDist)) : 1.0;
+  // Small trees turn flat sooner
+  float lodDist = instDist * clamp(12.0 / iScaleYRotSeedKind.x, 1.0, 1.7);
+  float lodIn  = (uLodParams.y > uLodParams.x) ? smoothstep(uLodParams.x, uLodParams.y, lodDist) : 1.0;
+  float lodOut = (uLodParams.w > uLodParams.z) ? (1.0 - smoothstep(uLodParams.z, uLodParams.w, lodDist)) : 1.0;
   float lodAlpha = lodIn * lodOut;
 
   // Seed-based thinning with distance; the survivors broaden to keep the canopy closed
@@ -2734,7 +2746,24 @@ void main() {
     // Hero Interior: Warm matte plaster walls with 1.05m wood/stone wainscoting dado along bottom!
     float wainscot = 1.0 - smoothstep(0.95, 1.08, vLocal.y);
     vec3 wallInt = mix(vec3(0.84, 0.81, 0.75), vec3(0.76, 0.78, 0.80), float(zone == 0) * 0.65);
-    vec3 dadoCol = (zone == 0) ? vec3(0.46, 0.44, 0.41) : vec3(0.42, 0.28, 0.17);
+    // Every tenant has painted or papered to their own taste
+    float wp = fract(vSeed * 23.17 + 0.11);
+    vec3 paint = wp < 0.22 ? vec3(0.84, 0.81, 0.75) : wp < 0.36 ? vec3(0.58, 0.68, 0.64) : wp < 0.50 ? vec3(0.78, 0.62, 0.48)
+               : wp < 0.62 ? vec3(0.44, 0.52, 0.62) : wp < 0.74 ? vec3(0.76, 0.70, 0.50) : wp < 0.86 ? vec3(0.66, 0.46, 0.42) : vec3(0.82, 0.84, 0.85);
+    bool ceil7 = ln.y < -0.55;
+    wallInt = ceil7 ? vec3(0.84, 0.83, 0.80) : mix(wallInt, paint, 0.80);
+    if (!ceil7 && absLn.y < 0.55) {
+      float kind = fract(vSeed * 51.3 + 0.4);
+      if (kind < 0.25) wallInt *= 0.90 + 0.14 * step(0.5, fract(surfUv.x * 3.4));
+      else if (kind < 0.42) {
+        vec2 bq = surfUv * vec2(4.2, 12.5);
+        bq.x += 0.5 * mod(floor(bq.y), 2.0);
+        vec2 bf = fract(bq);
+        // Painted over: bare red brick behind a window looks like a walled-up window
+        wallInt = mix(wallInt * 0.80, wallInt * (0.94 + 0.10 * bHash(floor(bq))), step(0.05, bf.x) * step(0.10, bf.y) * microFade);
+      } else if (kind < 0.54) wallInt = mix(wallInt * 0.72, vec3(0.44, 0.29, 0.17), 0.7) * (0.82 + 0.22 * bHash(vec2(floor(surfUv.x * 6.0), 4.0)));
+    }
+    vec3 dadoCol = mix((zone == 0) ? vec3(0.46, 0.44, 0.41) : vec3(0.42, 0.28, 0.17), paint * 0.45, step(0.5, fract(vSeed * 9.1)));
     albedo = mix(wallInt, dadoCol, wainscot * (1.0 - step(0.55, absLn.y))) * (1.0 + fineGrain * 0.5);
     indoorBounce = 1.0;
   } else if (matId == 8) {
@@ -2758,8 +2787,9 @@ void main() {
                * smoothstep(0.02, 0.05, pF.y) * smoothstep(0.02, 0.05, 1.0 - pF.y);
     float grain = 0.88 + 0.22 * bVal2(vec2(surfUv.x * 16.0, surfUv.y * 2.2));
     float plankTone = 0.86 + 0.26 * bHash(vec2(pId, floor(pUv.y + bHash(vec2(pId, 3.1)) * 3.0)));
-    vec3 oak = vec3(0.46, 0.30, 0.17) * grain * plankTone;
-    albedo = mix(vec3(0.20, 0.13, 0.07), oak, seam);
+    float wt = fract(vSeed * 37.7 + 0.2);
+    vec3 oak = (wt < 0.45 ? vec3(0.46, 0.30, 0.17) : wt < 0.65 ? vec3(0.27, 0.16, 0.10) : wt < 0.85 ? vec3(0.62, 0.47, 0.30) : vec3(0.42, 0.38, 0.34)) * grain * plankTone;
+    albedo = mix(oak * 0.42, oak, seam);
     glossMask = 0.28 * seam;
     indoorBounce = 1.0;
   } else if (matId == 10) {
@@ -2863,6 +2893,71 @@ void main() {
       albedo = vec3(0.30, 0.35, 0.37) * (0.92 + 0.12 * bVal2(vec2(q.x * 2.0, q.y * 40.0)));
       metalMask = 0.5;
       glossMask = 0.3;
+    } else if (matId == 25) {
+      // Pictures and posters: fields of colour, a landscape or rings, in a dark frame
+      vec2 c = vec2(floor(q.x / 1.3), floor(vLocal.y / 3.0));
+      float h = bHash(c + 2.1), k = bHash(c + 8.4);
+      vec3 a = 0.5 + 0.5 * cos(6.2832 * (h + vec3(0.0, 0.18, 0.42)));
+      vec3 b = 0.5 + 0.5 * cos(6.2832 * (k + vec3(0.1, 0.40, 0.62)));
+      float wave = bVal2(q * vec2(3.0, 1.0) + h * 40.0);
+      float m = k < 0.35 ? step(wave, fract(vLocal.y / 1.1)) : k < 0.7 ? step(0.5, fract(length(fract(q / 1.3) - 0.5) * 6.0)) : bVal2(q * 5.0 + h * 9.0);
+      albedo = mix(a, b, m) * 0.75;
+    } else if (matId == 26) {
+      float hue = fract(vSeed * 17.9);
+      vec3 a = hue < 0.3 ? vec3(0.42, 0.12, 0.12) : hue < 0.55 ? vec3(0.14, 0.22, 0.36) : hue < 0.8 ? vec3(0.34, 0.33, 0.30) : vec3(0.18, 0.32, 0.24);
+      float d = step(0.5, fract((abs(fract(q.x * 1.6) - 0.5) + q.y * 1.6) * 2.0));
+      albedo = a * mix(0.82, 1.15, d) * (0.9 + 0.2 * bVal2(q * 40.0));
+    } else if (matId == 27) {
+      // Mirror: the brighter the more it is looked at from the side
+      albedo = vec3(0.42, 0.47, 0.50);
+      metalMask = 0.9;
+      glossMask = 0.9;
+      emissive = vec3(0.10, 0.11, 0.12) * (0.6 + 0.4 * bVal2(q * 1.4 + V.xy * 2.0));
+    } else if (matId == 28) {
+      vec3 hue = 0.5 + 0.5 * cos(6.2832 * (fract(vSeed * 11.3) + 0.35 * bHash(floor(q * 0.9)) + vec3(0.0, 0.33, 0.67)));
+      albedo = hue * 0.5;
+      emissive = hue * 0.85 + 0.08;
+    } else if (matId == 29) {
+      // Floors: planks, stone tiles, chequers, carpet squares or straw mats
+      float fk = fract(vSeed * 29.3 + 0.07);
+      if (fk < 0.26) {
+        float id = floor(q.x * 6.0);
+        float along = q.y * 0.7 + bHash(vec2(id, 1.0)) * 3.0;
+        vec3 w = mix(vec3(0.50, 0.35, 0.21), vec3(0.24, 0.16, 0.11), step(0.13, fk));
+        albedo = w * (0.82 + 0.30 * bHash(vec2(id, floor(along)))) * mix(1.0, step(0.05, fract(q.x * 6.0)) * step(0.02, fract(along)), microFade * 0.6);
+        glossMask = 0.25;
+      } else if (fk < 0.46) {
+        vec2 g = fract(q * 1.5);
+        float e = min(min(g.x, 1.0 - g.x), min(g.y, 1.0 - g.y));
+        albedo = mix(vec3(0.62, 0.60, 0.56), vec3(0.34, 0.36, 0.38), step(0.36, fk)) * (0.9 + 0.2 * bVal2(q * 3.0)) * mix(0.7, 1.0, step(0.015, e));
+        glossMask = 0.42;
+      } else if (fk < 0.62) {
+        float ch = mod(floor(q.x * 2.0) + floor(q.y * 2.0), 2.0);
+        vec3 w = mix(vec3(0.46, 0.14, 0.12), vec3(0.12, 0.14, 0.16), step(0.54, fk));
+        albedo = mix(vec3(0.76, 0.74, 0.69), w, ch);
+        glossMask = 0.40;
+      } else if (fk < 0.86) {
+        vec2 c = floor(q * 2.0);
+        vec3 w = fk < 0.70 ? vec3(0.20, 0.26, 0.34) : fk < 0.78 ? vec3(0.36, 0.34, 0.31) : vec3(0.28, 0.17, 0.19);
+        albedo = w * (0.90 + 0.18 * bHash(c)) * (0.86 + 0.28 * bVal2(q * 55.0));
+      } else {
+        vec2 g = vec2(q.x / 0.9, q.y / 1.8);
+        float bord = step(0.45, abs(fract(g.x) - 0.5));
+        albedo = mix(vec3(0.56, 0.55, 0.34) * (0.88 + 0.16 * step(0.5, fract(q.y * 28.0)) * microFade), vec3(0.12, 0.16, 0.12), bord);
+      }
+    } else if (matId == 30) {
+      // Attract screens of the machines
+      float tm = floor(uPlanetUpTime.w * 6.0);
+      vec2 c = floor(vec2(q.x, vLocal.y) * 22.0);
+      float m = floor(q.x / 0.9);
+      vec3 hue = 0.5 + 0.5 * cos(6.2832 * (bHash(vec2(m, 3.0)) + vec3(0.0, 0.33, 0.67)));
+      float dots = step(0.80, bHash(vec2(c.x + floor(tm * 0.5), c.y)));
+      float ship = step(abs(fract(vLocal.y * 1.9 + tm * 0.07) - 0.5), 0.07);
+      albedo = vec3(0.03);
+      emissive = hue * (0.18 + 0.9 * dots) + (vec3(1.0) - hue) * ship * 0.7;
+    } else if (matId == 31) {
+      albedo = vec3(0.95, 0.88, 0.74);
+      emissive = vec3(1.25, 1.02, 0.70);
     } else {
       // Books and files
       float shelf = floor(vLocal.y / 0.36);
@@ -2878,6 +2973,8 @@ void main() {
     vec3 furnCol = (zone == 0) ? vec3(0.20, 0.24, 0.30)
                  : ((zone == 1) ? vec3(0.44, 0.22, 0.16)
                  : ((zone == 3) ? vec3(0.52, 0.38, 0.20) : vec3(0.24, 0.34, 0.26)));
+    vec3 dye = 0.5 + 0.5 * cos(6.2832 * (fract(vSeed * 43.1) + vec3(0.0, 0.30, 0.58)));
+    furnCol = mix(furnCol, dye * 0.42 + 0.03, 0.75);
     albedo = furnCol * (0.94 + 0.12 * bVal2(surfUv * 5.0));
     indoorBounce = 1.0;
   }
@@ -3017,7 +3114,22 @@ void main() {
   vec3 albedo = asphalt;
   float rough = 0.58;
 
-  if (kind == 9) {
+  float camDist = distance(uCamPosAlt.xyz, vWorld);
+  if (kind == 10) {
+    // Lawn of a park (metres across and ahead), with a gravel path leading to a round place
+    float path = min(abs(u) - 1.05 + max(-vM - 3.0, 0.0) * 4.0, length(vec2(u, vM + 4.4)) - 3.1);
+    float gravel = 1.0 - smoothstep(-0.03, 0.03, path);
+    float edging = 1.0 - smoothstep(0.05, 0.09, abs(path - 0.06));
+    float blades = pNoise3Grad(dp * 3.1, 4096.0).x;
+    float tone = pNoise3Grad(dp * 0.21, 1024.0).x;
+    float mown = smoothstep(-0.25, 0.25, sin(vM * 2.2)) * 0.10;
+    vec3 lawn = mix(vec3(0.105, 0.215, 0.050), vec3(0.185, 0.300, 0.080), clamp(tone * 0.6 + blades * 0.45, 0.0, 1.0)) * (0.95 + mown);
+    float pebble = pNoise3Grad(dp * 9.0, 4096.0).x;
+    vec3 grit2 = vec3(0.47, 0.42, 0.33) * (0.80 + 0.40 * mix(0.5, pebble, 1.0 - smoothstep(20.0, 60.0, camDist)));
+    albedo = mix(lawn, grit2, gravel);
+    albedo = mix(albedo, vec3(0.50, 0.48, 0.44), edging);
+    rough = 0.92;
+  } else if (kind == 9) {
     // Striped Asphalt Parking Lot (`駐車場`): painted white bay lines, wheel-stop bar & accessible stall!
     float fu = fract(u);
     float inBay = smoothstep(0.24, 0.28, vM) * (1.0 - smoothstep(0.92, 0.96, vM));
@@ -3131,9 +3243,65 @@ void main() {
     rough = mix(0.60, 0.82, walk);
   }
 
+  // Signs of use, as far as they can be made out: wheel tracks, mended patches, cracks, manholes, drains
+  float wearW = 1.0 - smoothstep(38.0, 75.0, camDist);
+  if (wearW > 0.01 && (kind <= 2 || kind == 4)) {
+    float hw = kind == 0 ? 4.9 : (kind == 1 ? 7.4 : 9.5);
+    float lane = kind == 0 ? 0.30 : (kind == 1 ? 0.34 : 0.44);
+    float road = kind == 4 ? 1.0 : 1.0 - smoothstep(kind == 0 ? 0.53 : (kind == 1 ? 0.60 : 0.74), kind == 0 ? 0.56 : (kind == 1 ? 0.62 : 0.77), au);
+    vec2 q = kind == 4 ? dp.xz : vec2(u * hw, vM);
+    float wear = 0.0;
+    if (kind != 4) {
+      float track = abs(abs(q.x) - lane * hw);
+      wear += 0.10 * (1.0 - smoothstep(0.10, 0.42, abs(track - 0.78)));
+      wear -= 0.09 * (1.0 - smoothstep(0.0, 0.45, track));
+      // Patches: one stretch in three has one
+      float seg = floor(vM / 11.0);
+      vec4 h = fract(sin(seg * vec4(12.9898, 78.233, 37.719, 91.17) + hw) * 43758.5453);
+      vec2 c = vec2((h.x - 0.5) * hw * 0.8, (seg + 0.3 + 0.4 * h.y) * 11.0);
+      vec2 e = abs(q - c) - vec2(0.5 + h.z * 0.9, 0.8 + h.w * 2.4);
+      float d = max(e.x, e.y);
+      if (h.y < 0.36) {
+        wear += (h.z - 0.62) * 0.30 * (1.0 - smoothstep(-0.02, 0.02, d));
+        wear -= 0.30 * (1.0 - smoothstep(0.03, 0.06, abs(d)));
+      }
+      // Manholes with a cast pattern
+      float ms = floor(vM / 23.0);
+      vec2 mh = fract(sin(ms * vec2(41.31, 17.77) + hw) * 24634.6345);
+      vec2 mq = q - vec2((mh.x - 0.5) * hw * 0.55, (ms + 0.2 + 0.6 * mh.y) * 23.0);
+      float mr = length(mq);
+      if (mr < 0.45 && road > 0.5) {
+        float disc = 1.0 - smoothstep(0.31, 0.33, mr);
+        float rim = 1.0 - smoothstep(0.02, 0.035, abs(mr - 0.35));
+        float ribs = step(0.5, fract(mq.x * 9.0)) + step(0.5, fract(mq.y * 9.0));
+        vec3 iron = vec3(0.15, 0.145, 0.14) * (0.78 + 0.32 * mod(ribs, 2.0));
+        albedo = mix(albedo, iron, disc * wearW);
+        albedo = mix(albedo, vec3(0.045), rim * wearW);
+      }
+      // Drains in the gutter
+      float gx = au * hw - (kind == 0 ? 2.86 : (kind == 1 ? 4.78 : 7.0));
+      float gy = fract(vM / 17.0) * 17.0 - 8.5;
+      if (abs(gx) < 0.17 && abs(gy) < 0.32) {
+        float slots = step(0.45, fract(gy * 11.0));
+        albedo = mix(albedo, mix(vec3(0.03), vec3(0.20, 0.20, 0.20), slots), wearW);
+        wear = 0.0;
+      }
+    }
+    // Dirt: oil on the road, stains on the pavement
+    float soil = 0.5 - grit * (1.0 / 0.16);
+    wear -= 0.16 * smoothstep(0.60, 0.80, soil);
+    // Cracks, jagged and thin, on worn stretches only and close by
+    float crackW = road * (1.0 - smoothstep(12.0, 32.0, camDist)) * smoothstep(0.50, 0.40, soil);
+    if (crackW > 0.02) {
+      float n = pNoise3Grad(dp * 0.13, 1024.0).x + 0.007 * sin(q.x * 9.0 + 2.0 * sin(q.y * 4.3)) + 0.004 * sin(q.y * 17.0) + grit * 0.04;
+      wear -= 0.26 * (1.0 - smoothstep(0.0008, 0.0035, abs(n - 0.5))) * crackW;
+    }
+    albedo *= 1.0 + wear * wearW * road;
+    float dirt = smoothstep(0.62, 0.78, soil);
+    albedo *= 1.0 - 0.14 * dirt * wearW * (1.0 - road);
+  }
   float ndl = max(dot(N, sunDir), 0.0);
   // Skip shadow-map lookup on distant roads (> 1.15 km, outside C0/C1 shadow cascades!)
-  float camDist = distance(uCamPosAlt.xyz, vWorld);
   float sunVis = (ndl > 0.001 && camDist < 1150.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
@@ -3141,11 +3309,13 @@ void main() {
 
   // Dynamic 3D streetlamp pools + Kabukicho / Hong Kong rain-damp wet asphalt neon mirror reflections at dusk/night!
   float night = smoothstep(0.18, -0.06, dot(uPlanetUpTime.xyz, sunDir));
+  float damp = 0.0;
   if (night > 0.005) {
     float effRough = rough;
     float wetPuddle = 0.0;
     if (kind != 3 && kind != 7) {
       float pA = pNoise3Grad(dp * 0.11, 512.0).x;
+      damp = pA;
       float pB = pNoise3Grad(dp * 0.38, 1024.0).x;
       wetPuddle = smoothstep(0.40, 0.72, pA * 0.64 + pB * 0.36) * night;
       // Wet asphalt darkens diffuse slightly & drops roughness into crisp glossy neon reflection mirror!
@@ -3186,7 +3356,7 @@ void main() {
     float rUp = dot(R, up);
     vec3 rH = normalize(R - up * rUp);
     float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.0);
-    float wet = mix(0.30, 1.0, smoothstep(0.36, 0.62, pNoise3Grad(dp * 0.11, 512.0).x));
+    float wet = mix(0.30, 1.0, smoothstep(0.36, 0.62, damp));
     vec3 streaks = vec3(0.0);
     int cnt = int(uCityLightMeta.x + 0.5);
     for (int i = 0; i < 16; i++) {
@@ -3640,22 +3810,42 @@ void main() {
 }
 
 /// 1-Draw-Call Batched 3D Streetscape Props Vertex Shader (10-float stride: pos3 + norm3 + colEmis4).
-pub fn prop_vs() -> String {
+/// Puts one piece of street furniture in its place, see `seamoon_core::furniture`. Red below zero stands for the
+/// colour of the instance.
+const ITEM_PLACE_GLSL: &str = r#"
+layout(location = 3) in vec4 iPosSize;
+layout(location = 4) in vec4 iFwdCode;
+vec3 place(out vec3 n, out vec4 c) {
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 right = normalize(cross(iFwdCode.xyz, up));
+  n = right * aNormal.x + up * aNormal.y + normalize(iFwdCode.xyz) * aNormal.z;
+  c = aColEmis;
+  if (c.r < 0.0) {
+    float k = mod(iFwdCode.w, 32768.0);
+    c.rgb = -c.r * vec3(floor(k / 1024.0), floor(mod(k, 1024.0) / 32.0), mod(k, 32.0)) / 31.0;
+  }
+  return iPosSize.xyz + (right * aPos.x + up * aPos.y) * iPosSize.w + iFwdCode.xyz * aPos.z;
+}
+"#;
+
+pub fn prop_vs(instanced: bool) -> String {
+    let place = if instanced { ITEM_PLACE_GLSL } else { "uniform vec3 uCellOffset;\nvec3 place(out vec3 n, out vec4 c) { n = aNormal; c = aColEmis; return aPos + uCellOffset; }\n" };
     format!(
         "#version 300 es\nprecision highp float;\n\
          layout(location = 0) in vec3 aPos;\n\
          layout(location = 1) in vec3 aNormal;\n\
          layout(location = 2) in vec4 aColEmis;\n\
          {FRAME_UBO_GLSL}\n\
-         uniform vec3 uCellOffset;\n\
-         uniform vec2 uFadeRange;\n\
+         {place}uniform vec2 uFadeRange;\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColEmis;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vFarAlpha;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
-  vec3 wPos = aPos + uCellOffset;
+  vec3 nrm;
+  vec4 colEmis;
+  vec3 wPos = place(nrm, colEmis);
   float dist = distance(uCamPosAlt.xyz, wPos);
   float farAlpha = 1.0 - smoothstep(uFadeRange.x, uFadeRange.y, dist);
 
@@ -3671,8 +3861,8 @@ void main() {
   float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
 
   vWorld = wPos;
-  vNormal = normalize(aNormal);
-  vColEmis = aColEmis;
+  vNormal = normalize(nrm);
+  vColEmis = colEmis;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
   vFarAlpha = farAlpha;
@@ -3682,7 +3872,151 @@ void main() {
     )
 }
 
+/// The signs of `seamoon_core::signs`: `uv` on the panel, the two numbers of `Sign::code`, seconds.
+/// `glow` tells how much of the colour is light of its own.
+const SIGN_GLSL: &str = r#"
+const vec3 SIGN_PAL[15] = vec3[15](
+  vec3(1.0, 0.07, 0.50), vec3(0.04, 0.80, 1.0), vec3(0.50, 0.15, 1.0), vec3(1.0, 0.46, 0.07), vec3(0.10, 1.0, 0.56),
+  vec3(1.0, 0.10, 0.10), vec3(0.05, 0.13, 0.46), vec3(0.03, 0.34, 0.15), vec3(0.46, 0.04, 0.08), vec3(1.0, 0.82, 0.56),
+  vec3(0.86, 0.60, 0.18), vec3(0.30, 0.14, 0.06), vec3(1.0, 0.42, 0.58), vec3(0.14, 0.48, 0.90), vec3(1.0, 0.74, 0.06));
+
+// Coverage of the lettering at `run` characters along the word, `across` it from 0 to 1
+float signGlyph(float run, float across, bool horiz, float n, int word, vec2 dx, vec2 dy) {
+  float ci = clamp(floor(run), 0.0, n - 1.0);
+  vec2 c = horiz ? vec2(run - ci, across) : vec2(across, run - ci);
+  vec2 cell = vec2(float(word / 40) * 8.0 + ci, float(word % 40));
+  vec2 size = vec2(32.0, 40.0);
+  return textureGrad(uSignAtlas, (cell + clamp(c, 0.02, 0.98)) / size, dx / size, dy / size).r;
+}
+
+vec3 signPanel(vec2 uv, float code, float look, float T, out float glow) {
+  int id = int(code + 0.5);
+  bool horiz = id >= 512;
+  int word = id % 512;
+  int lk = int(look + 0.5) - 16;
+  int form = lk % 16;
+  float n = float((lk / 16) % 8 + 1);
+  vec3 hue = SIGN_PAL[min(lk / 128, 14)];
+  float luma = dot(hue, vec3(0.30, 0.59, 0.11));
+  glow = 1.0;
+  float run = horiz ? uv.x * n : (1.0 - uv.y) * n;
+  float across = horiz ? 1.0 - uv.y : uv.x;
+  vec2 gC = horiz ? vec2(run, across) : vec2(across, run);
+  vec2 dx = dFdx(gC), dy = dFdy(gC);
+  float px = max(length(vec2(dFdx(across), dFdy(across))), 0.004);
+
+  if (form == 15) {
+    // Animated video wall: drifting gradient, sweeping rings, equaliser bars and the brand name
+    vec3 hue2 = SIGN_PAL[(lk / 128 + 1 + (word & 1)) % 6];
+    float sc = floor(T / 7.0 + float(word) * 0.37);
+    float mode = mod(sc + float(word), 3.0);
+    vec2 q = uv - 0.5;
+    vec3 img = mix(hue, hue2, 0.5 + 0.5 * sin(uv.y * 3.0 + uv.x * 1.7 + T * 0.6 + float(word)));
+    if (mode < 0.5) {
+      float r = length(q * vec2(1.0, 1.5));
+      img *= 0.25 + 1.1 * smoothstep(0.30, 0.0, abs(fract(r * 3.0 - T * 0.35) - 0.5));
+    } else if (mode < 1.5) {
+      float b = floor(uv.x * 12.0);
+      float hgt = 0.25 + 0.55 * abs(sin(T * (1.1 + fract(b * 0.37)) + b * 1.9));
+      img *= 0.22 + 1.1 * step(uv.y, hgt) * step(0.18, fract(uv.x * 12.0));
+    } else {
+      img *= 0.30 + 0.9 * smoothstep(0.45, 0.55, 0.5 + 0.5 * sin((q.x + q.y) * 16.0 - T * 1.5));
+    }
+    vec2 tUv = vec2(uv.x * n, (0.62 - uv.y) * 4.2);
+    vec2 tx = dFdx(tUv), ty = dFdy(tUv);
+    if (tUv.y > 0.0 && tUv.y < 1.0) img = mix(img * 0.35, vec3(1.6), signGlyph(min(tUv.x, n - 0.01), tUv.y, true, n, word, tx, ty));
+    float detail = 1.0 - smoothstep(0.003, 0.012, fwidth(uv.y));
+    return img * mix(1.0, 0.80 + 0.35 * step(0.35, fract(uv.y * 90.0)), detail);
+  }
+
+  vec2 ends = vec2(min(run, n - run), min(across, 1.0 - across));
+  float e = min(ends.x, ends.y);
+  float buzz = 0.95 + 0.05 * sin(T * 13.0 + float(word) * 2.1);
+  if (form == 11) {
+    // Dot matrix: the text runs past
+    float at = mod(run + T * 0.9 + float(word), n + 1.5);
+    vec2 d = vec2(at, across) * 15.0;
+    vec2 k = (floor(d) + 0.5) / 15.0;
+    float g = k.x < n ? signGlyph(k.x, k.y, horiz, n, word, dx, dy) : 0.0;
+    float dot_ = mix(0.62, smoothstep(0.48, 0.30, length(fract(d) - 0.5)), 1.0 - smoothstep(0.02, 0.07, px));
+    vec3 led = luma < 0.35 ? vec3(1.0, 0.50, 0.08) : hue;
+    return vec3(0.015) + led * (0.05 + 2.3 * smoothstep(0.35, 0.6, g)) * dot_;
+  }
+
+  float g = signGlyph(run, across, horiz, n, word, dx, dy);
+  // Deep colours need help to shine
+  vec3 lamp = hue / max(max(hue.r, max(hue.g, hue.b)), 1e-3);
+  if (form == 1) return mix(hue * mix(1.5, 0.9, smoothstep(0.1, 0.5, luma)) + 0.01, luma > 0.62 ? vec3(0.10, 0.05, 0.03) : vec3(1.9, 1.86, 1.8), g) * buzz;
+  if (form == 2) {
+    float line = smoothstep(0.03 - px, 0.03, e) * (1.0 - smoothstep(0.065, 0.065 + px, e));
+    return mix(vec3(1.35, 1.32, 1.24), hue * mix(0.9, 0.55, smoothstep(0.4, 0.8, luma)), max(g, line)) * buzz;
+  }
+  if (form == 3) {
+    // Timber with painted letters, a lamp over it at night
+    glow = 0.16;
+    float plank = floor(across * 5.0);
+    float grain = 0.80 + 0.14 * fract(sin(plank * 12.9 + float(word)) * 43.7) + 0.10 * sin(run * 9.0 + sin(across * 40.0 + plank) * 1.4);
+    vec3 wood = (word % 3 == 0) ? vec3(0.62, 0.48, 0.31) : mix(vec3(0.24, 0.13, 0.07), hue * 0.45, 0.45);
+    vec3 ink = (word % 3 == 0) ? mix(vec3(0.05), hue * 0.45, 0.4) : vec3(0.92, 0.86, 0.70);
+    float frame = 1.0 - smoothstep(0.05, 0.05 + px, e);
+    return mix(wood * grain, ink, max(g, frame * 0.6));
+  }
+  if (form == 4) {
+    glow = 0.20;
+    vec3 plate = mix(vec3(0.20, 0.21, 0.23), hue * 0.45, 0.35) * (0.85 + 0.30 * (1.0 - across) + 0.04 * sin(across * 230.0) * step(px, 0.02));
+    float g2 = signGlyph(run + (horiz ? 0.03 : 0.0), across + (horiz ? 0.03 : 0.0), horiz, n, word, dx, dy);
+    vec3 metal = (word & 1) == 0 ? vec3(0.92, 0.72, 0.34) : vec3(0.88, 0.89, 0.90);
+    return mix(plate * (1.0 - 0.5 * max(g2 - g, 0.0)), metal, g);
+  }
+  if (form == 5) {
+    float band = max(1.0 - smoothstep(0.10, 0.10 + px, 1.0 - across), 1.0 - smoothstep(0.05, 0.05 + px, across));
+    return mix(vec3(1.25, 1.26, 1.24), mix(hue * 0.95, hue * 0.35, g * (1.0 - band)), max(g, band));
+  }
+  if (form == 6) {
+    float edge = 1.0 - smoothstep(0.13, 0.13 + px, ends.y);
+    float st = mix(step(0.5, fract(run * 3.0)), 0.5, smoothstep(0.05, 0.20, px));
+    vec3 c = mix(hue * 0.85 + 0.01, luma > 0.62 ? vec3(0.30, 0.04, 0.03) : vec3(1.6, 1.55, 1.45), g);
+    return mix(c, mix(vec3(1.35), hue, st), edge);
+  }
+  if (form == 7) {
+    glow = 0.12;
+    float sway = 0.02 * sin(T * 1.7 + run * 2.0) * across;
+    float slit = abs(run + sway - floor(run + sway + 0.5));
+    if (across > 0.30 && slit < 0.018 && e > 0.02) discard;
+    vec3 cloth = (word & 1) == 0 ? mix(hue * 0.6, vec3(0.05, 0.08, 0.22), 0.35) : hue * 0.62;
+    if (luma > 0.62) cloth = vec3(0.42, 0.06, 0.05);
+    cloth *= 0.86 + 0.16 * sin(run * 12.0 + T * 0.8);
+    return mix(cloth, vec3(0.92, 0.90, 0.84), g);
+  }
+  if (form == 8) {
+    float r = length(uv - 0.5) * 2.0;
+    if (r > 1.0) discard;
+    bool pale = (word & 1) == 0;
+    vec3 c = pale ? mix(vec3(1.35, 1.32, 1.24), hue * 0.7, g) : mix(hue * 0.95, vec3(1.7, 1.66, 1.6), g);
+    return mix(c, pale ? hue : vec3(1.4), smoothstep(0.84, 0.84 + px * 2.0, r) * (1.0 - smoothstep(0.93, 0.93 + px * 2.0, r)));
+  }
+  if (form == 9) {
+    // Bulbs running round the edge
+    bool along = ends.y < ends.x;
+    float s = (along ? run : across) * 6.0;
+    vec2 q = vec2(fract(s) - 0.5, (e - 0.07) * 6.0);
+    float on = 0.25 + 0.75 * step(0.34, fract(floor(s) / 3.0 + floor(T * 5.0) / 3.0 + 0.01));
+    float bulb = mix(smoothstep(0.36, 0.20, length(q)), 0.35 * step(e, 0.14), smoothstep(0.03, 0.10, px));
+    return hue * 0.16 + vec3(1.0, 0.80, 0.42) * bulb * on * 2.4 + mix(lamp, vec3(1.0, 0.95, 0.85), 0.55) * g * 1.7;
+  }
+  if (form == 10) {
+    if (g < mix(0.42, 0.14, smoothstep(0.04, 0.35, px))) discard;
+    return mix(lamp, vec3(1.0), 0.30) * 1.5 * buzz;
+  }
+  // Open neon tube on black; a few have a failing one
+  if (word % 17 == 6) buzz *= (fract(sin(floor(T * 9.0) * 12.9898) * 43758.5) > 0.12) ? 1.0 : 0.35;
+  float border = smoothstep(0.035 - px, 0.035, e) * (1.0 - smoothstep(0.075, 0.075 + px, e));
+  return lamp * 0.10 + (mix(lamp, vec3(1.0), 0.42) * g * 2.1 + lamp * border * 1.7) * buzz;
+}
+"#;
+
 /// 1-Draw-Call Batched 3D Streetscape Props Fragment Shader:
+
 /// - PBR shading + sun shadows for galvanized masts, guardrails, blue/green guide signs, benches & hydrants
 /// - Live GPU-animated 16-second orthogonal Red/Yellow/Green traffic lights (`emis 2..7`)
 /// - Illuminated warm streetlamps & colorful neon commercial shop signs (`emis 1.0`) blooming at dusk/night!
@@ -3690,7 +4024,7 @@ pub fn prop_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nuniform sampler2D uSignAtlas;\nin vec4 vColEmis;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
-         out vec4 fragColor;\n{}",
+         out vec4 fragColor;\n{SIGN_GLSL}\n{}",
         r#"
 void main() {
   if (vFarAlpha < 0.01) discard;
@@ -3713,71 +4047,11 @@ void main() {
   float specPow = 28.0;
 
   if (emisFlag > 14.5) {
-    // Neon-city panels: colour channels carry (u, v, id); id = palette + 10 * word + 1000 * horizontal
-    float id = floor(baseCol.b + 0.5);
-    bool horiz = id > 999.5;
-    id = mod(id, 1000.0);
-    int word = int(id / 10.0);
-    int pal = int(mod(id, 10.0));
-    const vec3 PAL[6] = vec3[6](vec3(1.0, 0.07, 0.50), vec3(0.04, 0.80, 1.0), vec3(0.50, 0.15, 1.0),
-                                vec3(1.0, 0.46, 0.07), vec3(0.10, 1.0, 0.56), vec3(1.0, 0.10, 0.10));
-    const float LEN[16] = float[16](5.0, 4.0, 3.0, 4.0, 5.0, 2.0, 4.0, 3.0, 2.0, 4.0, 2.0, 3.0, 5.0, 2.0, 2.0, 4.0);
-    vec3 hue = PAL[pal];
-    float n = LEN[word];
-    vec2 uv = baseCol.rg;
-    float T = uPlanetUpTime.w;
-    vec3 lit;
-    if (emisFlag > 15.5) {
-      // Character grid: vertical signs read top to bottom
-      float run = horiz ? uv.x * n : (1.0 - uv.y) * n;
-      float across = horiz ? 1.0 - uv.y : uv.x;
-      float ci = clamp(floor(run), 0.0, n - 1.0);
-      vec2 cUv = horiz ? vec2(run - ci, across) : vec2(across, run - ci);
-      vec2 atlas = vec2(ci + clamp(cUv.x, 0.02, 0.98), float(word) + clamp(cUv.y, 0.02, 0.98)) / vec2(8.0, 16.0);
-      // Gradients of the continuous coordinate, so the cell seams don't drop to the coarsest mip
-      vec2 gC = horiz ? vec2(run, across) : vec2(across, run);
-      float g = textureGrad(uSignAtlas, atlas, dFdx(gC) / vec2(8.0, 16.0), dFdy(gC) / vec2(8.0, 16.0)).r;
-      vec2 rim = min(uv, 1.0 - uv) * (horiz ? vec2(n, 1.0) : vec2(1.0, n));
-      float px = max(fwidth(uv.x) * (horiz ? n : 1.0), 0.004);
-      float border = smoothstep(0.035 - px, 0.035, min(rim.x, rim.y)) * (1.0 - smoothstep(0.075, 0.075 + px, min(rim.x, rim.y)));
-      float buzz = 0.95 + 0.05 * sin(T * 13.0 + float(word) * 2.1);
-      // A few signs have a failing tube
-      if (word == 6 || word == 11) buzz *= (fract(sin(floor(T * 9.0) * 12.9898) * 43758.5) > 0.12) ? 1.0 : 0.35;
-      if (((word + pal) & 1) == 0) {
-        lit = hue * 0.10 + (mix(hue, vec3(1.0), 0.42) * g * 2.1 + hue * border * 1.7) * buzz; // open neon tube on black
-      } else {
-        lit = mix(hue * 0.95, vec3(1.0, 0.98, 0.95) * 1.9, max(g, border)) * buzz;              // back-lit acrylic box
-      }
-    } else {
-      // Animated video wall: drifting gradient, sweeping rings, equaliser bars and the brand name
-      vec3 hue2 = PAL[(pal + 1 + (word & 1)) % 6];
-      float sc = floor(T / 7.0 + float(word) * 0.37);
-      float mode = mod(sc + float(word), 3.0);
-      vec2 q = uv - 0.5;
-      vec3 img = mix(hue, hue2, 0.5 + 0.5 * sin(uv.y * 3.0 + uv.x * 1.7 + T * 0.6 + float(word)));
-      if (mode < 0.5) {
-        float r = length(q * vec2(1.0, 1.5));
-        img *= 0.25 + 1.1 * smoothstep(0.30, 0.0, abs(fract(r * 3.0 - T * 0.35) - 0.5));
-      } else if (mode < 1.5) {
-        float b = floor(uv.x * 12.0);
-        float hgt = 0.25 + 0.55 * abs(sin(T * (1.1 + fract(b * 0.37)) + b * 1.9));
-        img *= 0.22 + 1.1 * step(uv.y, hgt) * step(0.18, fract(uv.x * 12.0));
-      } else {
-        img *= 0.30 + 0.9 * smoothstep(0.45, 0.55, 0.5 + 0.5 * sin((q.x + q.y) * 16.0 - T * 1.5));
-      }
-      vec2 tUv = vec2(uv.x * n, (0.62 - uv.y) * 4.2);
-      if (tUv.y > 0.0 && tUv.y < 1.0) {
-        float ci = floor(min(tUv.x, n - 0.01));
-        float g = textureGrad(uSignAtlas, vec2(ci + clamp(tUv.x - ci, 0.02, 0.98), float(word) + clamp(tUv.y, 0.02, 0.98)) / vec2(8.0, 16.0),
-                              dFdx(tUv) / vec2(8.0, 16.0), dFdy(tUv) / vec2(8.0, 16.0)).r;
-        img = mix(img * 0.35, vec3(1.6), g);
-      }
-      float detail = 1.0 - smoothstep(0.003, 0.012, fwidth(uv.y));
-      lit = img * mix(1.0, 0.80 + 0.35 * step(0.35, fract(uv.y * 90.0)), detail);
-    }
-    albedo = clamp(lit * 0.22, 0.0, 0.7) + 0.02;
-    emissive = lit * mix(0.22, 1.55, night);
-    specStr = 0.4;
+    float glow;
+    vec3 lit = signPanel(baseCol.rg, baseCol.b, emisFlag, uPlanetUpTime.w, glow);
+    albedo = glow > 0.5 ? clamp(lit * 0.22, 0.0, 0.7) + 0.02 : lit;
+    emissive = lit * glow * mix(0.22, 1.55, night);
+    specStr = 0.3;
     specPow = 48.0;
   } else if (emisFlag > 13.5) {
     // Glowing Japanese Beverage Vending Machine (`自動販売機`) Illuminated Drink Showcase!
@@ -3938,7 +4212,7 @@ pub fn structure_fs() -> String {
          uniform vec4 uStruct;\n\
          uniform vec4 uNeon;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalN;\nin vec3 vCol;\nflat in float vMat;\n\
-         out vec4 fragColor;\n{}",
+         out vec4 fragColor;\n{SIGN_GLSL}\n{}",
         r#"
 // uStruct: x = 1 for a lunar city, y = bay half-length, z = sunlight reaching the site, w = night (0..1)
 // uNeon:   rgb = signature colour, w = planet shine
@@ -3998,18 +4272,9 @@ void main() {
     fragColor = vec4(vCol * (0.4 + 9.0 * blink), 1.0);
     return;
   }
-  if (m == 16) {
-    float id = mod(floor(vCol.b + 0.5), 1000.0);
-    int word = int(id / 10.0), pal = int(mod(id, 10.0));
-    const vec3 PAL[6] = vec3[6](vec3(1.0, 0.07, 0.50), vec3(0.04, 0.80, 1.0), vec3(0.50, 0.15, 1.0),
-                                vec3(1.0, 0.46, 0.07), vec3(0.10, 1.0, 0.56), vec3(1.0, 0.10, 0.10));
-    const float LEN[16] = float[16](5.0, 4.0, 3.0, 4.0, 5.0, 2.0, 4.0, 3.0, 2.0, 4.0, 2.0, 3.0, 5.0, 2.0, 2.0, 4.0);
-    vec2 t = vec2(vCol.r * LEN[word], 1.0 - vCol.g);
-    float ci = clamp(floor(t.x), 0.0, LEN[word] - 1.0);
-    vec2 cs = 1.0 / vec2(8.0, 16.0);
-    float g = textureGrad(uSignAtlas, (vec2(ci, float(word)) + clamp(vec2(t.x - ci, t.y), 0.02, 0.98)) * cs, dFdx(t) * cs, dFdy(t) * cs).r;
-    vec3 hue = PAL[pal];
-    fragColor = vec4(hue * 0.06 + mix(hue, vec3(1.0), 0.4) * g * 2.4, 1.0);
+  if (m >= 16) {
+    float glow;
+    fragColor = vec4(signPanel(vCol.rg, vCol.b, vMat, T, glow), 1.0);
     return;
   }
 
@@ -4990,6 +5255,20 @@ void main() {
   vec3 sp = vec3(aPos.x * sxz, aPos.y * iScaleYRotSeedKind.x, aPos.z * sxz) * distFade;
   vec3 wPos = iPosScaleXZ.xyz + rx * sp.x + up * sp.y + rz * sp.z;
   gl_Position = uLightVP * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+/// Depth-only vertex shader for street furniture.
+pub fn shadow_item_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec3 aPos;\nlayout(location = 3) in vec4 iPosSize;\nlayout(location = 4) in vec4 iFwdCode;\n{FRAME_UBO_GLSL}\nuniform mat4 uLightVP;\n{}",
+        r#"
+void main() {
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 right = normalize(cross(iFwdCode.xyz, up));
+  gl_Position = uLightVP * vec4(iPosSize.xyz + (right * aPos.x + up * aPos.y) * iPosSize.w + iFwdCode.xyz * aPos.z, 1.0);
 }
 "#
     )

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use seamoon_core::flight::{FlightMode, FlightSim};
-use seamoon_core::hero_building::{build_hero_building_mesh, HERO_VERTEX_STRIDE};
+use seamoon_core::hero_building::{build_hero_building_mesh, build_storey_mesh, local_in_building, EnterableSpec, Tower, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
     build_all_actor_meshes, pack_buggy_wheel_state, populate_trains, train_cars, TrainCell,
     populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
@@ -152,6 +152,7 @@ pub struct StaticMesh {
 }
 
 /// Camera frustum in origin-relative metres, for culling pieces of static cell meshes.
+#[derive(Clone, Copy)]
 pub struct ViewCull {
     cam: [f32; 3],
     planes: [[f32; 3]; 5],
@@ -175,12 +176,18 @@ impl ViewCull {
         }
     }
 
+    /// Sine of the largest angle between the sides of two views.
+    pub fn turned(&self, o: &ViewCull) -> f32 {
+        let side = |(a, b): (&[f32; 3], &[f32; 3])| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>();
+        self.planes.iter().zip(&o.planes).map(side).fold(0.0, f32::max).sqrt()
+    }
+
     /// Whether a sphere at an origin-relative position can be seen at all.
     pub fn sees(&self, c: DVec3, r: f64) -> bool {
         self.visible(c.to_f32(), r as f32, f32::MAX)
     }
 
-    fn visible(&self, c: [f32; 3], r: f32, max_dist: f32) -> bool {
+    pub fn visible(&self, c: [f32; 3], r: f32, max_dist: f32) -> bool {
         let d = [c[0] - self.cam[0], c[1] - self.cam[1], c[2] - self.cam[2]];
         let reach = max_dist + r;
         d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < reach * reach
@@ -329,8 +336,10 @@ pub enum CellLayer {
 }
 
 type HeroKey = (TileKey, u8, u32);
+type GpuPart = (WebGlVertexArrayObject, WebGlBuffer, WebGlBuffer, i32);
 
 /// One building waiting to be meshed.
+#[derive(Clone)]
 struct HeroJob {
     key: HeroKey,
     abs: DVec3,
@@ -343,9 +352,16 @@ struct HeroJob {
 
 struct GpuHero {
     /// Opaque shell and glass panes: `(vao, vertex buffer, index buffer, index count)`.
-    parts: [Option<(WebGlVertexArrayObject, WebGlBuffer, WebGlBuffer, i32)>; 2],
+    parts: [Option<GpuPart>; 2],
     radius: f32,
     last_used: u64,
+    job: HeroJob,
+}
+
+/// The storeys round somebody inside a building: only from there can one see them.
+struct Upstairs {
+    key: HeroKey,
+    storeys: Vec<(usize, GpuPart)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -363,10 +379,11 @@ pub struct HeroBuildings {
     active: Vec<(HeroKey, [f32; 3])>,
     queue: VecDeque<HeroJob>,
     built_since_pack: usize,
+    upstairs: Option<Upstairs>,
 }
 
 impl HeroBuildings {
-    fn upload_part(gl: &GL, verts: &[f32], indices: &[u32]) -> Option<(WebGlVertexArrayObject, WebGlBuffer, WebGlBuffer, i32)> {
+    fn upload_part(gl: &GL, verts: &[f32], indices: &[u32]) -> Option<GpuPart> {
         if indices.is_empty() {
             return None;
         }
@@ -393,7 +410,7 @@ impl HeroBuildings {
             Self::upload_part(gl, &m.opaque_verts, &m.opaque_indices),
             Self::upload_part(gl, &m.glass_verts, &m.glass_indices),
         ];
-        self.meshes.insert(j.key, GpuHero { parts, radius, last_used: frame });
+        self.meshes.insert(j.key, GpuHero { parts, radius, last_used: frame, job: j.clone() });
     }
 
     /// Mesh one queued building; true when enough are ready to be worth a repack.
@@ -408,18 +425,59 @@ impl HeroBuildings {
         self.meshes.retain(|_, h| {
             let keep = h.last_used >= cutoff;
             if !keep {
-                for (vao, vbo, ibo, _) in h.parts.iter().flatten() {
-                    gl.delete_vertex_array(Some(vao));
-                    gl.delete_buffer(Some(vbo));
-                    gl.delete_buffer(Some(ibo));
-                }
+                h.parts.iter().flatten().for_each(|p| Self::drop_part(gl, p));
             }
             keep
         });
     }
 
+    fn drop_part(gl: &GL, (vao, vbo, ibo, _): &GpuPart) {
+        gl.delete_vertex_array(Some(vao));
+        gl.delete_buffer(Some(vbo));
+        gl.delete_buffer(Some(ibo));
+    }
+
+    /// Keep the storeys next to somebody at `feet` at hand, at most one new one per frame.
+    pub fn follow(&mut self, gl: &GL, feet: Option<DVec3>) {
+        let found = feet.and_then(|p| {
+            self.active.iter().find_map(|(key, _)| {
+                let j = &self.meshes.get(key)?.job;
+                let q = local_in_building(j.abs, j.rot_y, p);
+                let half = j.width * 0.5;
+                if q[0].abs().max(q[2].abs()) > half || q[1] < 2.0 || q[1] > j.height {
+                    return None;
+                }
+                let zone = (((j.style_zone + 0.5) as i32) / 8).rem_euclid(4) as u8;
+                let t = Tower::of(&EnterableSpec::from_dims(j.width, j.height, zone, key.1), j.height, zone, key.1)?;
+                Some((*key, t.storey_at(q[1]), t.storeys.len()))
+            })
+        });
+        if self.upstairs.as_ref().map(|u| u.key) != found.map(|f| f.0) {
+            if let Some(u) = self.upstairs.take() {
+                u.storeys.iter().for_each(|s| Self::drop_part(gl, &s.1));
+            }
+        }
+        let Some((key, at, top)) = found else { return };
+        let u = self.upstairs.get_or_insert_with(|| Upstairs { key, storeys: Vec::new() });
+        u.storeys.retain(|(k, p)| {
+            let keep = k.abs_diff(at) <= 1;
+            if !keep {
+                Self::drop_part(gl, p);
+            }
+            keep
+        });
+        let next = [at, at + 1, at.saturating_sub(1)].into_iter().find(|k| (1..=top).contains(k) && !u.storeys.iter().any(|s| s.0 == *k));
+        if let (Some(k), Some(h)) = (next, self.meshes.get(&key)) {
+            let j = &h.job;
+            if let Some(p) = build_storey_mesh(j.abs, j.width, j.height, j.rot_y, j.seed, j.style_zone, key.1, k).and_then(|m| Self::upload_part(gl, &m.opaque_verts, &m.opaque_indices)) {
+                u.storeys.push((k, p));
+            }
+        }
+    }
+
     pub fn count(&self) -> usize {
         self.active.len()
+
     }
 
     /// Draw the buildings on show, only those in `view` if given. The base goes to `u_offset` when the shader
@@ -439,6 +497,13 @@ impl HeroBuildings {
             gl.bind_vertex_array(Some(vao));
             gl.draw_elements_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_INT, 0);
             calls += 1;
+            if let Some(u) = self.upstairs.as_ref().filter(|u| u.key == *key && part == HeroPart::Opaque && u_offset.is_none()) {
+                for (_, (vao, _, _, n)) in &u.storeys {
+                    gl.bind_vertex_array(Some(vao));
+                    gl.draw_elements_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_INT, 0);
+                    calls += 1;
+                }
+            }
         }
         calls
     }
@@ -488,6 +553,7 @@ pub struct GpuScatterSystem {
     bldg_lod: (f32, f32),
     /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
+    pub items: crate::gpu_items::ItemLayer,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
     /// The player's own figure among the pedestrians.
     player_ped: Option<usize>,
@@ -548,6 +614,7 @@ impl GpuScatterSystem {
             city: [0.0; 2],
             bldg_lod: Self::near_bldg_lod_dist(mobile, 1),
             actors,
+            items: crate::gpu_items::ItemLayer::new(gl)?,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
             player_ped: None,
             posts_at: DVec3::ZERO,
@@ -592,10 +659,10 @@ impl GpuScatterSystem {
     /// Distance at which detailed 3D branching trees crossfade into ultra-light 4-tri impostors.
     pub fn near_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
         match (mobile, quality) {
-            (true, 0) => (420.0, 520.0),
+            (true, 0) => (300.0, 380.0),
             (true, _) => (520.0, 640.0),
-            (false, 0) => (640.0, 760.0),
-            (false, 1) => (780.0, 920.0),
+            (false, 0) => (420.0, 520.0),
+            (false, 1) => (520.0, 640.0),
             (false, _) => (940.0, 1100.0),
         }
     }
@@ -1026,8 +1093,20 @@ impl GpuScatterSystem {
             }
         }
         cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let max_cnt = if self.mobile { 10 } else { 16 };
-        let count = cands.len().min(max_cnt);
+        // Lamps and signs have places of their own, or a row of lamps would put out all the neon.
+        // Each group fades towards its first light left out, so none of them pops.
+        let places = if self.mobile { [4, 6] } else { [7, 9] };
+        let mut taken = [0usize; 2];
+        let mut reach = [max_light_d; 2];
+        cands.retain(|c| {
+            let g = (c.2 > 2.5) as usize;
+            taken[g] += 1;
+            if taken[g] == places[g] + 1 {
+                reach[g] = c.0.sqrt();
+            }
+            taken[g] <= places[g]
+        });
+        let count = cands.len();
         let neon_cols: [[f32; 3]; 6] = [
             [1.00, 0.30, 0.24],
             [0.16, 0.72, 1.00],
@@ -1040,17 +1119,26 @@ impl GpuScatterSystem {
             let (d2, pos, kind) = cands[i];
             let ki = kind.round() as i32;
             let (radius, col, intensity) = match ki {
-                0 => (34.0f32, [1.00f32, 0.70, 0.32], 5.2f32), // warm sodium residential streetlamp
-                1 => (44.0f32, [1.00f32, 0.85, 0.58], 6.8f32), // crisp warm-white arterial / boulevard LED lamp
-                2 => (28.0f32, [0.96f32, 0.88, 0.70], 3.0f32), // intersection overhead ambient wash
+                0 => (34.0f32, [1.00f32, 0.62, 0.26], 1.7f32), // warm sodium residential streetlamp
+                1 => (44.0f32, [1.00f32, 0.74, 0.42], 1.8f32), // crisp warm-white arterial / boulevard LED lamp
+                2 => (28.0f32, [0.96f32, 0.80, 0.58], 1.1f32), // intersection overhead ambient wash
                 n => {
                     let nc = neon_cols[((n - 3).rem_euclid(6)) as usize];
                     (24.0f32, nc, 3.6f32) // colorful commercial neon sign wash
                 }
             };
+            // Lamps crowded round a junction share their light
+            let crowd = if ki > 2 {
+                0.0
+            } else {
+                let near = |q: &[f32; 3]| (0..3).map(|k| (q[k] - pos[k]).powi(2)).sum::<f32>();
+                cands.iter().filter(|c| c.2 < 2.5).map(|c| (1.0 - near(&c.1) / 900.0).max(0.0)).sum::<f32>() - 1.0
+            };
+            let intensity = intensity / (1.0 + 0.9 * crowd);
             // Smooth edge fadeout near `max_light_d` so distant lights never pop as camera moves!
             let d = d2.sqrt() as f32;
-            let edge_fade = 1.0 - ((d - (max_light_d as f32) * 0.78) / ((max_light_d as f32) * 0.22)).clamp(0.0, 1.0);
+            let far = reach[(ki > 2) as usize] as f32;
+            let edge_fade = 1.0 - ((d - far * 0.7) / (far * 0.3)).clamp(0.0, 1.0);
             let p_off = i * 4;
             out_ubo[p_off] = pos[0];
             out_ubo[p_off + 1] = pos[1];
@@ -1460,14 +1548,16 @@ impl GpuScatterSystem {
                             if d2 > far_max2 {
                                 continue;
                             }
-                            if !cell_far_only && d2 <= near_max2 {
+                            // As in `tree_vs`
+                            let lod2 = d2 * ((12.0 / src[b + 4]).clamp(1.0, 1.7) as f64).powi(2);
+                            if !cell_far_only && lod2 <= near_max2 {
                                 if src[b + 7] > 0.5 {
                                     self.conifers.push_one(src, b, rel, max_near_each);
                                 } else {
                                     self.broadleafs.push_one(src, b, rel, max_near_each);
                                 }
                             }
-                            if cell_far_only || d2 >= far_min2 {
+                            if cell_far_only || lod2 >= far_min2 {
                                 let tier = (src[b + 6] * 17.31 + 0.13).fract();
                                 let class = (tier >= 0.50) as usize + (tier >= 0.75) as usize + (tier >= 0.88) as usize;
                                 if d2 <= tier_cut2[class] {
@@ -1625,6 +1715,15 @@ impl GpuScatterSystem {
 
     pub fn bldg_lod(&self) -> (f32, f32) {
         self.bldg_lod
+    }
+
+    /// Pick the street furniture for this frame; `scale` shortens how far it is shown.
+    pub fn gather_items(&mut self, gl: &GL, cam: [f32; 3], scale: f32, view: &ViewCull) {
+        let cells = self.visible_cells.iter().take_while(|c| c.2 < 1600.0).filter_map(|(k, rel, _)| {
+            let d = &self.cache.get(k)?.data;
+            Some((*rel, d.items.as_slice(), d.item_blocks.as_slice()))
+        });
+        self.items.gather(gl, cam, scale, view, cells);
     }
 
     /// Draw one static layer, block by block with a `view` (camera passes) or whole cells without (shadow

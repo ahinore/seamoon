@@ -80,6 +80,9 @@
     .chips { display: flex; gap: 4px; flex-wrap: wrap; }
     #town-note { font-size: 12px; color: var(--soft); }
     #town-list { padding: 4px 8px 12px; }
+    #lift-list { padding-top: 4px; }
+    #lift-list button { display: block; width: 100%; margin-bottom: 4px; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: rgba(160, 200, 255, 0.07); font-size: 14px; text-align: left; }
+    #lift-list button[aria-current] { border-color: var(--on); color: var(--on); }
     .town { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; text-align: left; border: 0; background: none; border-radius: 8px; padding: 9px 8px; min-height: 52px; }
     .town b { display: block; font-size: 14px; }
     .town small { font-size: 12px; color: var(--soft); }
@@ -176,6 +179,10 @@
       <p id="town-note" role="status"></p>
     </div>
     <div id="town-list" class="scroll"></div>
+  </section>
+  <section id="lift" class="panel" aria-label="エレベーターの行き先" hidden>
+    <header><h2>何階へ行きますか</h2><button class="close" type="button">閉じる</button></header>
+    <div id="lift-list" class="scroll"></div>
   </section>
   <div id="banner" role="status" hidden><span id="banner-text"></span><button id="banner-stop" type="button">止める</button></div>
   <div id="hint"></div>
