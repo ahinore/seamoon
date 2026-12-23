@@ -410,6 +410,10 @@ pub struct CitizenWorldSim {
     pub cars: Vec<SimCar>,
     pub citizens: Vec<Citizen>,
     loaded_keys: Vec<TileKey>,
+    /// Cells of the current neighbourhood that arrived after the graph was built, and for how many frames their
+    /// number has not changed.
+    late_cells: usize,
+    late_frames: u32,
     rng_state: u64,
     last_sim_time: f64,
     has_time: bool,
@@ -428,6 +432,8 @@ impl CitizenWorldSim {
             cars: Vec::new(),
             citizens: Vec::new(),
             loaded_keys: Vec::new(),
+            late_cells: 0,
+            late_frames: 0,
             rng_state: 0x5EED_C171_CAFE_BABEu64,
             last_sim_time: 0.0,
             has_time: false,
@@ -456,6 +462,9 @@ impl CitizenWorldSim {
 
     /// Synchronize the unified city navigation graph whenever the camera moves to new city cells.
     pub fn sync_cells(&mut self, cells: &[SimCellRef<'_>], cam_abs: DVec3, mobile: bool) {
+        // Cell centres and the graph anchor lie at sea level. Compare there: with the altitude mixed in, the
+        // whole population was dealt out anew every frame anywhere above 650 m.
+        let cam_abs = cam_abs.normalize().scale(R_EARTH);
         let mut near_keys: Vec<TileKey> = cells
             .iter()
             .filter(|c| {
@@ -482,11 +491,20 @@ impl CitizenWorldSim {
         // (either camera moved > 650m from graph anchor, or we had no graph / significantly more cells arrived!)
         let anchor_moved = self.graph.anchor_center.len_sq() < 1.0
             || self.graph.anchor_center.dist(cam_abs) > 650.0;
-        let big_growth = self.loaded_keys.is_empty()
-            || (near_keys.len() > self.loaded_keys.len() + 1 && self.graph.bays.len() < 12);
-        if !anchor_moved && !big_growth {
+        // Workers deliver cells one by one, usually after the first graph was built: count those that belong to
+        // the current neighbourhood but are not in it, and rebuild once no more are coming in
+        let late = cells
+            .iter()
+            .filter(|c| c.center.dist(self.graph.anchor_center) <= 1_150.0 && near_keys.contains(&c.key) && !self.loaded_keys.contains(&c.key))
+            .count();
+        self.late_frames = if late > 0 && late == self.late_cells { self.late_frames + 1 } else { 0 };
+        self.late_cells = late;
+        let grown = late > 0 && (self.cars.is_empty() && self.citizens.is_empty() || self.late_frames >= 45);
+        if !anchor_moved && !self.loaded_keys.is_empty() && !grown {
             return;
         }
+        self.late_cells = 0;
+        self.late_frames = 0;
 
         self.loaded_keys = near_keys;
         self.rebuild_graph_and_seed(cells, cam_abs, mobile);
@@ -666,7 +684,7 @@ impl CitizenWorldSim {
                         let dx = (w[1][0] - w[0][0]) as f64;
                         let dz = (w[1][1] - w[0][1]) as f64;
                         let dh = (w[1][2] - w[0][2]) as f64;
-                        let sl = (dx * dx + dz * dz + dh * dh).sqrt().max(1e-4);
+                        let sl = dx.hypot(dz).max(1e-4);
                         if rem <= sl {
                             let t = (rem / sl).clamp(0.0, 1.0);
                             let lx = w[0][0] as f64 + dx * t;
@@ -2140,6 +2158,44 @@ mod tests {
             matches!(sim.cars[0].state, CarState::Parked { bay_idx: 1 }),
             "car must finish cleanly Parked in Mall bay 1!"
         );
+    }
+
+    /// Cells arrive from the workers one at a time; the streets must end up as busy as if all came at once.
+    #[test]
+    fn late_cells_join_the_city() {
+        for (lat, lon) in [(44.365, -120.595), (30.0434, -107.00781)] {
+            let mid = crate::road_net::city_cell_near(lat, lon);
+            let mut cells = Vec::new();
+            for (dx, dy) in [(0i32, 0i32), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+                let k = TileKey { ix: (mid.ix as i32 + dx) as u32, iy: (mid.iy as i32 + dy) as u32, ..mid };
+                let (c, sc) = build_tile_scatter(k, false);
+                cells.push((k, c, sc));
+            }
+            let refs: Vec<SimCellRef> = cells
+                .iter()
+                .map(|(k, c, sc)| SimCellRef { key: *k, center: *c, collider: &sc.collider, rail_tracks: &sc.rail_tracks })
+                .collect();
+            let cam = cells[0].1.normalize().scale(R_EARTH + 200.0);
+            let (mut whole, mut late) = (CitizenWorldSim::new(), CitizenWorldSim::new());
+            whole.sync_cells(&refs, cam, false);
+            for i in 0..200 {
+                late.sync_cells(&refs[..(1 + i / 12).min(9)], cam, false);
+            }
+            let near = |s: &CitizenWorldSim| {
+                (
+                    s.cars.iter().filter(|c| c.x.hypot(c.z) < 400.0).count(),
+                    s.citizens.iter().filter(|c| c.x.hypot(c.z) < 250.0).count(),
+                )
+            };
+            println!("CITY_LIFE ({lat}, {lon}) whole={:?} near={:?} late={:?}", whole.stats(), near(&whole), late.stats());
+            let streets = |s: &CitizenWorldSim| (s.graph.pois.len(), s.graph.bays.len(), s.cars.len(), s.citizens.len());
+            assert_eq!(streets(&whole), streets(&late));
+            // Hovering high above the same spot must not reshuffle anybody
+            let at = |s: &CitizenWorldSim| s.cars.iter().map(|c| (c.x, c.z)).collect::<Vec<_>>();
+            let before = at(&whole);
+            whole.sync_cells(&refs, cam.normalize().scale(R_EARTH + 1500.0), false);
+            assert_eq!(before, at(&whole));
+        }
     }
 
     #[test]

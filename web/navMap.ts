@@ -1,5 +1,8 @@
 import type { SeamoonEngine } from './pkg/seamoon_web.js';
 
+/** Radar entries at least this urban are neon cities, the rest are towns (`road_net::CITY_URBAN`). */
+const CITY_URBAN = 0.439;
+
 /**
  * Ultra-thin 2D Surface Topographic / Earth-Moon Space Map rendered from Rust WASM samples.
  */
@@ -127,7 +130,7 @@ export class NavMapOverlay {
       const drawR = r * zoomScale;
       ctx.drawImage(this.offscreen, -drawR + shiftPxX, -drawR + shiftPxY, drawR * 2, drawR * 2);
 
-      // Draw ALL discovered nearby cities (secondary cities first, nearest primary city on top!)
+      // Draw ALL discovered nearby cities (towns and other cities first, nearest neon city on top!)
       for (let ci = cityCount - 1; ci >= 0; ci--) {
         const dxKm = cities[ci * 4];
         const dzKm = cities[ci * 4 + 1];
@@ -135,12 +138,12 @@ export class NavMapOverlay {
         const rawX = (dxKm / radiusKm) * r;
         const rawY = -(dzKm / radiusKm) * r;
         const dPix = Math.hypot(rawX, rawY);
-        const isPrimary = ci === 0;
+        const isPrimary = ci === 0 && urban >= CITY_URBAN;
 
         if (!isPrimary) {
           // Secondary city inside radar circle
           if (dPix > r - 4) continue;
-          const isMajor = urban >= 0.36;
+          const isMajor = urban >= CITY_URBAN;
           const sz = isMajor ? 3.8 : 2.9;
           if (isMajor) {
             ctx.strokeStyle = 'rgba(255, 196, 88, 0.42)';
@@ -237,12 +240,15 @@ export class NavMapOverlay {
       ctx.fillText(`${Math.round(hdg)}°`, w - 30, 14);
       ctx.font = '9.5px ui-monospace, monospace';
       ctx.fillText(`${lat.toFixed(1)},${lon.toFixed(1)}`, 7, h - 7);
-      const extraCnt = cityCount > 1 ? `(+${cityCount - 1})` : '';
+      let neon = 0;
+      while (neon < cityCount && cities[neon * 4 + 3] >= CITY_URBAN) neon++;
+      const label = neon > 0 ? '都市' : '町';
+      const extraCnt = neon > 1 ? `(+${neon - 1})` : '';
       const cityTxt =
         cDist >= 0
           ? cDist >= 100
-            ? `都市${Math.round(cDist)}km${extraCnt}`
-            : `都市${cDist.toFixed(1)}km${extraCnt}`
+            ? `${label}${Math.round(cDist)}km${extraCnt}`
+            : `${label}${cDist.toFixed(1)}km${extraCnt}`
           : '上昇で探索';
       ctx.fillStyle = cDist >= 0 ? '#ffd54f' : '#8aa2c2';
       ctx.textAlign = 'right';

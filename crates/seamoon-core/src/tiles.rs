@@ -4,7 +4,7 @@
 use crate::city_map::sample_planetary_city_density;
 use crate::math::DVec3;
 use crate::moon::{moon_color, moon_height, MOON_MAX_ELEV, R_MOON};
-use crate::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, MAX_ELEV, R_EARTH};
+use crate::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, river_mouth, MAX_ELEV, R_EARTH};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CubeFace {
@@ -76,8 +76,8 @@ pub const TERRAIN_STRIDE_FLOATS: usize = 27;
 /// Sea interleaved vertex stride:
 /// - loc 0: aPos (vec3)     offset 0
 /// - loc 1: aNormal (vec3)  offset 3
-/// - loc 2: aDepth (float)  offset 6
-pub const SEA_STRIDE_FLOATS: usize = 7;
+/// - loc 2: aDepth (vec2)   offset 6  (depth_m, river water at a mouth 0..1)
+pub const SEA_STRIDE_FLOATS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BodyKind {
@@ -340,6 +340,8 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                             let orb_u = sample_planetary_city_density(d, h, slope, m, spacing) as f32;
                             [0.0f32, 0.0, orb_u, 0.0]
                         }
+                    } else if !skirt && feat_w > 0.005 {
+                        [river_mouth(d.x, d.y, d.z, h) as f32 * feat_w, 0.0, 0.0, 0.0]
                     } else {
                         [0.0f32; 4]
                     };
@@ -496,7 +498,7 @@ pub fn build_sea_tile(key: TileKey, res: usize) -> BuiltTileData {
     }
 
     // Entire tile is well inland -> don't even upload or draw a sea mesh!
-    if min_h > 40.0 {
+    if min_h > (4.0 + spacing * 0.25).min(40.0) {
         return BuiltTileData {
             center,
             bound_radius: edge * 0.8,
@@ -505,6 +507,7 @@ pub fn build_sea_tile(key: TileKey, res: usize) -> BuiltTileData {
         };
     }
 
+    let river_w = 1.0 - crate::math::smoothstep(1400.0, 4200.0, spacing);
     let mut vertices = Vec::with_capacity(nu * nu * SEA_STRIDE_FLOATS);
     let mut max_r2 = 0.0f64;
 
@@ -515,7 +518,8 @@ pub fn build_sea_tile(key: TileKey, res: usize) -> BuiltTileData {
             let jj = j.saturating_sub(1).min(n - 1);
             let idx = jj * n + ii;
             let d = d_grid[idx];
-            let depth = (-h_grid[idx]).max(0.0);
+            // Signed: negative over land, so swash can run up the beach and thin out to a foam edge
+            let depth = (-h_grid[idx]).max(-8.0);
             let r = if skirt { radius - skirt_depth } else { radius };
             let px = d.x * r - center.x;
             let py = d.y * r - center.y;
@@ -531,6 +535,7 @@ pub fn build_sea_tile(key: TileKey, res: usize) -> BuiltTileData {
             vertices.push(d.y as f32);
             vertices.push(d.z as f32);
             vertices.push(depth as f32);
+            vertices.push(if river_w > 0.005 { (river_mouth(d.x, d.y, d.z, h_grid[idx]) * river_w) as f32 } else { 0.0 });
         }
     }
 

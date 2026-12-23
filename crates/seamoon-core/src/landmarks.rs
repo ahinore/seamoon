@@ -42,19 +42,19 @@ pub struct CellLandmarks {
     pub access_points: Vec<(f64, f64, bool)>,
 }
 
-struct LmBuilder<'a> {
-    verts: &'a mut Vec<f32>,
-    indices: &'a mut Vec<u32>,
-    lights: &'a mut Vec<[f32; 4]>,
-    origin: DVec3,
-    right: DVec3,
-    up: DVec3,
-    fwd: DVec3,
+pub(crate) struct LmBuilder<'a> {
+    pub(crate) verts: &'a mut Vec<f32>,
+    pub(crate) indices: &'a mut Vec<u32>,
+    pub(crate) lights: &'a mut Vec<[f32; 4]>,
+    pub(crate) origin: DVec3,
+    pub(crate) right: DVec3,
+    pub(crate) up: DVec3,
+    pub(crate) fwd: DVec3,
 }
 
 impl<'a> LmBuilder<'a> {
     #[inline]
-    fn pt(&self, x: f64, y: f64, z: f64) -> DVec3 {
+    pub(crate) fn pt(&self, x: f64, y: f64, z: f64) -> DVec3 {
         self.origin
             .add(self.right.scale(x))
             .add(self.up.scale(y))
@@ -62,13 +62,13 @@ impl<'a> LmBuilder<'a> {
     }
 
     #[inline]
-    fn push_light(&mut self, x: f64, y: f64, z: f64, kind: f32) {
+    pub(crate) fn push_light(&mut self, x: f64, y: f64, z: f64, kind: f32) {
         let p = self.pt(x, y, z);
         self.lights.push([p.x as f32, p.y as f32, p.z as f32, kind]);
     }
 
     #[inline]
-    fn push_quad(
+    pub(crate) fn push_quad(
         &mut self,
         p0: DVec3,
         p1: DVec3,
@@ -106,7 +106,7 @@ impl<'a> LmBuilder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_box(
+    pub(crate) fn add_box(
         &mut self,
         x0: f64,
         x1: f64,
@@ -134,9 +134,34 @@ impl<'a> LmBuilder<'a> {
         self.push_quad(p000, p100, p101, p001, u.scale(-1.0), col, emis);
     }
 
+    /// Two-sided flat ribbon from `a` to `b` (cables: a tenth of the vertices of a boxed strut).
+    pub(crate) fn add_ribbon(&mut self, a: [f64; 3], b: [f64; 3], hw: f64, col: [f32; 3]) {
+        let (pa, pb) = (self.pt(a[0], a[1], a[2]), self.pt(b[0], b[1], b[2]));
+        let v = self.up.scale(hw);
+        let n = pb.sub(pa).cross(self.up).normalize();
+        for s in [1.0, -1.0] {
+            self.push_quad(pa.sub(v), pb.sub(v), pb.add(v), pa.add(v), n.scale(s), col, 0.0);
+        }
+    }
+
+    /// One upright emissive panel facing `n`, `2*hw` wide between `y0..y1`. Colour carries `(u, v, id)`
+    /// so `prop_fs` can lay out real sign lettering / screens in panel space, never mirrored.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_panel(&mut self, x: f64, z: f64, y0: f64, y1: f64, n: DVec3, hw: f64, id: f32, emis: f32) {
+        let vr = self.up.cross(n).normalize().scale(hw);
+        let (lo, hi) = (self.pt(x, y0, z), self.pt(x, y1, z));
+        let base = (self.verts.len() / PROP_VERTEX_STRIDE) as u32;
+        for (p, u, v) in [(lo.sub(vr), 0.0, 0.0), (lo.add(vr), 1.0, 0.0), (hi.add(vr), 1.0, 1.0), (hi.sub(vr), 0.0, 1.0)] {
+            self.verts.extend_from_slice(&[
+                p.x as f32, p.y as f32, p.z as f32, n.x as f32, n.y as f32, n.z as f32, u, v, id, emis,
+            ]);
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
     /// Emit a tapered polygonal cylinder / frustum along local `+Y` centered at `(cx, cz)`.
     #[allow(clippy::too_many_arguments)]
-    fn add_frustum(
+    pub(crate) fn add_frustum(
         &mut self,
         cx: f64,
         cz: f64,
@@ -186,7 +211,7 @@ impl<'a> LmBuilder<'a> {
     }
 
     /// Emit a thick 3D beam strut connecting local points `a` and `b` with half-width `hw`.
-    fn add_strut(&mut self, a: [f64; 3], b: [f64; 3], hw: f64, col: [f32; 3], emis: f32) {
+    pub(crate) fn add_strut(&mut self, a: [f64; 3], b: [f64; 3], hw: f64, col: [f32; 3], emis: f32) {
         let pa = self.pt(a[0], a[1], a[2]);
         let pb = self.pt(b[0], b[1], b[2]);
         let dv = pb.sub(pa);
@@ -1099,9 +1124,13 @@ pub fn build_cell_landmarks(
     let north = road_net.north;
     let max_verts: usize = if mobile { 6_500 } else { 18_000 };
 
+    // Railway lines are planned first and cannot dodge a landmark, so landmarks keep clear of them
+    let half_cell_m = std::f64::consts::FRAC_PI_4 * R_EARTH / (1u64 << key.level) as f64;
+    let rails = crate::rail_net::plan_routes(city_hubs, cell_center, east, north, half_cell_m * 1.5);
     // Strict inter-landmark separation: NEVER place two landmarks right next to each other in one city!
     let is_clear_fp = |x: f64, z: f64, rad: f64, min_gap: f64, fps: &[(f64, f64, f64)]| -> bool {
         fps.iter().all(|&(ox, oz, orad)| (x - ox).hypot(z - oz) >= (rad + orad + min_gap))
+            && rails.iter().all(|r| r.dist_to(x, z) >= rad + 8.0)
     };
 
     // -------------------------------------------------------------------------
@@ -1112,27 +1141,26 @@ pub fn build_cell_landmarks(
     //    - One heavy Industrial complex strictly in the distant industrial district (`1,180..1,600m`)!
     //    - One outer infrastructure facility (`1,050..1,450m` orthogonal)!
     // -------------------------------------------------------------------------
-    for (hi, hub) in city_hubs.iter().enumerate() {
+    for hub in city_hubs {
         if verts.len() / PROP_VERTEX_STRIDE >= max_verts {
             break;
         }
         let h_seed = ((hub.dir.x * 1e5) as i32)
             .wrapping_mul(73856093)
-            ^ ((hub.dir.z * 1e5) as i32).wrapping_mul(19349663)
-            ^ (hi as i32 * 83492791);
+            ^ ((hub.dir.z * 1e5) as i32).wrapping_mul(19349663);
         let s_scale = (0.76 + 0.50 * hub.urban).clamp(0.82, 1.26);
         let h_ref = if hub.dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
         let h_east = h_ref.cross(hub.dir).normalize();
         let h_north = hub.dir.cross(h_east).normalize();
 
-        let r0 = hash3a(hi as i32, 1, 7, h_seed);
-        let r1 = hash3a(hi as i32, 2, 13, h_seed);
-        let r2 = hash3a(hi as i32, 3, 29, h_seed);
+        let r0 = hash3a(0, 1, 7, h_seed);
+        let r1 = hash3a(0, 2, 13, h_seed);
+        let r2 = hash3a(0, 3, 29, h_seed);
         let ind_ang = hub.industrial_angle;
         // 4 well-separated quadrant slots per city hub (guaranteed >= 650m apart & clear of Central<->Outer rail line!)
         // Central station sits at `ind_ang ± PI/2` (`+PI/2` when `r0 > 0.5`, else `-PI/2`); place Tourist Centerpiece
         // strictly in the OPPOSITE hemisphere so mainline railway tracks NEVER slice through the Eiffel Tower!
-        let c_sign = if hash3a(hi as i32, 5, 11, h_seed) > 0.5 { 1.0 } else { -1.0 };
+        let c_sign = if hash3a(0, 5, 11, h_seed) > 0.5 { 1.0 } else { -1.0 };
         let slots: [(u8, f64, f64, f64); 4] = [
             // 0: SINGLE Iconic Tourist Centerpiece per city (250..390m on opposite side from railway corridor!)
             (0, ind_ang - c_sign * std::f64::consts::PI * (0.48 + 0.16 * r0), (250.0 + 140.0 * r1) * s_scale, 34.0),
@@ -1196,14 +1224,14 @@ pub fn build_cell_landmarks(
             let Some((lx, lz, lh)) = chosen else {
                 continue;
             };
-            let yaw = hash3a(slot_id as i32, hi as i32, 41, h_seed) * std::f64::consts::TAU;
+            let yaw = hash3a(slot_id as i32, 0, 41, h_seed) * std::f64::consts::TAU;
             let (origin, right, up, fwd, ld, _) =
                 make_lm_frame(cell_dir, cell_center, east, north, lx, lz, Some(lh), yaw);
             let lat_deg = ld.y.clamp(-1.0, 1.0).asin().to_degrees();
             let lon_deg = ld.z.atan2(ld.x).to_degrees();
             let moist = terrain_moisture(ld.x, ld.y, ld.z);
             let style = classify_region_style(lat_deg, lon_deg, lh, moist);
-            let variant = hash3a(slot_id as i32, hi as i32, 73, h_seed);
+            let variant = hash3a(slot_id as i32, 0, 73, h_seed);
 
             let mut lb = LmBuilder {
                 verts: &mut verts,
@@ -1937,10 +1965,7 @@ mod tests {
     #[test]
     fn test_city_cell_generates_landmarks_and_footprints() {
         // Test across the city hub neighborhood around (44.365, -120.595) to confirm landmarks generate!
-        let lat = 44.365f64.to_radians();
-        let lon = (-120.595f64).to_radians();
-        let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
-        let ck = sphere_dir_to_tile_key(dir, 13);
+        let ck = crate::road_net::city_cell_near(44.365, -120.595);
         let scale = 2.0 / ((1u64 << 13) as f64);
         let mut total_verts = 0usize;
         let mut total_fps = 0usize;

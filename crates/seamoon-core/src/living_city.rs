@@ -10,6 +10,7 @@ use crate::noise::hash3a;
 use crate::rail_net::RailTrackPath;
 use crate::road_net::{tangent_to_dir, CellRoadCollider, RoadKind, RoadSegment};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
+use crate::tiles::{sphere_dir_to_tile_key, TileKey};
 
 /// Vertex stride: `pos3 + norm3 + col3 + flag1 = 10` floats (40 bytes).
 /// `flag`:
@@ -839,7 +840,7 @@ fn sample_rail_path(
         let dx = (w[1][0] - w[0][0]) as f64;
         let dz = (w[1][1] - w[0][1]) as f64;
         let dh = (w[1][2] - w[0][2]) as f64;
-        let seg_l = (dx * dx + dz * dz + dh * dh).sqrt().max(1e-4);
+        let seg_l = dx.hypot(dz).max(1e-4);
         if rem <= seg_l {
             let t = (rem / seg_l).clamp(0.0, 1.0);
             let x = w[0][0] as f64 + dx * t;
@@ -987,6 +988,19 @@ impl PrioritizedActors {
         }
     }
 
+    /// Make way for the cars of `CitizenWorldSim` already in `buckets`, and for the player at `craft`.
+    pub fn yield_to(&mut self, craft: [f32; 3], buckets: &[Vec<f32>; NUM_ACTOR_KINDS]) {
+        let d2 = |a: &[f32], b: &[f32]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>();
+        let taken: Vec<&[f32]> = [ActorKind::Sedan, ActorKind::Bus, ActorKind::Truck]
+            .iter()
+            .flat_map(|&k| buckets[k as usize].chunks_exact(ACTOR_INSTANCE_STRIDE))
+            .collect();
+        self.cars.retain_mut(|(_, _, c)| {
+            c[3] *= ((d2(&c[..3], &craft).sqrt() - 7.0) / 7.0).clamp(0.0, 1.0);
+            c[3] > 0.02 && taken.iter().all(|t| d2(&c[..3], t) > 81.0)
+        });
+    }
+
     pub fn clear(&mut self) {
         self.cars.clear();
         self.peds.clear();
@@ -1064,28 +1078,25 @@ fn sample_road_chain(
     (x, z, h, dx, dz, dh_per_m, seg.half_w, seg.is_bridge)
 }
 
-/// Populate dense continuous city-wide simulated traffic (cars, buses, trucks), sidewalk & alley
-/// pedestrians, and station-to-station multi-car trains for one cached L13 cell!
+/// Populate dense continuous city-wide simulated traffic (cars, buses, trucks) and sidewalk & alley
+/// pedestrians for one cached L13 cell! `crowd` multiplies the number of pedestrians.
 /// - Stitches contiguous 14m road sub-segments back into smooth multi-hundred-meter continuous routes
 ///   so vehicles & pedestrians move smoothly across entire streets, curves, hills & alleys!
 /// - Collects ALL simulated vehicles/pedestrians inside the camera's visibility radius into `out_cands`
 ///   with forward-frustum-prioritized camera distance so ONLY the closest nearby ones are drawn!
-/// - `seen_routes` deduplicates global `route_id`s so EVERY railway route runs STRICTLY 1 train -> ZERO collisions!
 #[allow(clippy::too_many_arguments)]
 pub fn populate_cell_living_actors(
     cell_center: DVec3,
     east: DVec3,
     north: DVec3,
     segments: &[RoadSegment],
-    rail_tracks: &[RailTrackPath],
     cam_abs: DVec3,
     cam_fwd: DVec3,
     origin: DVec3,
     sim_time: f64,
     mobile: bool,
-    seen_routes: &mut std::collections::HashSet<u64>,
+    crowd: f64,
     out_cands: &mut PrioritizedActors,
-    out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
 ) {
     let cell_dir = cell_center.normalize();
     let car_max_d = if mobile { 280.0 } else { 520.0 };
@@ -1267,7 +1278,8 @@ pub fn populate_cell_living_actors(
                     out_cands.cars.push((
                         eff_d,
                         akind,
-                        pack_actor_instance(v_abs.sub(origin), 1.0, fwd, 0.0, vd, tint),
+                        // Grow in and shrink out where the road chain ends instead of popping
+                        pack_actor_instance(v_abs.sub(origin), (s_pos.min(chain_len - s_pos) / 7.0).clamp(0.0, 1.0) as f32, fwd, 0.0, vd, tint),
                     ));
                 }
             }
@@ -1281,9 +1293,10 @@ pub fn populate_cell_living_actors(
                 RoadKind::Alley => (26.0, 0.22, 1usize),
                 RoadKind::Highway => (999.0, 0.0, 0usize),
             };
+            let (ped_spacing, ped_occ) = (ped_spacing / crowd, (ped_occ * crowd.sqrt()).min(0.9));
             for side_i in 0..n_sides {
                 let side = if side_i == 0 { 1.0f64 } else { -1.0f64 };
-                let n_slots = ((chain_len / ped_spacing).ceil() as usize).clamp(1, 12);
+                let n_slots = ((chain_len / ped_spacing).ceil() as usize).clamp(1, (12.0 * crowd) as usize);
                 for pi in 0..n_slots {
                     // Per-pedestrian Bernoulli presence + independent uniform random position along the chain
                     // => organic Poisson-like quiet stretches & occasional casual passersby (NO uniform line!)
@@ -1343,48 +1356,38 @@ pub fn populate_cell_living_actors(
             }
         }
     }
-
-    // 2. Articulated 3-Car Voxel Commuter/Express & Freight Trains gliding Station-to-Station!
-    populate_cell_trains(
-        cell_center,
-        east,
-        north,
-        rail_tracks,
-        cam_abs,
-        origin,
-        sim_time,
-        mobile,
-        seen_routes,
-        out_buckets,
-    );
 }
 
-/// Emit articulated 3-car Commuter/Express & Freight Trains gliding smoothly Station-to-Station!
-/// Synchronized 1:1 with `CitizenWorldSim` railway commuters (`eval_station_to_station_schedule`).
-#[allow(clippy::too_many_arguments)]
-pub fn populate_cell_trains(
-    cell_center: DVec3,
-    east: DVec3,
-    north: DVec3,
-    rail_tracks: &[RailTrackPath],
+/// Rails of one loaded cell.
+pub struct TrainCell<'a> {
+    pub key: TileKey,
+    pub center: DVec3,
+    pub east: DVec3,
+    pub north: DVec3,
+    pub tracks: &'a [RailTrackPath],
+}
+
+/// Emit one 3-car train per route, gliding station to station in step with `CitizenWorldSim`'s commuters.
+///
+/// Every cell along a route holds the whole route, but only draws the rails (and knows the overpasses) inside
+/// itself. Each car is therefore placed by the cell it is in, and left out while that cell is not loaded.
+pub fn populate_trains(
+    cells: &[TrainCell<'_>],
     cam_abs: DVec3,
     origin: DVec3,
     sim_time: f64,
     mobile: bool,
-    seen_routes: &mut std::collections::HashSet<u64>,
     out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
 ) {
-    let cell_dir = cell_center.normalize();
     let train_max_d = if mobile { 950.0 } else { 1500.0 };
-    for (ti, track) in rail_tracks.iter().enumerate() {
-        if track.total_len < 65.0 || track.pts.len() < 2 {
-            continue;
-        }
-        if !seen_routes.insert(track.route_id) {
+    let at = |c: &TrainCell, t: &RailTrackPath, s: f64| sample_rail_path(t, s, c.center.normalize(), c.east, c.north);
+    let mut seen = std::collections::HashSet::new();
+    for (cell, track) in cells.iter().flat_map(|c| c.tracks.iter().map(move |t| (c, t))) {
+        if track.total_len < 65.0 || track.pts.len() < 2 || !seen.insert(track.route_id) {
             continue;
         }
         let len_f = track.total_len as f64;
-        let car_count: usize = 3; // 3 cars × 11.4m = 34.2m -> fits cleanly inside BOTH 36m & 48m station platforms!
+        let car_count: usize = 3; // 3 cars x 11.4 m fit inside both the 36 m and the 48 m platforms
         let car_pitch = 11.4;
         let half_consist = 0.5 * ((car_count - 1) as f64) * car_pitch;
         let start_s = (track.stop_start_m as f64).clamp(half_consist + 2.0, (len_f * 0.45).max(half_consist + 2.0));
@@ -1397,25 +1400,15 @@ pub fn populate_cell_trains(
         let accel = if track.is_freight { 1.1 } else { 1.65 };
         let dwell_s = 5.5;
         let phase_s = hash3a((track.route_id & 0xffff) as i32, ((track.route_id >> 16) & 0xffff) as i32, 19, 9973) * 120.0;
-
-        let (center_s, dir_sgn, is_stopped) = eval_station_to_station_schedule(
-            sim_time,
-            phase_s,
-            start_s,
-            end_s,
-            speed,
-            accel,
-            dwell_s,
-        );
-
-        let (c_pos, _, _) = sample_rail_path(track, center_s, cell_dir, east, north);
-        if c_pos.dist(cam_abs) > train_max_d {
+        let (center_s, dir_sgn, is_stopped) =
+            eval_station_to_station_schedule(sim_time, phase_s, start_s, end_s, speed, accel, dwell_s);
+        if at(cell, track, center_s).0.dist(cam_abs) > train_max_d {
             continue;
         }
 
         let train_tint = if track.is_freight {
             [0.82, 0.22, 0.16]
-        } else if (track.route_id as usize + ti) % 2 == 0 {
+        } else if track.route_id % 2 == 0 {
             [0.14, 0.52, 0.88] // Express Blue stripe
         } else {
             [0.18, 0.72, 0.34] // Commuter Emerald stripe
@@ -1428,22 +1421,24 @@ pub fn populate_cell_trains(
         };
 
         for ci in 0..car_count {
-            // Center the 3-car consist symmetrically around `center_s` so when stopped at a station,
-            // the entire train sits dead-center between the twin station platforms!
+            // Symmetric around `center_s`, so a stopped train sits dead-centre between the platforms
             let offset_from_center = ((ci as f64) - 0.5 * ((car_count - 1) as f64)) * car_pitch;
-            let cd_m = (center_s - dir_sgn * offset_from_center).clamp(0.5, len_f - 0.5);
-            let (pos, fwd_raw, up) = sample_rail_path(track, cd_m, cell_dir, east, north);
-            let fwd = if dir_sgn > 0.0 { fwd_raw } else { fwd_raw.scale(-1.0) };
-            let kind = if track.is_freight && ci > 0 {
-                ActorKind::FreightCar
-            } else {
-                ActorKind::TrainCar
+            let s = (center_s - dir_sgn * offset_from_center).clamp(0.5, (len_f - 0.5).max(0.5));
+            let here = sphere_dir_to_tile_key(at(cell, track, s).0.normalize(), cell.key.level);
+            let Some((c, t)) = cells
+                .iter()
+                .find(|c| c.key == here)
+                .and_then(|c| Some((c, c.tracks.iter().find(|t| t.route_id == track.route_id)?)))
+            else {
+                continue;
             };
+            let (pos, fwd_raw, up) = at(c, t, s);
+            let kind = if track.is_freight && ci > 0 { ActorKind::FreightCar } else { ActorKind::TrainCar };
             push_actor_instance_full(
                 &mut out_buckets[kind as usize],
                 pos.sub(origin),
                 1.0,
-                fwd,
+                fwd_raw.scale(dir_sgn),
                 brake_light,
                 up,
                 0.0,
@@ -1748,8 +1743,6 @@ mod tests {
     #[test]
     fn test_city_street_spawns_abundant_nearby_cars_and_pedestrians_sorted_by_camera() {
         use crate::scatter::{build_tile_scatter, SCATTER_LEVEL};
-        use crate::tiles::{sphere_dir_to_tile_key, TileKey};
-        use std::collections::HashSet;
 
         let lat0 = 44.365f64.to_radians();
         let lon0 = (-120.595f64).to_radians();
@@ -1785,7 +1778,6 @@ mod tests {
 
         // Run in REVERSE order (simulating worst-case arbitrary HashMap iteration!)
         let mut cands = PrioritizedActors::with_capacity(1024, 1024);
-        let mut seen = HashSet::new();
         let mut buckets: [Vec<f32>; NUM_ACTOR_KINDS] = std::array::from_fn(|_| Vec::new());
         for (center, sc) in cells.iter().rev() {
             populate_cell_living_actors(
@@ -1793,15 +1785,13 @@ mod tests {
                 sc.collider.east,
                 sc.collider.north,
                 &sc.collider.segments,
-                &sc.rail_tracks,
                 cam_abs,
                 cam_fwd,
                 cam_abs,
                 12.5,
                 false,
-                &mut seen,
+                1.0,
                 &mut cands,
-                &mut buckets,
             );
         }
         let sim_cars = cands.cars.len();

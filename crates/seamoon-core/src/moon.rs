@@ -104,6 +104,11 @@ pub fn crater_scale(
 }
 
 pub fn moon_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
+    crate::structures::carve_city_crater(x, y, z, moon_height_natural(x, y, z, spacing))
+}
+
+/// Terrain before the crater cities are carved into it.
+pub fn moon_height_natural(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     let mare = fbm3(x * 2.3, y * 2.3, z * 2.3, MOON_SEED, 3);
     let mare_mask = smoothstep(0.18, 0.42, mare);
 

@@ -7,8 +7,10 @@ use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::moon_orbit::moon_position;
 use crate::road_net::SurfaceHit;
+use crate::structures::{all_structures, StructureKind, StructureWorld, CITY_R};
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::vehicle::{VehicleInput, VehicleState};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlightMode {
@@ -231,6 +233,9 @@ pub struct FlightSim {
     pub cur_speed_mps: f64,
     pub altitude_m: f64,
     pub agl_m: f64,
+    /// Distance to the closest thing worth slowing down for: terrain or a station / city.
+    pub clearance_m: f64,
+    pub structures: Rc<StructureWorld>,
     pub on_moon: bool,
     pub near_plane: f64,
     pub far_plane: f64,
@@ -272,6 +277,8 @@ impl FlightSim {
             cur_speed_mps: 0.0,
             altitude_m: 350.0,
             agl_m: 300.0,
+            clearance_m: 300.0,
+            structures: Rc::default(),
             on_moon: false,
             near_plane: 1.0,
             far_plane: 6.0e8,
@@ -387,6 +394,15 @@ impl FlightSim {
         // -> bright sunlit ground + origin world's bright half points STRAIGHT UP!
         let base_dir = to_orig.scale(0.28).add(s_perp.scale(0.96)).normalize();
         if to_moon {
+            // Arrive on the rim of a nearby crater city, looking across it towards Earth
+            let city = all_structures()
+                .iter()
+                .filter(|s| s.kind == StructureKind::MoonCity && s.up.dot(base_dir) > 0.97)
+                .max_by(|a, b| a.up.dot(base_dir).total_cmp(&b.up.dot(base_dir)));
+            if let Some(c) = city {
+                let ahead = to_orig.sub(c.up.scale(to_orig.dot(c.up))).normalize();
+                return c.up.sub(ahead.scale(1.27 * CITY_R / R_MOON)).normalize();
+            }
             return base_dir;
         }
 
@@ -644,6 +660,8 @@ impl FlightSim {
     where
         F: Fn(DVec3, f64) -> SurfaceHit,
     {
+        let (world, on_moon, mc) = (self.load_structures(), self.on_moon, self.moon_center);
+        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
         self.mode = FlightMode::Buggy;
         self.voyage = None;
         self.transform_morph = 0.0;
@@ -686,6 +704,8 @@ impl FlightSim {
     where
         F: Fn(DVec3, f64) -> SurfaceHit,
     {
+        let (world, on_moon, mc) = (self.load_structures(), self.on_moon, self.moon_center);
+        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
         self.mode = FlightMode::Cruise;
         self.voyage = None;
         self.transform_morph = 1.0;
@@ -722,6 +742,8 @@ impl FlightSim {
     where
         F: Fn(DVec3, f64) -> SurfaceHit,
     {
+        let (world, on_moon, mc) = (self.load_structures(), self.on_moon, self.moon_center);
+        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
         let body_center = if self.on_moon { self.moon_center } else { DVec3::ZERO };
         match self.mode {
             FlightMode::Buggy => {
@@ -892,6 +914,13 @@ impl FlightSim {
         }
 
         let prev_pos = self.cam_abs;
+        let (world, mc) = (self.load_structures(), self.moon_center);
+        let on_moon = self.on_moon;
+        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
+        let obstacle_fn = &|p: DVec3, alt: f64, r: f64, br: bool| {
+            let up = p.sub(if on_moon { mc } else { DVec3::ZERO }).normalize();
+            world.push_out(p.add(up.scale(0.9)), r, false, mc).or_else(|| obstacle_fn(p, alt, r, br))
+        };
 
         match self.mode {
             FlightMode::Free => self.step_free(dt, inp),
@@ -999,11 +1028,12 @@ impl FlightSim {
         }
 
         // Altitude-adaptive flight speed (gentle 5.5 m/s indoor/walk exploration pace -> 80,000 km/s in space!)
-        let alt_scale = if self.agl_m.abs() < 14.0 {
-            let t = (self.agl_m.abs() / 14.0).clamp(0.0, 1.0);
+        let room = self.clearance_m.min(self.agl_m.abs());
+        let alt_scale = if room < 14.0 {
+            let t = (room / 14.0).clamp(0.0, 1.0);
             5.5 + t * t * 12.5
         } else {
-            (self.agl_m.abs().max(25.0) * 0.45).clamp(18.0, 2.8e7)
+            (room.max(25.0) * 0.45).clamp(18.0, 2.8e7)
         };
         let boost_k = if inp.boost { 5.0 } else { 1.0 };
         let speed = alt_scale * self.speed_mult * boost_k;
@@ -1015,6 +1045,10 @@ impl FlightSim {
             .add(right.scale(inp.strafe))
             .add(vert_axis.scale(inp.vertical));
         self.cam_abs = self.cam_abs.add(move_vec.scale(speed * dt));
+
+        if let Some((push, _)) = self.structures.push_out(self.cam_abs, 1.35, true, self.moon_center) {
+            self.cam_abs = self.cam_abs.add(push);
+        }
 
         // Gentle terrain floor collision (allow walking indoors at ~1.4m eye level & diving underwater!)
         let min_clear = 1.35;
@@ -1055,6 +1089,14 @@ impl FlightSim {
             look_dy: inp.look_dy,
         };
         self.aero.step_with_surface(dt, self.on_moon, self.moon_center, &ainp, surface_fn);
+        // Scrape along station walls and towers instead of passing through them
+        if let Some((push, n)) = self.structures.push_out(self.aero.pos_abs, 2.6, false, self.moon_center) {
+            self.aero.pos_abs = self.aero.pos_abs.add(push);
+            let vn = self.aero.vel.dot(n);
+            if vn < 0.0 {
+                self.aero.vel = self.aero.vel.sub(n.scale(vn * 1.25)).scale(0.985);
+            }
+        }
         if self.third_person {
             let (anchor, look, up, vel) = self.aero_chase_anchor(self.transform_morph_eased());
             let (new_cam, new_q) = self.chase_spring.step(
@@ -1325,6 +1367,59 @@ impl FlightSim {
         }
     }
 
+    /// Load colliders around the player and note how close the nearest structure is.
+    fn load_structures(&mut self) -> Rc<StructureWorld> {
+        let d = self.structures.update(self.cam_abs, self.moon_center);
+        // Inside the bounding sphere keep a brisk indoor pace rather than slowing to a crawl
+        self.clearance_m = if d > 0.0 { d.max(110.0) } else { 110.0 };
+        self.structures.clone()
+    }
+
+    /// Jump to structure `idx` (see [`all_structures`]): lined up with a landing bay, or over a city rim.
+    pub fn goto_structure(&mut self, idx: usize) {
+        let list = all_structures();
+        let s = &list[idx % list.len()];
+        let (p, look) = s.approach();
+        self.cam_abs = if s.on_moon { self.moon_center.add(p) } else { p };
+        self.origin = self.cam_abs;
+        self.mode = FlightMode::Free;
+        self.voyage = None;
+        self.look_along(look, s.up);
+        self.refresh_altitude();
+        self.load_structures();
+        self.refresh_altitude();
+    }
+
+    /// Hover off the edge of the city centred at unit direction `c`, looking in over its towers.
+    pub fn goto_city(&mut self, c: DVec3) {
+        let ground = |d: DVec3| terrain_height(d.x, d.y, d.z, 0.0).max(0.0);
+        let east = if c.y.abs() < 0.98 { DVec3::Y } else { DVec3::X }.cross(c).normalize();
+        let north = c.cross(east).normalize();
+        // Diagonal approach: the main streets run along the axes
+        let up = c.add(east.scale(-850.0 / R_EARTH)).add(north.scale(-1000.0 / R_EARTH)).normalize();
+        let base = ground(c);
+        self.cam_abs = up.scale(R_EARTH + (base + 260.0).max(ground(up) + 120.0));
+        self.origin = self.cam_abs;
+        self.mode = FlightMode::Free;
+        self.voyage = None;
+        self.look_along(c.scale(R_EARTH + base + 110.0).sub(self.cam_abs), up);
+        self.refresh_altitude();
+        self.sync_world_sun_from_local();
+    }
+
+    /// Closest structure: `(index, absolute centre, distance)`.
+    pub fn nearest_structure(&self) -> (usize, DVec3, f64) {
+        all_structures()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let c = s.center_abs(self.moon_center);
+                (i, c, c.dist(self.cam_abs))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap()
+    }
+
     fn refresh_altitude(&mut self) {
         let d_earth = self.cam_abs.len() - R_EARTH;
         let d_moon = self.cam_abs.dist(self.moon_center) - R_MOON;
@@ -1355,7 +1450,9 @@ impl FlightSim {
         } else if self.mode == FlightMode::Cruise && self.aero.on_ground {
             2.0
         } else {
-            self.agl_m.abs()
+            // Station hulls count as ground too, or they would vanish behind a kilometre-scale near plane
+            let structure = if self.clearance_m > 110.0 { self.clearance_m } else { 8.0 };
+            self.agl_m.abs().min(structure)
         };
         let max_near = if has_3p_craft { 1.2 } else { 50_000.0 };
         self.near_plane = (eff_agl * 0.06).clamp(0.12, max_near);
@@ -1366,6 +1463,50 @@ impl FlightSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fly the plane into the terminal, stop on its deck, turn into a buggy, and take off again.
+    #[test]
+    fn plane_lands_in_orbital_terminal_and_takes_off_again() {
+        let mut sim = FlightSim::new();
+        let idx = all_structures().iter().position(|s| s.kind == StructureKind::Terminal).unwrap();
+        let st = &all_structures()[idx];
+        sim.goto_structure(idx);
+        sim.enter_cruise();
+        let height = |sim: &FlightSim| sim.aero.pos_abs.sub(st.center).dot(st.up);
+        let along = |sim: &FlightSim| sim.aero.pos_abs.sub(st.center).dot(st.fwd);
+
+        let mut t = 0;
+        while along(&sim) < -430.0 && t < 6000 {
+            sim.step(1.0 / 60.0, &InputState::default());
+            t += 1;
+        }
+        assert!(height(&sim) > 5.0, "sank to {:.1} m on approach", height(&sim));
+        // Cut the throttle: settle onto the deck and brake
+        let brake = InputState { vertical: -1.0, ..Default::default() };
+        for _ in 0..900 {
+            sim.step(1.0 / 60.0, &brake);
+        }
+        assert!(sim.aero.on_ground, "height {:.1}", height(&sim));
+        assert!((height(&sim) - 0.85).abs() < 0.2, "height {:.2}", height(&sim));
+        assert!(along(&sim).abs() < st.bay_half_len + 240.0, "overran to {:.0}", along(&sim));
+        assert!(sim.aero.airspeed_mps < 3.0, "still doing {:.1} m/s", sim.aero.airspeed_mps);
+
+        // The buggy drives on the same deck
+        let (oc, mc) = (sim.on_moon, sim.moon_center);
+        sim.transform_craft(&|p: DVec3, _| FlightSim::default_surface_hit(p, oc, mc));
+        for _ in 0..120 {
+            sim.step(1.0 / 60.0, &InputState { forward: 0.4, ..Default::default() });
+        }
+        let y = sim.vehicle.pos_abs.sub(st.center).dot(st.up);
+        assert!(y > -0.5 && y < 2.0 && sim.vehicle.speed_mps > 1.0, "buggy y={y:.2} v={:.1}", sim.vehicle.speed_mps);
+
+        // Take off again out of the far end
+        sim.transform_craft(&|p: DVec3, _| FlightSim::default_surface_hit(p, oc, mc));
+        for _ in 0..600 {
+            sim.step(1.0 / 60.0, &InputState { vertical: 1.0, forward: -0.12, ..Default::default() });
+        }
+        assert!(!sim.aero.on_ground && height(&sim) > 3.0, "height {:.1}", height(&sim));
+    }
 
     #[test]
     fn test_spring_chase_camera_lags_smoothly_and_converges() {

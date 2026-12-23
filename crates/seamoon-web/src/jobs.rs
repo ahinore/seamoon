@@ -1,0 +1,90 @@
+//! Queue between the renderer and the Web Workers that build terrain tiles and city cells.
+//! JavaScript only ferries messages; without workers the renderer builds everything itself.
+
+use std::collections::{HashSet, VecDeque};
+
+use seamoon_core::jobs::{build_cell, build_tile, encode_cell, encode_tile};
+use seamoon_core::tiles::{BodyKind, TileKey};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    Earth,
+    Sea,
+    Moon,
+    Cell,
+}
+
+const JOB_WORDS: usize = 6;
+/// Kept short so that priorities stay fresh while the camera moves.
+const MAX_TILES: usize = 12;
+const MAX_CELLS: usize = 2;
+const UPLOADS_PER_FRAME: usize = 5;
+
+#[derive(Default)]
+pub struct JobQueue {
+    on: bool,
+    pending: HashSet<(JobKind, TileKey)>,
+    outbox: Vec<u32>,
+    inbox: VecDeque<(JobKind, TileKey, Vec<u8>)>,
+}
+
+fn parse(job: &[u32]) -> (JobKind, TileKey, usize) {
+    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell][job[0] as usize];
+    (kind, TileKey { face: job[1] as u8, level: job[2] as u8, ix: job[3], iy: job[4] }, job[5] as usize)
+}
+
+impl JobQueue {
+    pub fn is_async(&self) -> bool {
+        self.on
+    }
+
+    pub fn set_async(&mut self, on: bool) {
+        self.on = on;
+        self.pending.clear();
+        self.outbox.clear();
+    }
+
+    /// Ask for one build; ignored while it is already under way or the queue is full.
+    pub fn request(&mut self, kind: JobKind, key: TileKey, res: usize) {
+        let cell = kind == JobKind::Cell;
+        let queued = self.pending.iter().filter(|p| (p.0 == JobKind::Cell) == cell).count();
+        if queued < if cell { MAX_CELLS } else { MAX_TILES } && self.pending.insert((kind, key)) {
+            self.outbox.extend_from_slice(&[kind as u32, key.face as u32, key.level as u32, key.ix, key.iy, res as u32]);
+        }
+    }
+
+    pub fn take_outbox(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn deliver(&mut self, job: &[u32], bytes: Vec<u8>) {
+        let (kind, key, _) = parse(&job[..JOB_WORDS]);
+        self.inbox.push_back((kind, key, bytes));
+    }
+
+    /// Results to upload this frame: a handful of tiles, or one cell.
+    pub fn take_ready(&mut self) -> Vec<(JobKind, TileKey, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(r) = self.inbox.pop_front() {
+            self.pending.remove(&(r.0, r.1));
+            let cell = r.0 == JobKind::Cell;
+            out.push(r);
+            if cell || out.len() >= UPLOADS_PER_FRAME {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Executed on a worker.
+pub fn run(job: &[u32], mobile: bool) -> Vec<u8> {
+    let (kind, key, res) = parse(job);
+    let body = match kind {
+        JobKind::Cell => return encode_cell(&build_cell(key, mobile)),
+        JobKind::Earth => BodyKind::Earth,
+        JobKind::Sea => BodyKind::Sea,
+        JobKind::Moon => BodyKind::Moon,
+    };
+    encode_tile(&build_tile(body, key, res))
+}

@@ -1,4 +1,5 @@
 pub mod math;
+pub mod neon_city;
 pub mod noise;
 pub mod terrain;
 pub mod moon;
@@ -17,5 +18,8 @@ pub mod boids;
 pub mod living_city;
 pub mod citizen_sim;
 pub mod scatter;
+pub mod jobs;
+pub mod skyway;
+pub mod structures;
 pub mod vehicle;
 pub mod aero;

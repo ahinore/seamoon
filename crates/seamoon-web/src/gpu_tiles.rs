@@ -2,9 +2,10 @@
 //! Each tile owns 1 single interleaved VBO + 1 VAO sharing 1 static u16 IBO!
 
 use std::collections::HashMap;
+use seamoon_core::jobs::build_tile;
 use seamoon_core::math::DVec3;
 use seamoon_core::tiles::{
-    build_body_tile, build_sea_tile, build_shared_indices, BodyKind, TileKey,
+    build_shared_indices, BodyKind, BuiltTileData, TileKey,
     SEA_STRIDE_FLOATS, TERRAIN_STRIDE_FLOATS,
 };
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
@@ -15,6 +16,8 @@ pub struct GpuTile {
     pub vbo: WebGlBuffer,
     pub center: DVec3,
     pub drawable: bool,
+    /// Radius around `center` of the actual geometry, for culling at draw time.
+    pub radius: f64,
 }
 
 pub struct GpuTileLayer {
@@ -43,10 +46,13 @@ impl GpuTileLayer {
         if self.tiles.contains_key(&key) {
             return Ok(());
         }
-        let built = match self.kind {
-            BodyKind::Sea => build_sea_tile(key, self.res),
-            k => build_body_tile(key, self.res, k),
-        };
+        self.upload(gl, key, build_tile(self.kind, key, self.res))
+    }
+
+    pub fn upload(&mut self, gl: &GL, key: TileKey, built: BuiltTileData) -> Result<(), String> {
+        if self.tiles.contains_key(&key) {
+            return Ok(());
+        }
 
         let vao = gl.create_vertex_array().ok_or("create_vertex_array tile failed")?;
         let vbo = gl.create_buffer().ok_or("create_buffer tile VBO failed")?;
@@ -70,9 +76,9 @@ impl GpuTileLayer {
                     // loc 1: aNormal (vec3)
                     gl.enable_vertex_attrib_array(1);
                     gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
-                    // loc 2: aDepth (float)
+                    // loc 2: aDepth (vec2: depth, river)
                     gl.enable_vertex_attrib_array(2);
-                    gl.vertex_attrib_pointer_with_i32(2, 1, GL::FLOAT, false, stride, 24);
+                    gl.vertex_attrib_pointer_with_i32(2, 2, GL::FLOAT, false, stride, 24);
                 }
                 _ => {
                     let stride = (TERRAIN_STRIDE_FLOATS * 4) as i32;
@@ -112,6 +118,8 @@ impl GpuTileLayer {
                 vbo,
                 center: built.center,
                 drawable,
+                // Slack for swell and for vertices morphing towards the parent tile
+                radius: built.bound_radius * 1.1 + 40.0,
             },
         );
         Ok(())

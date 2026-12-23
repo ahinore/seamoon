@@ -29,6 +29,11 @@ pub fn archetype_envelope(arch: u8) -> (f64, f64, f64) {
         8 => (0.800, 0.800, 0.600), // Regional Layered-Eave Home / Chalet
         9 => (1.000, 0.714, 0.455), // Sawtooth-Roof Industrial Factory + Smokestack
         10 => (1.000, 0.714, 0.667), // Wide Logistics Warehouse
+        // Cyberpunk megastructures (never promoted to a walk-in hero mesh; solid collider)
+        12 => (1.000, 1.000, 0.900), // Megatower
+        13 => (1.000, 1.000, 0.900), // Stacked tenement
+        14 => (1.000, 0.572, 0.930), // Linked twin towers
+        15 => (1.000, 1.000, 0.900), // Terraced arcology
         _ => (1.000, 0.833, 0.615), // Twin Silo & Industrial Plant
     }
 }
@@ -1146,9 +1151,9 @@ mod tests {
 
     #[test]
     fn test_hero_and_voxel_1to1_bounding_envelope_all_12_archetypes() {
-        use crate::voxel_city::{build_voxel_archetype, NUM_VOXEL_ARCHETYPES, VOXEL_VERTEX_STRIDE};
+        use crate::voxel_city::{build_voxel_archetype, NUM_ENTERABLE_ARCHETYPES, VOXEL_VERTEX_STRIDE};
         let up = DVec3::Y;
-        for arch in 0..NUM_VOXEL_ARCHETYPES {
+        for arch in 0..NUM_ENTERABLE_ARCHETYPES {
             let zone: u8 = match arch {
                 0 | 1 => 0,
                 2 | 3 | 4 => 1,
@@ -1210,10 +1215,10 @@ mod tests {
 
     #[test]
     fn test_zero_floating_roof_gap_across_all_archetypes_and_heights() {
-        use crate::voxel_city::NUM_VOXEL_ARCHETYPES;
+        use crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
         let up = DVec3::Y;
         // Sweep every archetype across fine 0.25m height increments including the exact 1.0..1.8m frieze band!
-        for arch in 0..NUM_VOXEL_ARCHETYPES {
+        for arch in 0..NUM_ENTERABLE_ARCHETYPES {
             let zone: u8 = match arch {
                 0 | 1 => 0,
                 2 | 3 | 4 => 1,

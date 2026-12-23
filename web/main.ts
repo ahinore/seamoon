@@ -25,7 +25,7 @@ const helpBarEl = document.getElementById('help-bar') as HTMLDivElement;
 const reticleEl = document.getElementById('reticle') as SVGElement;
 const errBanner = document.getElementById('err-banner') as HTMLDivElement;
 const FLIGHT_HELP_TEXT =
-  'クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / T: 時間 / V: 画質 / M: 地図 / H: 詳細';
+  'クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / N: 宇宙ステーション / K: 月面都市 / U: 次の都市 / T: 時間 / V: 画質 / M: 地図 / H: 詳細';
 const CRUISE_HELP_TEXT =
   'W/S: 機首上下 / A・D: ロール旋回 / Z・X: ラダー / E・Q: スロットル / Shift: AB / G・B: バギーへ変形 / F: 視点切替 / C: 解除 / T: 時間 / M: 地図';
 const BUGGY_HELP_TEXT =
@@ -57,6 +57,9 @@ async function boot() {
 
   const forceForwardZ = params.get('revz') === '0';
   let quality = isTouchDevice ? 0 : 1;
+  // Automatic resolution: fraction of the quality preset's pixel size per axis
+  const SCALES = [1, 0.86, 0.74, 0.62];
+  let scaleStep = isTouchDevice ? 1 : 0;
   const applyCanvasSize = (eng?: SeamoonEngine) => {
     const { dprCap, maxPixels } = getPixelBudget(isTouchDevice, quality);
     let dpr = Math.min(window.devicePixelRatio || 1, dprCap);
@@ -64,6 +67,7 @@ async function boot() {
     if (cssArea * dpr * dpr > maxPixels) {
       dpr = Math.sqrt(maxPixels / cssArea);
     }
+    if (quality < 2) dpr *= SCALES[scaleStep];
     const w = Math.max(1, Math.round(window.innerWidth * dpr));
     const h = Math.max(1, Math.round(window.innerHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) {
@@ -75,6 +79,43 @@ async function boot() {
   applyCanvasSize();
 
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
+  // One worker for terrain tiles, one for the much slower city cells. If either fails, build in place as before.
+  const workers: Worker[] = [];
+  const stopWorkers = (why: unknown) => {
+    console.warn('Background world building disabled:', why);
+    for (const w of workers.splice(0)) w.terminate();
+    engine.set_async_builds(false);
+  };
+  if (params.get('workers') !== '0') {
+    try {
+      let up = 0;
+      for (let i = 0; i < 2; i++) {
+        const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+        workers.push(w);
+        w.onerror = (e) => stopWorkers(e.message);
+        w.onmessage = (e: MessageEvent<{ job: Uint32Array; bytes: Uint8Array; error?: string } | null>) => {
+          if (!workers.includes(w)) return;
+          if (!e.data) {
+            if (++up === 2) engine.set_async_builds(true);
+          } else if (e.data.error) {
+            stopWorkers(e.data.error);
+          } else {
+            engine.deliver_job(e.data.job, e.data.bytes);
+          }
+        };
+        w.postMessage(null);
+      }
+    } catch (err) {
+      stopWorkers(err);
+    }
+  }
+  function postJobs() {
+    const jobs = engine.take_jobs();
+    for (let i = 0; i < jobs.length && workers.length; i += 6) {
+      workers[jobs[i] === 3 ? 1 : 0].postMessage({ job: jobs.slice(i, i + 6), mobile: isTouchDevice });
+    }
+  }
+
   const navMap = new NavMapOverlay(document.getElementById('nav-map') as HTMLCanvasElement, isTouchDevice);
 
   // URL test/spawn params
@@ -91,6 +132,10 @@ async function boot() {
   if (params.get('moon') === '1') {
     engine.spawn_moon();
   }
+  const nth = (key: string) => Math.max(0, Math.floor(Number(params.get(key)) || 0));
+  if (params.has('station')) engine.goto_nth_structure(nth('station'), false);
+  if (params.has('mooncity')) engine.goto_nth_structure(nth('mooncity'), true);
+  if (params.has('city')) engine.goto_next_city();
   if (params.has('sunElev')) {
     const se = Number(params.get('sunElev'));
     if (Number.isFinite(se)) engine.set_sun_elev(se);
@@ -124,6 +169,9 @@ async function boot() {
       case 'KeyF': engine.toggle_third_person(); syncButtons(); break;
       case 'KeyP': engine.toggle_voyage(); syncButtons(); break;
       case 'KeyL': engine.toggle_auto_level(); syncButtons(); break;
+      case 'KeyN': engine.goto_next_structure(false); syncButtons(); break;
+      case 'KeyK': engine.goto_next_structure(true); syncButtons(); break;
+      case 'KeyU': engine.goto_next_city(); syncButtons(); break;
       case 'KeyT': engine.cycle_sun_time(); break;
       case 'KeyV':
         quality = engine.cycle_quality();
@@ -155,6 +203,9 @@ async function boot() {
 
   // ---- Mobile Dual-Thumb Touch UI ----
   const btnVoyage = document.getElementById('btn-voyage')!;
+  const btnStation = document.getElementById('btn-station')!;
+  const btnMoonCity = document.getElementById('btn-mooncity')!;
+  const btnCity = document.getElementById('btn-city')!;
   const btnCruise = document.getElementById('btn-cruise')!;
   const btnBuggy = document.getElementById('btn-buggy')!;
   const btnTransform = document.getElementById('btn-transform')!;
@@ -193,6 +244,9 @@ async function boot() {
   syncButtons();
 
   btnVoyage.addEventListener('click', () => { engine.toggle_voyage(); syncButtons(); });
+  btnStation.addEventListener('click', () => { engine.goto_next_structure(false); syncButtons(); });
+  btnMoonCity.addEventListener('click', () => { engine.goto_next_structure(true); syncButtons(); });
+  btnCity.addEventListener('click', () => { engine.goto_next_city(); syncButtons(); });
   btnCruise.addEventListener('click', () => { engine.toggle_cruise(); syncButtons(); });
   btnBuggy.addEventListener('click', () => { engine.toggle_buggy(); syncButtons(); });
   btnTransform.addEventListener('click', () => { engine.transform_craft(); syncButtons(); });
@@ -287,6 +341,21 @@ async function boot() {
   bindHold('act-boost', (v) => { touchBoost = v; });
   document.getElementById('act-speed')!.addEventListener('click', () => engine.adjust_speed_mult(2.0));
 
+  // Floating label over the closest station / lunar city
+  const markerEl = document.getElementById('marker') as HTMLDivElement;
+  let markerName = '';
+  let markerTick = 0;
+  function updateMarker() {
+    if (markerTick++ % 30 === 0) markerName = engine.nearest_structure_label();
+    const [x, y, d, visible] = engine.nearest_structure_marker(canvas.width / canvas.height);
+    const show = visible > 0 && d > 2800 && d < 4e7;
+    markerEl.style.display = show ? 'block' : 'none';
+    if (!show) return;
+    markerEl.style.transform = `translate(${x * window.innerWidth}px, ${y * window.innerHeight}px)`;
+    const km = d / 1000;
+    markerEl.textContent = `◇ ${markerName}  ${km < 10 ? km.toFixed(1) : Math.round(km).toLocaleString()} km`;
+  }
+
   // ---- Main rAF Loop (+ Local-Only Frame Profiler) ----
   let lastTs = performance.now();
   let hudTick = 0;
@@ -364,8 +433,48 @@ async function boot() {
     }
   }
 
+  // Lower the resolution while frames run long, but only keep a step that really helped: when the CPU or a
+  // display cap is the limit, fewer pixels would just blur the picture.
+  let winStart = performance.now();
+  const winDts: number[] = [];
+  let trial: { before: number } | null = null;
+  let holdUntil = winStart + 4000;
+  let calmWindows = 0;
+  let upgradeWait = 6;
+  function tuneResolution(now: number, dtMs: number) {
+    if (dtMs > 250) { winDts.length = 0; winStart = now; return; } // tab was hidden
+    winDts.push(dtMs);
+    if (now - winStart < 1500 || winDts.length < 12) return;
+    const med = winDts.sort((a, b) => a - b)[winDts.length >> 1];
+    winDts.length = 0;
+    winStart = now;
+    if (quality >= 2 || now < holdUntil) return;
+    if (trial) {
+      if (med > trial.before * 0.93) {
+        scaleStep--;
+        applyCanvasSize(engine);
+        holdUntil = now + 45_000;
+      }
+      trial = null;
+      calmWindows = 0;
+      return;
+    }
+    if (med > 21 && scaleStep < SCALES.length - 1) {
+      // Dropping straight after a raise means the raise was too optimistic: wait longer next time
+      if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, 80);
+      trial = { before: med };
+      scaleStep++;
+      applyCanvasSize(engine);
+    } else if (med < 17.6 && scaleStep > 0 && ++calmWindows >= upgradeWait) {
+      calmWindows = 0;
+      scaleStep--;
+      applyCanvasSize(engine);
+    }
+  }
+
   function frame(now: number) {
     const dtMs = now - lastTs;
+    tuneResolution(now, dtMs);
     const dt = Math.min(dtMs * 0.001, 0.05);
     lastTs = now;
     const tFrame0 = performance.now();
@@ -396,6 +505,9 @@ async function boot() {
       showError(err);
       return;
     }
+
+    postJobs();
+    updateMarker();
 
     let navMs = 0;
     hudTick++;

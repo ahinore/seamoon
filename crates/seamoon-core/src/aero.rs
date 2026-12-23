@@ -397,7 +397,8 @@ impl AeroAircraftState {
                 let vh_len = v_horiz.len();
                 if vh_len > 0.15 {
                     let c_rr = if self.throttle < 0.12 && inp.throttle_delta < -0.1 {
-                        0.42 // wheel brakes when cutting throttle on ground
+                        // Wheel brakes when cutting throttle on ground; station decks add magnetic grip
+                        if rho < 0.02 { 1.3 } else { 0.42 }
                     } else {
                         0.016 // smooth aircraft tire rolling resistance
                     };
@@ -411,6 +412,18 @@ impl AeroAircraftState {
                     f_ground = f_ground.add(hr.scale(-v_lat_g * Self::MASS_KG * 3.8));
                 }
             }
+
+            // Out of the atmosphere wings are useless: thrusters hold altitude and pull the flight path onto
+            // the nose, with the throttle setting speed. Cutting it lets the craft settle onto a deck.
+            let space_w = 1.0 - crate::math::smoothstep(0.02, 0.10, rho / 1.225);
+            let hover = space_w * crate::math::smoothstep(0.06, 0.16, self.throttle);
+            let (f_thrust, f_grav) = if hover > 0.0 {
+                let v_t = if self.afterburner { 420.0 } else { 150.0 * self.throttle };
+                let rcs = fwd.scale(v_t).sub(self.vel).scale(Self::MASS_KG * 1.3);
+                (f_thrust.scale(1.0 - hover).add(rcs.scale(hover)), f_grav.scale(1.0 - hover))
+            } else {
+                (f_thrust.scale(1.0 - space_w), f_grav)
+            };
 
             let total_f = f_lift.add(f_drag).add(f_side).add(f_thrust).add(f_grav).add(f_ground);
             let accel = total_f.scale(1.0 / Self::MASS_KG);

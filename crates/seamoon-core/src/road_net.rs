@@ -388,6 +388,9 @@ impl CellRoadCollider {
         for b in &self.buildings {
             let ramp_len = (b.ramp_len as f64).max(2.2);
             let entry_drop = (b.entry_drop as f64).max(0.35);
+            if (b.arch as usize) >= crate::voxel_city::NUM_ENTERABLE_ARCHETYPES {
+                continue; // solid megastructure: no walk-in floor
+            }
             let max_r = (b.width as f64) * 0.78 + ramp_len + 2.2;
             let dx = px - (b.x as f64);
             let dz = pz - (b.z as f64);
@@ -527,7 +530,8 @@ impl CellRoadCollider {
             let mut loc_pz = 0.0f64;
             let mut b_hit = false;
 
-            if car_alt_m < base_h + spec.interior_top {
+            let walk_in = (b.arch as usize) < crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
+            if walk_in && car_alt_m < base_h + spec.interior_top {
                 // Hollow 4-wall architectural perimeter with OPEN front doorway (`x in (-door_half_w, +door_half_w)`)!
                 let door_open = car_alt_m < base_h + spec.floor_y + spec.door_h - 0.15;
                 let mut test_wall = |x0: f64, z0: f64, x1: f64, z1: f64| {
@@ -893,6 +897,8 @@ pub struct CityHubInfo {
 pub struct CellRoadNetwork {
     pub segments: Vec<RoadSegment>,
     pub lot_edges: Vec<RoadSegment>,
+    /// Inside a neon city, where towers also line the expressways.
+    in_city: bool,
     pub junction_pads: Vec<[f64; 4]>,
     pub border_portals: Vec<(f64, f64)>,
     pub prop_junctions: Vec<PropJunctionArm>,
@@ -912,6 +918,7 @@ impl CellRoadNetwork {
         Self {
             segments: Vec::new(),
             lot_edges: Vec::new(),
+            in_city: false,
             junction_pads: Vec::new(),
             border_portals: Vec::new(),
             prop_junctions: Vec::new(),
@@ -1065,6 +1072,24 @@ impl CellRoadNetwork {
         if dist < 2.2 || dist > 78.0 {
             return;
         }
+        // Near corners another street can be closer to the doorstep than the one we were routed from:
+        // always land on the deck that is actually underfoot.
+        let street_deck_h = self
+            .segments
+            .iter()
+            .filter(|s| matches!(s.kind, RoadKind::Arterial | RoadKind::Local))
+            .filter_map(|s| {
+                let (dx, dz) = (s.x1 - s.x0, s.z1 - s.z0);
+                let l2 = dx * dx + dz * dz;
+                if l2 < 0.25 {
+                    return None;
+                }
+                let u = (((x1 - s.x0) * dx + (z1 - s.z0) * dz) / l2).clamp(0.0, 1.0);
+                let d = (x1 - s.x0 - dx * u).hypot(z1 - s.z0 - dz * u);
+                Some((d, s.h0 + (s.h1 - s.h0) * u))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(street_deck_h, |(_, h)| h);
         let east = self.east;
         let north = self.north;
         let up = self.up;
@@ -1610,7 +1635,9 @@ pub(crate) fn find_l11_city_hub(face: u8, ix: i32, iy: i32) -> Option<(DVec3, f6
 
 /// Find a deterministic world-fixed macro city hub inside a Level-9 (~25 km) or Level-7 (~100 km) tile,
 /// snapping to the exact underlying Level-11 city hub when present so radar markers match real 3D cities 1:1!
-fn find_macro_city_hub(level: u8, face: u8, ix: i32, iy: i32) -> Option<(DVec3, f64)> {
+///
+/// Reports nothing (and caches nothing) for a tile not seen before once `fresh` new tiles have been scanned.
+fn find_macro_city_hub(level: u8, face: u8, ix: i32, iy: i32, fresh: &mut u32) -> Option<(DVec3, f64)> {
     use std::cell::RefCell;
     use std::collections::HashMap;
     thread_local! {
@@ -1625,6 +1652,10 @@ fn find_macro_city_hub(level: u8, face: u8, ix: i32, iy: i32) -> Option<(DVec3, 
     if let Some(hit) = MACRO_HUB_CACHE.with(|c| c.borrow().get(&(level, face, ix, iy)).copied()) {
         return hit;
     }
+    if *fresh == 0 {
+        return None;
+    }
+    *fresh -= 1;
 
     let scale = 2.0 / (n as f64);
     let u0 = -1.0 + (ix as f64) * scale;
@@ -1678,13 +1709,21 @@ fn find_macro_city_hub(level: u8, face: u8, ix: i32, iy: i32) -> Option<(DVec3, 
     refined
 }
 
+/// Urban strength from which a hub can become a neon city, and the most a town may have.
+pub const CITY_URBAN: f64 = 0.44;
+const TOWN_URBAN: f64 = 0.40;
+/// No other settlement stands closer than this to a neon city.
+const GREEN_BELT_M: f64 = 3200.0;
+
 /// Collect world-fixed, flicker-free city hubs around `cam_abs` for the 2D Surface Radar!
 ///
 /// Uses fixed world-space cube-sphere tiles (L11 locally + overlapping L9/L7 at high altitude) with
 /// camera-independent priority deduplication, then projects every city onto the player's LIVE
 /// `(east, north)` great-circle frame.
 ///
-/// Returns up to `max_cities` tuples of `[dx_km, dz_km, dist_km, urban_strength]`, sorted by distance!
+/// Returns up to `max_cities` tuples of `[dx_km, dz_km, dist_km, urban_strength]`: neon cities
+/// (`urban_strength >= CITY_URBAN`) by distance, then towns by distance. Which hubs are cities is worked out
+/// a few per call, nearest first, so a fresh area shows towns for a moment before its cities light up.
 pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -> Vec<[f32; 4]> {
     use std::collections::HashSet;
 
@@ -1696,37 +1735,48 @@ pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -
     let mut raw_hubs: Vec<(DVec3, f64, u64)> = Vec::with_capacity(64);
     let mut visited_tiles: HashSet<(u8, u8, i32, i32)> = HashSet::with_capacity(256);
 
+    // New evaluations allowed per call, so that a zoom change never stalls a frame
+    let (mut budget, mut fresh) = (5, 30);
     let mut scan_level = |level: u8, span: i32| {
         let k0 = sphere_dir_to_tile_key(up, level);
         let n = 1i32 << level;
         let scale = 2.0 / (n as f64);
-        for dy in -span..=span {
-            for dx in -span..=span {
-                let tx = k0.ix as i32 + dx;
-                let ty = k0.iy as i32 + dy;
-                let (face, ix, iy) = if tx >= 0 && tx < n && ty >= 0 && ty < n {
-                    (k0.face, tx, ty)
-                } else {
-                    // Seam-safe cross-face lookup!
-                    let u = -1.0 + ((tx as f64) + 0.5) * scale;
-                    let v = -1.0 + ((ty as f64) + 0.5) * scale;
-                    let d = cube_to_sphere_dir(k0.face, u, v);
-                    let nk = sphere_dir_to_tile_key(d, level);
-                    (nk.face, nk.ix as i32, nk.iy as i32)
-                };
-                if !visited_tiles.insert((level, face, ix, iy)) {
-                    continue;
+        let mut offsets: Vec<(i32, i32)> = (-span..=span).flat_map(|dy| (-span..=span).map(move |dx| (dx, dy))).collect();
+        offsets.sort_by_key(|&(dx, dy)| dx.abs().max(dy.abs()));
+        for (dx, dy) in offsets {
+            let tx = k0.ix as i32 + dx;
+            let ty = k0.iy as i32 + dy;
+            let (face, ix, iy) = if tx >= 0 && tx < n && ty >= 0 && ty < n {
+                (k0.face, tx, ty)
+            } else {
+                // Seam-safe cross-face lookup!
+                let u = -1.0 + ((tx as f64) + 0.5) * scale;
+                let v = -1.0 + ((ty as f64) + 0.5) * scale;
+                let d = cube_to_sphere_dir(k0.face, u, v);
+                let nk = sphere_dir_to_tile_key(d, level);
+                (nk.face, nk.ix as i32, nk.iy as i32)
+            };
+            if !visited_tiles.insert((level, face, ix, iy)) {
+                continue;
+            }
+            let hit = match level {
+                11 => find_l11_city_hub(face, ix, iy),
+                // Prefer a real city over the macro tile's most urban village
+                9 => {
+                    let village = find_macro_city_hub(level, face, ix, iy, &mut fresh);
+                    // Its cached peak tells open sea and wilderness apart without looking at 16 children
+                    let urban = village.is_some_and(|h| h.1 >= CITY_URBAN);
+                    urban.then(|| city_in_l9(face, ix, iy, &mut budget)).flatten().or(village)
                 }
-                let hit = if level == 11 {
-                    find_l11_city_hub(face, ix, iy)
-                } else {
-                    find_macro_city_hub(level, face, ix, iy)
-                };
-                if let Some((dir, urban)) = hit {
-                    let k11 = sphere_dir_to_tile_key(dir, 11);
-                    let id = ((k11.face as u64) << 40) | ((k11.ix as u64) << 20) | (k11.iy as u64);
-                    raw_hubs.push((dir, urban, id));
-                }
+                _ => find_macro_city_hub(level, face, ix, iy, &mut fresh),
+            };
+            if let Some((dir, urban)) = hit {
+                let k11 = sphere_dir_to_tile_key(dir, 11);
+                // Everything that does not grow into a neon city is a town, whatever its raw urban strength
+                let city = is_city_core_budgeted(k11.face, k11.ix as i32, k11.iy as i32, &mut budget);
+                let urban = if city == Some(true) { urban } else { urban.min(TOWN_URBAN) };
+                let id = ((k11.face as u64) << 40) | ((k11.ix as u64) << 20) | (k11.iy as u64);
+                raw_hubs.push((dir, urban, id));
             }
         }
     };
@@ -1759,7 +1809,9 @@ pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -
     let min_sep_cos = (min_sep_m / R_EARTH).cos();
     let mut kept: Vec<(DVec3, f64)> = Vec::with_capacity(raw_hubs.len().min(48));
     for &(dir, urban, _) in &raw_hubs {
-        if kept.iter().any(|&(kd, _)| kd.dot(dir) > min_sep_cos) {
+        // Settlements this close to a city are not built (see `collect_nearby_city_hubs`)
+        let swallowed = |kd: DVec3, ku: f64| ku >= CITY_URBAN && urban < CITY_URBAN && kd.dist(dir) * R_EARTH < GREEN_BELT_M;
+        if kept.iter().any(|&(kd, ku)| kd.dot(dir) > min_sep_cos || swallowed(kd, ku)) {
             continue;
         }
         kept.push((dir, urban));
@@ -1780,7 +1832,8 @@ pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -
         };
         projected.push((dx_m, dz_m, dist_m, urban));
     }
-    projected.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    // Real cities first, each group by distance
+    projected.sort_by(|a, b| (a.3 < CITY_URBAN).cmp(&(b.3 < CITY_URBAN)).then(a.2.total_cmp(&b.2)));
 
     // Include all cities within radar circle (`radius_m * 1.03`), plus always keep nearest 1 outside as beacon!
     let in_limit = radius_m * 1.03;
@@ -1802,6 +1855,161 @@ pub fn discover_radar_cities(cam_abs: DVec3, radius_m: f64, max_cities: usize) -
     out
 }
 
+/// A hub large enough for a city *and* standing on mostly level, dry, urban land out to ~900 m.
+fn is_big_hub(face: u8, ix: i32, iy: i32) -> bool {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static SITE_CACHE: RefCell<HashMap<(u8, i32, i32), bool>> = RefCell::new(HashMap::with_capacity(512));
+    }
+    let Some((dir, urban)) = find_l11_city_hub(face, ix, iy) else { return false };
+    if urban < CITY_URBAN {
+        return false;
+    }
+    if let Some(hit) = SITE_CACHE.with(|c| c.borrow().get(&(face, ix, iy)).copied()) {
+        return hit;
+    }
+    let e = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X }.cross(dir).normalize();
+    let n = dir.cross(e).normalize();
+    let height = |x: f64, z: f64| {
+        let d = tangent_to_dir(dir, e, n, x, z);
+        (d, terrain_height(d.x, d.y, d.z, 25.0))
+    };
+    let level = (0..12)
+        .filter(|&i| {
+            let a = i as f64 * std::f64::consts::TAU / 12.0;
+            let r = [380.0, 640.0, 900.0][i % 3];
+            let (x, z) = (r * a.cos(), r * a.sin());
+            let (d, h) = height(x, z);
+            let slope = (height(x + 40.0, z).1 - h).abs().max((height(x, z + 40.0).1 - h).abs()) / 40.0;
+            (26.0..850.0).contains(&h)
+                && slope < 0.10
+                && terrain_features(d.x, d.y, d.z, h, slope, terrain_moisture(d.x, d.y, d.z)).urban > 0.3
+        })
+        .count();
+    let good = level >= 9;
+    SITE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 16384 {
+            map.clear();
+        }
+        map.insert((face, ix, iy), good);
+    });
+    good
+}
+
+/// Cell at the centre of the city nearest to `(lat, lon)` in degrees, for tests that need a real city.
+#[cfg(test)]
+pub(crate) fn city_cell_near(lat: f64, lon: f64) -> TileKey {
+    let (la, lo) = (lat.to_radians(), lon.to_radians());
+    let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
+    let k = sphere_dir_to_tile_key(d, 11);
+    let (x0, y0) = (k.ix as i32, k.iy as i32);
+    let hub = (-8..=8)
+        .flat_map(|dy| (-8..=8).map(move |dx| (x0 + dx, y0 + dy)))
+        .filter(|&(x, y)| is_city_core(k.face, x, y))
+        .filter_map(|(x, y)| find_l11_city_hub(k.face, x, y))
+        .min_by(|a, b| a.0.dist(d).total_cmp(&b.0.dist(d)))
+        .expect("no city within ~40 km");
+    sphere_dir_to_tile_key(hub.0, 13)
+}
+
+/// Habitable plains saturate the urban field for tens of kilometres, which would otherwise merge every
+/// large hub into one endless megacity. Only the winner of each 3x3 neighbourhood grows into a real city.
+fn is_city_core(face: u8, ix: i32, iy: i32) -> bool {
+    let score = |x: i32, y: i32| hash3a(x, y, face as i32 + 11, 90_113);
+    let mine = score(ix, iy);
+    is_big_hub(face, ix, iy)
+        && (-1..=1).all(|dy| (-1..=1).all(|dx| (dx == 0 && dy == 0) || score(ix + dx, iy + dy) < mine || !is_big_hub(face, ix + dx, iy + dy)))
+}
+
+
+thread_local! {
+    static CORE_CACHE: std::cell::RefCell<std::collections::HashMap<(u8, i32, i32), bool>> = Default::default();
+}
+
+/// Cached [`is_city_core`] that answers `None` once `budget` new evaluations have been spent.
+fn is_city_core_budgeted(face: u8, ix: i32, iy: i32, budget: &mut u32) -> Option<bool> {
+    let key = (face, ix, iy);
+    if let Some(hit) = CORE_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return Some(hit);
+    }
+    // Cheap rejection first: most tiles have no hub, or only a village
+    let candidate = find_l11_city_hub(face, ix, iy).is_some_and(|h| h.1 >= CITY_URBAN);
+    if candidate {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+    }
+    let core = candidate && is_city_core(face, ix, iy);
+    CORE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 65_536 {
+            map.clear();
+        }
+        map.insert(key, core);
+    });
+    Some(core)
+}
+
+/// First real city among the 4x4 L11 tiles of an L9 tile, as far as the budget has got.
+fn city_in_l9(face: u8, ix: i32, iy: i32, budget: &mut u32) -> Option<(DVec3, f64)> {
+    for i in [5, 6, 9, 10, 0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15] {
+        let (x, y) = (ix * 4 + i % 4, iy * 4 + i / 4);
+        match is_city_core_budgeted(face, x, y, budget) {
+            Some(true) => return find_l11_city_hub(face, x, y),
+            Some(false) => {}
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Real city closest to `dir` that is not within 2 km of any of `skip`: `(unit direction, urban strength)`.
+/// Looks ~150 km around first, then around the nearest habitable plains anywhere on Earth.
+pub fn nearest_city(dir: DVec3, skip: &[DVec3]) -> Option<(DVec3, f64)> {
+    let fresh = |d: DVec3| skip.iter().all(|s| s.dist(d) * R_EARTH > 2000.0);
+    let tile_at = |k: TileKey, level: u8, dx: i32, dy: i32| {
+        let s = 2.0 / (1u32 << level) as f64;
+        let (u, v) = (-1.0 + (k.ix as f64 + 0.5 + dx as f64) * s, -1.0 + (k.iy as f64 + 0.5 + dy as f64) * s);
+        sphere_dir_to_tile_key(cube_to_sphere_dir(k.face, u, v), level)
+    };
+    let ring = |r: i32| (-r..=r).flat_map(move |y| (-r..=r).map(move |x| (x, y))).filter(move |&(x, y)| x.abs().max(y.abs()) == r);
+    let around = |d: DVec3, rings: i32| {
+        let k = sphere_dir_to_tile_key(d, 11);
+        let mut best: Option<(DVec3, f64)> = None;
+        let mut last = rings;
+        for r in 0..=rings {
+            if r > last {
+                break;
+            }
+            for (dx, dy) in ring(r) {
+                let t = tile_at(k, 11, dx, dy);
+                let mut unlimited = u32::MAX;
+                if is_city_core_budgeted(t.face, t.ix as i32, t.iy as i32, &mut unlimited) != Some(true) {
+                    continue;
+                }
+                let Some(h) = find_l11_city_hub(t.face, t.ix as i32, t.iy as i32) else { continue };
+                if fresh(h.0) && best.map_or(true, |b| h.0.dist(d) < b.0.dist(d)) {
+                    best = Some(h);
+                    // A corner tile of this ring can be farther than an edge tile of the next few
+                    last = last.min(r + r / 2 + 1);
+                }
+            }
+        }
+        best
+    };
+    around(dir, 30).or_else(|| {
+        let k = sphere_dir_to_tile_key(dir, 7);
+        (0..=64).flat_map(ring).find_map(|(dx, dy)| {
+            let t = tile_at(k, 7, dx, dy);
+            let h = find_macro_city_hub(7, t.face, t.ix as i32, t.iy as i32, &mut 1).filter(|h| h.1 >= CITY_URBAN)?;
+            around(h.0, 8)
+        })
+    })
+}
+
 /// Collect nearby L11 city hubs (`±2` macro tiles) once per L13 cell for fast concentric urban zoning.
 pub fn collect_nearby_city_hubs(key: TileKey) -> Vec<CityHubInfo> {
     let shift = key.level.saturating_sub(11);
@@ -1812,7 +2020,18 @@ pub fn collect_nearby_city_hubs(key: TileKey) -> Vec<CityHubInfo> {
         for dx in -2..=2 {
             let hx = mx + dx;
             let hy = my + dy;
-            if let Some((dir, urban)) = find_l11_city_hub(key.face, hx, hy) {
+            if let Some((dir, mut urban)) = find_l11_city_hub(key.face, hx, hy) {
+                if !is_city_core(key.face, hx, hy) {
+                    // Keep a green belt around each city, and let the remaining large hubs be towns
+                    let crowded = (-1..=1).any(|ny| (-1..=1).any(|nx| {
+                        is_city_core(key.face, hx + nx, hy + ny)
+                            && find_l11_city_hub(key.face, hx + nx, hy + ny).is_some_and(|c| c.0.dist(dir) * R_EARTH < GREEN_BELT_M)
+                    }));
+                    if crowded {
+                        continue;
+                    }
+                    urban = urban.min(TOWN_URBAN);
+                }
                 let ref_a = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
                 let east = ref_a.cross(dir).normalize();
                 let north = dir.cross(east).normalize();
@@ -2589,7 +2808,7 @@ fn emit_road_polyline(
     }
 
     // Record macro ~55m lot-fronting chords along the road for dense parcel-first building placement!
-    if kind != RoadKind::Highway {
+    if kind != RoadKind::Highway || net.in_city {
         let mut chord_start = 0usize;
         for i in 1..samples.len() {
             let is_last = i + 1 == samples.len();
@@ -2857,6 +3076,15 @@ fn trunk_corridor_passable(hd: DVec3, nd: DVec3) -> bool {
 /// Searches `±4` macro L11 tiles (`900 m .. 34 km`) so towns across valleys, hills & rivers
 /// connect via regional trunk roads & expressways wherever passable terrain exists!
 fn local_l11_hub_neighbors(face: u8, hx: i32, hy: i32, hd: DVec3) -> Vec<(i32, i32, DVec3, f64)> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static NBR_CACHE: RefCell<HashMap<(u8, i32, i32), Vec<(i32, i32, DVec3, f64)>>> =
+            RefCell::new(HashMap::with_capacity(512));
+    }
+    if let Some(hit) = NBR_CACHE.with(|c| c.borrow().get(&(face, hx, hy)).cloned()) {
+        return hit;
+    }
     let mut nbrs: Vec<(i32, i32, DVec3, f64)> = Vec::with_capacity(48);
     for dy in -4..=4 {
         for dx in -4..=4 {
@@ -2867,14 +3095,22 @@ fn local_l11_hub_neighbors(face: u8, hx: i32, hy: i32, hd: DVec3) -> Vec<(i32, i
             let ny = hy + dy;
             if let Some((nd, _)) = find_l11_city_hub(face, nx, ny) {
                 let dist_m = hd.dist(nd) * R_EARTH;
-                if dist_m > 900.0 && dist_m < 34_000.0 && trunk_corridor_passable(hd, nd) {
+                if dist_m > 900.0 && dist_m < 34_000.0 {
                     nbrs.push((nx, ny, nd, dist_m));
                 }
             }
         }
     }
     nbrs.sort_unstable_by(|a, b| a.3.total_cmp(&b.3));
-    nbrs.truncate(4);
+    // Terrain probes are the costly part: walk outward and stop at the fourth reachable town
+    let nbrs: Vec<_> = nbrs.into_iter().filter(|n| trunk_corridor_passable(hd, n.2)).take(4).collect();
+    NBR_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 4096 {
+            map.clear();
+        }
+        map.insert((face, hx, hy), nbrs.clone());
+    });
     nbrs
 }
 
@@ -2959,6 +3195,10 @@ pub fn build_cell_road_network(
     mobile: bool,
 ) -> (CellRoadNetwork, CellTerrainCache) {
     let mut net = CellRoadNetwork::empty(cell_dir);
+    net.in_city = collect_nearby_city_hubs(key).iter().any(|h| {
+        let edge = crate::skyway::city_edge(h.tier);
+        edge > 0.0 && h.dir.dist(cell_dir) * R_EARTH < edge + 300.0
+    });
     let east = net.east;
     let north = net.north;
 
@@ -3188,7 +3428,12 @@ pub fn build_cell_road_network(
     let mut edges: Vec<CityEdge> = Vec::with_capacity(48);
 
     // 2a. Generate Organic Domain-Warped Interior Junction Nodes (strictly inside THIS L13 cell!)
-    let g: usize = if mobile { 3 } else { 4 };
+    // Big cities get tighter blocks, which also survive the inter-city expressways slicing through the centre
+    let g: usize = match (net.in_city, mobile) {
+        (true, false) => 6,
+        (false, true) => 3,
+        _ => 4,
+    };
     let inner_span = half_cell_m * 0.70;
     let mut grid_idx: Vec<Option<usize>> = vec![None; g * g];
     let mut best_hub_node: Option<(usize, f64)> = None;
@@ -3777,10 +4022,14 @@ mod tests {
         let north = d0.cross(east).normalize();
 
         // 1. At 25 km radius around the city, MUST discover multiple distinct cities consistently!
-        let c0 = discover_radar_cities(d0.scale(R_EARTH + 320.0), 25_000.0, 16);
+        // (a few calls first: cities are told from towns gradually)
+        for _ in 0..40 {
+            discover_radar_cities(d0.scale(R_EARTH + 320.0), 25_000.0, 64);
+        }
+        let c0 = discover_radar_cities(d0.scale(R_EARTH + 320.0), 25_000.0, 64);
         assert!(c0.len() >= 2, "expected multiple cities in 25km radar, got {}", c0.len());
         let first_dist0 = c0[0][2];
-        assert!(first_dist0 < 5.0, "expected nearest city within 5km, got {:.2} km", first_dist0);
+        assert!(c0[0][3] >= CITY_URBAN as f32 && first_dist0 < 12.0, "expected a real city within 12km first, got {:?}", c0[0]);
 
         // 2. Move smoothly in 120m steps for 10 steps -> EVERY city well inside the radar (<18 km)
         //    MUST remain present on every single step and glide smoothly with ZERO vanishing or jumping!
@@ -3791,7 +4040,7 @@ mod tests {
                 .add(east.scale(off_m / R_EARTH))
                 .add(north.scale(off_m * 0.5 / R_EARTH))
                 .normalize();
-            let cs = discover_radar_cities(p_dir.scale(R_EARTH + 320.0), 25_000.0, 16);
+            let cs = discover_radar_cities(p_dir.scale(R_EARTH + 320.0), 25_000.0, 64);
             assert!(cs.len() >= 2, "cities disappeared on radar at step {step}!");
             for pc in prev_cities.iter().filter(|c| c[2] < 18.0) {
                 let min_move = cs
@@ -3812,6 +4061,29 @@ mod tests {
         let c_con = discover_radar_cities(d0.scale(R_EARTH + 45_000.0), 450_000.0, 16);
         assert!(c_reg.len() >= 3, "expected >= 3 cities at 120km zoom, got {}", c_reg.len());
         assert!(c_con.len() >= 3, "expected >= 3 cities at 450km zoom, got {}", c_con.len());
+    }
+
+    /// The radar's cities, the jump target and the towers actually built all agree.
+    #[test]
+    fn nearest_city_is_built_and_on_radar() {
+        for (lat, lon) in [(44.365f64, -120.595f64), (30.0434, -107.00781), (0.0, -150.0)] {
+            let (la, lo) = (lat.to_radians(), lon.to_radians());
+            let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
+            let t0 = std::time::Instant::now();
+            let (c, urban) = nearest_city(d, &[]).expect("no city found");
+            println!("({lat}, {lon}): {:.1} km away, search {:?}", c.dist(d) * R_EARTH / 1000.0, t0.elapsed());
+            assert!(urban >= CITY_URBAN);
+            let cell = crate::scatter::build_tile_scatter(sphere_dir_to_tile_key(c, 13), false);
+            let n: usize = cell.1.voxel_buildings.iter().map(|b| b.len() / 8).sum();
+            assert!(n > 60, "only {n} buildings at the city centre");
+            for _ in 0..40 {
+                discover_radar_cities(c.scale(R_EARTH + 320.0), 12_000.0, 14);
+            }
+            let r = discover_radar_cities(c.scale(R_EARTH + 320.0), 12_000.0, 14)[0];
+            assert!(r[2] < 0.05 && r[3] >= CITY_URBAN as f32, "radar shows {r:?} at a city centre");
+            let next = nearest_city(c, &[c]).unwrap().0;
+            assert!(next.dist(c) * R_EARTH > 2000.0);
+        }
     }
 
     #[test]

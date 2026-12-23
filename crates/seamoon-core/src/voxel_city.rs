@@ -15,7 +15,9 @@
 pub const VOXEL_VERTEX_STRIDE: usize = 8;
 
 /// Total number of distinct procedural voxel building archetypes.
-pub const NUM_VOXEL_ARCHETYPES: usize = 12;
+pub const NUM_VOXEL_ARCHETYPES: usize = 16;
+/// Archetypes `0..12` have a matching walk-in hero mesh; `12..16` are solid cyberpunk megastructures.
+pub const NUM_ENTERABLE_ARCHETYPES: usize = 12;
 
 /// Voxel material IDs (stored as `0.0..6.0` in vertex attribute `aMatAo.x`).
 #[repr(u8)]
@@ -67,6 +69,7 @@ pub enum RegionStyle {
     EastAsian = 3,      // White plaster, dark cedar beams, blue-grey kawara eaves (lon 95..155, lat 15..50)
     Mediterranean = 4,  // Cream/pastel stucco, vivid terracotta roofs, colonnades (|lat| < 36)
     TemperateMetro = 5, // Classic red brick, limestone, modern glass & steel (default mid-latitudes)
+    CyberNeon = 6,      // Dark steel, neon and stacked megastructures (every City & Metropolis)
 }
 
 /// Classify regional architectural style from geographic coordinates, elevation, and moisture.
@@ -178,7 +181,7 @@ pub fn pick_voxel_building(
                         (5, 11.5 + 5.0 * r_size, 9.0 + 4.5 * r_size)
                     }
                 }
-                RegionStyle::Nordic | RegionStyle::TemperateMetro => {
+                RegionStyle::Nordic | RegionStyle::TemperateMetro | RegionStyle::CyberNeon => {
                     if r_type < 0.44 {
                         // 5: Classic Pitched-Roof Family House
                         (5, 11.5 + 5.5 * r_size, 9.0 + 5.0 * r_size)
@@ -203,10 +206,42 @@ pub fn pick_voxel_building(
                 // 10: Wide Logistics Warehouse
                 (10, 28.0 + 14.0 * r_size, 11.0 + 6.5 * r_size)
             } else {
-                // 11: Twin Silo & Industrial Plant
+                        // 11: Twin Silo & Industrial Plant
                 (11, 22.0 + 10.0 * r_size, 20.0 + 14.0 * r_size)
             }
         }
+    }
+}
+
+/// Cyberpunk massing: `(archetype, width_m, height_m)`. Heights are deliberately heavy-tailed so a few
+/// supertalls punch out of a dense mid-rise carpet instead of forming a flat-topped skyline.
+pub fn pick_cyber_building(zone: UrbanZone, inner: bool, metropolis: bool, urban: f64, r_type: f64, r_size: f64) -> (usize, f64, f64) {
+    let u = ((urban - 0.30) / 0.60).clamp(0.0, 1.0);
+    let tier = if metropolis { 1.0 } else { 0.72 } * (0.70 + 0.30 * u);
+    let tail = r_size * r_size * r_size;
+    match zone {
+        UrbanZone::CommercialCore => match r_type {
+            t if t < 0.17 => (12, 25.0 + 9.0 * r_size, (130.0 + 190.0 * tail) * tier),
+            t if t < 0.30 => (0, 20.0 + 9.0 * r_size, (80.0 + 120.0 * tail) * tier),
+            t if t < 0.52 => (1, 18.0 + 9.0 * r_size, (62.0 + 130.0 * tail) * tier),
+            t if t < 0.62 => (14, 27.0 + 8.0 * r_size, (95.0 + 95.0 * tail) * tier),
+            t if t < 0.84 => (13, 15.0 + 8.0 * r_size, (44.0 + 46.0 * r_size) * tier),
+            t if t < 0.92 => (15, 30.0 + 9.0 * r_size, (58.0 + 46.0 * r_size) * tier),
+            _ => (2, 18.0 + 8.0 * r_size, 24.0 + 22.0 * r_size),
+        },
+        UrbanZone::CommercialStrip => match r_type {
+            t if t < 0.46 => (13, 13.0 + 7.0 * r_size, (30.0 + 40.0 * r_size) * tier),
+            t if t < 0.62 => (1, 16.0 + 7.0 * r_size, (38.0 + 62.0 * tail) * tier),
+            t if t < 0.80 => (3, 12.0 + 5.0 * r_size, 11.0 + 9.0 * r_size),
+            t if t < 0.94 => (2, 16.0 + 7.0 * r_size, 18.0 + 18.0 * r_size),
+            _ => (15, 26.0 + 8.0 * r_size, (44.0 + 26.0 * r_size) * tier),
+        },
+        UrbanZone::Residential => match r_type {
+            t if t < 0.55 => (13, 12.0 + 7.0 * r_size, (if inner { 26.0 } else { 17.0 } + 24.0 * r_size) * tier),
+            t if t < 0.82 => (7, 15.0 + 7.0 * r_size, 15.0 + if inner { 22.0 } else { 11.0 } * r_size),
+            _ => (3, 11.5 + 4.5 * r_size, 10.0 + 6.0 * r_size),
+        },
+        UrbanZone::Industrial => pick_voxel_building(zone, RegionStyle::CyberNeon, urban, r_type, r_size),
     }
 }
 
@@ -725,6 +760,76 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill(1, 7, 3, 13, 8, 9, VoxelMat::Roof);
             g.fill(4, 7, 5, 5, 8, 7, VoxelMat::MetalStack);
             g.fill(9, 7, 5, 10, 8, 7, VoxelMat::MetalStack);
+            g.to_mesh(2)
+        }
+
+        // 12: Megatower: blast-wall podium, cantilevered decks, split crown
+        12 => {
+            let mut g = VoxelGrid::new(14, 42, 14);
+            g.fill(0, 0, 0, 14, 2, 14, VoxelMat::Foundation);
+            g.fill_story_box(0, 2, 0, 14, 7, 14, VoxelMat::WallPrimary, VoxelMat::WallAccent, 3, 2, 1);
+            g.fill(0, 7, 0, 14, 8, 14, VoxelMat::Roof);
+            g.fill_story_box(2, 7, 2, 12, 28, 12, VoxelMat::WallPrimary, VoxelMat::WallAccent, 5, 2, 1);
+            // Offset cantilevers: each hangs over a different street
+            g.fill_story_box(1, 13, 4, 13, 16, 10, VoxelMat::WallAccent, VoxelMat::Trim, 2, 2, 1);
+            g.fill_story_box(4, 20, 1, 10, 23, 13, VoxelMat::WallAccent, VoxelMat::Trim, 2, 2, 1);
+            g.fill(1, 28, 1, 13, 29, 13, VoxelMat::Trim);
+            // Split crown with a visible slot between the halves
+            g.fill_story_box(2, 29, 2, 6, 40, 12, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            g.fill_story_box(8, 29, 2, 12, 36, 12, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
+            g.fill(6, 33, 5, 8, 34, 9, VoxelMat::MetalStack);
+            g.fill(3, 40, 5, 5, 42, 8, VoxelMat::MetalStack);
+            g.to_mesh(2)
+        }
+
+        // 13: Stacked tenement: cell-block modules shoved in and out of plane, Kowloon style
+        13 => {
+            let mut g = VoxelGrid::new(12, 22, 12);
+            g.fill(0, 0, 0, 12, 2, 12, VoxelMat::Foundation);
+            g.fill_story_box(1, 2, 1, 11, 20, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 3, 2, 1);
+            let mods: [(usize, usize, usize, usize, usize); 10] = [
+                (2, 4, 0, 3, 2), (7, 5, 0, 3, 3), (4, 10, 0, 4, 2), (1, 14, 0, 3, 2), (8, 13, 0, 3, 4),
+                (2, 6, 1, 4, 2), (7, 9, 1, 3, 3), (3, 13, 1, 3, 3), (8, 16, 1, 2, 2), (5, 3, 1, 2, 2),
+            ];
+            for &(u, y, face, w, h) in &mods {
+                let m = if (u + y) % 3 == 0 { VoxelMat::Trim } else { VoxelMat::WallAccent };
+                let near = if face == 0 { 0 } else { 11 };
+                g.fill(u, y, near, u + w, y + h, near + 1, m);
+                g.fill(near, y, 11 - u - w.min(11 - u), near + 1, y + h, 11 - u, m);
+            }
+            g.fill(1, 20, 1, 11, 21, 11, VoxelMat::Roof);
+            g.fill(2, 20, 2, 5, 22, 5, VoxelMat::WallAccent);
+            g.fill(7, 20, 6, 10, 22, 9, VoxelMat::MetalStack);
+            g.to_mesh(2)
+        }
+
+        // 14: Unequal twin towers tied together by three enclosed bridges
+        14 => {
+            let mut g = VoxelGrid::new(14, 32, 14);
+            g.fill(0, 0, 0, 14, 2, 14, VoxelMat::Foundation);
+            g.fill_story_box(0, 2, 2, 14, 5, 12, VoxelMat::WallAccent, VoxelMat::Trim, 3, 2, 1);
+            g.fill_story_box(0, 5, 3, 5, 30, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 4, 2, 1);
+            g.fill_story_box(9, 5, 3, 14, 24, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 4, 2, 1);
+            for y in [10, 16, 21] {
+                g.fill(5, y, 5, 9, y + 2, 9, VoxelMat::Window);
+                g.fill(5, y, 5, 9, y + 1, 9, VoxelMat::Trim);
+            }
+            g.fill(1, 30, 5, 4, 32, 8, VoxelMat::MetalStack);
+            g.fill(10, 24, 5, 13, 26, 9, VoxelMat::MetalStack);
+            g.to_mesh(2)
+        }
+
+        // 15: Terraced arcology: stepped decks spiralling around a core
+        15 => {
+            let mut g = VoxelGrid::new(16, 22, 16);
+            g.fill(0, 0, 0, 16, 2, 16, VoxelMat::Foundation);
+            g.fill_story_box(0, 2, 0, 16, 7, 16, VoxelMat::WallPrimary, VoxelMat::WallAccent, 4, 2, 1);
+            let tiers = [(0, 7, 3, 13, 11, 16), (3, 11, 3, 16, 14, 14), (3, 14, 1, 13, 17, 12), (5, 17, 4, 11, 20, 10)];
+            for &(x0, y0, z0, x1, y1, z1) in &tiers {
+                g.fill_story_box(x0, y0, z0, x1, y1, z1, VoxelMat::WallPrimary, VoxelMat::WallAccent, 4, 2, 1);
+                g.fill(x0, y1 - 1, z0, x1, y1, z1, VoxelMat::Trim);
+            }
+            g.fill(7, 20, 6, 9, 22, 8, VoxelMat::MetalStack);
             g.to_mesh(2)
         }
 

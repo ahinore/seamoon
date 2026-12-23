@@ -17,21 +17,25 @@ use seamoon_core::road_net::SurfaceHit;
 use seamoon_core::terrain::{MAX_ELEV, R_EARTH};
 use seamoon_core::tiles::{build_moon_fallback_mesh, BodyKind, TileKey, TERRAIN_STRIDE_FLOATS};
 use web_sys::{
-    WebGl2RenderingContext as GL, WebGlBuffer, WebGlProgram, WebGlUniformLocation,
+    WebGl2RenderingContext as GL, WebGlBuffer, WebGlProgram, WebGlTexture, WebGlUniformLocation,
     WebGlVertexArrayObject,
 };
 
 use crate::atmosphere::AtmosphereLuts;
 use crate::dust::DustParticleSystem;
 use crate::gl_utils::{
+    build_sign_atlas,
     bind_ubo_block, create_empty_vao, init_clip_control, link_program, probe_float_caps,
     update_f32_buffer_sub, upload_f32_buffer, upload_u16_buffer, ColorRenderTarget, FloatCaps,
     LdrRenderTarget, RgbaRenderTarget, SceneRenderTarget,
 };
-use crate::gpu_scatter::GpuScatterSystem;
+use crate::jobs::{JobKind, JobQueue};
+use seamoon_core::jobs::{decode_cell, decode_tile};
+use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart, ViewCull};
 use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
 use crate::shaders::{
+    aerial_fs,
     actor_fs, actor_vs, bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, dust_fs,
     dust_vs, earth_fs, earth_vs, grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs,
     present_sharpen_fs, prop_fs, prop_vs, road_fs, road_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs,
@@ -118,6 +122,8 @@ fn halton(mut index: u32, base: u32) -> f32 {
     r
 }
 
+pub const FOV_Y: f64 = std::f64::consts::FRAC_PI_3;
+
 pub struct RenderStats {
     pub earth_tiles: usize,
     pub earth_tris: usize,
@@ -173,7 +179,14 @@ pub struct WebGlRenderer {
     atmo_luts: AtmosphereLuts,
     empty_vao: WebGlVertexArrayObject,
     frame_ubo: WebGlBuffer,
-    ubo_data: [f32; 52],
+    ubo_data: [f32; 56],
+    /// Aerial-perspective froxel atlas: 16 depth slices of 64x48, in-scatter below / transmittance above.
+    ap_rt: RgbaRenderTarget,
+    ap_prog: WebGlProgram,
+    sign_atlas: WebGlTexture,
+    u_road_offset: Option<WebGlUniformLocation>,
+    u_prop_offset: Option<WebGlUniformLocation>,
+    u_sea_wave: Option<WebGlUniformLocation>,
     city_light_ubo: WebGlBuffer,
     city_light_ubo_data: [f32; 132],
 
@@ -187,6 +200,7 @@ pub struct WebGlRenderer {
     hero_glass_prog: WebGlProgram,
     road_prog: WebGlProgram,
     prop_prog: WebGlProgram,
+    structures: crate::gpu_structures::GpuStructures,
     actor_prog: WebGlProgram,
     dust_prog: WebGlProgram,
     grass_prog: WebGlProgram,
@@ -206,6 +220,9 @@ pub struct WebGlRenderer {
     u_moon_morph: Option<WebGlUniformLocation>,
     u_tree_lod: Option<WebGlUniformLocation>,
     u_tree_impostor: Option<WebGlUniformLocation>,
+    u_tree_reach: Option<WebGlUniformLocation>,
+    /// Photographs of the 3D trees: surface and normal atlas.
+    tree_atlas: [WebGlTexture; 2],
     u_bldg_lod: Option<WebGlUniformLocation>,
     u_bldg_far: Option<WebGlUniformLocation>,
     u_bldg_hero_fade: Option<WebGlUniformLocation>,
@@ -230,6 +247,7 @@ pub struct WebGlRenderer {
     moon_gpu: GpuTileLayer,
     earth_centers: HashMap<TileKey, DVec3>,
     scatter: GpuScatterSystem,
+    pub jobs: JobQueue,
     grass: GpuGrassField,
     dust: DustParticleSystem,
 
@@ -237,6 +255,29 @@ pub struct WebGlRenderer {
     _moon_fb_vbo: WebGlBuffer,
     _moon_fb_ibo: WebGlBuffer,
     moon_fb_count: i32,
+}
+
+/// Eight deep-water swell components as `(k.xyz [rad/m], phase)`. Wave vectors are snapped to the
+/// 4096 m origin-mod lattice so phases never jump when the floating origin wraps.
+fn sea_wave_uniforms(sim: &FlightSim, up: DVec3) -> [f32; 32] {
+    const LAMBDA: [f64; 8] = [96.0, 61.0, 41.0, 27.0, 17.0, 11.0, 7.0, 4.3];
+    const ANGLE: [f64; 8] = [0.0, 0.35, -0.45, 0.7, -0.2, 1.0, -0.9, 0.3];
+    let refa = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::new(1.0, 0.0, 0.0) };
+    let east = refa.cross(up).normalize();
+    let north = up.cross(east);
+    let q = std::f64::consts::TAU / 4096.0;
+    let mut out = [0.0f32; 32];
+    for i in 0..8 {
+        let (s, c) = (0.607 + ANGLE[i]).sin_cos();
+        let k = east.scale(c).add(north.scale(s)).scale(std::f64::consts::TAU / LAMBDA[i]);
+        let snap = |v: f64| (v / q).round() * q;
+        let omega = (9.81 * std::f64::consts::TAU / LAMBDA[i]).sqrt();
+        out[i * 4] = snap(k.x) as f32;
+        out[i * 4 + 1] = snap(k.y) as f32;
+        out[i * 4 + 2] = snap(k.z) as f32;
+        out[i * 4 + 3] = (sim.sim_time * omega).rem_euclid(std::f64::consts::TAU) as f32;
+    }
+    out
 }
 
 impl WebGlRenderer {
@@ -300,6 +341,7 @@ impl WebGlRenderer {
         let hero_glass_prog = link_program(&gl, &hero_vs_src, &hero_glass_fs(), "hero_glass")?;
         let road_prog = link_program(&gl, &road_vs(), &road_fs(), "roads")?;
         let prop_prog = link_program(&gl, &prop_vs(), &prop_fs(), "street_props")?;
+        let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
         let dust_prog = link_program(&gl, &dust_vs(), &dust_fs(), "tire_dust")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
@@ -307,17 +349,18 @@ impl WebGlRenderer {
         let bloom_down_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_down_fs(), "bloom_down")?;
         let bloom_up_prog = link_program(&gl, FULLSCREEN_TRI_VS, &bloom_up_fs(), "bloom_up")?;
         let composite_prog = link_program(&gl, FULLSCREEN_TRI_VS, &composite_fs(), "composite")?;
+        let ap_prog = link_program(&gl, FULLSCREEN_TRI_VS, &aerial_fs(), "aerial_froxels")?;
         let taa_prog = link_program(&gl, FULLSCREEN_TRI_VS, &taa_fs(), "taa")?;
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
             &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
-            &composite_prog, &taa_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
         for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &actor_prog] {
@@ -335,19 +378,22 @@ impl WebGlRenderer {
         set_samplers(&earth_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
-        set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&structure_prog, &[("uShadowMap", 6), ("uSignAtlas", 9)]);
+        let structures = crate::gpu_structures::GpuStructures::new(&gl, structure_prog);
+        set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uTreeSurf", 11), ("uTreeNorm", 12)]);
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&hero_bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&hero_glass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
         set_samplers(&road_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        set_samplers(&prop_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&ap_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
+        set_samplers(&prop_prog, &[("uSignAtlas", 9), ("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
         set_samplers(&bloom_down_prog, &[("uSrcTex", 8)]);
         set_samplers(&bloom_up_prog, &[("uSrcTex", 8)]);
-        set_samplers(&composite_prog, &[
+        set_samplers(&composite_prog, &[("uAerialTex", 10),
             ("uTransmittanceLut", 0),
             ("uMultiScatterLut", 1),
             ("uSkyViewLut", 2),
@@ -368,12 +414,16 @@ impl WebGlRenderer {
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
         let u_tree_lod = gl.get_uniform_location(&tree_prog, "uLodParams");
         let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
+        let u_tree_reach = gl.get_uniform_location(&tree_prog, "uTreeReach");
         let u_bldg_lod = gl.get_uniform_location(&bldg_prog, "uBldgLod");
         let u_bldg_far = gl.get_uniform_location(&bldg_prog, "uFarMode");
         let u_bldg_hero_fade = gl.get_uniform_location(&bldg_prog, "uHeroFade");
         let u_hero_bldg_far = gl.get_uniform_location(&hero_bldg_prog, "uFarMode");
         let u_hero_bldg_fade = gl.get_uniform_location(&hero_bldg_prog, "uHeroFade");
         let u_hero_glass_fade = gl.get_uniform_location(&hero_glass_prog, "uHeroFade");
+        let u_prop_offset = gl.get_uniform_location(&prop_prog, "uCellOffset");
+        let u_road_offset = gl.get_uniform_location(&road_prog, "uCellOffset");
+        let u_sea_wave = gl.get_uniform_location(&sea_prog, "uWave");
         let u_prop_fade = gl.get_uniform_location(&prop_prog, "uFadeRange");
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
@@ -384,7 +434,9 @@ impl WebGlRenderer {
         let u_present_sharpness = gl.get_uniform_location(&present_prog, "uSharpness");
 
         let frame_ubo = gl.create_buffer().ok_or("create_buffer FrameUBO failed")?;
-        let ubo_data = [0.0f32; 52];
+        let ap_rt = RgbaRenderTarget::new(&gl, 1024, 96, &caps)?;
+        let sign_atlas = build_sign_atlas(&gl, &seamoon_core::neon_city::SIGN_WORDS)?;
+        let ubo_data = [0.0f32; 56];
         upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &frame_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 0, Some(&frame_ubo));
 
@@ -411,7 +463,8 @@ impl WebGlRenderer {
             res: s_res,
             tau_px: if mobile { 11.0 } else { 7.0 },
             cap_px: if mobile { 1350.0 } else { 880.0 },
-            max_level: 13,
+            // Deep enough for ~4 m vertex spacing around the camera: the swell is real displaced geometry
+            max_level: if mobile { 15 } else { 17 },
             cache_limit: if mobile { 200 } else { 340 },
             build_budget_per_frame: if mobile { 6 } else { 10 },
             min_split_k: 0.0,
@@ -432,6 +485,7 @@ impl WebGlRenderer {
         let sea_gpu = GpuTileLayer::new(&gl, BodyKind::Sea, s_res)?;
         let moon_gpu = GpuTileLayer::new(&gl, BodyKind::Moon, m_res)?;
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
+        let tree_atlas = crate::tree_impostors::photograph_trees(&gl, &scatter.broadleafs, &scatter.conifers)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
         let dust = DustParticleSystem::new(&gl, mobile)?;
 
@@ -487,6 +541,12 @@ impl WebGlRenderer {
             empty_vao,
             frame_ubo,
             ubo_data,
+            ap_rt,
+            ap_prog,
+            sign_atlas,
+            u_road_offset,
+            u_prop_offset,
+            u_sea_wave,
             city_light_ubo,
             city_light_ubo_data,
             sky_prog,
@@ -499,6 +559,7 @@ impl WebGlRenderer {
             hero_glass_prog,
             road_prog,
             prop_prog,
+            structures,
             actor_prog,
             dust_prog,
             grass_prog,
@@ -517,6 +578,8 @@ impl WebGlRenderer {
             u_moon_morph,
             u_tree_lod,
             u_tree_impostor,
+            u_tree_reach,
+            tree_atlas,
             u_bldg_lod,
             u_bldg_far,
             u_bldg_hero_fade,
@@ -539,6 +602,7 @@ impl WebGlRenderer {
             moon_gpu,
             earth_centers: HashMap::with_capacity(256),
             scatter,
+            jobs: JobQueue::default(),
             grass,
             dust,
             moon_fb_vao,
@@ -548,6 +612,31 @@ impl WebGlRenderer {
         };
         r.preseed_roots()?;
         Ok(r)
+    }
+
+    /// Upload finished worker results, a few per frame so a burst never costs a visible hitch.
+    fn accept_results(&mut self) -> Result<(), String> {
+        let gl = &self.gl;
+        for (kind, k, bytes) in self.jobs.take_ready() {
+            let (gpu, lod) = match kind {
+                JobKind::Cell => {
+                    // SAFETY: only this binary's `run_job` produces results
+                    self.scatter.insert_cell(k, unsafe { decode_cell(&bytes) });
+                    continue;
+                }
+                JobKind::Earth => (&mut self.earth_gpu, &mut self.earth_lod),
+                JobKind::Sea => (&mut self.sea_gpu, &mut self.sea_lod),
+                JobKind::Moon => (&mut self.moon_gpu, &mut self.moon_lod),
+            };
+            // SAFETY: as above
+            let built = unsafe { decode_tile(&bytes) };
+            if kind == JobKind::Earth {
+                self.earth_centers.insert(k, built.center);
+            }
+            gpu.upload(gl, k, built)?;
+            lod.mark_resident(k);
+        }
+        Ok(())
     }
 
     fn preseed_roots(&mut self) -> Result<(), String> {
@@ -621,7 +710,7 @@ impl WebGlRenderer {
         let w = self.scene_rt.width;
         let h = self.scene_rt.height;
         let aspect = (w as f64) / (h as f64).max(1.0);
-        let fov_y = 60.0f64.to_radians();
+        let fov_y = FOV_Y;
 
         let cam_rel = sim.cam_rel();
         let right = sim.cam_right();
@@ -651,6 +740,8 @@ impl WebGlRenderer {
         let moon_alt_km = ((cam_moon.len() - R_MOON) * 0.001) as f32;
         let near_moon = sim.on_moon || cam_moon.len() < 18.0e6;
 
+        self.accept_results()?;
+        let gl = &self.gl;
         let t_m0 = js_sys::Date::now();
         let moon_plan = if cam_moon.len() < 80.0e6 {
             Some(self.moon_lod.update_with_lookahead(
@@ -663,6 +754,10 @@ impl WebGlRenderer {
         if let Some(mp) = &moon_plan {
             self.moon_gpu.evict(gl, &mp.evicted);
             for (idx, &(k, _)) in mp.build_queue.iter().enumerate() {
+                if self.jobs.is_async() {
+                    self.jobs.request(JobKind::Moon, k, self.moon_gpu.res);
+                    continue;
+                }
                 if idx >= 4 || (idx > 0 && (js_sys::Date::now() - t0) >= 4.0) {
                     break;
                 }
@@ -688,6 +783,10 @@ impl WebGlRenderer {
         }
         if !near_moon {
             for (idx, &(k, _)) in earth_plan.build_queue.iter().enumerate() {
+                if self.jobs.is_async() {
+                    self.jobs.request(JobKind::Earth, k, self.earth_gpu.res);
+                    continue;
+                }
                 if idx >= max_earth_builds || (idx > 0 && (js_sys::Date::now() - t0) >= build_budget_ms) {
                     break;
                 }
@@ -710,6 +809,10 @@ impl WebGlRenderer {
         if !near_moon && earth_alt_km < 140.0 {
             let min_sea_guaranteed = if in_voyage { 1 } else { 2 };
             for (idx, &(k, _)) in sea_plan.build_queue.iter().enumerate() {
+                if self.jobs.is_async() {
+                    self.jobs.request(JobKind::Sea, k, self.sea_gpu.res);
+                    continue;
+                }
                 // Guarantee at least 1-2 sea tiles per frame so ocean NEVER starves behind Earth LOD refinement!
                 if idx >= max_sea_builds || (idx >= min_sea_guaranteed && (js_sys::Date::now() - t0) >= build_budget_ms) {
                     break;
@@ -725,8 +828,9 @@ impl WebGlRenderer {
         // Never stack a new scatter cell build on top of heavy terrain tile builds on the same frame!
         let t_sc0 = js_sys::Date::now();
         let allow_new_scatter = !in_voyage
-            && (earth_built + sea_built) <= 1
-            && (js_sys::Date::now() - t0) < build_budget_ms;
+            // ...but let one cell through every few frames so cities don't wait for all terrain to settle
+            && ((earth_built + sea_built) <= 1 || self.taa_frame % 4 == 0)
+            && ((js_sys::Date::now() - t0) < build_budget_ms || self.taa_frame % 4 == 0);
         let scatter_built = if !sim.on_moon && earth_alt_km < 24.0 {
             self.scatter.prepare_frame(
                 gl,
@@ -736,12 +840,14 @@ impl WebGlRenderer {
                 fwd,
                 self.quality,
                 allow_new_scatter,
+                &mut self.jobs,
             )
         } else {
             self.scatter.clear_frame();
             0
         };
         // Update 1-draw-call 3D wind-animated grass ring + live voxel traffic/trains/pedestrians & tire dust!
+        self.structures.update(gl, sim);
         self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality);
         self.scatter.prepare_actors(gl, sim, earth_alt_km);
         self.dust.update(gl, sim);
@@ -821,6 +927,12 @@ impl WebGlRenderer {
             underwater_depth,
             1.0,
         ]);
+        // Haze sits on the ground: follow it smoothly so rooftops passing below don't make the layer jump
+        let ground_km = earth_alt_km - (sim.agl_m as f32) * 0.001;
+        let c = &mut self.scatter.city;
+        c[1] = if (ground_km - c[1]).abs() > 0.3 { ground_km } else { c[1] + (ground_km - c[1]) * 0.03 };
+        let city = self.scatter.city;
+        self.ubo_data[52..56].copy_from_slice(&[if sim.on_moon { 0.0 } else { city[0] }, city[1], 0.0, 0.0]);
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.frame_ubo, &self.ubo_data);
 
         // 3a. Upload Dynamic 3D City Night Light UBO (up to 16 nearest streetlamps & neon signs around camera!)
@@ -858,6 +970,7 @@ impl WebGlRenderer {
             moon_plan.as_ref().map(|m| m.draw_morph_range.as_slice()),
             &self.moon_gpu,
             &self.scatter,
+            &self.structures,
             self.quality,
         );
 
@@ -883,6 +996,27 @@ impl WebGlRenderer {
         gl.active_texture(GL::TEXTURE6);
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.shadows.depth_tex));
 
+        // 3c. Aerial-perspective froxels: ~98k cheap pixels replace a per-pixel ray integration in the composite
+        gl.active_texture(GL::TEXTURE9);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.sign_atlas));
+        gl.active_texture(GL::TEXTURE11);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.tree_atlas[0]));
+        gl.active_texture(GL::TEXTURE12);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.tree_atlas[1]));
+        gl.active_texture(GL::TEXTURE10);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        if self.atmo_enabled && earth_alt_km <= 80.0 {
+            gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.ap_rt.fbo));
+            gl.viewport(0, 0, self.ap_rt.width, self.ap_rt.height);
+            gl.disable(GL::DEPTH_TEST);
+            gl.disable(GL::CULL_FACE);
+            gl.use_program(Some(&self.ap_prog));
+            gl.bind_vertex_array(Some(&self.empty_vao));
+            gl.draw_arrays(GL::TRIANGLES, 0, 3);
+            draw_calls += 1;
+        }
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.ap_rt.color_tex));
+
         // 4. Scene Pass -> R11F_G11F_B10F HDR + Depth32F FBO
         gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.scene_rt.fbo));
         gl.viewport(0, 0, w, h);
@@ -906,37 +1040,13 @@ impl WebGlRenderer {
         gl.enable(GL::CULL_FACE);
         gl.cull_face(GL::BACK);
 
-        // 4b. Earth Terrain Tiles (front-to-back! Pull distant Earth inside Forward-Z far plane when on Moon!)
-        gl.use_program(Some(&self.earth_prog));
-        let earth_dist = sim.origin.len();
-        let earth_scale = if !self.reversed_z && sim.on_moon && earth_dist > eff_far * 0.45 {
-            (eff_far * 0.78) / earth_dist
-        } else {
-            1.0
-        };
-        gl.uniform1f(self.u_earth_scale.as_ref(), earth_scale as f32);
-        let mut earth_drawn = 0usize;
-        for (idx, &(key, _)) in earth_plan.draw_list.iter().enumerate() {
-            if let Some(tile) = self.earth_gpu.tiles.get(&key) {
-                if !tile.drawable { continue; }
-                let rel = tile.center.sub(sim.origin).scale(earth_scale);
-                gl.uniform3f(self.u_earth_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
-                let tm = earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0);
-                let mr = earth_plan.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
-                let es = earth_scale as f32;
-                gl.uniform3f(self.u_earth_morph.as_ref(), tm, mr[0] * es, mr[1] * es);
-                gl.bind_vertex_array(Some(&tile.vao));
-                gl.draw_elements_with_i32(GL::TRIANGLES, self.earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
-                earth_drawn += 1;
-                draw_calls += 1;
-            }
-        }
-
         // 4c. 2-Tier Multi-Species Instanced Forest (Near Branching Conifers + Broadleafs + Far 4-Tri Impostors!)
         if self.scatter.total_tree_count() > 0 {
             let (fade_in, fade_out) = GpuScatterSystem::near_lod_dist(self.mobile, self.quality);
             gl.disable(GL::CULL_FACE);
             gl.use_program(Some(&self.tree_prog));
+            let reach = GpuScatterSystem::max_scatter_dist(self.mobile, self.quality) as f32 * self.scatter.tree_reach;
+            gl.uniform1f(self.u_tree_reach.as_ref(), reach);
 
             // Near/Mid Tier: Detailed 3D branching trees (crossfading smoothly out across fade_in..fade_out!)
             if self.scatter.conifers.inst_count > 0 || self.scatter.broadleafs.inst_count > 0 {
@@ -966,14 +1076,14 @@ impl WebGlRenderer {
                 }
             }
 
-            // Far Forest Canopy Tier: Ultra-light 4-tri crossed impostors blanketing distant mountainsides!
+            // Far trees: camera-facing photographs of the same 3D trees
             if self.scatter.impostors.inst_count > 0 {
                 gl.uniform4f(self.u_tree_lod.as_ref(), fade_in, fade_out, 0.0, 0.0);
                 gl.uniform1f(self.u_tree_impostor.as_ref(), 1.0);
                 gl.bind_vertex_array(Some(&self.scatter.impostors.vao));
                 gl.draw_elements_instanced_with_i32(
                     GL::TRIANGLES,
-                    self.scatter.impostors.index_count,
+                    seamoon_core::scatter::IMPOSTOR_QUAD_INDICES as i32,
                     GL::UNSIGNED_SHORT,
                     0,
                     self.scatter.impostors.inst_count,
@@ -1000,46 +1110,19 @@ impl WebGlRenderer {
             gl.enable(GL::CULL_FACE);
         }
 
-        // 4d0. Single-Draw-Call Batched 3D Organic Streets, Inter-City Expressways & River Viaduct Bridges!
-        if self.scatter.roads.index_count > 0 {
-            gl.use_program(Some(&self.road_prog));
-            gl.bind_vertex_array(Some(&self.scatter.roads.vao));
-            gl.draw_elements_with_i32(
-                GL::TRIANGLES,
-                self.scatter.roads.index_count,
-                GL::UNSIGNED_INT,
-                0,
-            );
-            draw_calls += 1;
-        }
-
-        // 4d0b. Single-Draw-Call Batched 3D Streetscape Props + Long-Range Iconic Landmarks, Ports, Ships & Smokestacks!
-        if self.scatter.props.index_count > 0 || self.scatter.landmarks.index_count > 0 {
-            gl.use_program(Some(&self.prop_prog));
-            if self.scatter.props.index_count > 0 {
-                let (p0, p1) = if self.mobile { (210.0, 280.0) } else { (340.0, 440.0) };
-                gl.uniform2f(self.u_prop_fade.as_ref(), p0, p1);
-                gl.bind_vertex_array(Some(&self.scatter.props.vao));
-                gl.draw_elements_with_i32(
-                    GL::TRIANGLES,
-                    self.scatter.props.index_count,
-                    GL::UNSIGNED_INT,
-                    0,
-                );
-                draw_calls += 1;
-            }
-            if self.scatter.landmarks.index_count > 0 {
-                let (l0, l1) = if self.mobile { (6800.0, 9200.0) } else { (10500.0, 13800.0) };
-                gl.uniform2f(self.u_prop_fade.as_ref(), l0, l1);
-                gl.bind_vertex_array(Some(&self.scatter.landmarks.vao));
-                gl.draw_elements_with_i32(
-                    GL::TRIANGLES,
-                    self.scatter.landmarks.index_count,
-                    GL::UNSIGNED_INT,
-                    0,
-                );
-                draw_calls += 1;
-            }
+        // 4d0. Static per-cell meshes: streets & viaducts, streetscape props, landmarks, neon megastructures
+        let view = ViewCull::new(cam_rel, right, cam_up, fwd, fov_y, aspect);
+        gl.use_program(Some(&self.road_prog));
+        draw_calls += self.scatter.draw_cells(gl, CellLayer::Roads, self.u_road_offset.as_ref(), 9500.0, Some(&view));
+        gl.use_program(Some(&self.prop_prog));
+        for (layer, near, far) in [
+            (CellLayer::Props, 340.0, 440.0),
+            (CellLayer::Landmarks, 10_500.0, 13_800.0),
+            (CellLayer::Neon, 1500.0, 1900.0),
+        ] {
+            let s = if self.mobile { 0.65 } else { 1.0 };
+            gl.uniform2f(self.u_prop_fade.as_ref(), near * s, far * s);
+            draw_calls += self.scatter.draw_cells(gl, layer, self.u_prop_offset.as_ref(), far as f64 * s as f64, Some(&view));
         }
 
         // 4d0c. Instanced Living-City Voxel Cars, Buses, Trucks, Multi-Car Trains, Walking Pedestrians
@@ -1066,20 +1149,13 @@ impl WebGlRenderer {
         // Tier-1 (< 1.8km): 12 greedy-meshed voxel archetypes | Tier-2 (1.5..9.5km): 1-draw-call skyline!
         if self.scatter.total_building_count() > 0 {
             let (h_in, h_out) = GpuScatterSystem::hero_lod_dist(self.mobile, self.quality);
-            if self.scatter.hero_buildings.opaque_index_count > 0 {
+            if self.scatter.hero_buildings.count() > 0 {
                 gl.use_program(Some(&self.hero_bldg_prog));
                 gl.uniform1f(self.u_hero_bldg_far.as_ref(), -1.0); // complementary IGN mask `[1 - heroAlpha, 1)`!
                 gl.uniform2f(self.u_hero_bldg_fade.as_ref(), h_in, h_out);
-                gl.bind_vertex_array(Some(&self.scatter.hero_buildings.opaque_vao));
-                gl.draw_elements_with_i32(
-                    GL::TRIANGLES,
-                    self.scatter.hero_buildings.opaque_index_count,
-                    GL::UNSIGNED_INT,
-                    0,
-                );
-                draw_calls += 1;
+                draw_calls += self.scatter.hero_buildings.draw(gl, HeroPart::Opaque, Some(&view), None);
             }
-            let (b_in, b_out) = GpuScatterSystem::near_bldg_lod_dist(self.mobile, self.quality);
+            let (b_in, b_out) = self.scatter.bldg_lod();
             gl.use_program(Some(&self.bldg_prog));
             if self.scatter.near_building_count() > 0 {
                 gl.uniform4f(self.u_bldg_lod.as_ref(), 0.0, 0.0, b_in, b_out);
@@ -1113,26 +1189,48 @@ impl WebGlRenderer {
                 );
                 draw_calls += 1;
             }
-            // Translucent see-through architectural glass panes for Tier-0 Enterable Hero Buildings (1 draw call!)
-            if self.scatter.hero_buildings.glass_index_count > 0 {
-                gl.enable(GL::BLEND);
-                gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
-                gl.depth_mask(false);
-                gl.disable(GL::CULL_FACE);
-                gl.use_program(Some(&self.hero_glass_prog));
-                gl.uniform2f(self.u_hero_glass_fade.as_ref(), h_in, h_out);
-                gl.bind_vertex_array(Some(&self.scatter.hero_buildings.glass_vao));
-                gl.draw_elements_with_i32(
-                    GL::TRIANGLES,
-                    self.scatter.hero_buildings.glass_index_count,
-                    GL::UNSIGNED_INT,
-                    0,
-                );
+        }
+
+        // 4b. Earth Terrain Tiles, after all opaque city geometry so towers occlude the costly ground shading (front-to-back! Pull distant Earth inside Forward-Z far plane when on Moon!)
+        gl.use_program(Some(&self.earth_prog));
+        let earth_dist = sim.origin.len();
+        let earth_scale = if !self.reversed_z && sim.on_moon && earth_dist > eff_far * 0.45 {
+            (eff_far * 0.78) / earth_dist
+        } else {
+            1.0
+        };
+        gl.uniform1f(self.u_earth_scale.as_ref(), earth_scale as f32);
+        let mut earth_drawn = 0usize;
+        for (idx, &(key, _)) in earth_plan.draw_list.iter().enumerate() {
+            if let Some(tile) = self.earth_gpu.tiles.get(&key) {
+                if !tile.drawable { continue; }
+                let rel = tile.center.sub(sim.origin).scale(earth_scale);
+                if !view.sees(rel, tile.radius * earth_scale) { continue; }
+                gl.uniform3f(self.u_earth_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                let tm = earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0);
+                let mr = earth_plan.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
+                let es = earth_scale as f32;
+                gl.uniform3f(self.u_earth_morph.as_ref(), tm, mr[0] * es, mr[1] * es);
+                gl.bind_vertex_array(Some(&tile.vao));
+                gl.draw_elements_with_i32(GL::TRIANGLES, self.earth_gpu.index_count, GL::UNSIGNED_SHORT, 0);
+                earth_drawn += 1;
                 draw_calls += 1;
-                gl.enable(GL::CULL_FACE);
-                gl.depth_mask(true);
-                gl.disable(GL::BLEND);
             }
+        }
+
+        // Translucent see-through glass panes of the enterable buildings
+        if self.scatter.hero_buildings.count() > 0 {
+            let (h_in, h_out) = GpuScatterSystem::hero_lod_dist(self.mobile, self.quality);
+            gl.enable(GL::BLEND);
+            gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            gl.disable(GL::CULL_FACE);
+            gl.use_program(Some(&self.hero_glass_prog));
+            gl.uniform2f(self.u_hero_glass_fade.as_ref(), h_in, h_out);
+            draw_calls += self.scatter.hero_buildings.draw(gl, HeroPart::Glass, Some(&view), None);
+            gl.enable(GL::CULL_FACE);
+            gl.depth_mask(true);
+            gl.disable(GL::BLEND);
         }
 
         // 4e. Spherical Ocean Tiles (skip from high orbit >140 km where earth_fs renders smooth orbital ocean + sun glint + clouds with ZERO mesh sagitta grid!)
@@ -1142,10 +1240,12 @@ impl WebGlRenderer {
                 gl.disable(GL::CULL_FACE);
             }
             gl.use_program(Some(&self.sea_prog));
+            gl.uniform4fv_with_f32_array(self.u_sea_wave.as_ref(), &sea_wave_uniforms(sim, earth_up));
             for &(key, _) in &sea_plan.draw_list {
                 if let Some(tile) = self.sea_gpu.tiles.get(&key) {
                     if !tile.drawable { continue; }
                     let rel = tile.center.sub(sim.origin);
+                    if !view.sees(rel, tile.radius) { continue; }
                     gl.uniform3f(self.u_sea_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                     gl.bind_vertex_array(Some(&tile.vao));
                     gl.draw_elements_with_i32(GL::TRIANGLES, self.sea_gpu.index_count, GL::UNSIGNED_SHORT, 0);
@@ -1156,6 +1256,9 @@ impl WebGlRenderer {
             gl.enable(GL::CULL_FACE);
         }
 
+        // 4e'. Space stations & lunar cities, ahead of the regolith they hide
+        draw_calls += self.structures.draw(gl, sim);
+
         // 4f. Moon (high-detail tiles near Moon + global fallback sphere)
         gl.use_program(Some(&self.moon_prog));
         gl.uniform1f(self.u_moon_scale.as_ref(), 1.0);
@@ -1165,6 +1268,7 @@ impl WebGlRenderer {
                 if let Some(tile) = self.moon_gpu.tiles.get(&key) {
                     if !tile.drawable { continue; }
                     let rel = sim.moon_center.add(tile.center).sub(sim.origin);
+                    if !view.sees(rel, tile.radius) { continue; }
                     gl.uniform3f(self.u_moon_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                     let tm = mp.draw_morph.get(idx).copied().unwrap_or(1.0);
                     let mr = mp.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
@@ -1367,8 +1471,8 @@ impl WebGlRenderer {
         })
     }
 
-    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3) {
-        self.scatter.ensure_local_collider_cells(pos_abs);
+    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3, must_have_ground: bool) {
+        self.scatter.ensure_local_collider_cells(pos_abs, must_have_ground, &mut self.jobs);
     }
 
     pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {

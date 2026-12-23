@@ -219,6 +219,32 @@ pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     land * land_elev + (1.0 - land) * ocean
 }
 
+/// Rivers strictly flow in lowland/valley floors and NEVER climb uphill across high mountain ridges!
+fn river_surface(river: f64, h: f64, slope: f64) -> f64 {
+    let elev_river_gate = 1.0 - smoothstep(210.0, 420.0, h);
+    // Steep ground narrows a river to a thin stream, except in the last metres above the sea: there the bed
+    // dips under the tide, and pinching the water off would leave a bar of dry sand across the mouth
+    let slope_pinch = smoothstep(0.025, 0.10, slope) * smoothstep(3.0, 16.0, h);
+    let thin_stream = smoothstep(0.72, 0.96, river);
+    clamp01(
+        (river * (1.0 - slope_pinch) + thin_stream * slope_pinch * (1.0 - smoothstep(0.11, 0.22, slope)))
+            * elev_river_gate,
+    )
+}
+
+/// River water around sea level, continued out over the drowned channel, so the sea can take over from the
+/// river without a seam. Agrees with `terrain_features().river` above the waterline.
+pub fn river_mouth(x: f64, y: f64, z: f64, h: f64) -> f64 {
+    if !(-70.0..12.0).contains(&h) {
+        return 0.0;
+    }
+    let c_raw = grad_fbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, 0.0, 0.0);
+    let land = smoothstep(0.05, 0.13, c_raw + coastal_breakup(x, y, z, c_raw, 0.0));
+    let rc = sample_river_and_canyon(x, y, z, land, h.max(2.0), terrain_moisture(x, y, z), 0.0);
+    // Thins out over the deepening channel, so the river never ends at a line
+    river_surface(rc.river, h, 0.0) * (1.0 - smoothstep(30.0, 70.0, -h))
+}
+
 pub fn terrain_features(
     x: f64, y: f64, z: f64,
     h: f64,
@@ -271,17 +297,8 @@ pub fn terrain_features(
         forest = clamp01(woodland * moist_gate * slope_gate * alt_gate * clear_city * clear_river);
     }
 
-    // Rivers strictly flow in lowland/valley floors and NEVER climb uphill across high mountain ridges!
-    let elev_river_gate = 1.0 - smoothstep(210.0, 420.0, h);
-    let slope_pinch = smoothstep(0.025, 0.10, slope);
-    let thin_stream = smoothstep(0.72, 0.96, rc.river);
-    let river_out = clamp01(
-        (rc.river * (1.0 - slope_pinch) + thin_stream * slope_pinch * (1.0 - smoothstep(0.11, 0.22, slope)))
-            * elev_river_gate,
-    );
-
     TerrainFeatures {
-        river: river_out,
+        river: river_surface(rc.river, h, slope),
         canyon: rc.canyon,
         urban: clamp01(urban),
         forest,
@@ -311,4 +328,50 @@ pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) 
     col = lerp3(col, [0.93, 0.94, 0.96], smoothstep(snow_h - 250.0, snow_h + 250.0, h));
     let _ = (x, z);
     lerp3([0.76, 0.70, 0.50], col, smoothstep(2.0, 40.0, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(lat: f64, lon: f64) -> (f64, f64, f64) {
+        let (a, o) = (lat.to_radians(), lon.to_radians());
+        (a.cos() * o.cos(), a.sin(), a.cos() * o.sin())
+    }
+
+    /// Where a river bed drops steeply under the tide, its water must run on into the sea: no dry bar between them.
+    #[test]
+    fn rivers_reach_the_sea() {
+        // Steep mouths in mid-channel: (lat, lon), uphill direction (north, east)
+        let mouths = [
+            ((22.31715, 107.89893), (0.75, 0.66)),
+            ((5.56714, -40.35685), (0.82, -0.58)),
+            ((-2.70539, 59.84172), (0.18, 0.98)),
+            ((14.80641, 69.68770), (-0.83, 0.56)),
+        ];
+        for ((lat, lon), (n, e)) in mouths {
+            let at = |m: f64| dir(lat + n * m / 111_195.0, lon + e * m / 111_195.0 / f64::to_radians(lat).cos());
+            let height = |m: f64| {
+                let (x, y, z) = at(m);
+                terrain_height(x, y, z, 5.45)
+            };
+            let (mut land, mut sea) = (0, 0);
+            for i in -20..=20 {
+                let m = i as f64 * 2.0;
+                let (x, y, z) = at(m);
+                let h = height(m);
+                let slope = (height(m + 5.0) - h).abs().max((h - height(m - 5.0)).abs()) / 5.0;
+                let river = if h > 0.5 {
+                    land += 1;
+                    terrain_features(x, y, z, h, slope, terrain_moisture(x, y, z)).river
+                } else {
+                    sea += 1;
+                    river_mouth(x, y, z, h)
+                };
+                // Higher up a steep bed may thin to a stream again
+                assert!(river > 0.56 || h > 6.0, "dry at {lat},{lon} {m} m: h={h:.1} slope={slope:.2} river={river:.2}");
+            }
+            assert!(land > 2 && sea > 2, "must cross the shore at {lat},{lon}: {land} / {sea}");
+        }
+    }
 }

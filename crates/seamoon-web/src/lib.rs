@@ -4,17 +4,22 @@ mod atmosphere;
 mod dust;
 mod gl_utils;
 mod gpu_scatter;
+mod gpu_structures;
 mod gpu_tiles;
 mod grass;
+mod jobs;
 mod renderer;
 mod shaders;
 mod shadows;
+mod tree_impostors;
 
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
-use seamoon_core::road_net::discover_radar_cities;
+use seamoon_core::road_net::{discover_radar_cities, nearest_city};
 use seamoon_core::scatter::sample_surface_map_rgba;
+use seamoon_core::structures::{all_structures, StructureKind};
+use seamoon_core::terrain::R_EARTH;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, WebGl2RenderingContext as GL};
@@ -30,12 +35,17 @@ pub struct SeamoonEngine {
     last_sim_ms: f32,
     fps_ema: f32,
     last_city_info: [f32; 3], // [dx_km, dz_km, dist_km]
+    last_structure: usize,
+    /// City centres already toured with `goto_next_city`, oldest first.
+    visited_cities: Vec<DVec3>,
 }
 
 #[wasm_bindgen]
 impl SeamoonEngine {
     #[wasm_bindgen(constructor)]
     pub fn new(canvas: HtmlCanvasElement, mobile: bool, force_forward_z: bool) -> Result<SeamoonEngine, JsValue> {
+        // Surface the real panic message instead of an opaque "unreachable"
+        std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&info.to_string().into())));
         let opts = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&opts, &"antialias".into(), &JsValue::FALSE);
         let _ = js_sys::Reflect::set(&opts, &"alpha".into(), &JsValue::FALSE);
@@ -89,11 +99,27 @@ impl SeamoonEngine {
             last_sim_ms: 0.0,
             fps_ema: 60.0,
             last_city_info: [0.0, 0.0, -1.0],
+            last_structure: all_structures().len() - 1,
+            visited_cities: Vec::new(),
         })
     }
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<(), JsValue> {
         self.renderer.resize(width, height).map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Workers are up (or gone): build terrain and cities off the main thread, or fall back to doing it here.
+    pub fn set_async_builds(&mut self, on: bool) {
+        self.renderer.jobs.set_async(on);
+    }
+
+    /// Jobs to post to the workers, flattened as `[kind, face, level, ix, iy, res]*`.
+    pub fn take_jobs(&mut self) -> Vec<u32> {
+        self.renderer.jobs.take_outbox()
+    }
+
+    pub fn deliver_job(&mut self, job: &[u32], bytes: Vec<u8>) {
+        self.renderer.jobs.deliver(job, bytes);
     }
 
     pub fn set_move_input(
@@ -153,7 +179,7 @@ impl SeamoonEngine {
             false
         } else {
             if !self.sim.on_moon {
-                self.renderer.ensure_local_collider_cells(self.sim.cam_abs);
+                self.renderer.ensure_local_collider_cells(self.sim.cam_abs, false);
                 let renderer = &self.renderer;
                 self.sim.enter_cruise_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
             } else {
@@ -173,7 +199,7 @@ impl SeamoonEngine {
             false
         } else {
             if !self.sim.on_moon {
-                self.renderer.ensure_local_collider_cells(self.sim.cam_abs);
+                self.renderer.ensure_local_collider_cells(self.sim.cam_abs, true);
                 let renderer = &self.renderer;
                 self.sim.enter_buggy_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
             } else {
@@ -191,7 +217,7 @@ impl SeamoonEngine {
                 FlightMode::Cruise if self.sim.aero.pos_abs.len_sq() > 1.0 => self.sim.aero.pos_abs,
                 _ => self.sim.cam_abs,
             };
-            self.renderer.ensure_local_collider_cells(probe_pos);
+            self.renderer.ensure_local_collider_cells(probe_pos, true);
             let renderer = &self.renderer;
             self.sim.transform_craft(&|p, alt| renderer.query_earth_surface(p, alt)) as u8
         } else {
@@ -245,6 +271,68 @@ impl SeamoonEngine {
         self.sim.spawn_moon_looking_at_earth();
     }
 
+    /// Jump to the next station (`moon_city = false`) or lunar city. Returns its name.
+    pub fn goto_next_structure(&mut self, moon_city: bool) -> String {
+        let list = all_structures();
+        let here = self.last_structure;
+        let next = (1..=list.len())
+            .map(|k| (here + k) % list.len())
+            .find(|&i| (list[i].kind == StructureKind::MoonCity) == moon_city)
+            .unwrap_or(0);
+        self.goto_structure(next)
+    }
+
+    /// Jump to the `n`-th station or city.
+    pub fn goto_nth_structure(&mut self, n: usize, moon_city: bool) -> String {
+        let ids: Vec<usize> = (0..all_structures().len())
+            .filter(|&i| (all_structures()[i].kind == StructureKind::MoonCity) == moon_city)
+            .collect();
+        self.goto_structure(ids[n % ids.len()])
+    }
+
+    /// Jump to the closest neon city on Earth not toured yet. False if there is none.
+    pub fn goto_next_city(&mut self) -> bool {
+        let here = self.sim.cam_abs.normalize();
+        let mut skip = self.visited_cities.clone();
+        skip.push(here);
+        let Some((c, _)) = nearest_city(here, &skip) else { return false };
+        self.visited_cities.push(c);
+        if self.visited_cities.len() > 64 {
+            self.visited_cities.remove(0);
+        }
+        self.sim.goto_city(c);
+        true
+    }
+
+    fn goto_structure(&mut self, i: usize) -> String {
+        self.last_structure = i;
+        self.sim.goto_structure(i);
+        all_structures()[i].label()
+    }
+
+    /// Name of the closest station or city.
+    pub fn nearest_structure_label(&self) -> String {
+        all_structures()[self.sim.nearest_structure().0].label()
+    }
+
+    /// Where to draw its marker: `[x, y, distance_m, visible]`, x / y in 0..1 of the screen.
+    pub fn nearest_structure_marker(&self, aspect: f64) -> Vec<f64> {
+        let (_, c, d) = self.sim.nearest_structure();
+        let rel = c.sub(self.sim.cam_abs);
+        let z = rel.dot(self.sim.cam_fwd());
+        let th = (crate::renderer::FOV_Y * 0.5).tan();
+        let x = rel.dot(self.sim.cam_right()) / (z * th * aspect);
+        let y = rel.dot(self.sim.cam_up()) / (z * th);
+        // Hidden behind the globe we are orbiting?
+        let blocked = [(DVec3::ZERO, R_EARTH), (self.sim.moon_center, R_MOON)].iter().any(|&(b, r)| {
+            let to = b.sub(self.sim.cam_abs);
+            let t = to.dot(rel) / d;
+            t > 0.0 && t < d && to.sub(rel.scale(t / d)).len() < r
+        });
+        let vis = z > 0.0 && x.abs() < 0.97 && y.abs() < 0.95 && !blocked;
+        vec![x * 0.5 + 0.5, 0.5 - y * 0.5, d, vis as u8 as f64]
+    }
+
     pub fn step_and_render(&mut self, dt_sec: f64) -> Result<(), JsValue> {
         let inst_fps = if dt_sec > 1e-4 { (1.0 / dt_sec).min(240.0) as f32 } else { 60.0 };
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
@@ -258,7 +346,7 @@ impl SeamoonEngine {
             } else {
                 self.sim.cam_abs
             };
-            self.renderer.ensure_local_collider_cells(probe_pos);
+            self.renderer.ensure_local_collider_cells(probe_pos, self.sim.mode == FlightMode::Buggy);
             let renderer = &self.renderer;
             self.sim.step_with_surface(
                 dt_sec,
@@ -518,4 +606,10 @@ impl SeamoonEngine {
             s.build_ms,
         )
     }
+}
+
+/// Worker entry point: run one job from [`SeamoonEngine::take_jobs`].
+#[wasm_bindgen]
+pub fn run_job(job: &[u32], mobile: bool) -> Vec<u8> {
+    jobs::run(job, mobile)
 }

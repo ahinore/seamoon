@@ -105,13 +105,15 @@
       background: rgba(40, 8, 12, 0.92); border: 1px solid #ff6b6b; border-radius: 12px;
       padding: 16px; font: 13px/1.5 monospace; color: #ffd4d4; white-space: pre-wrap; overflow: auto;
     }
+    #marker { position: fixed; left: 0; top: 0; display: none; pointer-events: none; color: #8fe6ff; font: 12px/1 system-ui, sans-serif; white-space: nowrap; margin: -6px 0 0 -5px; text-shadow: 0 0 6px #0af, 0 1px 2px #000; }
   </style>
 </head>
 <body>
   <canvas id="gl-canvas"></canvas>
   <div id="hud">Rust + WASM + WebGL2 起動中...</div>
+  <div id="marker"></div>
   <canvas id="nav-map" width="154" height="154"></canvas>
-  <div id="help-bar">クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / T: 時間 / V: 画質 / M: 地図 / H: 詳細</div>
+  <div id="help-bar">クリック: マウス視点 / WASD: 移動 / Q・E: 上下 / Z・X: ロール / Shift: 加速 / L: 自動水平ON/OFF / C: クルーズ / B: バギー / P: 月⇄地球自動飛行 / N: 宇宙ステーション / K: 月面都市 / U: 次の都市 / T: 時間 / V: 画質 / M: 地図 / H: 詳細</div>
   <svg id="reticle" viewBox="0 0 52 22">
     <path d="M2 11 H18 M34 11 H50 M18 11 V16 M34 11 V16" stroke="#6be8ff" stroke-width="1.8" fill="none" opacity="0.88"/>
     <circle cx="26" cy="11" r="2.2" stroke="#6be8ff" stroke-width="1.5" fill="none"/>
@@ -119,6 +121,9 @@
   <div id="touch-ui">
     <div id="top-bar">
       <button id="btn-voyage" class="t-btn">月⇄地球</button>
+      <button id="btn-station" class="t-btn">基地</button>
+      <button id="btn-mooncity" class="t-btn">月面都市</button>
+      <button id="btn-city" class="t-btn">都市</button>
       <button id="btn-cruise" class="t-btn">クルーズ</button>
       <button id="btn-buggy" class="t-btn">バギー</button>
       <button id="btn-transform" class="t-btn">変形</button>

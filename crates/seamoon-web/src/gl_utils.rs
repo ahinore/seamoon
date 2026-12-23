@@ -326,3 +326,47 @@ pub fn upload_u32_buffer(gl: &GL, target: u32, buf: &WebGlBuffer, data: &[u32], 
 pub fn create_empty_vao(gl: &GL) -> Result<WebGlVertexArrayObject, String> {
     gl.create_vertex_array().ok_or_else(|| "create_vertex_array failed".into())
 }
+
+/// Letter the neon-sign atlas with the system Japanese font: 8 columns (characters) x one row per word.
+/// Glyph coverage is in the red channel; mipmapped so distant signs average out instead of sparkling.
+pub fn build_sign_atlas(gl: &GL, words: &[&str]) -> Result<WebGlTexture, String> {
+    use wasm_bindgen::JsCast;
+    const CELL: f64 = 96.0;
+    let err = |_| "sign atlas canvas failed".to_string();
+    let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
+    let canvas: web_sys::HtmlCanvasElement =
+        doc.create_element("canvas").map_err(err)?.dyn_into().map_err(|_| "not a canvas")?;
+    canvas.set_width((CELL * 8.0) as u32);
+    canvas.set_height((CELL * words.len() as f64) as u32);
+    let ctx: web_sys::CanvasRenderingContext2d =
+        canvas.get_context("2d").map_err(err)?.ok_or("no 2d context")?.dyn_into().map_err(|_| "not 2d")?;
+    ctx.set_fill_style_str("#000");
+    ctx.fill_rect(0.0, 0.0, CELL * 8.0, CELL * words.len() as f64);
+    ctx.set_fill_style_str("#fff");
+    ctx.set_font("bold 78px \"Yu Gothic\",\"Hiragino Kaku Gothic ProN\",\"Noto Sans CJK JP\",\"Noto Sans JP\",\"Meiryo\",sans-serif");
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
+    for (row, word) in words.iter().enumerate() {
+        for (col, ch) in word.chars().take(8).enumerate() {
+            ctx.save();
+            ctx.translate((col as f64 + 0.5) * CELL, (row as f64 + 0.5) * CELL).map_err(err)?;
+            if ch == 'ー' {
+                // Vertical setting: the long-vowel bar stands upright
+                ctx.rotate(std::f64::consts::FRAC_PI_2).map_err(err)?;
+            }
+            ctx.fill_text(&ch.to_string(), 0.0, 4.0).map_err(err)?;
+            ctx.restore();
+        }
+    }
+    let tex = gl.create_texture().ok_or("sign atlas texture failed")?;
+    gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
+    gl.tex_image_2d_with_u32_and_u32_and_html_canvas_element(
+        GL::TEXTURE_2D, 0, GL::RGBA8 as i32, GL::RGBA, GL::UNSIGNED_BYTE, &canvas,
+    ).map_err(err)?;
+    gl.generate_mipmap(GL::TEXTURE_2D);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, GL::LINEAR_MIPMAP_LINEAR as i32);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, GL::LINEAR as i32);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE as i32);
+    gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
+    Ok(tex)
+}

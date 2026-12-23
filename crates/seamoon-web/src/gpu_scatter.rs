@@ -1,33 +1,33 @@
 //! Batched GPU Instanced Renderer for Multi-Species 2-Tier LOD Forests & 3D Procedural Cities.
 //! - Near/Mid (< 880m desktop / < 580m mobile): Detailed branching Conifers (1 drawcall) + Broadleafs (1 drawcall)
-//! - Far (740m .. 10.5 km): Ultra-light 4-triangle Crossed Impostors (1 drawcall, up to 14,000 forest trees!)
+//! - Far (740m .. 19 km): camera-facing quads textured with photographs of the same 3D trees (1 drawcall)
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use seamoon_core::citizen_sim::{CitizenWorldSim, SimCellRef};
 use seamoon_core::flight::{FlightMode, FlightSim};
-use seamoon_core::hero_building::{build_hero_building_mesh, HeroBuildingMesh, HERO_VERTEX_STRIDE};
+use seamoon_core::hero_building::{build_hero_building_mesh, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
-    build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_trains,
+    build_all_actor_meshes, pack_buggy_wheel_state, populate_cell_living_actors, populate_trains, PrioritizedActors, TrainCell,
     populate_cell_wildlife_and_boats, push_actor_instance, push_actor_instance_full,
     push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
     NUM_ACTOR_KINDS,
 };
 use seamoon_core::math::DVec3;
-use seamoon_core::road_net::{SurfaceHit, ROAD_VERTEX_STRIDE};
-use seamoon_core::street_props::PROP_VERTEX_STRIDE;
+use seamoon_core::road_net::SurfaceHit;
 use seamoon_core::scatter::{
-    build_broadleaf_unit_mesh, build_conifer_unit_mesh, build_tile_scatter,
-    build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
+    build_broadleaf_unit_mesh, build_conifer_unit_mesh,  build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
     TREE_VERTEX_STRIDE,
 };
 use seamoon_core::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use seamoon_core::terrain::{terrain_height, R_EARTH};
 use seamoon_core::voxel_city::{
-    build_all_voxel_archetypes, build_far_building_unit_mesh, NUM_VOXEL_ARCHETYPES,
+    build_all_voxel_archetypes, build_far_building_unit_mesh, NUM_ENTERABLE_ARCHETYPES, NUM_VOXEL_ARCHETYPES,
     VOXEL_VERTEX_STRIDE,
 };
-use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
+use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
+use seamoon_core::jobs::{build_cell, CellBuild, MeshChunk, PackedMesh};
+use crate::jobs::{JobKind, JobQueue};
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer, upload_u32_buffer};
 
 pub struct BatchedInstMesh {
@@ -139,78 +139,124 @@ impl BatchedInstMesh {
     }
 }
 
-/// Single-Draw-Call Batched 3D Road, Expressway, Arched River Bridge & Concrete Pier Mesh!
-pub struct BatchedRoadMesh {
-    pub vao: WebGlVertexArrayObject,
+/// Immutable GPU mesh for one L13 cell, uploaded once and placed with a cell-offset uniform.
+/// (Previously every road/prop vertex was re-copied on the CPU and re-uploaded whenever the camera moved.)
+pub struct StaticMesh {
+    vao: WebGlVertexArrayObject,
     vbo: WebGlBuffer,
     ibo: WebGlBuffer,
-    pub index_count: i32,
-    verts: Vec<f32>,
-    indices: Vec<u32>,
+    index_count: i32,
+    /// Index ranges grouped by ~200 m blocks: `(first index, count, cell-relative centre, radius)`.
+    chunks: Vec<MeshChunk>,
 }
 
-impl BatchedRoadMesh {
-    fn new(gl: &GL) -> Result<Self, String> {
-        let vao = gl.create_vertex_array().ok_or("road vao failed")?;
-        let vbo = gl.create_buffer().ok_or("road vbo failed")?;
-        let ibo = gl.create_buffer().ok_or("road ibo failed")?;
+/// Camera frustum in origin-relative metres, for culling pieces of static cell meshes.
+pub struct ViewCull {
+    cam: [f32; 3],
+    planes: [[f32; 3]; 5],
+}
+
+impl ViewCull {
+    pub fn new(cam: DVec3, right: DVec3, up: DVec3, fwd: DVec3, fov_y: f64, aspect: f64) -> Self {
+        // A few degrees of slack covers TAA jitter and geometry moved by the vertex shader
+        let tv = (fov_y * 0.5).tan() * 1.06;
+        let th = tv * aspect.max(0.2);
+        let n = |v: DVec3| v.normalize().to_f32();
+        Self {
+            cam: cam.to_f32(),
+            planes: [
+                n(fwd),
+                n(fwd.scale(th).add(right)),
+                n(fwd.scale(th).sub(right)),
+                n(fwd.scale(tv).add(up)),
+                n(fwd.scale(tv).sub(up)),
+            ],
+        }
+    }
+
+    /// Whether a sphere at an origin-relative position can be seen at all.
+    pub fn sees(&self, c: DVec3, r: f64) -> bool {
+        self.visible(c.to_f32(), r as f32, f32::MAX)
+    }
+
+    fn visible(&self, c: [f32; 3], r: f32, max_dist: f32) -> bool {
+        let d = [c[0] - self.cam[0], c[1] - self.cam[1], c[2] - self.cam[2]];
+        let reach = max_dist + r;
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < reach * reach
+            && self.planes.iter().all(|p| p[0] * d[0] + p[1] * d[1] + p[2] * d[2] > -r)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MeshLayout {
+    Road,
+    Prop,
+}
+
+impl StaticMesh {
+    pub fn upload(gl: &GL, m: &PackedMesh, layout: MeshLayout) -> Option<Self> {
+        if m.indices.is_empty() {
+            return None;
+        }
+        let (vao, vbo, ibo) = (gl.create_vertex_array()?, gl.create_buffer()?, gl.create_buffer()?);
         gl.bind_vertex_array(Some(&vao));
-        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
-        let stride = (ROAD_VERTEX_STRIDE * 4) as i32;
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
-        gl.enable_vertex_attrib_array(2);
-        gl.vertex_attrib_pointer_with_i32(2, 3, GL::FLOAT, false, stride, 24);
-        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&ibo));
+        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &m.verts, GL::STATIC_DRAW);
+        upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &m.indices, GL::STATIC_DRAW);
+        let bytes = 24;
+        for loc in 0..3 {
+            gl.enable_vertex_attrib_array(loc);
+        }
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, bytes, 0);
+        gl.vertex_attrib_pointer_with_i32(1, 3, GL::BYTE, true, bytes, 12);
+        if layout == MeshLayout::Prop {
+            gl.vertex_attrib_pointer_with_i32(2, 4, GL::HALF_FLOAT, false, bytes, 16);
+        } else {
+            // Road v-coordinate runs to kilometres: keep it full precision, u / kind fit in halves
+            gl.vertex_attrib_pointer_with_i32(2, 2, GL::HALF_FLOAT, false, bytes, 16);
+            gl.enable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_with_i32(3, 1, GL::FLOAT, false, bytes, 20);
+        }
         gl.bind_vertex_array(None);
-        Ok(Self {
-            vao,
-            vbo,
-            ibo,
-            index_count: 0,
-            verts: Vec::with_capacity(64_000 * ROAD_VERTEX_STRIDE),
-            indices: Vec::with_capacity(96_000),
-        })
+        Some(Self { vao, vbo, ibo, index_count: m.indices.len() as i32, chunks: m.chunks.clone() })
     }
 
-    pub fn begin_frame(&mut self) {
-        self.verts.clear();
-        self.indices.clear();
-        self.index_count = 0;
+    /// Draw only the blocks inside the view and within `max_dist`; returns the draw-call count.
+    fn draw_visible(&self, gl: &GL, rel: [f32; 3], view: &ViewCull, max_dist: f32) -> usize {
+        let mut calls = 0;
+        let mut run = (0, 0);
+        let mut flush = |run: (i32, i32)| {
+            if run.1 > 0 {
+                if calls == 0 {
+                    gl.bind_vertex_array(Some(&self.vao));
+                }
+                gl.draw_elements_with_i32(GL::TRIANGLES, run.1, GL::UNSIGNED_INT, run.0 * 4);
+                calls += 1;
+            }
+        };
+        for &MeshChunk { first, count, center: c, radius: r } in &self.chunks {
+            if !view.visible([c[0] + rel[0], c[1] + rel[1], c[2] + rel[2]], r, max_dist) {
+                continue;
+            }
+            if run.0 + run.1 == first {
+                run.1 += count;
+            } else {
+                flush(run);
+                run = (first, count);
+            }
+        }
+        flush(run);
+        calls
     }
 
-    pub fn push_cell(&mut self, src_v: &[f32], src_i: &[u32], rel: [f32; 3], max_verts: usize) {
-        if src_i.is_empty() {
-            return;
-        }
-        let add_v = src_v.len() / ROAD_VERTEX_STRIDE;
-        let base_v = self.verts.len() / ROAD_VERTEX_STRIDE;
-        if base_v + add_v > max_verts {
-            return;
-        }
-        self.verts.reserve(src_v.len());
-        for i in 0..add_v {
-            let b = i * ROAD_VERTEX_STRIDE;
-            self.verts.push(src_v[b] + rel[0]);
-            self.verts.push(src_v[b + 1] + rel[1]);
-            self.verts.push(src_v[b + 2] + rel[2]);
-            self.verts.extend_from_slice(&src_v[b + 3..b + ROAD_VERTEX_STRIDE]);
-        }
-        let bv = base_v as u32;
-        self.indices.reserve(src_i.len());
-        for &ix in src_i {
-            self.indices.push(ix + bv);
-        }
-        self.index_count = self.indices.len() as i32;
+    pub fn draw(&self, gl: &GL) {
+        gl.bind_vertex_array(Some(&self.vao));
+        gl.draw_elements_with_i32(GL::TRIANGLES, self.index_count, GL::UNSIGNED_INT, 0);
     }
 
-    pub fn upload(&self, gl: &GL) {
-        if self.index_count > 0 {
-            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.vbo, &self.verts, GL::DYNAMIC_DRAW);
-            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.ibo, &self.indices, GL::DYNAMIC_DRAW);
-        }
+    pub fn dispose(&self, gl: &GL) {
+        gl.delete_vertex_array(Some(&self.vao));
+        gl.delete_buffer(Some(&self.vbo));
+        gl.delete_buffer(Some(&self.ibo));
     }
 }
 
@@ -272,252 +318,181 @@ impl BatchedActorMesh {
     }
 }
 
-/// Single-Draw-Call Batched 3D Streetscape Props Mesh (Traffic Lights, Streetlamps, Neon Signs, Guardrails, Benches)!
-pub struct BatchedPropMesh {
-    pub vao: WebGlVertexArrayObject,
-    vbo: WebGlBuffer,
-    ibo: WebGlBuffer,
-    pub index_count: i32,
-    verts: Vec<f32>,
-    indices: Vec<u32>,
+/// Which static layer of a cell to draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CellLayer {
+    Roads = 0,
+    Props = 1,
+    Landmarks = 2,
+    Neon = 3,
 }
 
-impl BatchedPropMesh {
-    fn new(gl: &GL) -> Result<Self, String> {
-        let vao = gl.create_vertex_array().ok_or("prop vao failed")?;
-        let vbo = gl.create_buffer().ok_or("prop vbo failed")?;
-        let ibo = gl.create_buffer().ok_or("prop ibo failed")?;
-        gl.bind_vertex_array(Some(&vao));
-        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
-        let stride = (PROP_VERTEX_STRIDE * 4) as i32;
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
-        gl.enable_vertex_attrib_array(2);
-        gl.vertex_attrib_pointer_with_i32(2, 4, GL::FLOAT, false, stride, 24);
-        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&ibo));
-        gl.bind_vertex_array(None);
-        Ok(Self {
-            vao,
-            vbo,
-            ibo,
-            index_count: 0,
-            verts: Vec::with_capacity(28_000 * PROP_VERTEX_STRIDE),
-            indices: Vec::with_capacity(42_000),
-        })
-    }
+type HeroKey = (TileKey, u8, u32);
 
-    pub fn begin_frame(&mut self) {
-        self.verts.clear();
-        self.indices.clear();
-        self.index_count = 0;
-    }
-
-    pub fn push_cell(&mut self, src_v: &[f32], src_i: &[u32], rel: [f32; 3], max_verts: usize) {
-        if src_i.is_empty() {
-            return;
-        }
-        let add_v = src_v.len() / PROP_VERTEX_STRIDE;
-        let base_v = self.verts.len() / PROP_VERTEX_STRIDE;
-        if base_v + add_v > max_verts {
-            return;
-        }
-        self.verts.reserve(src_v.len());
-        for i in 0..add_v {
-            let b = i * PROP_VERTEX_STRIDE;
-            self.verts.push(src_v[b] + rel[0]);
-            self.verts.push(src_v[b + 1] + rel[1]);
-            self.verts.push(src_v[b + 2] + rel[2]);
-            self.verts.extend_from_slice(&src_v[b + 3..b + PROP_VERTEX_STRIDE]);
-        }
-        let bv = base_v as u32;
-        self.indices.reserve(src_i.len());
-        for &ix in src_i {
-            self.indices.push(ix + bv);
-        }
-        self.index_count = self.indices.len() as i32;
-    }
-
-    pub fn upload(&self, gl: &GL) {
-        if self.index_count > 0 {
-            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.vbo, &self.verts, GL::DYNAMIC_DRAW);
-            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.ibo, &self.indices, GL::DYNAMIC_DRAW);
-        }
-    }
+/// One building waiting to be meshed.
+struct HeroJob {
+    key: HeroKey,
+    abs: DVec3,
+    width: f64,
+    height: f64,
+    rot_y: f64,
+    seed: f32,
+    style_zone: f32,
 }
 
-/// Single-Draw-Call Batched Tier-0 High-Detail Enterable Hero Buildings (Opaque + Translucent Glass)!
-pub struct BatchedHeroMesh {
-    pub opaque_vao: WebGlVertexArrayObject,
-    opaque_vbo: WebGlBuffer,
-    opaque_ibo: WebGlBuffer,
-    pub opaque_index_count: i32,
-    opaque_verts: Vec<f32>,
-    opaque_indices: Vec<u32>,
-
-    pub glass_vao: WebGlVertexArrayObject,
-    glass_vbo: WebGlBuffer,
-    glass_ibo: WebGlBuffer,
-    pub glass_index_count: i32,
-    glass_verts: Vec<f32>,
-    glass_indices: Vec<u32>,
-
-    pub hero_count: i32,
-}
-
-impl BatchedHeroMesh {
-    fn setup_vao(gl: &GL, vbo: &WebGlBuffer, ibo: &WebGlBuffer) -> Result<WebGlVertexArrayObject, String> {
-        let vao = gl.create_vertex_array().ok_or("hero vao failed")?;
-        gl.bind_vertex_array(Some(&vao));
-        gl.bind_buffer(GL::ARRAY_BUFFER, Some(vbo));
-        let stride = (HERO_VERTEX_STRIDE * 4) as i32;
-        gl.enable_vertex_attrib_array(0);
-        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
-        gl.enable_vertex_attrib_array(1);
-        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 12);
-        gl.enable_vertex_attrib_array(2);
-        gl.vertex_attrib_pointer_with_i32(2, 2, GL::FLOAT, false, stride, 24);
-        gl.enable_vertex_attrib_array(3);
-        gl.vertex_attrib_pointer_with_i32(3, 3, GL::FLOAT, false, stride, 32);
-        gl.enable_vertex_attrib_array(4);
-        gl.vertex_attrib_pointer_with_i32(4, 3, GL::FLOAT, false, stride, 44);
-        gl.enable_vertex_attrib_array(5);
-        gl.vertex_attrib_pointer_with_i32(5, 3, GL::FLOAT, false, stride, 56);
-        gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(ibo));
-        gl.bind_vertex_array(None);
-        Ok(vao)
-    }
-
-    fn new(gl: &GL) -> Result<Self, String> {
-        let opaque_vbo = gl.create_buffer().ok_or("hero opaque vbo failed")?;
-        let opaque_ibo = gl.create_buffer().ok_or("hero opaque ibo failed")?;
-        let opaque_vao = Self::setup_vao(gl, &opaque_vbo, &opaque_ibo)?;
-        let glass_vbo = gl.create_buffer().ok_or("hero glass vbo failed")?;
-        let glass_ibo = gl.create_buffer().ok_or("hero glass ibo failed")?;
-        let glass_vao = Self::setup_vao(gl, &glass_vbo, &glass_ibo)?;
-        Ok(Self {
-            opaque_vao,
-            opaque_vbo,
-            opaque_ibo,
-            opaque_index_count: 0,
-            opaque_verts: Vec::with_capacity(48_000 * HERO_VERTEX_STRIDE),
-            opaque_indices: Vec::with_capacity(72_000),
-            glass_vao,
-            glass_vbo,
-            glass_ibo,
-            glass_index_count: 0,
-            glass_verts: Vec::with_capacity(4_800 * HERO_VERTEX_STRIDE),
-            glass_indices: Vec::with_capacity(7_200),
-            hero_count: 0,
-        })
-    }
-
-    pub fn begin_frame(&mut self) {
-        self.opaque_verts.clear();
-        self.opaque_indices.clear();
-        self.opaque_index_count = 0;
-        self.glass_verts.clear();
-        self.glass_indices.clear();
-        self.glass_index_count = 0;
-        self.hero_count = 0;
-    }
-
-    pub fn push_hero(&mut self, mesh: &HeroBuildingMesh, rel: [f32; 3]) {
-        if !mesh.opaque_indices.is_empty() {
-            let add_v = mesh.opaque_verts.len() / HERO_VERTEX_STRIDE;
-            let base_v = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
-            self.opaque_verts.reserve(mesh.opaque_verts.len());
-            for i in 0..add_v {
-                let b = i * HERO_VERTEX_STRIDE;
-                self.opaque_verts.push(mesh.opaque_verts[b] + rel[0]);
-                self.opaque_verts.push(mesh.opaque_verts[b + 1] + rel[1]);
-                self.opaque_verts.push(mesh.opaque_verts[b + 2] + rel[2]);
-                self.opaque_verts.extend_from_slice(&mesh.opaque_verts[b + 3..b + 11]);
-                // Exact building-base center (`loc 4`) matching Tier-1 `iPosScaleXZ.xyz` bit-for-bit!
-                self.opaque_verts.push(rel[0]);
-                self.opaque_verts.push(rel[1]);
-                self.opaque_verts.push(rel[2]);
-                self.opaque_verts.extend_from_slice(&mesh.opaque_verts[b + 14..b + HERO_VERTEX_STRIDE]);
-            }
-            self.opaque_indices.reserve(mesh.opaque_indices.len());
-            for &ix in &mesh.opaque_indices {
-                self.opaque_indices.push(ix + base_v);
-            }
-            self.opaque_index_count = self.opaque_indices.len() as i32;
-        }
-        if !mesh.glass_indices.is_empty() {
-            let add_v = mesh.glass_verts.len() / HERO_VERTEX_STRIDE;
-            let base_v = (self.glass_verts.len() / HERO_VERTEX_STRIDE) as u32;
-            self.glass_verts.reserve(mesh.glass_verts.len());
-            for i in 0..add_v {
-                let b = i * HERO_VERTEX_STRIDE;
-                self.glass_verts.push(mesh.glass_verts[b] + rel[0]);
-                self.glass_verts.push(mesh.glass_verts[b + 1] + rel[1]);
-                self.glass_verts.push(mesh.glass_verts[b + 2] + rel[2]);
-                self.glass_verts.extend_from_slice(&mesh.glass_verts[b + 3..b + 11]);
-                self.glass_verts.push(rel[0]);
-                self.glass_verts.push(rel[1]);
-                self.glass_verts.push(rel[2]);
-                self.glass_verts.extend_from_slice(&mesh.glass_verts[b + 14..b + HERO_VERTEX_STRIDE]);
-            }
-            self.glass_indices.reserve(mesh.glass_indices.len());
-            for &ix in &mesh.glass_indices {
-                self.glass_indices.push(ix + base_v);
-            }
-            self.glass_index_count = self.glass_indices.len() as i32;
-        }
-        self.hero_count += 1;
-    }
-
-    pub fn upload(&self, gl: &GL) {
-        if self.opaque_index_count > 0 {
-            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.opaque_vbo, &self.opaque_verts, GL::DYNAMIC_DRAW);
-            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.opaque_ibo, &self.opaque_indices, GL::DYNAMIC_DRAW);
-        }
-        if self.glass_index_count > 0 {
-            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.glass_vbo, &self.glass_verts, GL::DYNAMIC_DRAW);
-            upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &self.glass_ibo, &self.glass_indices, GL::DYNAMIC_DRAW);
-        }
-    }
-}
-
-struct CachedHero {
-    mesh: HeroBuildingMesh,
+struct GpuHero {
+    /// Opaque shell and glass panes: `(vao, vertex buffer, index buffer, index count)`.
+    parts: [Option<(WebGlVertexArrayObject, WebGlBuffer, WebGlBuffer, i32)>; 2],
+    radius: f32,
     last_used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HeroPart {
+    Opaque = 0,
+    Glass = 1,
+}
+
+/// Tier-0 enterable buildings. Each mesh is uploaded once, relative to its own base; the base position is a
+/// constant vertex attribute, so moving through a city never touches vertex data again.
+#[derive(Default)]
+pub struct HeroBuildings {
+    meshes: HashMap<HeroKey, GpuHero>,
+    /// Buildings on show, with their origin-relative base.
+    active: Vec<(HeroKey, [f32; 3])>,
+    queue: VecDeque<HeroJob>,
+    built_since_pack: usize,
+}
+
+impl HeroBuildings {
+    fn upload_part(gl: &GL, verts: &[f32], indices: &[u32]) -> Option<(WebGlVertexArrayObject, WebGlBuffer, WebGlBuffer, i32)> {
+        if indices.is_empty() {
+            return None;
+        }
+        let (vao, vbo, ibo) = (gl.create_vertex_array()?, gl.create_buffer()?, gl.create_buffer()?);
+        gl.bind_vertex_array(Some(&vao));
+        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, verts, GL::STATIC_DRAW);
+        upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, indices, GL::STATIC_DRAW);
+        // Location 4 (building base) stays disabled: `draw` sets it as a constant
+        for (loc, size, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24), (3, 3, 32), (5, 3, 56)] {
+            gl.enable_vertex_attrib_array(loc);
+            gl.vertex_attrib_pointer_with_i32(loc, size, GL::FLOAT, false, (HERO_VERTEX_STRIDE * 4) as i32, offset);
+        }
+        gl.bind_vertex_array(None);
+        Some((vao, vbo, ibo, indices.len() as i32))
+    }
+
+    fn build(&mut self, gl: &GL, j: &HeroJob, frame: u64) {
+        let m = build_hero_building_mesh(j.abs, j.width, j.height, j.rot_y, j.seed, j.style_zone, j.key.1);
+        let radius = m.opaque_verts.chunks_exact(HERO_VERTEX_STRIDE)
+            .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+            .fold(0.0f32, f32::max)
+            .sqrt();
+        let parts = [
+            Self::upload_part(gl, &m.opaque_verts, &m.opaque_indices),
+            Self::upload_part(gl, &m.glass_verts, &m.glass_indices),
+        ];
+        self.meshes.insert(j.key, GpuHero { parts, radius, last_used: frame });
+    }
+
+    /// Mesh one queued building; true when enough are ready to be worth a repack.
+    fn build_queued(&mut self, gl: &GL, frame: u64) -> bool {
+        let Some(j) = self.queue.pop_front() else { return false };
+        self.build(gl, &j, frame);
+        self.built_since_pack += 1;
+        self.queue.is_empty() || self.built_since_pack >= 6
+    }
+
+    fn evict(&mut self, gl: &GL, cutoff: u64) {
+        self.meshes.retain(|_, h| {
+            let keep = h.last_used >= cutoff;
+            if !keep {
+                for (vao, vbo, ibo, _) in h.parts.iter().flatten() {
+                    gl.delete_vertex_array(Some(vao));
+                    gl.delete_buffer(Some(vbo));
+                    gl.delete_buffer(Some(ibo));
+                }
+            }
+            keep
+        });
+    }
+
+    pub fn count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Draw the buildings on show, only those in `view` if given. The base goes to `u_offset` when the shader
+    /// has one (shadow pass), else to attribute 4. Returns the draw-call count.
+    pub fn draw(&self, gl: &GL, part: HeroPart, view: Option<&ViewCull>, u_offset: Option<&WebGlUniformLocation>) -> usize {
+        let mut calls = 0;
+        for (key, rel) in &self.active {
+            let Some(h) = self.meshes.get(key) else { continue };
+            let Some((vao, _, _, n)) = &h.parts[part as usize] else { continue };
+            if view.is_some_and(|v| !v.visible(*rel, h.radius, f32::MAX)) {
+                continue;
+            }
+            match u_offset {
+                Some(u) => gl.uniform3f(Some(u), rel[0], rel[1], rel[2]),
+                None => gl.vertex_attrib3f(4, rel[0], rel[1], rel[2]),
+            }
+            gl.bind_vertex_array(Some(vao));
+            gl.draw_elements_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_INT, 0);
+            calls += 1;
+        }
+        calls
+    }
 }
 
 struct CachedCell {
     center: DVec3,
     data: TileScatter,
     last_used: u64,
+    /// Indexed by `CellLayer`; filled the first time the cell is visible.
+    gpu: Option<[Option<StaticMesh>; 4]>,
+    /// Meshes waiting for the cell's first appearance.
+    meshes: Option<[PackedMesh; 4]>,
+    is_city: bool,
+}
+
+impl CachedCell {
+    fn new(b: CellBuild, last_used: u64) -> Self {
+        Self { center: b.center, data: b.data, last_used, gpu: None, meshes: Some(b.meshes), is_city: b.is_city }
+    }
 }
 
 pub struct GpuScatterSystem {
     pub conifers: BatchedInstMesh,
     pub broadleafs: BatchedInstMesh,
     pub impostors: BatchedInstMesh,
-    /// Tier-0 High-Detail Enterable Hero Buildings (< 148m desktop / < 95m mobile, 1 opaque + 1 glass draw call!)
-    pub hero_buildings: BatchedHeroMesh,
+    /// The first this many impostors are close enough to cast shadows.
+    pub impostor_shadow_count: i32,
+    /// `0..1`: shortens the thinning distances where a forest holds more trees than the impostor budget.
+    pub tree_reach: f32,
+    tree_repack: bool,
+    /// Tier-0 High-Detail Enterable Hero Buildings (< 148m desktop / < 95m mobile)
+    pub hero_buildings: HeroBuildings,
     /// 12 distinct procedural voxel architecture archetype batches (Near/Mid < 1.8 km, greedy-meshed!)
     pub buildings: Vec<BatchedInstMesh>,
     /// Ultra-light 10-triangle Far City Skyline LOD batch (1 single draw call for 1.5..9.5 km!)
     pub far_buildings: BatchedInstMesh,
-    /// Single-draw-call batched 3D organic streets, inter-city expressways, river bridges & concrete piers!
-    pub roads: BatchedRoadMesh,
-    /// Single-draw-call batched 3D streetscape props (traffic lights, streetlamps, signs, guardrails, benches)!
-    pub props: BatchedPropMesh,
-    /// Single-draw-call batched long-range 3D Landmarks, Coastal Ports, Ships, Smokestacks, Stadiums & Towers!
-    pub landmarks: BatchedPropMesh,
+    /// Cells in view this frame: `(key, origin-relative centre, distance)`, nearest first.
+    visible_cells: Vec<(TileKey, [f32; 3], f64)>,
+    /// Cells delivered by a worker since the last frame.
+    arrived: usize,
+    /// `0..1`: how deep the camera is inside a neon megacity, and the smoothed ground altitude there (km).
+    pub city: [f32; 2],
+    /// Voxel -> skyline-box crossfade band actually used by the last pack (tighter inside dense cities).
+    bldg_lod: (f32, f32),
     /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
     /// Stateful autonomous citizen, goal-driven vehicle, parking lot, boarding & train-commuter simulator!
     citizen_sim: CitizenWorldSim,
+    /// Scratch for the anonymous traffic of towns and cities.
+    traffic: PrioritizedActors,
     actors_origin: DVec3,
     has_actors_origin: bool,
     cache: HashMap<TileKey, CachedCell>,
-    hero_cache: HashMap<(TileKey, u8, u32), CachedHero>,
     mobile: bool,
     frame: u64,
     last_pack_cam: DVec3,
@@ -540,10 +515,6 @@ impl GpuScatterSystem {
         }
         let (fbv, fbi) = build_far_building_unit_mesh();
         let far_buildings = BatchedInstMesh::new(gl, &fbv, &fbi, false, 4096)?;
-        let hero_buildings = BatchedHeroMesh::new(gl)?;
-        let roads = BatchedRoadMesh::new(gl)?;
-        let props = BatchedPropMesh::new(gl)?;
-        let landmarks = BatchedPropMesh::new(gl)?;
         let actor_meshes = build_all_actor_meshes();
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
@@ -553,19 +524,23 @@ impl GpuScatterSystem {
             conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
             broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
             impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
-            hero_buildings,
+            impostor_shadow_count: 0,
+            tree_reach: 1.0,
+            tree_repack: false,
+            hero_buildings: HeroBuildings::default(),
             buildings,
             far_buildings,
-            roads,
-            props,
-            landmarks,
+            visible_cells: Vec::new(),
+            arrived: 0,
+            city: [0.0; 2],
+            bldg_lod: Self::near_bldg_lod_dist(mobile, 1),
             actors,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
             citizen_sim: CitizenWorldSim::new(),
+            traffic: PrioritizedActors::default(),
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
             cache: HashMap::with_capacity(320),
-            hero_cache: HashMap::with_capacity(48),
             mobile,
             frame: 0,
             last_pack_cam: DVec3::ZERO,
@@ -626,14 +601,13 @@ impl GpuScatterSystem {
         self.conifers.begin_frame();
         self.broadleafs.begin_frame();
         self.impostors.begin_frame();
-        self.hero_buildings.begin_frame();
+        self.hero_buildings.active.clear();
         for b in &mut self.buildings {
             b.begin_frame();
         }
         self.far_buildings.begin_frame();
-        self.roads.begin_frame();
-        self.props.begin_frame();
-        self.landmarks.begin_frame();
+        self.visible_cells.clear();
+        self.city[0] = 0.0;
         self.has_packed = false;
     }
 
@@ -646,12 +620,12 @@ impl GpuScatterSystem {
     }
 
     pub fn total_building_count(&self) -> i32 {
-        self.hero_buildings.hero_count + self.near_building_count() + self.far_buildings.inst_count
+        self.hero_buildings.count() as i32 + self.near_building_count() + self.far_buildings.inst_count
     }
 
     /// Ensure the canonical L13 scatter/road cell under `pos_abs` (plus any adjacent cell within 140m)
     /// is built in cache so Buggy viaduct/road collision works immediately even on frame 0 after teleport!
-    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3) {
+    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3, must_have_ground: bool, jobs: &mut JobQueue) {
         let dir = pos_abs.normalize();
         let ck = sphere_dir_to_tile_key(dir, SCATTER_LEVEL);
         let f = self.frame;
@@ -672,8 +646,12 @@ impl GpuScatterSystem {
         }
         for k in keys {
             if !self.cache.contains_key(&k) {
-                let (center, data) = build_tile_scatter(k, self.mobile);
-                self.cache.insert(k, CachedCell { center, data, last_used: f });
+                // Only wheels need the ground under them right now; everything else can wait for the worker
+                if jobs.is_async() && !(must_have_ground && k == ck) {
+                    jobs.request(JobKind::Cell, k, 0);
+                    continue;
+                }
+                self.cache.insert(k, CachedCell::new(build_cell(k, self.mobile), f));
             } else if let Some(cell) = self.cache.get_mut(&k) {
                 cell.last_used = f;
             }
@@ -768,15 +746,16 @@ impl GpuScatterSystem {
             } else {
                 sim.cam_abs
             };
-            let mut seen_routes: HashSet<u64> = HashSet::with_capacity(16);
 
+            // Cell centres lie at sea level, so measure from there
+            let cam_sea = sim.cam_abs.normalize().scale(R_EARTH);
             // Sort cached cells closest-to-camera FIRST so nearby cities, parking lots, wildlife & boats
             // ALWAYS take priority over distant cells!
             let mut sorted_cells: Vec<(f64, TileKey, &CachedCell)> = self
                 .cache
                 .iter()
                 .filter_map(|(&k, c)| {
-                    let d = c.center.dist(sim.cam_abs);
+                    let d = c.center.dist(cam_sea);
                     if d <= 2_400.0 {
                         Some((d, k, c))
                     } else {
@@ -806,22 +785,36 @@ impl GpuScatterSystem {
                 &mut self.actor_scratch,
             );
 
+            // The persistent population is spread over 900 m, which leaves the streets around the player empty: fill
+            // those of towns, and even more those of neon cities, with passing traffic
+            self.traffic.clear();
             for &(d_cell, _, cell) in &sorted_cells {
-                // 2. Synchronized 3-Car Commuter & Freight Trains gliding Station-to-Station!
-                if !cell.data.rail_tracks.is_empty() && d_cell <= 2_400.0 {
-                    populate_cell_trains(
-                        cell.center,
-                        cell.data.collider.east,
-                        cell.data.collider.north,
-                        &cell.data.rail_tracks,
-                        sim.cam_abs,
-                        sim.origin,
-                        sim.sim_time,
-                        self.mobile,
-                        &mut seen_routes,
-                        &mut self.actor_scratch,
+                if d_cell < 1_900.0 && !cell.data.collider.segments.is_empty() {
+                    let c = &cell.data.collider;
+                    populate_cell_living_actors(
+                        cell.center, c.east, c.north, &c.segments, sim.cam_abs, sim.cam_fwd(), sim.origin, sim.sim_time,
+                        self.mobile, if cell.is_city { 2.5 } else { 1.5 }, &mut self.traffic,
                     );
                 }
+            }
+            self.traffic.yield_to(craft_abs.sub(sim.origin).to_f32(), &self.actor_scratch);
+            let (cars, peds) = if self.mobile { (40, 50) } else { (150, 180) };
+            self.traffic.flush_closest_to_buckets(cars, peds, &mut self.actor_scratch);
+
+            // 2. Trains, one per route, station to station
+            let train_cells: Vec<TrainCell<'_>> = sorted_cells
+                .iter()
+                .map(|&(_, key, c)| TrainCell {
+                    key,
+                    center: c.center,
+                    east: c.data.collider.east,
+                    north: c.data.collider.north,
+                    tracks: &c.data.rail_tracks,
+                })
+                .collect();
+            populate_trains(&train_cells, sim.cam_abs, sim.origin, sim.sim_time, self.mobile, &mut self.actor_scratch);
+
+            for &(d_cell, _, cell) in &sorted_cells {
                 // 3. Forest/Meadow Deer herds, Open Plains Wild Horse herds & Offshore Ocean Sailboats!
                 if d_cell <= 1_800.0 {
                     populate_cell_wildlife_and_boats(
@@ -1112,6 +1105,7 @@ impl GpuScatterSystem {
         cam_fwd: DVec3,
         quality: u8,
         allow_new_builds: bool,
+        jobs: &mut JobQueue,
     ) -> usize {
         self.frame += 1;
         let max_dist = Self::max_scatter_dist(self.mobile, quality);
@@ -1124,19 +1118,30 @@ impl GpuScatterSystem {
 
         let max_near_each = if self.mobile { 1400 } else if quality == 0 { 2000 } else { 3400 };
         let max_impostors = if self.mobile {
-            if quality == 0 { 7000 } else { 9500 }
+            if quality == 0 { 9000 } else { 13_000 }
         } else if quality == 0 {
-            12000
+            18_000
         } else if quality == 1 {
-            18000
+            30_000
         } else {
-            22000
+            36_000
         };
-        let (b_in, b_out) = Self::near_bldg_lod_dist(self.mobile, quality);
+        // Megacity cells hold ~4x more towers: pull the voxel tier in so the near budget is never exhausted
+        let (b_in, b_out) = if self.city[0] > 0.05 {
+            match (self.mobile, quality) {
+                (true, _) => (210.0, 280.0),
+                (false, 0) => (270.0, 350.0),
+                (false, 1) => (360.0, 460.0),
+                _ => (700.0, 860.0),
+            }
+        } else {
+            Self::near_bldg_lod_dist(self.mobile, quality)
+        };
+        self.bldg_lod = (b_in, b_out);
         let b_near_max2 = ((b_out as f64) + 95.0).powi(2);
         let b_far_min2 = ((b_in as f64) - 95.0).max(0.0).powi(2);
-        let max_near_bldgs = if self.mobile { 800 } else if quality == 0 { 1600 } else { 2600 };
-        let max_far_bldgs = if self.mobile { 2600 } else if quality == 0 { 4800 } else { 7500 };
+        let max_near_bldgs = if self.mobile { 800 } else if quality == 0 { 1800 } else { 3600 };
+        let max_far_bldgs = if self.mobile { 2600 } else if quality == 0 { 7000 } else { 14_000 };
 
         let mut seen: HashSet<TileKey> = HashSet::with_capacity(128);
         let mut cells: Vec<(TileKey, f64)> = Vec::with_capacity(128);
@@ -1209,18 +1214,21 @@ impl GpuScatterSystem {
         cells.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
 
         let f = self.frame;
-        let mut built_this_frame = 0usize;
+        let mut built_this_frame = std::mem::take(&mut self.arrived);
         // Strictly cap to 1 scatter cell build per frame so frame pacing stays silky-smooth!
         let build_cap = if !allow_new_builds { 0 } else { 1 };
         let t_build0 = js_sys::Date::now();
 
         for &(ck, _) in &cells {
             if !self.cache.contains_key(&ck) {
+                if jobs.is_async() {
+                    jobs.request(JobKind::Cell, ck, 0);
+                    continue;
+                }
                 if built_this_frame >= build_cap || (built_this_frame > 0 && (js_sys::Date::now() - t_build0) > 1.5) {
                     continue;
                 }
-                let (center, data) = build_tile_scatter(ck, self.mobile);
-                self.cache.insert(ck, CachedCell { center, data, last_used: f });
+                self.cache.insert(ck, CachedCell::new(build_cell(ck, self.mobile), f));
                 built_this_frame += 1;
             }
             if let Some(cell) = self.cache.get_mut(&ck) {
@@ -1231,9 +1239,12 @@ impl GpuScatterSystem {
         let origin_changed = origin.dist(self.last_pack_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_pack_cam) > 22.0;
         let turned = cam_fwd.dot(self.last_pack_fwd) < 0.945;
+        // One mesh per frame; the repack that shows them waits for a batch
+        self.hero_pending |= self.hero_buildings.build_queued(gl, f);
         let need_repack = !self.has_packed
             || built_this_frame > 0
             || self.hero_pending
+            || self.tree_repack
             || origin_changed
             || moved
             || turned
@@ -1245,19 +1256,13 @@ impl GpuScatterSystem {
             self.conifers.begin_frame();
             self.broadleafs.begin_frame();
             self.impostors.begin_frame();
-            self.hero_buildings.begin_frame();
+            self.hero_buildings.active.clear();
+            self.hero_buildings.queue.clear();
+            self.hero_buildings.built_since_pack = 0;
             for b in &mut self.buildings {
                 b.begin_frame();
             }
             self.far_buildings.begin_frame();
-            self.roads.begin_frame();
-            self.props.begin_frame();
-            self.landmarks.begin_frame();
-            let max_road_verts: usize = if self.mobile { 65_000 } else { 150_000 };
-            let max_prop_verts: usize = if self.mobile { 18_000 } else { 52_000 };
-            let max_lm_verts: usize = if self.mobile { 45_000 } else { 140_000 };
-            let prop_cell_max_d: f64 = if self.mobile { 1150.0 } else { 1350.0 };
-            let lm_cell_max_d: f64 = if self.mobile { 9_500.0 } else { 14_200.0 };
             let mut near_bldg_total = 0usize;
 
             let cam_rel = cam_abs.sub(origin);
@@ -1281,7 +1286,7 @@ impl GpuScatterSystem {
                         continue;
                     }
                     let rel = cell.center.sub(origin).to_f32();
-                    for a in 0..NUM_VOXEL_ARCHETYPES {
+                    for a in 0..NUM_ENTERABLE_ARCHETYPES {
                         let src = &cell.data.voxel_buildings[a];
                         let cnt = src.len() / INSTANCE_STRIDE_FLOATS;
                         for i in 0..cnt {
@@ -1312,36 +1317,34 @@ impl GpuScatterSystem {
             hero_cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             hero_cands.truncate(max_heroes);
             let mut promoted_heroes: HashSet<(TileKey, u8, u32)> = HashSet::with_capacity(hero_cands.len());
-            // Progressive build budget (max 2 new hero meshes/frame -> 0 stutter even at 100 km/h in Buggy mode!)
-            let mut new_heroes_built = 0usize;
-            let max_new_heroes_per_frame = if !self.has_packed { 10 } else { 2 };
-            for &(_, _, ck, a, i, rpos, bldg_abs, bw, bh, rot_y, seed, sz) in &hero_cands {
-                let hkey = (ck, a, i);
-                if !self.hero_cache.contains_key(&hkey) {
-                    if new_heroes_built >= max_new_heroes_per_frame {
-                        self.hero_pending = true;
-                        continue; // Keep solid Tier-1 Voxel until next frame builds it!
+            // Missing meshes are queued nearest first and built one per frame; their voxel tier stands in meanwhile
+            let mut build_now = if self.has_packed { 0 } else { 10 };
+            for &(_, _, ck, a, i, rpos, abs, width, height, rot_y, seed, style_zone) in &hero_cands {
+                let key = (ck, a, i);
+                if !self.hero_buildings.meshes.contains_key(&key) {
+                    let job = HeroJob { key, abs, width, height, rot_y: rot_y as f64, seed, style_zone };
+                    if build_now == 0 {
+                        self.hero_buildings.queue.push_back(job);
+                        continue;
                     }
-                    let mesh = build_hero_building_mesh(bldg_abs, bw, bh, rot_y, seed, sz, a);
-                    self.hero_cache.insert(hkey, CachedHero { mesh, last_used: f });
-                    new_heroes_built += 1;
+                    build_now -= 1;
+                    self.hero_buildings.build(gl, &job, f);
                 }
-                if let Some(entry) = self.hero_cache.get_mut(&hkey) {
-                    entry.last_used = f;
-                    promoted_heroes.insert(hkey);
-                    self.hero_buildings.push_hero(&entry.mesh, rpos);
+                if let Some(h) = self.hero_buildings.meshes.get_mut(&key) {
+                    h.last_used = f;
+                    promoted_heroes.insert(key);
+                    self.hero_buildings.active.push((key, rpos));
                 }
             }
-            if self.hero_cache.len() > 128 {
-                let cutoff = f.saturating_sub(65);
-                self.hero_cache.retain(|_, v| v.last_used >= cutoff);
+            if self.hero_buildings.meshes.len() > 128 {
+                self.hero_buildings.evict(gl, f.saturating_sub(65));
             }
 
-            // Exact per-tree 4-tier distance thinning (100% -> 50% -> 25% -> 12%, matches `tree_vs` 1:1!)
-            // Never wastes budget on shader-culled trees or off-screen flanks -> reaches 15.5-19 km BELOW cap!
-            let tier1_cut2 = (max_dist * 0.23 + 120.0).powi(2);
-            let tier2_cut2 = (max_dist * 0.45 + 120.0).powi(2);
-            let tier3_cut2 = (max_dist * 0.69 + 120.0).powi(2);
+            // Same thinning table as `treeReach` in the shader, plus what the camera may move before the next repack
+            let reach = max_dist * self.tree_reach as f64;
+            let tier_cut2 = [0.30, 0.50, 0.70, 1.0].map(|f| (reach * f + 60.0).powi(2));
+            let mut wanted = 0usize;
+            self.impostor_shadow_count = 0;
 
             for &(ck, _) in &cells {
                 if let Some(cell) = self.cache.get(&ck) {
@@ -1355,7 +1358,7 @@ impl GpuScatterSystem {
                         let src = &cell.data.trees;
                         let count = cell.data.tree_count;
                         let cell_far_only = cell_dist > (fade_out as f64) + 1050.0;
-                        let cell_tier3_only = cell_dist > (max_dist * 0.69 + 1200.0);
+                        let cell_tier3_only = cell_dist > (reach * 0.70 + 1200.0);
                         for i in 0..count {
                             let b = i * INSTANCE_STRIDE_FLOATS;
                             if cell_tier3_only {
@@ -1379,26 +1382,17 @@ impl GpuScatterSystem {
                                 }
                             }
                             if cell_far_only || d2 >= far_min2 {
-                                if (self.impostors.inst_count as usize) < max_impostors {
-                                    let keep = if d2 <= tier1_cut2 {
-                                        true
-                                    } else {
-                                        let tier = (src[b + 6] * 17.31 + 0.13).fract();
-                                        if tier >= 0.88 {
-                                            true
-                                        } else if tier >= 0.75 {
-                                            d2 <= tier3_cut2
-                                        } else if tier >= 0.50 {
-                                            d2 <= tier2_cut2
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if keep {
-                                        self.impostors.push_one(src, b, rel, max_impostors);
-                                    }
+                                let tier = (src[b + 6] * 17.31 + 0.13).fract();
+                                let class = (tier >= 0.50) as usize + (tier >= 0.75) as usize + (tier >= 0.88) as usize;
+                                if d2 <= tier_cut2[class] {
+                                    wanted += 1;
+                                    self.impostors.push_one(src, b, rel, max_impostors);
                                 }
                             }
+                        }
+                        // Cells come nearest first, and shadows end with the middle cascade
+                        if cell_dist < 3_000.0 {
+                            self.impostor_shadow_count = self.impostors.inst_count;
                         }
                     }
 
@@ -1420,6 +1414,13 @@ impl GpuScatterSystem {
                                     let by = src[b + 1] + rel[1] - cy;
                                     let bz = src[b + 2] + rel[2] - cz;
                                     let d2 = (bx as f64) * (bx as f64) + (by as f64) * (by as f64) + (bz as f64) * (bz as f64);
+                                    // Behind the camera (beyond shadow-caster range) nothing can become visible before the next repack
+                                    if d2 > 420.0 * 420.0 {
+                                        let along = (bx as f64) * cam_fwd.x + (by as f64) * cam_fwd.y + (bz as f64) * cam_fwd.z;
+                                        if along < 0.28 * d2.sqrt() {
+                                            continue;
+                                        }
+                                    }
                                     let is_promoted = !promoted_heroes.is_empty() && promoted_heroes.contains(&(ck, a as u8, i as u32));
                                     if is_promoted {
                                         // Below `h_in - 32m` it's 100% Hero -> skip Tier-1 completely; inside overlap band, crossfade!
@@ -1441,29 +1442,24 @@ impl GpuScatterSystem {
                         }
                     }
 
-                    if !cell.data.road_indices.is_empty() && cell_dist < 9500.0 {
-                        self.roads.push_cell(&cell.data.road_verts, &cell.data.road_indices, rel, max_road_verts);
-                    }
-                    if !cell.data.prop_indices.is_empty() && cell_dist < prop_cell_max_d {
-                        self.props.push_cell(&cell.data.prop_verts, &cell.data.prop_indices, rel, max_prop_verts);
-                    }
-                    if !cell.data.landmark_indices.is_empty() && cell_dist < lm_cell_max_d {
-                        self.landmarks.push_cell(&cell.data.landmark_verts, &cell.data.landmark_indices, rel, max_lm_verts);
-                    }
                 }
+            }
+
+            // Over budget, thin the whole forest a little instead of leaving its farthest cells bare
+            self.tree_repack = wanted > max_impostors && self.tree_reach > 0.3;
+            if self.tree_repack {
+                self.tree_reach *= ((max_impostors as f32 / wanted as f32).sqrt() * 0.98).max(0.6);
+            } else if wanted < max_impostors * 4 / 5 {
+                self.tree_reach = (self.tree_reach * 1.05).min(1.0);
             }
 
             self.conifers.upload(gl);
             self.broadleafs.upload(gl);
             self.impostors.upload(gl);
-            self.hero_buildings.upload(gl);
             for b in &self.buildings {
                 b.upload(gl);
             }
             self.far_buildings.upload(gl);
-            self.roads.upload(gl);
-            self.props.upload(gl);
-            self.landmarks.upload(gl);
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;
@@ -1474,9 +1470,82 @@ impl GpuScatterSystem {
         let cache_cap = if self.mobile { 180 } else { 360 };
         if self.cache.len() > cache_cap {
             let cutoff = f.saturating_sub(90);
-            self.cache.retain(|_, v| v.last_used >= cutoff);
+            self.cache.retain(|_, v| {
+                let keep = v.last_used >= cutoff;
+                if !keep {
+                    v.gpu.iter().flatten().flatten().for_each(|m| m.dispose(gl));
+                }
+                keep
+            });
         }
 
+        // Static layers: refresh the visible set and upload newly seen cells (at most two per frame)
+        self.visible_cells.clear();
+        let mut uploads = 0;
+        let mut city = 0.0f64;
+        for &(ck, _) in &cells {
+            let Some(cell) = self.cache.get_mut(&ck) else { continue };
+            let d = cell.center.dist(cam_abs);
+            if cell.is_city {
+                let c = 1.0 - ((d - 900.0) / 4200.0).clamp(0.0, 1.0);
+                if c > city {
+                    city = c;
+                }
+            }
+            if cell.gpu.is_none() {
+                if uploads >= 2 {
+                    continue;
+                }
+                uploads += 1;
+                let m = cell.meshes.take().unwrap_or_default();
+                cell.gpu = Some([
+                    StaticMesh::upload(gl, &m[0], MeshLayout::Road),
+                    StaticMesh::upload(gl, &m[1], MeshLayout::Prop),
+                    StaticMesh::upload(gl, &m[2], MeshLayout::Prop),
+                    StaticMesh::upload(gl, &m[3], MeshLayout::Prop),
+                ]);
+            }
+            self.visible_cells.push((ck, cell.center.sub(origin).to_f32(), d));
+        }
+        self.city[0] += (city as f32 - self.city[0]) * 0.06;
+
         built_this_frame
+    }
+
+    /// Accept a cell built on a worker.
+    pub fn insert_cell(&mut self, key: TileKey, b: CellBuild) {
+        if !self.cache.contains_key(&key) {
+            self.cache.insert(key, CachedCell::new(b, self.frame));
+            self.arrived += 1;
+        }
+    }
+
+    pub fn bldg_lod(&self) -> (f32, f32) {
+        self.bldg_lod
+    }
+
+    /// Draw one static layer, block by block with a `view` (camera passes) or whole cells without (shadow
+    /// passes). `max_dist` is where the layer has fully faded out; returns the draw-call count.
+    pub fn draw_cells(&self, gl: &GL, layer: CellLayer, u_offset: Option<&WebGlUniformLocation>, max_dist: f64, view: Option<&ViewCull>) -> usize {
+        // Half diagonal of a cell, plus room for tall landmarks
+        let cell_reach = max_dist + if view.is_some() { 1000.0 } else { 0.0 };
+        let mut calls = 0;
+        for (ck, rel, d) in &self.visible_cells {
+            if *d > cell_reach {
+                break;
+            }
+            let mesh = self.cache.get(ck).and_then(|c| c.gpu.as_ref()).and_then(|g| g[layer as usize].as_ref());
+            if let Some(m) = mesh {
+                gl.uniform3f(u_offset, rel[0], rel[1], rel[2]);
+                if let Some(v) = view {
+                    calls += m.draw_visible(gl, *rel, v, max_dist as f32);
+                    continue;
+                }
+                gl.bind_vertex_array(Some(&m.vao));
+                gl.draw_elements_with_i32(GL::TRIANGLES, m.index_count, GL::UNSIGNED_INT, 0);
+                calls += 1;
+            }
+        }
+        calls
     }
 }

@@ -9,6 +9,7 @@
 
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::{DVec3, Mat4};
+use seamoon_core::scatter::IMPOSTOR_QUAD_INDICES;
 use seamoon_core::tiles::TileKey;
 use web_sys::{
     WebGl2RenderingContext as GL, WebGlBuffer, WebGlFramebuffer, WebGlProgram, WebGlTexture,
@@ -16,7 +17,7 @@ use web_sys::{
 };
 
 use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
-use crate::gpu_scatter::GpuScatterSystem;
+use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart};
 use crate::gpu_tiles::GpuTileLayer;
 use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_terrain_vs};
 
@@ -37,8 +38,10 @@ pub struct ShadowCascades {
     u_terrain_morph: Option<WebGlUniformLocation>,
     inst_prog: WebGlProgram,
     u_inst_vp: Option<WebGlUniformLocation>,
+    u_inst_reach: Option<WebGlUniformLocation>,
     hero_prog: WebGlProgram,
     u_hero_vp: Option<WebGlUniformLocation>,
+    u_hero_offset: Option<WebGlUniformLocation>,
     actor_prog: WebGlProgram,
     u_actor_vp: Option<WebGlUniformLocation>,
 
@@ -122,7 +125,9 @@ impl ShadowCascades {
         let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
         let u_terrain_morph = gl.get_uniform_location(&terrain_prog, "uTileMorph");
         let u_inst_vp = gl.get_uniform_location(&inst_prog, "uLightVP");
+        let u_inst_reach = gl.get_uniform_location(&inst_prog, "uTreeReach");
         let u_hero_vp = gl.get_uniform_location(&hero_prog, "uLightVP");
+        let u_hero_offset = gl.get_uniform_location(&hero_prog, "uCellOffset");
         let u_actor_vp = gl.get_uniform_location(&actor_prog, "uLightVP");
 
         Ok(Self {
@@ -137,8 +142,10 @@ impl ShadowCascades {
             u_terrain_morph,
             inst_prog,
             u_inst_vp,
+            u_inst_reach,
             hero_prog,
             u_hero_vp,
+            u_hero_offset,
             actor_prog,
             u_actor_vp,
             saved_snap_body: [DVec3::ZERO; CASCADE_COUNT],
@@ -180,6 +187,7 @@ impl ShadowCascades {
         moon_morph_range: Option<&[[f32; 2]]>,
         moon_gpu: &GpuTileLayer,
         scatter: &GpuScatterSystem,
+        structures: &crate::gpu_structures::GpuStructures,
         quality: u8,
     ) -> usize {
         self.frame += 1;
@@ -324,6 +332,9 @@ impl ShadowCascades {
                             }
                         }
                     }
+                    gl.use_program(Some(&self.hero_prog));
+                    gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
+                    draw_calls += structures.draw_shadow(gl, sim, self.u_hero_offset.as_ref());
                 } else {
                     for (idx, &(key, dist_surf)) in earth_draw.iter().enumerate() {
                         if dist_surf > max_tile_dist {
@@ -349,38 +360,21 @@ impl ShadowCascades {
                     }
 
                     // 2. Cast shadows from Tier-0 Hero Buildings (C0) + Long-Range Iconic Landmarks (C0 & C1)!
-                    if (c == 0 && scatter.hero_buildings.opaque_index_count > 0)
-                        || (c <= 1 && scatter.landmarks.index_count > 0)
-                    {
+                    if c <= 1 {
                         gl.use_program(Some(&self.hero_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
-                        if c == 0 && scatter.hero_buildings.opaque_index_count > 0 {
-                            gl.bind_vertex_array(Some(&scatter.hero_buildings.opaque_vao));
-                            gl.draw_elements_with_i32(
-                                GL::TRIANGLES,
-                                scatter.hero_buildings.opaque_index_count,
-                                GL::UNSIGNED_INT,
-                                0,
-                            );
-                            draw_calls += 1;
+                        if c == 0 {
+                            draw_calls += scatter.hero_buildings.draw(gl, HeroPart::Opaque, None, self.u_hero_offset.as_ref());
                         }
-                        if c <= 1 && scatter.landmarks.index_count > 0 {
-                            gl.bind_vertex_array(Some(&scatter.landmarks.vao));
-                            gl.draw_elements_with_i32(
-                                GL::TRIANGLES,
-                                scatter.landmarks.index_count,
-                                GL::UNSIGNED_INT,
-                                0,
-                            );
-                            draw_calls += 1;
-                        }
+                        draw_calls += scatter.draw_cells(gl, CellLayer::Landmarks, self.u_hero_offset.as_ref(), r + 1300.0, None);
                     }
-                    let near_trees = scatter.conifers.inst_count > 0 || scatter.broadleafs.inst_count > 0;
+                    let near_trees = scatter.total_tree_count() > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;
                     if c <= 1 && (has_near_bldgs || (near_trees && (c == 0 || quality >= 1))) {
                         gl.use_program(Some(&self.inst_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_inst_vp.as_ref(), false, &l_vp_draw.0);
 
+                        gl.uniform1f(self.u_inst_reach.as_ref(), 0.0);
                         if has_near_bldgs {
                             for bldg in &scatter.buildings {
                                 if bldg.inst_count > 0 {
@@ -398,6 +392,20 @@ impl ShadowCascades {
                         }
                         if near_trees && (c == 0 || quality >= 1) {
                             gl.disable(GL::CULL_FACE);
+                            let reach = GpuScatterSystem::max_scatter_dist(self.size < 1024, quality) as f32 * scatter.tree_reach;
+                            gl.uniform1f(self.u_inst_reach.as_ref(), reach);
+                            // The finest cascade lies below the camera: from high up it holds far trees too
+                            if (c == 1 || sim.agl_m > 400.0) && scatter.impostor_shadow_count > 0 {
+                                gl.bind_vertex_array(Some(&scatter.impostors.vao));
+                                gl.draw_elements_instanced_with_i32(
+                                    GL::TRIANGLES,
+                                    scatter.impostors.index_count - IMPOSTOR_QUAD_INDICES as i32,
+                                    GL::UNSIGNED_SHORT,
+                                    IMPOSTOR_QUAD_INDICES as i32 * 2,
+                                    scatter.impostor_shadow_count,
+                                );
+                                draw_calls += 1;
+                            }
                             if scatter.conifers.inst_count > 0 {
                                 gl.bind_vertex_array(Some(&scatter.conifers.vao));
                                 gl.draw_elements_instanced_with_i32(

@@ -2,6 +2,7 @@
 //! + 2D Surface Topographic / Nearest-City Map Sampler in pure Rust.
 
 use crate::city_map::{CellCityMap, MapZone};
+use crate::neon_city::{build_neon_megastructures, LotGrid, NeonLot};
 use crate::hero_building::{compute_entry_ramp, EnterableSpec};
 use crate::landmarks::{build_cell_landmarks, emit_kowloon_yokocho_quarter, emit_shopping_mall_at};
 use crate::math::DVec3;
@@ -16,7 +17,7 @@ use crate::street_props::build_cell_street_props;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use crate::voxel_city::{
-    classify_region_style, pick_voxel_building, UrbanZone, NUM_VOXEL_ARCHETYPES,
+    classify_region_style, pick_cyber_building, pick_voxel_building, RegionStyle, UrbanZone, NUM_VOXEL_ARCHETYPES,
 };
 
 /// Per-instance GPU payload: 8 floats (32 bytes)
@@ -40,6 +41,9 @@ pub struct TileScatter {
     /// (`PROP_VERTEX_STRIDE = 10` floats/vert), relative to `cell_center`!
     pub landmark_verts: Vec<f32>,
     pub landmark_indices: Vec<u32>,
+    /// Towers eligible for facade megastructures. Turned into a mesh by [`TileScatter::build_neon`].
+    pub neon_lots: LotGrid,
+    pub neon_seed: i32,
     /// Continuous 3D railway track polylines inside this cell for running articulated voxel trains!
     pub rail_tracks: Vec<RailTrackPath>,
     /// 3D dynamic night light emitters (`[rel_x, rel_y, rel_z, kind_pack]`) relative to `cell_center`!
@@ -48,6 +52,21 @@ pub struct TileScatter {
     pub collider: CellRoadCollider,
     pub tree_count: usize,
     pub building_count: usize,
+}
+
+impl TileScatter {
+    /// Build this cell's sign / skybridge / cable mesh; also registers its street-level neon lights.
+    pub fn build_neon(&mut self, cell_center: DVec3, mobile: bool) -> (Vec<f32>, Vec<u32>) {
+        if self.neon_lots.lots.is_empty() {
+            return Default::default();
+        }
+        let c = &self.collider;
+        let max_verts = if mobile { 16_000 } else { 90_000 };
+        let m = build_neon_megastructures(&self.neon_lots, c.up, cell_center, c.east, c.north, self.neon_seed, max_verts);
+        self.prop_lights.extend(m.lights);
+        self.neon_lots = LotGrid::default();
+        (m.verts, m.indices)
+    }
 }
 
 impl Default for TileScatter {
@@ -61,6 +80,8 @@ impl Default for TileScatter {
             prop_indices: Vec::new(),
             landmark_verts: Vec::new(),
             landmark_indices: Vec::new(),
+            neon_lots: LotGrid::default(),
+            neon_seed: 0,
             rail_tracks: Vec::new(),
             prop_lights: Vec::new(),
             collider: CellRoadCollider::default(),
@@ -68,6 +89,53 @@ impl Default for TileScatter {
             building_count: 0,
         }
     }
+}
+
+/// Height factor across a city: a main peak at the centre, three secondary high-rise districts where the ring
+/// expressway passes, and low blocks at the limits. `angle` is measured from the industrial sector.
+fn skyline_factor(ring: f64, angle: f64) -> f64 {
+    let t = (ring / 1.05).clamp(0.0, 1.0);
+    let main = 1.35 - 0.85 * t * t * (3.0 - 2.0 * t);
+    let peak = [1.25f64, 2.9, 4.7]
+        .iter()
+        .map(|a| {
+            let d2 = ring * ring + 0.50 * 0.50 - 2.0 * ring * 0.50 * (angle - a).cos();
+            (-d2 / (0.17 * 0.17)).exp()
+        })
+        .fold(0.0, f64::max);
+    main + 1.25 * peak
+}
+
+/// Apply the skyline to one building: shops and halls stay low, one tenement in eight becomes a slender tower.
+fn skyline_height(arch: usize, width: f64, height: f64, factor: f64, r: f64) -> f64 {
+    if matches!(arch, 2 | 3) {
+        return height * factor.min(1.2);
+    }
+    let slim = if matches!(arch, 7 | 13) && (r * 7.31).fract() < 0.125 { 1.8 } else { 1.0 };
+    (height * factor * slim).min(width * 10.0)
+}
+
+/// Exact clearance for a wall-to-wall cyberpunk lot: roads and rails against the real square footprint
+/// (centre, corners, edge midpoints), then every circular prop and every placed tower.
+fn cyber_lot_clear(
+    lot: &NeonLot,
+    roads: &crate::road_net::CellRoadNetwork,
+    rail: &crate::rail_net::CellRailNetwork,
+    circles: &[(f64, f64, f64)],
+    lots: &LotGrid,
+) -> bool {
+    if lots.near(lot.x, lot.z, 56.0).any(|(_, o)| lot.overlaps(o, 0.9)) || circles.iter().any(|&(x, z, r)| lot.hits_circle(x, z, r + 0.2)) {
+        return false;
+    }
+    let c = lot.corners(0.0);
+    let half = lot.width * 0.5;
+    roads.is_clear_of_roads(lot.x, lot.z, half, 0.9)
+        && rail.is_clear_of_rails(lot.x, lot.z, half, 5.2)
+        && (0..4).all(|i| {
+            let (a, b) = (c[i], c[(i + 1) & 3]);
+            let m = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+            [a, m].iter().all(|p| roads.is_clear_of_roads(p.0, p.1, 0.0, 0.9) && rail.is_clear_of_rails(p.0, p.1, 0.0, 5.0))
+        })
 }
 
 /// Canonical CubeSphere level for world-locked tree & building scatter (~1.22 km cells).
@@ -114,7 +182,16 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let mut cyl_colliders: Vec<CylinderCollider> = Vec::with_capacity(128);
     let mut extra_oboxes: Vec<OrientedBoxCollider> = Vec::new();
     let mut cell_pois: Vec<WorldPoi> = Vec::with_capacity(160);
-    let city_hubs = if has_roads || ch < 200.0 { collect_nearby_city_hubs(key) } else { Vec::new() };
+    let city_hubs = collect_nearby_city_hubs(key);
+
+    // Elevated expressways come first: landmarks, rails and towers then keep clear of them
+    let mut sky = (Vec::new(), Vec::new());
+    for hub in &city_hubs {
+        if hub.dir.dist(cd) * R_EARTH < crate::skyway::city_edge(hub.tier) + 900.0 {
+            let lines = crate::skyway::skyway_lines(hub);
+            crate::skyway::add_to_cell(&lines, key, &mut road_net, cell_center, &mut sky.0, &mut sky.1, &mut out.prop_lights, &mut cyl_colliders);
+        }
+    }
 
     let lm = build_cell_landmarks(
         key,
@@ -128,6 +205,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     );
     out.landmark_verts = lm.verts;
     out.landmark_indices = lm.indices;
+    let base_v = (out.landmark_verts.len() / crate::street_props::PROP_VERTEX_STRIDE) as u32;
+    out.landmark_verts.extend_from_slice(&sky.0);
+    out.landmark_indices.extend(sky.1.iter().map(|i| i + base_v));
     out.prop_lights.extend(lm.lights);
     // Register solid cylinder colliders for ALL 14 landmark types (ports, towers, factories, stadiums, etc.)!
     for &(lx, lz, lr) in &lm.footprints {
@@ -158,7 +238,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
     // Build Train Stations, Intra-City / Inter-City Railways, Grade-Separated Overpasses (`高架`),
     // Level Crossings (`踏切`) & Port Freight Rail Spurs!
-    let rail = if has_roads || !lm.access_points.is_empty() {
+    // (Trunk lines also cross cells without a single road)
+    let rail = if has_roads || !lm.access_points.is_empty() || !city_hubs.is_empty() {
         let r = build_cell_rail_network(
             key,
             &terrain_cache,
@@ -218,14 +299,31 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let mut placed_footprints: Vec<(f64, f64, f64)> = Vec::with_capacity(480 + lm_footprints.len());
         placed_footprints.extend_from_slice(&lm_footprints);
         // Classify this cell's dominant Settlement Tier (Village / Town / City / Metropolis)
+        // Beyond a city's edge the same hub only governs ordinary suburbs
         let cell_tier = query_nearest_city_hub(&city_hubs, cd)
-            .map(|(_, _, _, hu)| classify_settlement_tier(hu))
-            .unwrap_or(SettlementTier::Town);
+            .map(|(d, _, _, hu)| (d, classify_settlement_tier(hu)))
+            .map_or(SettlementTier::Town, |(d, t)| {
+                let edge = crate::skyway::city_edge(t);
+                if edge > 0.0 && d > edge + 500.0 { SettlementTier::Town } else { t }
+            });
+        let edge_m = crate::skyway::city_edge(cell_tier);
+        // Distance from the centre as a fraction of the city radius
+        let ring_at = |x: f64, z: f64| {
+            let p = crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
+            query_nearest_city_hub(&city_hubs, p).map_or(9.0, |h| h.0 / edge_m.max(1.0))
+        };
+        let skyline_at = |x: f64, z: f64| {
+            let p = crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
+            query_nearest_city_hub(&city_hubs, p).map_or(1.0, |h| skyline_factor(h.0 / edge_m.max(1.0), h.1 - h.2))
+        };
+        // Cities & metropolises grow as cyberpunk megacities; towns and villages keep regional architecture
+        let cyber = matches!(cell_tier, SettlementTier::City | SettlementTier::Metropolis);
+        let mut neon_lots = LotGrid::default();
         let max_cell_bldgs: usize = match (mobile, cell_tier) {
-            (true, SettlementTier::Metropolis) => 175,
+            (true, SettlementTier::Metropolis) => 260,
             (true, _) => 130,
-            (false, SettlementTier::Metropolis) => 520,
-            (false, SettlementTier::City) => 380,
+            (false, SettlementTier::Metropolis) => 850,
+            (false, SettlementTier::City) => 650,
             (false, SettlementTier::Town) => 260,
             (false, SettlementTier::Village) => 120,
         };
@@ -628,7 +726,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let max_rows: usize = match (mobile, cell_tier) {
             (true, SettlementTier::Metropolis) => 2,
             (true, _) => 1,
-            (false, SettlementTier::Metropolis) => 4,
+            (false, SettlementTier::Metropolis) => 5,
             (false, SettlementTier::Village) => 2,
             (false, _) => 3,
         };
@@ -638,7 +736,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 if out.building_count >= max_cell_bldgs {
                     break;
                 }
-                if seg.is_bridge || seg.kind == RoadKind::Highway {
+                if seg.is_bridge || (seg.kind == RoadKind::Highway && !cyber) {
                     continue;
                 }
                 let seg_len = seg.len();
@@ -669,6 +767,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
                         let row_depth = match (row, cell_tier) {
                             (0, _) => 0.0,
+                            _ if cyber => 25.0 * (row as f64) + 4.0 * r_park,
                             (1, SettlementTier::Metropolis) => 17.5 + 4.5 * r_park,
                             (2, SettlementTier::Metropolis) => 36.0 + 5.5 * r_park,
                             (_, SettlementTier::Metropolis) => 55.0 + 6.0 * r_park,
@@ -683,6 +782,11 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let gs = terrain_cache.sample(px0, pz0);
                         if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.12 || gs.river > 0.08 || gs.canyon > 0.12 {
                             dist_along += 20.0;
+                            continue;
+                        }
+                        let ring = if cyber { ring_at(px0, pz0) } else { 0.0 };
+                        if ring > 1.0 && r_size < (ring - 1.0) * 2.6 {
+                            dist_along += 24.0;
                             continue;
                         }
                         let map_px = city_map.sample(px0, pz0);
@@ -700,7 +804,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
                         // Greenbelt park belt separating Industrial Park from Residential + neighborhood pocket parks!
                         let make_park = in_greenbelt
-                            || (zone == UrbanZone::Residential && r_park > 0.90)
+                            || (zone == UrbanZone::Residential && r_park > if cyber { 0.96 } else { 0.90 })
                             || (zone == UrbanZone::CommercialCore && r_park > 0.95)
                             || (zone == UrbanZone::CommercialStrip && r_park > 0.96);
                         if make_park {
@@ -757,11 +861,18 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
                         let lat_deg = pd.y.clamp(-1.0, 1.0).asin().to_degrees();
                         let lon_deg = pd.z.atan2(pd.x).to_degrees();
-                        let style = classify_region_style(lat_deg, lon_deg, gs.h, gs.moist);
+                        let style = if cyber {
+                            RegionStyle::CyberNeon
+                        } else {
+                            classify_region_style(lat_deg, lon_deg, gs.h, gs.moist)
+                        };
                         // Tier-aware architecture sizing:
                         // - Metropolis: taller, denser Kowloon-style vertical towers!
                         // - Village: cozy 1–2 story family homes only (zero skyscrapers)!
-                        let (arch, width, mut height) = if cell_tier == SettlementTier::Village {
+                        let (arch, width, height) = if cyber {
+                            let (a, w, h) = pick_cyber_building(zone, is_inner_res, cell_tier == SettlementTier::Metropolis, gs.urban, r_type, r_size);
+                            (a, w, skyline_height(a, w, h, skyline_at(px0, pz0), r_size))
+                        } else if cell_tier == SettlementTier::Village {
                             let v_arch = if r_type < 0.45 { 5 } else if r_type < 0.78 { 8 } else { 6 };
                             (v_arch, 11.0 + 4.5 * r_size, 7.8 + 4.2 * r_size)
                         } else if zone == UrbanZone::Residential && is_inner_res && r_type > 0.45 {
@@ -769,16 +880,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         } else {
                             pick_voxel_building(zone, style, gs.urban, r_type, r_size)
                         };
-                        if cell_tier == SettlementTier::Metropolis
-                            && matches!(zone, UrbanZone::CommercialCore | UrbanZone::CommercialStrip)
-                        {
-                            height *= 1.26;
-                        }
 
                         // True circumscribed radius for square footprint (`0.707 * width` + small margin)
-                        let bldg_rad = width * if cell_tier == SettlementTier::Metropolis { 0.69 } else { 0.74 };
+                        // (cyber lots use the half-width plus exact oriented-box tests below, so towers can touch the street wall)
+                        let bldg_rad = width * if cyber { 0.50 } else { 0.74 };
                         let curb_gap = match (zone, cell_tier) {
-                            (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, SettlementTier::Metropolis) => 1.5,
+                            _ if cyber => 1.6 + 1.8 * r_park,
                             (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, _) => 2.4,
                             (UrbanZone::Residential, SettlementTier::Village) => 5.5,
                             (UrbanZone::Residential, _) => 3.0,
@@ -789,9 +896,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let bz = seg.z0 + dz * dist_along + nz * side * setback;
 
                         let lot_gap = match (zone, cell_tier) {
-                            (UrbanZone::CommercialCore | UrbanZone::CommercialStrip, SettlementTier::Metropolis) => {
-                                0.55 + 0.85 * r_park // ultra-dense wall-to-wall Metropolis packing!
-                            }
+                            // Mostly 1-2 m gaps, with an occasional walkable alley mouth
+                            _ if cyber => 1.0 + 1.2 * r_type + if r_park < 0.14 { 4.5 } else { 0.0 },
                             (_, SettlementTier::Village) => 7.5 + 8.0 * r_park,
                             (UrbanZone::CommercialCore, _) => 1.8 + 2.0 * r_park,
                             (UrbanZone::CommercialStrip, _) => 1.8 + 2.2 * r_park,
@@ -804,6 +910,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         // Guarantee NO building footprint (plus 16m cross-cell road buffer) EVER crosses into
                         // an adjacent L13 cell! Eliminates ALL cross-cell buildings blocking neighbor streets!
                         let border_pad = bldg_rad + 16.0;
+                        let q_rot = -road_ang + if side > 0.0 { 0.0 } else { std::f64::consts::PI };
+                        let mut lot = NeonLot { x: bx, z: bz, width, height, rot: q_rot, base_h: 0.0, arch: arch as u8 };
                         let inside_cell = [
                             (bx - border_pad, bz - border_pad),
                             (bx + border_pad, bz - border_pad),
@@ -821,16 +929,19 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
 
                         // 1. STRICT ZERO-ROAD & ZERO-RAILWAY OVERLAP TEST against EVERY road, bridge,
                         //    junction, portal & railway track corridor!
-                        if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 3.2) {
-                            continue;
-                        }
-                        if !rail.is_clear_of_rails(bx, bz, bldg_rad, 5.2) {
+                        if cyber {
+                            if !cyber_lot_clear(&lot, &road_net, &rail, &placed_footprints, &neon_lots) {
+                                continue;
+                            }
+                        } else if !road_net.is_clear_of_roads(bx, bz, bldg_rad, 3.2)
+                            || !rail.is_clear_of_rails(bx, bz, bldg_rad, 5.2)
+                        {
                             continue;
                         }
                         // 2. STRICT ZERO-BUILDING-OVERLAP TEST against previously placed buildings!
-                        let bldg_pad = if cell_tier == SettlementTier::Metropolis { 0.45 } else { 1.6 };
+                        let bldg_pad = 1.6;
                         let mut overlaps_bldg = false;
-                        for &(ox, oz, orad) in &placed_footprints {
+                        for &(ox, oz, orad) in placed_footprints.iter().filter(|_| !cyber) {
                             let min_d = orad + bldg_rad + bldg_pad;
                             let ddx = bx - ox;
                             let ddz = bz - oz;
@@ -860,14 +971,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         let h3 = terrain_height(c3.x, c3.y, c3.z, 5.45);
                         let min_h = bh.min(h0).min(h1).min(h2).min(h3);
                         let max_h = bh.max(h0).max(h1).max(h2).max(h3);
-                        if min_h < 22.0 || (max_h - min_h) > 2.6 {
+                        if min_h < 22.0 || (max_h - min_h) > if cyber { 4.0 } else { 2.6 } {
                             continue;
                         }
 
                         // Anchor building base at `max_h + 0.06` (stone plinth drops `-4.8m` underground on downhill side!)
                         // and compute exact grounded entrance ramp to actual terrain at the front doorway!
                         let anchor_h = max_h + 0.06;
-                        let q_rot = -road_ang + if side > 0.0 { 0.0 } else { std::f64::consts::PI };
                         let bwp = bd.scale(R_EARTH + anchor_h);
                         let spec = EnterableSpec::from_dims(width, height, zone as u8, arch as u8);
                         let (entry_drop, ramp_len) = compute_entry_ramp(bwp, q_rot, spec.half_d, spec.floor_y);
@@ -880,6 +990,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         ]);
                         out.building_count += 1;
                         placed_footprints.push((bx, bz, bldg_rad));
+                        if cyber {
+                            lot.base_h = anchor_h;
+                            neon_lots.push(lot);
+                        }
                         bldg_colliders.push(BuildingCollider {
                             x: bx as f32,
                             z: bz as f32,
@@ -1047,6 +1161,138 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     }
                 }
             }
+        }
+
+        // Megacity infill: pack the block interiors that street-aligned rows cannot reach with slender
+        // tenements, leaving metre-wide gaps to explore between them.
+        if cyber && !mobile {
+            let step = 15.0;
+            let n = (half_cell_m / step) as i32;
+            // Fill outwards from the tallest tower so the budget goes to the core, not to a cell corner
+            let core = neon_lots
+                .lots
+                .iter()
+                .max_by(|a, b| a.height.total_cmp(&b.height))
+                .map_or((0.0, 0.0), |l| (l.x / step, l.z / step));
+            let mut slots: Vec<(i32, i32)> = (-n..=n).flat_map(|gz| (-n..=n).map(move |gx| (gx, gz))).collect();
+            slots.sort_by(|a, b| {
+                let d = |p: &(i32, i32)| (p.0 as f64 - core.0).powi(2) + (p.1 as f64 - core.1).powi(2);
+                d(a).total_cmp(&d(b))
+            });
+            {
+                for (gx, gz) in slots {
+                    if out.building_count >= max_cell_bldgs {
+                        break;
+                    }
+                    let rnd = |k: i32| hash3a(gx, gz, 700 + k, seed_base);
+                    let x = gx as f64 * step + (rnd(0) - 0.5) * 7.0;
+                    let z = gz as f64 * step + (rnd(1) - 0.5) * 7.0;
+                    let ring = ring_at(x, z);
+                    if ring > 1.0 {
+                        continue;
+                    }
+                    let gs = terrain_cache.sample(x, z);
+                    if gs.h < 24.0 || gs.h > 900.0 || gs.slope > 0.125 || gs.urban < 0.12 || gs.river > 0.08 || gs.canyon > 0.12 {
+                        continue;
+                    }
+                    let map_px = city_map.sample(x, z);
+                    let zone = match map_px.zone.to_urban_zone() {
+                        Some(z) if z != UrbanZone::Industrial => z,
+                        _ => continue,
+                    };
+                    // Align with the nearest tower so blocks keep a coherent (but not gridded) grain
+                    let near = neon_lots
+                        .near(x, z, 70.0)
+                        .map(|(_, l)| ((l.x - x).powi(2) + (l.z - z).powi(2), l.rot))
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    let Some((d2, rot)) = near else { continue };
+                    if d2 > 70.0 * 70.0 {
+                        continue;
+                    }
+                    let (r_t, r_s) = (rnd(2), rnd(3));
+                    let boost = if zone == UrbanZone::CommercialCore { 1.7 } else { 1.0 };
+                    let (arch, width, height) = if r_t < 0.78 {
+                        let w = 10.5 + 5.0 * r_s;
+                        (13usize, w, skyline_height(13, w, (20.0 + 30.0 * r_s) * boost, skyline_at(x, z), r_s))
+                    } else {
+                        (3usize, 10.5 + 3.5 * r_s, 10.0 + 6.0 * r_s)
+                    };
+                    let turn = (rnd(4) * 4.0).floor() * std::f64::consts::FRAC_PI_2;
+                    let mut lot = NeonLot { x, z, width, height, rot: rot + turn, base_h: 0.0, arch: arch as u8 };
+                    let dir_of = |px: f64, pz: f64| crate::road_net::tangent_to_dir(cd, r_east, r_north, px, pz);
+                    if !lot.corners(16.0).iter().all(|&(px, pz)| sphere_dir_to_tile_key(dir_of(px, pz), SCATTER_LEVEL) == key)
+                        || !cyber_lot_clear(&lot, &road_net, &rail, &placed_footprints, &neon_lots)
+                    {
+                        continue;
+                    }
+                    let bd = dir_of(x, z);
+                    let ground = |d: DVec3| terrain_height(d.x, d.y, d.z, 5.45);
+                    let (mut lo, mut hi) = (ground(bd), ground(bd));
+                    for (px, pz) in lot.corners(0.3) {
+                        let h = ground(dir_of(px, pz));
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                    if lo < 22.5 || hi - lo > 4.0 {
+                        continue;
+                    }
+                    lot.base_h = hi + 0.06;
+                    let bwp = bd.scale(R_EARTH + lot.base_h);
+                    let spec = EnterableSpec::from_dims(width, height, zone as u8, arch as u8);
+                    let (entry_drop, ramp_len) = compute_entry_ramp(bwp, lot.rot, spec.half_d, spec.floor_y);
+                    let brel = bwp.sub(cell_center);
+                    out.voxel_buildings[arch].extend_from_slice(&[
+                        brel.x as f32, brel.y as f32, brel.z as f32,
+                        width as f32, height as f32, lot.rot as f32,
+                        r_s as f32, (RegionStyle::CyberNeon as u8) as f32 + ((zone as u8) as f32) * 8.0,
+                    ]);
+                    out.building_count += 1;
+                    placed_footprints.push((x, z, width * 0.5));
+                    bldg_colliders.push(BuildingCollider {
+                        x: x as f32,
+                        z: z as f32,
+                        width: width as f32,
+                        rot: lot.rot as f32,
+                        base_h: lot.base_h as f32,
+                        top_h: (lot.base_h + height) as f32,
+                        zone: zone as u8,
+                        arch: arch as u8,
+                        entry_drop: entry_drop as f32,
+                        ramp_len: ramp_len as f32,
+                    });
+                    neon_lots.push(lot);
+                }
+            }
+        }
+        if cyber {
+            // Raised pedestrian decks above the pavements of the busiest streets
+            for (i, e) in road_net.lot_edges.iter().enumerate() {
+                let len = e.len();
+                let (mx, mz) = ((e.x0 + e.x1) * 0.5, (e.z0 + e.z1) * 0.5);
+                if e.is_bridge || len < 24.0 || matches!(e.kind, RoadKind::Highway | RoadKind::Alley) || ring_at(mx, mz) > 0.62 {
+                    continue;
+                }
+                let under_skyway = road_net.segments.iter().filter(|s| s.is_bridge).any(|s| {
+                    [0.0, 0.25, 0.5, 0.75, 1.0].iter().any(|t| {
+                        s.dist_to_point(e.x0 + (e.x1 - e.x0) * t, e.z0 + (e.z1 - e.z0) * t) < s.half_w + e.half_w + 2.5
+                    })
+                });
+                if under_skyway || hash3a(i as i32, 3, 17, seed_base) > 0.88 {
+                    continue;
+                }
+                let h = |x: f64, z: f64| {
+                    let d = crate::road_net::tangent_to_dir(cd, r_east, r_north, x, z);
+                    terrain_height(d.x, d.y, d.z, 5.45)
+                };
+                neon_lots.walks.push(crate::neon_city::WalkDeck {
+                    a: [e.x0, e.z0, h(e.x0, e.z0)],
+                    b: [e.x1, e.z1, h(e.x1, e.z1)],
+                    off: e.half_w - 0.5,
+                    crossing: hash3a(i as i32, 4, 19, seed_base) < 0.4,
+                });
+            }
+            out.neon_lots = neon_lots;
+            out.neon_seed = seed_base;
         }
 
         // Emit validated paved residential Alleys (`路地`) — skipping any alley that would pierce a building or rail track!
@@ -1455,14 +1701,26 @@ pub fn build_broadleaf_unit_mesh() -> (Vec<f32>, Vec<u16>) {
     (v, idx)
 }
 
-/// Ultra-Lightweight Distant Forest Canopy Impostor Mesh (2 crossed vertical quads = ONLY 4 TRIS!).
-/// Drawn for thousands of distant forest trees (760m .. 10 km) with 1:1 pine/broadleaf silhouette in `tree_fs`!
+/// Indices of the visible quad in `build_tree_impostor_mesh`; the shadow silhouette follows.
+pub const IMPOSTOR_QUAD_INDICES: usize = 6;
+
+/// Far trees: one quad that `tree_vs` turns towards the camera, then two crossed solid silhouettes (unit tree) that
+/// only cast shadows.
 pub fn build_tree_impostor_mesh() -> (Vec<f32>, Vec<u16>) {
-    let mut v: Vec<f32> = Vec::with_capacity(8 * TREE_VERTEX_STRIDE);
-    let mut idx: Vec<u16> = Vec::with_capacity(12);
-    // Card A (X-aligned) + Card B (Z-aligned), spanning y = -0.06..1.06, xz = -0.58..0.58
-    push_foliage_card(&mut v, &mut idx, [0.0, 0.50, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.45, 0.89], 0.58, 0.56, 0.52, 1.0);
-    push_foliage_card(&mut v, &mut idx, [0.0, 0.50, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.89, 0.45, 0.0], 0.58, 0.56, 0.52, 1.0);
+    let mut v: Vec<f32> = Vec::with_capacity(18 * TREE_VERTEX_STRIDE);
+    let mut idx: Vec<u16> = Vec::with_capacity(36);
+    push_foliage_card(&mut v, &mut idx, [0.0, 0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0.5, 0.5, 1.0, 1.0);
+    let outline = [(0.0f32, -0.08f32), (0.40, 0.28), (0.34, 0.66), (0.07, 1.05), (-0.07, 1.05), (-0.34, 0.66), (-0.40, 0.28)];
+    for turned in [false, true] {
+        let base = (v.len() / TREE_VERTEX_STRIDE) as u16;
+        for (r, y) in outline {
+            let (x, z) = if turned { (0.0, r) } else { (r, 0.0) };
+            v.extend_from_slice(&[x, y, z, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0]);
+        }
+        for i in 1..outline.len() as u16 - 1 {
+            idx.extend_from_slice(&[base, base + i, base + i + 1]);
+        }
+    }
     (v, idx)
 }
 

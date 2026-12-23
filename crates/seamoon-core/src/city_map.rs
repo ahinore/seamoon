@@ -114,8 +114,8 @@ impl CellCityMap {
                 {
                     let tier = classify_settlement_tier(hub_u);
                     let city_scale = match tier {
-                        SettlementTier::Metropolis => 1.38,
-                        SettlementTier::City => 1.04,
+                        SettlementTier::Metropolis => 1.0,
+                        SettlementTier::City => 0.82,
                         SettlementTier::Town => 0.78,
                         SettlementTier::Village => 0.56,
                     };
