@@ -2715,7 +2715,7 @@ void main() {
     // Flicker-free reflective architectural glass (Hero buildings already have real 3D mullions -> skip 2D grid!)
     vec2 winUv = surfUv * vec2(0.55, 0.32);
     vec2 wF = fract(winUv);
-    float isHero = step(uFarMode, -0.5);
+    float isHero = step(uFarMode, -0.5) * step(vMatAo.x, 3.1);
     float mullion = (1.0 - isHero) * (1.0 - (smoothstep(0.04, 0.08, wF.x) * smoothstep(0.04, 0.08, 1.0 - wF.x)
                          * smoothstep(0.05, 0.10, wF.y) * smoothstep(0.05, 0.10, 1.0 - wF.y)));
     mullion *= microFade;
@@ -3880,19 +3880,35 @@ const vec3 SIGN_PAL[15] = vec3[15](
   vec3(1.0, 0.10, 0.10), vec3(0.05, 0.13, 0.46), vec3(0.03, 0.34, 0.15), vec3(0.46, 0.04, 0.08), vec3(1.0, 0.82, 0.56),
   vec3(0.86, 0.60, 0.18), vec3(0.30, 0.14, 0.06), vec3(1.0, 0.42, 0.58), vec3(0.14, 0.48, 0.90), vec3(1.0, 0.74, 0.06));
 
+// Letter `i` of a word: its number in the atlas, plus 32768 for a running script (see `Atlas::table`)
+int signLetter(int word, int i) {
+  ivec2 at = ivec2(word % 128 * 16 + i * 2, textureSize(uSignAtlas, 0).y - 64 + word / 128);
+  return int(texelFetch(uSignAtlas, at, 0).r * 255.0 + 0.5) + 256 * int(texelFetch(uSignAtlas, at + ivec2(1, 0), 0).r * 255.0 + 0.5);
+}
+
 // Coverage of the lettering at `run` characters along the word, `across` it from 0 to 1
 float signGlyph(float run, float across, bool horiz, float n, int word, vec2 dx, vec2 dy) {
   float ci = clamp(floor(run), 0.0, n - 1.0);
+  int id = signLetter(word, int(ci));
   vec2 c = horiz ? vec2(run - ci, across) : vec2(across, run - ci);
-  vec2 cell = vec2(float(word / 40) * 8.0 + ci, float(word % 40));
-  vec2 size = vec2(32.0, 40.0);
+  if (id >= 32768) {
+    id -= 32768;
+    // Running scripts lie on their side on a vertical sign
+    if (!horiz) {
+      c = vec2(c.y, 1.0 - c.x);
+      dx = vec2(dx.y, -dx.x);
+      dy = vec2(dy.y, -dy.x);
+    }
+  }
+  vec2 cell = vec2(float(id % 32), float(id / 32));
+  vec2 size = vec2(textureSize(uSignAtlas, 0)) / 64.0;
   return textureGrad(uSignAtlas, (cell + clamp(c, 0.02, 0.98)) / size, dx / size, dy / size).r;
 }
 
 vec3 signPanel(vec2 uv, float code, float look, float T, out float glow) {
   int id = int(code + 0.5);
-  bool horiz = id >= 512;
-  int word = id % 512;
+  bool horiz = id >= 1024;
+  int word = id % 1024;
   int lk = int(look + 0.5) - 16;
   int form = lk % 16;
   float n = float((lk / 16) % 8 + 1);
@@ -3935,8 +3951,9 @@ vec3 signPanel(vec2 uv, float code, float look, float T, out float glow) {
   if (form == 11) {
     // Dot matrix: the text runs past
     float at = mod(run + T * 0.9 + float(word), n + 1.5);
-    vec2 d = vec2(at, across) * 15.0;
-    vec2 k = (floor(d) + 0.5) / 15.0;
+    vec2 dots = vec2(signLetter(word, 0) >= 32768 ? 10.0 : 15.0, 15.0);
+    vec2 d = vec2(at, across) * dots;
+    vec2 k = (floor(d) + 0.5) / dots;
     float g = k.x < n ? signGlyph(k.x, k.y, horiz, n, word, dx, dy) : 0.0;
     float dot_ = mix(0.62, smoothstep(0.48, 0.30, length(fract(d) - 0.5)), 1.0 - smoothstep(0.02, 0.07, px));
     vec3 led = luma < 0.35 ? vec3(1.0, 0.50, 0.08) : hue;
@@ -4214,7 +4231,7 @@ pub fn structure_fs() -> String {
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalN;\nin vec3 vCol;\nflat in float vMat;\n\
          out vec4 fragColor;\n{SIGN_GLSL}\n{}",
         r#"
-// uStruct: x = 1 for a lunar city, y = bay half-length, z = sunlight reaching the site, w = night (0..1)
+// uStruct: x = 1 for a lunar city, y = bay half-length or radius of the city, z = sunlight reaching the site, w = night (0..1)
 // uNeon:   rgb = signature colour, w = planet shine
 float h21(vec2 p) {
   p = fract(p * vec2(0.1031, 0.1173));
@@ -4227,27 +4244,17 @@ float gridLine(float x, float w) {
   float d = abs(fract(x - 0.5) - 0.5);
   return clamp((w + fw * 0.5 - d) / fw, 0.0, 1.0) * min(1.0, 2.0 * w / fw + 0.15);
 }
-const float BAY_W = 56.0;
-const float BAY_H = 48.0;
+const float BAY_W = 62.0;
+const float BAY_H = 52.0;
 
-// What a mirror-like deck sees: ceiling strips and the light posts along both walls
+// What wet planks and the canals see: three rows of lanterns under the roof
 vec3 bayReflection(vec3 p, vec3 r, float blur) {
-  vec3 c = vec3(0.0);
-  if (r.y > 0.02) {
-    vec3 q = p + r * ((BAY_H - p.y) / r.y);
-    float s = exp(-pow((abs(q.x) - 30.0) / (1.6 + blur * 3.0), 2.0)) * smoothstep(uStruct.y, uStruct.y - 12.0, abs(q.z));
-    c += vec3(0.80, 0.90, 1.0) * s * 1.3;
-  }
-  if (abs(r.x) > 0.02) {
-    vec3 q = p + r * ((sign(r.x) * (BAY_W - 2.8) - p.x) / r.x);
-    float z = abs(fract(q.z / 40.0 + 0.5) - 0.5) * 40.0;
-    // Frame positions start half a bay off when the bay count is odd
-    float odd = mod(floor(2.0 * uStruct.y / 40.0), 2.0);
-    z = (odd > 0.5) ? 20.0 - z : z;
-    float s = exp(-pow(z / (0.7 + blur * 2.5), 2.0)) * smoothstep(0.0, 3.0, q.y) * smoothstep(BAY_H, BAY_H - 6.0, q.y);
-    c += uNeon.rgb * s * smoothstep(uStruct.y, uStruct.y - 8.0, abs(q.z)) * 1.5;
-  }
-  return c;
+  if (r.y < 0.02) return vec3(0.0);
+  vec3 q = p + r * ((BAY_H - p.y) / r.y);
+  float x = min(abs(q.x), abs(abs(q.x) - 24.0));
+  float z = abs(fract(q.z / 40.0) - 0.5) * 40.0;
+  float w = 2.2 + blur * 4.0;
+  return uNeon.rgb * exp(-(x * x + min(z * z, 90.0) * 0.6) / (w * w)) * smoothstep(uStruct.y, uStruct.y - 12.0, abs(q.z)) * 1.6;
 }
 
 void main() {
@@ -4292,20 +4299,29 @@ void main() {
     vec3 lit;
     bool inside = !city && abs(p.z) < uStruct.y && abs(p.x) < BAY_W + 1.0;
     float open = city ? 1.0 : smoothstep(uStruct.y - 25.0, uStruct.y + 10.0, abs(p.z));
-    vec2 slab = uv / ((n.y > 0.7) ? 8.0 : 5.0);
+    bool water = vCol.b > vCol.r * 6.0 && !city;
+    // Planks on the quay, slabs on the runway, boards on the walls
+    vec2 slab = city ? uv / ((n.y > 0.7) ? 8.0 : 5.0) : (n.y > 0.7) ? ((abs(p.x) < 17.5) ? uv / 8.0 : vec2(uv.x / 1.1, uv.y / 7.0 + 0.37 * floor(uv.x / 1.1))) : uv / vec2(6.0, 0.6);
+    if (water) {
+      slab = vec2(0.5);
+      float wave = sin(p.z * 1.1 + T * 0.8 + 2.0 * sin(p.x * 0.9 + T * 0.3)) + sin(p.z * 0.43 - T * 0.5 + p.x * 1.7);
+      float near = 1.0 - smoothstep(0.5, 2.5, fwidth(p.z));
+      albedo *= 0.85 + near * (0.18 * wave + 1.6 * smoothstep(1.55, 1.95, wave));
+    }
     float seam = max(gridLine(slab.x, 0.012), gridLine(slab.y, 0.012));
-    albedo *= (0.82 + 0.30 * h21(floor(slab))) * (1.0 - 0.55 * seam);
+    albedo *= (0.82 + 0.30 * mix(0.5, h21(floor(slab)), 1.0 - smoothstep(0.4, 1.6, fwidth(slab.x) + fwidth(slab.y)))) * (1.0 - 0.55 * seam);
     float ceil = clamp(0.35 + 0.65 * n.y, 0.12, 1.0) * mix(1.0, 0.75, abs(p.x) / BAY_W);
-    lit = vec3(0.62, 0.70, 0.80) * ceil + uNeon.rgb * 0.20 * (1.0 - 0.6 * n.y);
+    lit = vec3(0.80, 0.72, 0.60) * ceil + uNeon.rgb * 0.16 * (1.0 - 0.6 * n.y);
     lit = mix(lit, uNeon.rgb * 0.05 + vec3(0.02), open * (city ? 0.0 : 1.0));
     if (city) lit = vec3(0.45, 0.55, 0.45);
     float outSun = city ? 0.6 : smoothstep(uStruct.y - 30.0, uStruct.y + 2.0, abs(p.z));
     vec3 c = albedo * (lit * (inside || city ? 1.0 : 0.6) + sun * outSun * 1.44 + shine);
     if (n.y > 0.7 && !city) {
       vec3 vl = normalize(V * uAxes);
-      vec3 rl = reflect(-vl, vec3(0.0, 1.0, 0.0));
-      float fr = 0.04 + 0.96 * pow(1.0 - clamp(vl.y, 0.0, 1.0), 4.0);
-      float blur = h21(floor(slab) + 7.0);
+      vec3 rip = water ? vec3(sin(p.z * 1.3 + T * 0.9) + sin(p.x * 2.1 - T * 0.7 + p.z * 0.6), 0.0, sin(p.z * 0.9 - T * 1.1 + p.x * 1.4)) * 0.03 : vec3(0.0);
+      vec3 rl = reflect(-vl, normalize(vec3(0.0, 1.0, 0.0) + rip));
+      float fr = 0.04 + (water ? 0.96 : 0.45) * pow(1.0 - clamp(vl.y, 0.0, 1.0), 4.0);
+      float blur = water ? 0.0 : h21(floor(slab) + 7.0);
       c += bayReflection(p, rl, blur) * fr * (0.55 + 0.45 * (1.0 - blur)) * step(abs(p.z), uStruct.y + 60.0);
     }
     fragColor = vec4(c, 1.0);
@@ -4313,7 +4329,7 @@ void main() {
   }
 
   if (m == 7) {
-    // City floor: rings and avenues in the same layout as `Structure::build_city`
+    // City floor: rings and avenues in the same layout as `moon_city`
     float r = length(p.xz);
     float a = atan(p.x, p.z);
     a = a < 0.0 ? a + 6.2831853 : a;
@@ -4326,12 +4342,12 @@ void main() {
     float side = abs(a - ai * arc) * r;
     float per = blocks / 12.0;
     float hw = (mod(ai, per) < 0.5) ? 13.0 : 6.0;
-    bool grid = r > 240.0 && r < 2470.0;
+    bool grid = r > 240.0 && r < uStruct.y - 130.0;
     float px = max(fwidth(r), 0.02);
     float ringRoad = grid ? 1.0 - smoothstep(22.0 - px, 22.0 + px, inBand) : 0.0;
     float radial = grid ? 1.0 - smoothstep(hw - px, hw + px, side) : 0.0;
     float road = max(ringRoad, radial);
-    float runway = (p.z > 240.0 && p.z < 2480.0) ? 1.0 - smoothstep(38.0 - px, 38.0 + px, abs(p.x)) : 0.0;
+    float runway = (p.z > 240.0 && p.z < uStruct.y - 120.0) ? 1.0 - smoothstep(38.0 - px, 38.0 + px, abs(p.x)) : 0.0;
     vec2 slab = p.xz / 9.0;
     albedo *= 0.80 + 0.45 * h21(floor(slab)) * (1.0 - smoothstep(0.3, 1.5, px / 9.0));
     albedo = mix(albedo, vec3(0.045, 0.048, 0.056), max(road, runway));
@@ -4347,7 +4363,7 @@ void main() {
     glow += mix(warm, uNeon.rgb, radial * 0.7) * road * (0.12 + 0.45 * (1.0 - fine)) * (1.0 - runway);
     if (runway > 0.0) {
       float dash = step(abs(p.x), 0.6) * step(0.5, fract(p.z / 50.0));
-      float th = step(abs(abs(p.x) - 17.0), 13.0) * step(0.5, fract(p.x / 7.0)) * step(abs(p.z - 2440.0), 18.0);
+      float th = step(abs(abs(p.x) - 17.0), 13.0) * step(0.5, fract(p.x / 7.0)) * step(abs(p.z - uStruct.y + 160.0), 18.0);
       albedo = mix(albedo, vec3(0.65), max(dash, th) * runway);
       float studs = exp(-pow((abs(p.x) - 36.0) / 0.7, 2.0)) * smoothstep(0.30, 0.42, abs(fract(p.z / 24.0) - 0.5) );
       glow = mix(glow, uNeon.rgb * studs * 2.2, runway);
@@ -4356,8 +4372,57 @@ void main() {
     float rings = (r < 240.0) ? gridLine(r / 24.0, 0.03) : 0.0;
     glow += uNeon.rgb * rings * 0.8;
     // Everything here also stands in the light of thousands of windows
-    vec3 c = albedo * (sun * 1.44 + shine + vec3(0.13, 0.15, 0.24) * night * (1.0 - 0.6 * r / 2600.0));
+    vec3 c = albedo * (sun * 1.44 + shine + vec3(0.13, 0.15, 0.24) * night * (1.0 - 0.6 * r / uStruct.y));
     fragColor = vec4(c + glow * mix(0.18, 1.0, night), 1.0);
+    return;
+  }
+
+  if (m == 3) {
+    // Slabs of fused regolith, swept by the lamps of the town
+    vec2 s1 = p.xz / 7.0, s2 = p.xz / 56.0;
+    float fine = 1.0 - smoothstep(0.25, 1.1, fwidth(s1.x) + fwidth(s1.y));
+    float joints = max(gridLine(s1.x, 0.010), gridLine(s1.y, 0.010)) * 0.45 * fine + max(gridLine(s2.x, 0.004), gridLine(s2.y, 0.004)) * 0.5;
+    albedo *= (0.82 + 0.26 * mix(0.5, h21(floor(s1)), fine) + 0.16 * (h21(floor(s2)) - 0.5)) * (1.0 - joints);
+    float r = length(p.xz) / max(uStruct.y, 1.0);
+    vec3 lamps = mix(vec3(0.20, 0.17, 0.13), uNeon.rgb * 0.16, 0.35) * night * exp(-2.2 * r * r) * (city ? 1.0 : 0.4);
+    if (city && r > 0.02) {
+      // Lamps along every fourth ring road and twelve avenues; from afar their pools of light run together
+      float rad = length(p.xz), ang = atan(p.x, p.z) / 6.2831853;
+      float px = max(fwidth(rad), length(fwidth(p.xz)));
+      float ring = rad / 296.0 + 0.5;
+      float k = floor(ring);
+      float n = max(floor(6.2831853 * k * 296.0 / 46.0), 1.0);
+      float off = abs(fract(ring) - 0.5) * 296.0;
+      float along = (fract(ang * n) - 0.5) * 6.2831853 * k * 296.0 / n;
+      float side = abs(fract(ang * 12.0) - 0.5) / 12.0 * 6.2831853 * rad;
+      float step1 = (fract(rad / 46.0) - 0.5) * 46.0;
+      float blend = smoothstep(8.0, 30.0, px);
+      float onRing = step(0.5, k) * exp(-off * off / 260.0) * mix(exp(-along * along / 260.0), 0.6, blend);
+      float onWay = exp(-side * side / 260.0) * mix(exp(-step1 * step1 / 260.0), 0.6, blend);
+      lamps += vec3(1.0, 0.72, 0.44) * (max(onRing, onWay) * 0.9 + 0.035) * night * smoothstep(0.98, 0.90, r);
+      float lane = max(smoothstep(7.0 + px, 7.0, off), smoothstep(7.0 + px, 7.0, side));
+      albedo *= 1.0 - 0.45 * lane;
+    }
+    fragColor = vec4(albedo * (sun * 1.44 + shine + lamps + vec3(0.02, 0.022, 0.03)), 1.0);
+    return;
+  }
+  if (m == 11) {
+    // Paint, wood and cloth; under the roof the lanterns light it
+    float inside = step(abs(p.z), uStruct.y + 4.0) * step(abs(p.x), BAY_W + 4.0) * step(-1.0, p.y) * step(p.y, 86.0);
+    vec3 fill = vec3(0.034, 0.038, 0.050) + uNeon.rgb * 0.03 + inside * (vec3(0.50, 0.44, 0.36) + uNeon.rgb * 0.12) * (0.75 + 0.25 * n.y);
+    vec3 H = normalize(sunDir + V);
+    fragColor = vec4(albedo * (sun * mix(1.44, 0.8, inside) + shine + fill) + vec3(0.06) * pow(max(dot(N, H), 0.0), 40.0) * sun, 1.0);
+    return;
+  }
+  if (m == 10) {
+    // Bare rock and soil
+    vec3 q = p / 5.0;
+    float far = 1.0 - smoothstep(0.2, 1.4, fwidth(q.x) + fwidth(q.y) + fwidth(q.z));
+    vec3 c1 = floor(p / 23.0), c2 = floor(q);
+    float g = h21(c1.xz + c1.y * 7.3) * 0.5 + mix(0.5, h21(c2.xz + c2.y * 3.7), far) * 0.5;
+    albedo *= 0.72 + 0.56 * g;
+    vec3 fill = city ? vec3(0.03, 0.033, 0.045) * (0.5 + night) : (vec3(0.030, 0.034, 0.045) + uNeon.rgb * 0.02);
+    fragColor = vec4(albedo * (sun * 1.44 + shine + fill), 1.0);
     return;
   }
 
@@ -4395,10 +4460,10 @@ void main() {
     float big = max(gridLine(uv.x / 44.0 + 0.5, 0.012), gridLine(uv.y / 22.0, 0.02));
     albedo = mix(vCol * (0.8 + 0.5 * h21(floor(uv / 4.0))), vec3(0.45, 0.47, 0.50), max(g * 0.5, big));
     gloss = 0.9;
-  } else if (m == 5) {
+  } else if (m == 5 || m == 9) {
     // Dome glass, screen-door blended (TAA resolves it)
     float fr = pow(1.0 - abs(dot(N, V)), 3.0);
-    float frame = max(gridLine(atan(p.x, p.z) * 200.0, 0.06), gridLine(p.y / 7.0, 0.05));
+    float frame = (m == 9) ? 0.0 : max(gridLine(atan(p.x, p.z) * 200.0, 0.06), gridLine(p.y / 7.0, 0.05));
     float d = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588 * mod(floor(T * 60.0), 64.0), vec2(0.06711056, 0.00583715))));
     if (d > 0.14 + 0.6 * fr + 0.6 * frame) discard;
     vec3 c = vCol * (0.10 + sun * 0.7) + vec3(1.4) * pow(max(dot(reflect(-sunDir, N), V), 0.0), 220.0) * uStruct.z + uNeon.rgb * (0.06 + 0.25 * fr) * (0.3 + night);

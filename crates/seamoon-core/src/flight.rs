@@ -7,9 +7,8 @@ use crate::math::{DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::moon_orbit::moon_position;
 use crate::road_net::SurfaceHit;
-use crate::hop::Hop;
-use crate::settlement::CityHubInfo;
-use crate::structures::{all_structures, StructureKind, StructureWorld, CITY_R};
+use crate::hop::{Goal, Hop, Start, LOCAL_HOUR_M};
+use crate::structures::{all_structures, Form, StructureWorld};
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::vehicle::{VehicleInput, VehicleState};
 use crate::cabin::{Carrier, Ride, BUGGY_EYE};
@@ -48,8 +47,6 @@ struct VoyageState {
     target_pos: DVec3,
     target_dir: DVec3,
     coast_dir: DVec3,
-    /// Town to go on to once back on Earth.
-    then: Option<CityHubInfo>,
 }
 
 /// 2nd-Order Spring-Damper 3rd-Person Chase Camera shared seamlessly across Buggy, Airplane,
@@ -429,11 +426,11 @@ impl FlightSim {
             // Arrive on the rim of a nearby crater city, looking across it towards Earth
             let city = all_structures()
                 .iter()
-                .filter(|s| s.kind == StructureKind::MoonCity && s.up.dot(base_dir) > 0.97)
+                .filter(|s| s.form == Form::Crater && s.up.dot(base_dir) > 0.97)
                 .max_by(|a, b| a.up.dot(base_dir).total_cmp(&b.up.dot(base_dir)));
             if let Some(c) = city {
                 let ahead = to_orig.sub(c.up.scale(to_orig.dot(c.up))).normalize();
-                return c.up.sub(ahead.scale(1.27 * CITY_R / R_MOON)).normalize();
+                return c.up.sub(ahead.scale(1.27 * c.flat / R_MOON)).normalize();
             }
             return base_dir;
         }
@@ -582,26 +579,37 @@ impl FlightSim {
         }
     }
 
-    /// Rise, fly over to a town and hover in front of it. From the Moon, back to Earth first.
-    pub fn fly_to(&mut self, hub: CityHubInfo) {
-        if self.on_moon || self.cam_abs.len() > R_EARTH * 6.0 {
-            self.set_mode(FlightMode::Free);
-            self.on_moon = true;
-            self.start_voyage();
-            if let Some(v) = &mut self.voyage {
-                v.then = Some(hub);
-            }
-            return;
-        }
+    /// Rise and fly over to a town, a city on the Moon or a station, wherever that is.
+    pub fn travel(&mut self, goal: Goal) {
         // The hour of the day comes along
-        let up = self.local_up();
-        let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
-        let sun = self.sun_dir_world;
-        self.sun_elev_deg = sun.dot(up).clamp(-1.0, 1.0).asin().to_degrees();
-        self.sun_azimuth_deg = sun.dot(east).atan2(sun.dot(up.cross(east))).to_degrees().rem_euclid(360.0);
+        if !self.on_moon && self.altitude_m < LOCAL_HOUR_M {
+            let up = self.local_up();
+            let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
+            let sun = self.sun_dir_world;
+            self.sun_elev_deg = sun.dot(up).clamp(-1.0, 1.0).asin().to_degrees();
+            self.sun_azimuth_deg = sun.dot(east).atan2(sun.dot(up.cross(east))).to_degrees().rem_euclid(360.0);
+        }
         self.voyage = None;
+        self.ride = None;
         self.mode = FlightMode::Hop;
-        self.hop = Some(Hop::new(self.cam_abs, self.quat, hub));
+        self.arrived = false;
+        if let Goal::Site(i) = goal {
+            // Better now than in the middle of the approach
+            self.structures.expect(i);
+        }
+        let start = Start {
+            cam: self.cam_abs, quat: self.quat, moon: self.moon_center, sun: self.sun_dir_world,
+            sun_elev: self.sun_elev_deg, sun_bearing: self.sun_azimuth_deg,
+        };
+        self.hop = Some(Hop::new(&start, goal));
+    }
+
+    /// Structure that an automatic flight is heading for.
+    pub fn expected_structure(&self) -> Option<usize> {
+        match self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop)?.goal {
+            Goal::Site(i) => Some(i),
+            Goal::Town(_) => None,
+        }
     }
 
     fn step_hop(&mut self, dt: f64) {
@@ -609,15 +617,31 @@ impl FlightSim {
             self.mode = FlightMode::Free;
             return;
         };
-        let (pos, q, done) = hop.step(dt);
+        let (pos, q, done) = hop.step(dt, self.quat, self.moon_center);
+        let sun = hop.sun();
         self.cam_abs = pos;
         self.quat = q;
-        self.sync_world_sun_from_local();
+        match sun {
+            Some(s) => self.sun_dir_world = s,
+            None => self.sync_world_sun_from_local(),
+        }
         self.arrived = done;
         if done {
             self.hop = None;
             self.mode = FlightMode::Free;
         }
+    }
+
+    /// The renderer says whether the goal of the flight is built.
+    pub fn set_hop_ready(&mut self, ready: bool) {
+        if let Some(h) = &mut self.hop {
+            h.ready = ready;
+        }
+    }
+
+    /// What there will be to see at the end of the flight under way.
+    pub fn outlook(&self) -> Option<crate::hop::Outlook> {
+        self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop)?.outlook()
     }
 
     pub fn hop_label(&self) -> Option<String> {
@@ -784,7 +808,6 @@ impl FlightSim {
             target_pos,
             target_dir,
             coast_dir: coast,
-            then: None,
         });
     }
 
@@ -1564,9 +1587,6 @@ impl FlightSim {
                     self.voyage = None;
                     self.arrived = true;
                     self.refresh_altitude();
-                    if let Some(hub) = v.then {
-                        self.fly_to(hub);
-                    }
                     return;
                 }
             }
@@ -1692,6 +1712,7 @@ impl FlightSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::structures::StructureKind;
 
     /// Fly the plane into the terminal, stop on its deck, turn into a buggy, and take off again.
     #[test]

@@ -12,7 +12,9 @@ use seamoon_core::living_city::{
     push_actor_instance_morph, ActorKind, ACTOR_INSTANCE_STRIDE, ACTOR_VERTEX_STRIDE,
     NUM_ACTOR_KINDS,
 };
+use seamoon_core::hop::Outlook;
 use seamoon_core::math::DVec3;
+use seamoon_core::settlement::CityHubInfo;
 use seamoon_core::city_plan::dir_to_tangent;
 use seamoon_core::road_bed::FINE_M;
 use seamoon_core::road_net::{guardrail_push, SurfaceHit};
@@ -350,9 +352,19 @@ struct HeroJob {
     style_zone: f32,
 }
 
+/// How far from the threshold a door notices somebody.
+const DOOR_SENSES_M: f32 = 2.5;
+
 struct GpuHero {
     /// Opaque shell and glass panes: `(vao, vertex buffer, index buffer, index count)`.
     parts: [Option<GpuPart>; 2],
+    /// First index of the door leaves in each part.
+    leaves: [[u32; 2]; 2],
+    /// Threshold, and the way the right leaf slides; both relative to the base.
+    door: [f32; 3],
+    slide: [f32; 3],
+    /// `0..1`
+    open: f32,
     radius: f32,
     last_used: u64,
     job: HeroJob,
@@ -410,7 +422,33 @@ impl HeroBuildings {
             Self::upload_part(gl, &m.opaque_verts, &m.opaque_indices),
             Self::upload_part(gl, &m.glass_verts, &m.glass_indices),
         ];
-        self.meshes.insert(j.key, GpuHero { parts, radius, last_used: frame, job: j.clone() });
+        self.meshes.insert(j.key, GpuHero { parts, leaves: m.leaves, door: m.door, slide: m.slide, open: 0.0, radius, last_used: frame, job: j.clone() });
+    }
+
+    /// Doors slide open for whoever is about to pass, and shut behind them. `people`: actor instances.
+    fn work_doors(&mut self, people: &[f32], walker: Option<[f32; 3]>, origin: DVec3, cam: DVec3, dt: f32) {
+        const SEEN_M: f64 = 90.0;
+        for (key, _) in &self.active {
+            let Some(h) = self.meshes.get_mut(key) else { continue };
+            if h.job.abs.dist(cam) > SEEN_M {
+                h.open = 0.0;
+                continue;
+            }
+            let up = h.job.abs.normalize().to_f32();
+            let at = h.job.abs.sub(origin).to_f32();
+            let at: [f32; 3] = std::array::from_fn(|i| at[i] + h.door[i]);
+            let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let slide = dot(h.slide, h.slide).sqrt().max(0.1);
+            let near = |p: [f32; 3]| {
+                let d: [f32; 3] = std::array::from_fn(|i| p[i] - at[i]);
+                let (y, side) = (dot(d, up), dot(d, h.slide) / slide);
+                y.abs() < 1.6 && side.abs() < slide + 0.7 && dot(d, d) - y * y - side * side < DOOR_SENSES_M * DOOR_SENSES_M
+            };
+            let wanted = walker.is_some_and(near)
+                // Not for those who sit
+                || people.chunks_exact(ACTOR_INSTANCE_STRIDE).any(|p| p[15] < 1.5 && near([p[0], p[1], p[2]]));
+            h.open = (h.open + if wanted { dt / 0.7 } else { -dt / 1.1 }).clamp(0.0, 1.0);
+        }
     }
 
     /// Mesh one queued building; true when enough are ready to be worth a repack.
@@ -495,8 +533,26 @@ impl HeroBuildings {
                 None => gl.vertex_attrib3f(4, rel[0], rel[1], rel[2]),
             }
             gl.bind_vertex_array(Some(vao));
-            gl.draw_elements_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_INT, 0);
+            let first = h.leaves[part as usize].map(|i| i.min(*n as u32) as i32);
+            // Shut doors go along with the rest
+            let whole = if h.open > 0.0 { first[0] } else { *n };
+            gl.draw_elements_with_i32(GL::TRIANGLES, whole, GL::UNSIGNED_INT, 0);
             calls += 1;
+            if whole < *n {
+                let k = h.open * h.open * (3.0 - 2.0 * h.open);
+                for (from, to, k) in [(first[0], first[1], -k), (first[1], *n, k)] {
+                    let p: [f32; 3] = std::array::from_fn(|i| rel[i] + h.slide[i] * k);
+                    match u_offset {
+                        Some(u) => gl.uniform3f(Some(u), p[0], p[1], p[2]),
+                        None => gl.vertex_attrib3f(4, p[0], p[1], p[2]),
+                    }
+                    gl.draw_elements_with_i32(GL::TRIANGLES, to - from, GL::UNSIGNED_INT, from * 4);
+                    calls += 1;
+                }
+                if u_offset.is_none() {
+                    gl.vertex_attrib3f(4, rel[0], rel[1], rel[2]);
+                }
+            }
             if let Some(u) = self.upstairs.as_ref().filter(|u| u.key == *key && part == HeroPart::Opaque && u_offset.is_none()) {
                 for (_, (vao, _, _, n)) in &u.storeys {
                     gl.bind_vertex_array(Some(vao));
@@ -537,6 +593,8 @@ pub struct GpuScatterSystem {
     tree_repack: bool,
     /// Tier-0 High-Detail Enterable Hero Buildings (< 148m desktop / < 95m mobile)
     pub hero_buildings: HeroBuildings,
+    /// When the doors last moved.
+    doors_at: f64,
     /// 12 distinct procedural voxel architecture archetype batches (Near/Mid < 1.8 km, greedy-meshed!)
     pub buildings: Vec<BatchedInstMesh>,
     /// Ultra-light 10-triangle Far City Skyline LOD batch (1 single draw call for 1.5..9.5 km!)
@@ -606,6 +664,7 @@ impl GpuScatterSystem {
             tree_reach: 1.0,
             tree_repack: false,
             hero_buildings: HeroBuildings::default(),
+            doors_at: 0.0,
             buildings,
             far_buildings,
             far_shapes,
@@ -984,6 +1043,9 @@ impl GpuScatterSystem {
                 buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + if roofed { seamoon_core::person::INDOORS } else { 0.0 }, l.top, if seat.is_some() { 2.0 } else { -2.0 - w.swing as f32 },
             );
         }
+        let walker = (sim.mode == FlightMode::Walk && sim.ride.is_none()).then(|| sim.walker.pos_abs.sub(sim.origin).to_f32());
+        let dt = (sim.sim_time - std::mem::replace(&mut self.doors_at, sim.sim_time)).clamp(0.0, 0.1) as f32;
+        self.hero_buildings.work_doors(&self.actor_scratch[ActorKind::Pedestrian as usize], walker, sim.origin, sim.cam_abs, dt);
         // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)
         if sim.mode == FlightMode::Buggy || sim.third_person && sim.mode == FlightMode::Cruise {
             let (valid, buggy_pos, aero_pos, fwd, up) = if sim.mode == FlightMode::Buggy {
@@ -1706,6 +1768,44 @@ impl GpuScatterSystem {
     }
 
     /// Accept a cell built on a worker.
+    /// Have the cells of a town built that is about to come into view. Returns how many of the nearer ones are missing.
+    pub fn prefetch(&mut self, o: &Outlook, hub: &CityHubInfo, jobs: &mut JobQueue) -> usize {
+        const STEP: f64 = 420.0;
+        let up = o.place.normalize();
+        let fwd = hub.dir.sub(up).normalize();
+        let right = fwd.cross(up).normalize();
+        let full = (hub.radius * 1.75 + 1700.0).min(if self.mobile { 3600.0 } else { 5200.0 });
+        let mut cells: Vec<(f64, TileKey)> = Vec::new();
+        let n = (full / STEP) as i32;
+        for i in -1..=n {
+            for j in -n..=n {
+                let (f, r) = (i as f64 * STEP, j as f64 * STEP);
+                let d = f.hypot(r);
+                // As wide as the screen will show
+                if d > full || (d > 1300.0 && f < 0.52 * d) {
+                    continue;
+                }
+                let k = sphere_dir_to_tile_key(up.add(fwd.scale(f / R_EARTH)).add(right.scale(r / R_EARTH)).normalize(), SCATTER_LEVEL);
+                match cells.iter_mut().find(|c| c.1 == k) {
+                    Some(c) => c.0 = c.0.min(d),
+                    None => cells.push((d, k)),
+                }
+            }
+        }
+        cells.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut missing = 0;
+        for (_, k) in cells {
+            match self.cache.get_mut(&k) {
+                Some(c) => c.last_used = self.frame,
+                None => {
+                    missing += 1;
+                    jobs.request_ahead(JobKind::Cell, k, 0);
+                }
+            }
+        }
+        missing
+    }
+
     pub fn insert_cell(&mut self, key: TileKey, b: CellBuild) {
         if !self.cache.contains_key(&key) {
             self.cache.insert(key, CachedCell::new(b, self.frame));

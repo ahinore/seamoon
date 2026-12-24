@@ -166,6 +166,11 @@ pub fn facility(zone: u8, arch: u8, seed: f32) -> Facility {
         3 => draw(p, &[(0.18, Grocery), (0.13, Boutique), (0.22, Restaurant), (0.16, Cafe), (0.10, Books), (0.08, Salon), (0.08, Bar), (0.05, Arcade)]),
         5 | 6 | 8 => Home,
         7 => Lobby,
+        12.. => match zone {
+            2 => Lobby,
+            3 => draw(p, &[(0.6, Factory), (0.4, Warehouse)]),
+            _ => draw(p, &[(0.36, Office), (0.16, Hotel), (0.10, Bank), (0.12, Market), (0.12, Arcade), (0.08, Restaurant), (0.06, Gallery)]),
+        },
         _ if zone == 1 => draw(p, &[(0.55, Market), (0.25, Cafe), (0.20, Arcade)]),
         _ if zone == 2 => Lobby,
         _ => draw(p, &[(0.50, Office), (0.16, Bank), (0.14, Hotel), (0.10, Gallery), (0.10, Clinic)]),

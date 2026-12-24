@@ -282,7 +282,6 @@ fn build_voxel_player_buggy() -> (Vec<f32>, Vec<u16>) {
     let mut b = VoxelActorBuilder::new();
     let paint = [1.0, 1.0, 1.0];
     let carbon = [0.16, 0.18, 0.21];
-    let glass = [0.14, 0.24, 0.36];
     let tire = [0.09, 0.10, 0.11];
     let rim = [0.88, 0.74, 0.22]; // rally gold rims!
     let head = [1.0, 0.96, 0.86];

@@ -9,6 +9,7 @@ use crate::city_plan::{dir_to_tangent, plans_near, trunks_near};
 use crate::math::DVec3;
 use crate::rail_net::{plan_routes, stations_of};
 use crate::road_net::{tangent_to_dir, RoadPt};
+use crate::seaside::SeaSite;
 use crate::settlement::{collect_nearby_city_hubs, hub_frame};
 use crate::terrain::terrain_height;
 use crate::tiles::sphere_dir_to_tile_key;
@@ -40,8 +41,17 @@ pub struct RoadBed {
     pub segs: Vec<BedSeg>,
     /// `x, z, radius` of junctions. They follow the natural ground, so it is not banked up there.
     pub pads: Vec<[f32; 4]>,
+    pub quays: Vec<Quay>,
+    /// Terrain meshes stay this far inside the edges of a quay, so that no triangle leans out over the water.
+    inset: f64,
     grid: HashMap<(i32, i32), (Vec<u32>, Vec<u32>)>,
     pitch: f64,
+}
+
+/// Reclaimed land (`seaside`) in the plane of the bed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quay {
+    pub site: SeaSite,
 }
 
 /// Flat strip beside the deck, on terrain of this vertex spacing.
@@ -53,7 +63,9 @@ impl RoadBed {
     /// Everything within `reach` of `center`, in its tangent plane, for terrain of up to this vertex spacing.
     pub fn near(center: DVec3, reach: f64, spacing: f64) -> RoadBed {
         let (east, north) = hub_frame(center);
-        Self::in_plane(center, east, north, reach, spacing)
+        let mut bed = Self::in_plane(center, east, north, reach, spacing);
+        bed.inset = spacing * 0.5 + 0.5;
+        bed
     }
 
     pub fn in_plane(center: DVec3, east: DVec3, north: DVec3, reach: f64, spacing: f64) -> RoadBed {
@@ -61,7 +73,7 @@ impl RoadBed {
         let far = reach + verge(spacing) + BANK_M + 10.0;
         let here = |d: DVec3| dir_to_tangent(center, east, north, d);
         let near = |p: (f64, f64)| p.0.abs().max(p.1.abs()) < far + 20.0;
-        let mut road = |bed: &mut RoadBed, pts: &[RoadPt], half_w: f64| {
+        let road = |bed: &mut RoadBed, pts: &[RoadPt], half_w: f64| {
             for w in pts.windows(2) {
                 let (a, b) = (here(w[0].d), here(w[1].d));
                 if near(a) || near(b) {
@@ -84,8 +96,17 @@ impl RoadBed {
             }
             for s in &plan.spurs {
                 if s.pts.iter().any(|p| close(p.0, p.1)) {
-                    road(&mut bed, &plan.deck(s.pts.iter().copied(), s.kind), s.kind.half_width());
+                    road(&mut bed, &plan.spur_deck(s), s.kind.half_width());
                 }
+            }
+            for s in plan.sites.iter().filter(|s| s.dist(cx, cz) < far * 1.42) {
+                let at = |r: f64, f: f64| {
+                    let p = s.at(r, f);
+                    here(plan.dir_at(p.0, p.1))
+                };
+                let (o, f) = (at(0.0, 0.0), at(0.0, 100.0));
+                let l = (f.0 - o.0).hypot(f.1 - o.1);
+                bed.quays.push(Quay { site: SeaSite { x: o.0, z: o.1, out: ((f.0 - o.0) / l, (f.1 - o.1) / l), ..*s } });
             }
             for (ni, n) in plan.nodes.iter().enumerate().filter(|(_, n)| close(n.x, n.z)) {
                 let r = n.arms.iter().map(|a| a.setback).fold(0.0, f64::max);
@@ -140,8 +161,8 @@ impl RoadBed {
         bed
     }
 
-    pub fn of(segs: Vec<BedSeg>, pads: Vec<[f32; 4]>, spacing: f64) -> RoadBed {
-        let mut bed = RoadBed { segs, pads, ..Default::default() };
+    pub fn of(segs: Vec<BedSeg>, pads: Vec<[f32; 4]>, quays: Vec<Quay>, spacing: f64) -> RoadBed {
+        let mut bed = RoadBed { segs, pads, quays, ..Default::default() };
         bed.index(spacing);
         bed
     }
@@ -171,11 +192,30 @@ impl RoadBed {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.segs.is_empty()
+        self.segs.is_empty() && self.quays.is_empty()
     }
 
     /// Height of the ground at a point whose natural height is `raw`, and the distance to the nearest kerb.
     pub fn grade(&self, x: f64, z: f64, raw: f64, spacing: f64) -> (f64, f64) {
+        let (mut h, mut kerb) = self.grade_roads(x, z, raw, spacing);
+        for q in &self.quays {
+            let out = q.site.dist(x, z);
+            if out > verge(spacing) + BANK_M {
+                continue;
+            }
+            let f = q.site.local(x, z).1;
+            let deck = crate::seaside::DECK_M + q.site.kind.slope(f) - if self.inset > 0.0 { 0.2 } else { 0.0 };
+            if out <= -self.inset {
+                h = deck;
+            } else {
+                h = h.min(deck + BANK * (out - verge(spacing.min(FINE_M))).max(0.0));
+            }
+            kerb = kerb.min(out);
+        }
+        (h, kerb)
+    }
+
+    fn grade_roads(&self, x: f64, z: f64, raw: f64, spacing: f64) -> (f64, f64) {
         let mut kerb = f64::MAX;
         let Some((segs, pads)) = self.grid.get(&((x / self.pitch).floor() as i32, (z / self.pitch).floor() as i32)) else {
             return (raw, kerb);

@@ -204,12 +204,12 @@ pub fn build_cell_street_props(
                 return (verts, indices, lights, colliders);
             }
             let len = seg.len();
-            let (dx, dz) = ((seg.x1 - seg.x0) / len, (seg.z1 - seg.z0) / len);
             let h = |k: i32| hash3a(si as i32, round, k, seed_base);
             let s = len * ((round as f64 + 0.35 + 0.3 * h(1)) / 3.0);
             let side = if (si as i32 + round) & 1 == 0 { 1.0 } else { -1.0 };
             let off = seg.half_w + 0.35;
-            let (x, z) = (seg.x0 + dx * s + dz * side * off, seg.z0 + dz * s - dx * side * off);
+            let (mx, mz, dx, dz) = road_net.on_stretch(si, s / len);
+            let (x, z) = (mx + dz * side * off, mz - dx * side * off);
             if road_net.junction_pads.iter().any(|p| (x - p[0]).hypot(z - p[1]) < p[2] + 3.5)
                 || !matches!(prop_zone(cache, tangent_to_dir(cell_dir, east, north, x, z)), Some(UrbanZone::CommercialCore | UrbanZone::CommercialStrip))
             {
@@ -219,7 +219,10 @@ pub fn build_cell_street_props(
             let mut b = PropBuilder { verts: &mut verts, indices: &mut indices, origin, right, up, fwd };
             let variant = (h(2) > 0.6) as usize;
             let of = [Restaurant, Cafe, Bar, Clinic, Books, Salon, Grocery, Hotel, Restaurant, School, Arcade, Boutique][(h(3) * 12.0) as usize % 12];
-            let sign = crate::signs::Sign::new(of, crate::signs::Place::Blade, 0, false, [h(4), h(5), h(6)]);
+            let d = tangent_to_dir(cell_dir, east, north, x, z);
+            let town = cache.plans.iter().map(|p| &p.hub).max_by(|a, b| a.dir.dot(d).total_cmp(&b.dir.dot(d)));
+            let culture = town.map_or(0, |h| h.culture() as u8);
+            let sign = crate::signs::Sign::new(of, crate::signs::Place::Blade, culture, false, [h(4), h(5), h(6)]);
             let l = if variant == 0 { b.pt(-0.55, 3.75, 0.0) } else { b.pt(0.0, 1.15, 0.0) };
             lights.push([l.x as f32, l.y as f32, l.z as f32, sign.glow()]);
             emit_commercial_sign(&mut b, variant, &sign);

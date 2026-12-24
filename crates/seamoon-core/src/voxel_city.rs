@@ -16,11 +16,13 @@ pub const VOXEL_VERTEX_STRIDE: usize = 8;
 
 /// Total number of distinct procedural voxel building archetypes.
 pub const NUM_VOXEL_ARCHETYPES: usize = 32;
-/// Archetypes `0..12` have a matching walk-in hero mesh; `12..16` are solid cyberpunk megastructures.
+/// Archetypes `0..12` have a walk-in hero mesh of their own; `12..16` are cyberpunk megastructures.
 /// `16..24` are the monuments of the eight cultures, `24..32` the roofs they put on other buildings (see `regional`).
 pub const FIRST_MONUMENT: usize = 16;
 pub const FIRST_CROWN: usize = 24;
-pub const NUM_ENTERABLE_ARCHETYPES: usize = 12;
+/// From here on to the crowns only the ground floor is hollow: the tower of voxels stands on top of it.
+pub const FIRST_TOWER: usize = 12;
+pub const NUM_ENTERABLE_ARCHETYPES: usize = FIRST_CROWN;
 
 /// Voxel material IDs (stored as `0.0..6.0` in vertex attribute `aMatAo.x`).
 #[repr(u8)]

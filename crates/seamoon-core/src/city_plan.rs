@@ -14,12 +14,14 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
 
+use crate::hero_building::{compute_entry_ramp, EnterableSpec, PORCH_M};
 use crate::math::{smoothstep, DVec3};
 use crate::neon_city::{LotGrid, NeonLot};
 use crate::noise::{grad_fbm3, hash3a};
 use crate::rail_net::{plan_routes, stations_of, PlannedRoute, Station};
 use crate::road_net::{raise_bridges, road_base_lift, roundabout_dims, tangent_to_dir, RoadKind, RoadPt, SettlementTier};
 use crate::rural::Rural;
+use crate::seaside::SeaSite;
 use crate::settlement::{cached, settlement, settlements_around, CityHubInfo};
 use crate::skyway::{self, SkyLine};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH, SEED};
@@ -178,6 +180,8 @@ pub struct LandmarkSite {
 pub struct Spur {
     pub pts: Vec<(f64, f64)>,
     pub kind: RoadKind,
+    /// It ends on the deck of a quay.
+    pub to_quay: bool,
 }
 
 #[derive(Default)]
@@ -204,6 +208,8 @@ pub struct CityPlan {
     pub stations: Vec<Station>,
     pub landmarks: Vec<LandmarkSite>,
     pub spurs: Vec<Spur>,
+    /// Ports, refineries, resorts and marine parks on the shore.
+    pub sites: Vec<SeaSite>,
     /// Point on the shore with the direction out to sea, and the spur that leads there.
     pub harbour: Option<(f64, f64, (f64, f64), usize)>,
     pub skyway: Vec<SkyLine>,
@@ -242,10 +248,111 @@ struct SkyEnd {
     out: P2,
 }
 
+fn height_at(p: &CityPlan, x: f64, z: f64) -> f64 {
+    let d = p.dir_at(x, z);
+    terrain_height(d.x, d.y, d.z, 5.45)
+}
+
+fn lerp(a: P2, b: P2, t: f64) -> P2 {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+}
+
 fn bezier(a: P2, b: P2, c: P2, d: P2, t: f64) -> P2 {
     let o = 1.0 - t;
     let f = |a: f64, b: f64, c: f64, d: f64| o * o * o * a + 3.0 * o * o * t * b + 3.0 * o * t * t * c + t * t * t * d;
     (f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1))
+}
+
+/// A road runs straight across the rails for this far on either side of them.
+const SQUARE_M: f64 = 6.5;
+const MIN_OVER: f64 = 0.6;
+const MIN_ROOM: f64 = 27.0;
+/// Junctions keep this far from rails that one of their streets crosses, which leaves room for its bends.
+const CROSSING_ROOM_M: f64 = 38.0;
+/// The big roundabouts at the end of a highway need more.
+const HIGHWAY_ROOM_M: f64 = 58.0;
+
+/// Where the way from `p` to `q` meets a railway: how far along (0..1) and the unit direction of the rails.
+fn rails_met(p: P2, q: P2, rails: &[(P2, P2)]) -> Vec<(f64, P2)> {
+    let mut out: Vec<(f64, P2)> = rails
+        .iter()
+        .filter_map(|&(a, b)| {
+            let (t, _) = cross_at(p, q, a, b)?;
+            let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
+            Some((t, ((b.0 - a.0) / l, (b.1 - a.1) / l)))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Unit vector square to the rails, on the side that `way` leads to.
+fn square_to(rail: P2, way: P2) -> P2 {
+    let s = if rail.1 * way.0 - rail.0 * way.1 >= 0.0 { 1.0 } else { -1.0 };
+    (rail.1 * s, -rail.0 * s)
+}
+
+/// Curve from `a` to `b` with the given directions at its ends (both forwards), points about `step` apart. Without `a`.
+fn bend(a: P2, ta: P2, b: P2, tb: P2, step: f64) -> Vec<P2> {
+    let l = (b.0 - a.0).hypot(b.1 - a.1);
+    let k = l * 0.36;
+    let n = (l / step).ceil().max(3.0) as usize;
+    let (c, d) = ((a.0 + ta.0 * k, a.1 + ta.1 * k), (b.0 - tb.0 * k, b.1 - tb.1 * k));
+    (1..=n).map(|i| bezier(a, c, d, b, i as f64 / n as f64)).collect()
+}
+
+/// Bend a road so that it crosses every railway in its way at a right angle. Its ends stay as they are.
+fn cross_squarely(line: &mut Vec<P2>, rails: &[(P2, P2)]) {
+    // Every bend is wide enough for the turn, but keeps clear of the ends and of other railways
+    const ENDS_M: f64 = 26.0;
+    for _ in 0..12 {
+        let mut along = vec![0.0];
+        for w in line.windows(2) {
+            along.push(along[along.len() - 1] + (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1));
+        }
+        let total = along[along.len() - 1];
+        // `(arc length, place, square direction, angle that is missing)`
+        let mut met: Vec<(f64, P2, P2, f64)> = Vec::new();
+        for (i, w) in line.windows(2).enumerate() {
+            let way = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+            let l = along[i + 1] - along[i];
+            for (t, rail) in rails_met(w[0], w[1], rails) {
+                let n = square_to(rail, way);
+                let miss = ((n.0 * way.0 + n.1 * way.1) / l.max(1e-9)).clamp(-1.0, 1.0).acos();
+                met.push((along[i] + l * t, (w[0].0 + way.0 * t, w[0].1 + way.1 * t), n, miss));
+            }
+        }
+        let room = |k: usize| {
+            let (before, after) = (if k == 0 { met[k].0 - ENDS_M } else { (met[k].0 - met[k - 1].0) * 0.5 }, if k + 1 == met.len() { total - ENDS_M - met[k].0 } else { (met[k + 1].0 - met[k].0) * 0.5 });
+            before.min(after)
+        };
+        let Some(k) = (0..met.len()).find(|&k| met[k].3 > 0.03 && room(k) > SQUARE_M * 2.0) else { return };
+        let (s, x, n, miss) = met[k];
+        let reach = (36.0 + 150.0 * miss).min(room(k));
+        let (i, j) = (along.partition_point(|a| *a < s - reach), along.partition_point(|a| *a <= s + reach));
+        let at = |s: f64| {
+            let i = along.partition_point(|a| *a <= s).clamp(1, line.len() - 1);
+            let l = (along[i] - along[i - 1]).max(1e-9);
+            let (p, q, t) = (line[i - 1], line[i], (s - along[i - 1]) / l);
+            ((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t), ((q.0 - p.0) / l, (q.1 - p.1) / l))
+        };
+        let ((a, ta), (b, tb)) = (at(s - reach), at(s + reach));
+        let (m0, m1) = ((x.0 - n.0 * SQUARE_M, x.1 - n.1 * SQUARE_M), (x.0 + n.0 * SQUARE_M, x.1 + n.1 * SQUARE_M));
+        let mut new: Vec<P2> = line[..i].to_vec();
+        // No tiny steps where the bend begins and ends
+        if new.last().is_some_and(|p| (p.0 - a.0).hypot(p.1 - a.1) < 4.0) && new.len() > 1 {
+            new.pop();
+        }
+        new.push(a);
+        new.extend(bend(a, ta, m0, n, 11.0));
+        new.push(x);
+        new.push(m1);
+        new.extend(bend(m1, n, b, tb, 11.0));
+        let rest = &line[j..];
+        let skip = (rest.len() > 1 && (rest[0].0 - b.0).hypot(rest[0].1 - b.1) < 4.0) as usize;
+        new.extend_from_slice(&rest[skip..]);
+        *line = new;
+    }
 }
 
 /// From the ring out to the mouth of the junction at `node`.
@@ -500,7 +607,25 @@ fn survey_trunk(a: &CityHubInfo, b: &CityHubInfo) -> Option<Trunk> {
         .chain(std::iter::once((p3.0 + t3.0 * 12.0, p3.1 + t3.1 * 12.0)))
         .chain(std::iter::once(p3));
     let kind = ga.kind;
-    let mut pts: Vec<RoadPt> = Vec::with_capacity(n + 5);
+    let mut line: Vec<P2> = line.collect();
+    // The railway goes over highways, but crosses other roads on the level
+    if kind != RoadKind::Highway {
+        let mut hubs = settlements_around(tile_of(a), 4);
+        for h in settlements_around(tile_of(b), 4) {
+            if hubs.iter().all(|k| k.id != h.id) {
+                hubs.push(h);
+            }
+        }
+        let (lo, hi) = line.iter().fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(l, h), p| ((l.0.min(p.0), l.1.min(p.1)), (h.0.max(p.0), h.1.max(p.1))));
+        let reach = [lo.0, lo.1, hi.0, hi.1].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let rails: Vec<(P2, P2)> = plan_routes(&hubs, a.dir, a.east, a.north, reach)
+            .iter()
+            .flat_map(|r| r.pts.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>())
+            .filter(|(p, q)| p.0.max(q.0) > lo.0 && p.0.min(q.0) < hi.0 && p.1.max(q.1) > lo.1 && p.1.min(q.1) < hi.1)
+            .collect();
+        cross_squarely(&mut line, &rails);
+    }
+    let mut pts: Vec<RoadPt> = Vec::with_capacity(line.len());
     for (x, z) in line {
         let s = pts.last().map_or(0.0, |p| p.s_along + (x - p.x).hypot(z - p.z));
         let dir = tangent_to_dir(a.dir, a.east, a.north, x, z);
@@ -814,6 +939,7 @@ impl CityPlan {
             stations: Vec::new(),
             landmarks: Vec::new(),
             spurs: Vec::new(),
+            sites: Vec::new(),
             harbour: None,
             skyway: Vec::new(),
             roads: SegGrid::default(),
@@ -831,8 +957,9 @@ impl CityPlan {
         p.stations = stations_of(hub);
         let hubs = settlements_around(tile_of(hub), 3);
         p.rails = plan_routes(&hubs, hub.dir, hub.east, hub.north, extent);
-        for w in p.rails.iter().flat_map(|r| r.pts.windows(2)) {
-            p.tracks.push(Seg { a: w[0], b: w[1], half_w: 0.0, edge: u32::MAX, s0: 0.0 });
+        // With the stubs behind a terminus
+        for w in p.rails.iter().flat_map(|r| r.track().windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()) {
+            p.tracks.push(Seg { a: w.0, b: w.1, half_w: 0.0, edge: u32::MAX, s0: 0.0 });
         }
         p.site_landmarks();
         p.lay_streets();
@@ -851,6 +978,7 @@ impl CityPlan {
             p.site_landmarks();
             p.lay_streets();
         }
+        p.reach_the_shore();
         p.connect_spurs();
         p.site_harbour();
         p.set_signals();
@@ -1120,18 +1248,14 @@ impl CityPlan {
                 let jit = |k: i32| (hash3a(i, j, k, seed) - 0.5) * gap * 0.30;
                 let (u, v) = (u + warp(3109) + jit(3), v + warp(4217) + jit(7));
                 let (x, z) = (u * ca - v * sa, u * sa + v * ca);
-                let ok = self.ring_at(x, z) <= 1.0
-                    && self.ground_at(x, z).is_some_and(|g| g.buildable())
-                    && self.tracks.clear(x, z, 24.0)
-                    && self.stations.iter().all(|s| (s.x - x).hypot(s.z - z) > 52.0)
-                    && self.landmarks.iter().all(|l| (l.x - x).hypot(l.z - z) > l.radius + 16.0);
-                if ok {
+                if self.junction_fits(x, z) {
                     at[((j + m) as usize) * w + (i + m) as usize] = Some(nodes.len());
                     nodes.push((x, z));
                 }
             }
         }
         let mut edges: Vec<(usize, usize, RoadKind)> = Vec::new();
+        self.face_across_rails(&mut nodes, &at, w, gap);
         let get = |i: i32, j: i32| if i.abs() <= m && j.abs() <= m { at[((j + m) as usize) * w + (i + m) as usize] } else { None };
         let main = |line: i32| match hub.tier {
             SettlementTier::Village => false,
@@ -1253,6 +1377,72 @@ impl CityPlan {
         }
     }
 
+    fn junction_fits(&self, x: f64, z: f64) -> bool {
+        self.ring_at(x, z) <= 1.0
+            && self.ground_at(x, z).is_some_and(|g| g.buildable())
+            && self.tracks.clear(x, z, 24.0)
+            && self.stations.iter().all(|s| (s.x - x).hypot(s.z - z) > 52.0)
+            && self.landmarks.iter().all(|l| (l.x - x).hypot(l.z - z) > l.radius + 16.0)
+    }
+
+    /// The railways between two junctions, as `rails_met` has them.
+    fn rails_between(&self, p: P2, q: P2) -> Vec<(f64, P2)> {
+        let mut near: Vec<u32> = Vec::new();
+        let r = |v: f64| (v / SegGrid::CELL).floor() as i32;
+        for kz in r(p.1.min(q.1))..=r(p.1.max(q.1)) {
+            for kx in r(p.0.min(q.0))..=r(p.0.max(q.0)) {
+                near.extend(self.tracks.buckets.get(&(kx, kz)).map_or(&[][..], |v| v));
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        let segs: Vec<(P2, P2)> = near.iter().map(|&i| (self.tracks.segs[i as usize].a, self.tracks.segs[i as usize].b)).collect();
+        rails_met(p, q, &segs)
+    }
+
+    /// Shift junctions on both sides of a railway until they face each other squarely across it, as far as the
+    /// blocks behind them allow. `at` is the grid of `w` by `w` junctions.
+    fn face_across_rails(&self, nodes: &mut [P2], at: &[Option<usize>], w: usize, gap: f64) {
+        let home = nodes.to_vec();
+        for _ in 0..10 {
+            let mut pull = vec![(0.0, 0.0, 0.0); nodes.len()];
+            for k in 0..at.len() {
+                let Some(a) = at[k] else { continue };
+                let right = if k % w + 1 < w { at[k + 1] } else { None };
+                for b in [right, at.get(k + w).copied().flatten()].into_iter().flatten() {
+                    let (p, q) = (nodes[a], nodes[b]);
+                    let met = self.rails_between(p, q);
+                    let Some(&(t, rail)) = met.first() else { continue };
+                    let way = (q.0 - p.0, q.1 - p.1);
+                    let n = square_to(rail, way);
+                    let (off, over) = (way.0 * rail.0 + way.1 * rail.1, way.0 * n.0 + way.1 * n.1);
+                    // Streets that run along the railway rather than across it are not worth it
+                    if over < off.abs() {
+                        continue;
+                    }
+                    let short = |d: f64| (CROSSING_ROOM_M - d).max(0.0);
+                    for (i, s, d) in [(a, 1.0, over * t), (b, -1.0, over * (1.0 - t))] {
+                        let back = short(d) * 0.5;
+                        pull[i].0 += s * (rail.0 * off * 0.3 - n.0 * back);
+                        pull[i].1 += s * (rail.1 * off * 0.3 - n.1 * back);
+                        pull[i].2 += 1.0;
+                    }
+                }
+            }
+            for (i, f) in pull.iter().enumerate().filter(|f| f.1 .2 > 0.0) {
+                let (mut x, mut z) = (nodes[i].0 + f.0 / f.2, nodes[i].1 + f.1 / f.2);
+                let d = (x - home[i].0).hypot(z - home[i].1);
+                let most = gap * 0.30;
+                if d > most {
+                    (x, z) = lerp(home[i], (x, z), most / d);
+                }
+                if self.junction_fits(x, z) {
+                    nodes[i] = (x, z);
+                }
+            }
+        }
+    }
+
     /// May a street run straight from `p` to `q`?
     fn street_fits(&self, p: (f64, f64), q: (f64, f64), kind: RoadKind) -> bool {
         let l = (q.0 - p.0).hypot(q.1 - p.1);
@@ -1275,17 +1465,14 @@ impl CityPlan {
                 return false;
             }
         }
-        // Level crossings only at a decent angle
+        // One level crossing at most, where the street has room to turn square to the rails
+        let met = self.rails_between(p, q);
+        let Some(&(t, rail)) = met.first() else { return true };
         let (dx, dz) = ((q.0 - p.0) / l, (q.1 - p.1) / l);
-        self.rails.iter().all(|r| {
-            r.pts.windows(2).all(|w| match cross_at(p, q, w[0], w[1]) {
-                None => true,
-                Some(_) => {
-                    let (rx, rz) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
-                    ((dx * rz - dz * rx) / rx.hypot(rz).max(1e-6)).abs() > 0.5
-                }
-            })
-        })
+        let over = (dx * rail.1 - dz * rail.0).abs();
+        over > MIN_OVER
+            && l * over * t.min(1.0 - t) > MIN_ROOM
+            && met.iter().all(|m| (m.0 - t) * l < 1.5 && (m.1 .0 * rail.1 - m.1 .1 * rail.0).abs() < 0.05)
     }
 
     /// Two roads across town, over the roofs in the middle and down to a junction at either end. Side streets
@@ -1328,7 +1515,7 @@ impl CityPlan {
                         let (dx, dz) = (q.0 - c.0, q.1 - c.1);
                         let l = dx.hypot(dz);
                         let bend = ((dx * u.1 - dz * u.0) / l.max(1.0)).asin().abs();
-                        if !(185.0..720.0).contains(&l) || dx * u.0 + dz * u.1 < l * 0.6 || taken.contains(&i) || ends.iter().any(|e: &SkyEnd| e.node == i as u32) {
+                        if !(185.0..720.0).contains(&l) || dx * u.0 + dz * u.1 < l * 0.6 || taken.contains(&i) || ends.iter().any(|e: &SkyEnd| e.node == i as u32) || !self.tracks.clear(q.0, q.1, HIGHWAY_ROOM_M) {
                             continue;
                         }
                         for w in [0.0, 0.3, -0.3] {
@@ -1645,6 +1832,7 @@ impl CityPlan {
                 let far = (n.x + ang.cos() * run, n.z + ang.sin() * run);
                 let fan = [-0.13, 0.0, 0.13].map(|w| (n.x + (ang + w).cos() * run, n.z + (ang + w).sin() * run));
                 let ok = n.arms.len() < 6
+                    && (kind != RoadKind::Highway || self.tracks.clear(n.x, n.z, HIGHWAY_ROOM_M))
                     && n.arms.iter().all(|a| angle_gap(a.angle, ang) > 0.86)
                     && low.iter().all(|s| cross_at((n.x, n.z), far, s.0, s.1).is_none())
                     && lines.iter().all(|s| s.2 == i as u32 || s.3 == i as u32 || fan.iter().all(|f| cross_at((n.x, n.z), *f, s.0, s.1).is_none()))
@@ -1683,7 +1871,9 @@ impl CityPlan {
                 continue;
             }
             let highway = n.arms.iter().any(|a| a.kind == RoadKind::Highway);
-            n.roundabout = highway || (neon && m >= 5) || (m >= 4 && hash3a(ni as i32, m as i32, 91, seed) > 0.94);
+            // A street that has to turn square to the rails needs the room
+            let by_rail = !self.tracks.clear(n.x, n.z, 39.5);
+            n.roundabout = highway || !by_rail && ( (neon && m >= 5) || (m >= 4 && hash3a(ni as i32, m as i32, 91, seed) > 0.94));
             if n.roundabout {
                 let sb = roundabout_dims(m, highway).3;
                 n.arms.iter_mut().for_each(|a| a.setback = sb);
@@ -1714,6 +1904,8 @@ impl CityPlan {
             ((n.x + c * arm.setback, n.z + s * arm.setback), (c, s))
         };
         let ((p0, t0), (p3, t3)) = (end(a), end(b));
+        let (na, nb) = (&self.nodes[a as usize], &self.nodes[b as usize]);
+        let rails = if kind == RoadKind::Highway { Vec::new() } else { self.rails_between((na.x, na.z), (nb.x, nb.z)) };
         let d = (p3.0 - p0.0).hypot(p3.1 - p0.1);
         let lead = 7.5f64.min(d * 0.2);
         let (q0, q3) = ((p0.0 + t0.0 * lead, p0.1 + t0.1 * lead), (p3.0 + t3.0 * lead, p3.1 + t3.1 * lead));
@@ -1729,10 +1921,22 @@ impl CityPlan {
                 pts.push([x, z, l[2] + s]);
             }
         };
-        for i in 0..=n {
-            let (t, o) = (i as f64 / n as f64, 1.0 - i as f64 / n as f64);
-            let f = |a: f64, b: f64, c: f64, d: f64| o * o * o * a + 3.0 * o * o * t * b + 3.0 * o * t * t * c + t * t * t * d;
-            add(f(q0.0, c1.0, c2.0, q3.0), f(q0.1, c1.1, c2.1, q3.1));
+        if let Some(&(t, rail)) = rails.first() {
+            // Straight over the rails, with a bend on either side
+            let x = lerp((na.x, na.z), (nb.x, nb.z), t);
+            let n = square_to(rail, (nb.x - na.x, nb.z - na.z));
+            let at = |f: f64| (x.0 + n.0 * f, x.1 + n.1 * f);
+            let (e0, e3) = ((p0.0 + t0.0 * 2.0, p0.1 + t0.1 * 2.0), (p3.0 + t3.0 * 2.0, p3.1 + t3.1 * 2.0));
+            let way = std::iter::once(e0)
+                .chain(bend(e0, t0, at(-SQUARE_M), n, 6.0))
+                .chain([x, at(SQUARE_M)])
+                .chain(bend(at(SQUARE_M), n, e3, (-t3.0, -t3.1), 6.0));
+            way.for_each(|p| add(p.0, p.1));
+        } else {
+            for i in 0..=n {
+                let p = bezier(q0, c1, c2, q3, i as f64 / n as f64);
+                add(p.0, p.1);
+            }
         }
         add(p3.0, p3.1);
         let len = pts[pts.len() - 1][2];
@@ -1760,31 +1964,53 @@ impl CityPlan {
                 .enumerate()
                 .filter(|(_, e)| e.kind != RoadKind::Highway)
                 .flat_map(|(i, e)| {
-                    [0.3, 0.5, 0.7].map(|f| {
+                    [0.15, 0.3, 0.5, 0.7, 0.85].map(|f| {
                         let (ex, ez, ..) = e.at(e.len * f);
                         ((ex - x).hypot(ez - z), i as u32, ex, ez)
                     })
                 })
                 .filter(|w| w.0 < 420.0)
                 .collect();
+            // The station by the sea hangs on the road to the quay
+            if self.stations.iter().any(|s| s.seaside && s.forecourt() == (x, z)) {
+                for s in self.spurs.iter().filter(|s| s.to_quay) {
+                    let n = s.pts.len();
+                    ways.extend(s.pts[2..n.max(4) - 2].iter().map(|p| ((p.0 - x).hypot(p.1 - z), u32::MAX, p.0, p.1)).filter(|w| w.0 < 420.0));
+                }
+            }
             ways.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let way = ways.into_iter().take(12).find(|&(d, _, ex, ez)| {
+            let reachable = |over: bool, &&(d, edge, ex, ez): &&(f64, u32, f64, f64)| {
                 let n = (d / 6.0).ceil() as usize;
-                (1..n).all(|i| {
+                // One line may be crossed on the level, away from its platforms
+                let mut met = if over { self.rails_between((x, z), (ex, ez)) } else { Vec::new() };
+                met.dedup_by(|a, b| (a.0 - b.0).abs() * d < 1.5);
+                let fits = met.iter().all(|&(t, rail)| {
+                    let (cx, cz) = (x + (ex - x) * t, z + (ez - z) * t);
+                    let sin = ((ex - x) * rail.1 - (ez - z) * rail.0).abs() / d;
+                    sin > 0.6 && d * t.min(1.0 - t) > 45.0 && self.stations.iter().all(|s| (s.x - cx).hypot(s.z - cz) > 62.0)
+                });
+                let at_crossing = |t: f64| met.iter().any(|m| (m.0 - t).abs() * d < 16.0);
+                met.len() <= 1 && fits && (1..n).all(|i| {
                     let t = i as f64 / n as f64;
                     let (px, pz) = (x + (ex - x) * t, z + (ez - z) * t);
-                    self.tracks.clear(px, pz, 9.0)
+                    (at_crossing(t) || self.tracks.clear(px, pz, 9.0))
                         && self.landmarks.iter().all(|l| (l.x, l.z) == (x, z) || (l.x - px).hypot(l.z - pz) > l.radius)
-                        && self.ground_at(px, pz).is_some_and(|g| g.h > 12.0 && g.slope < 0.2)
+                        && self.sites.iter().all(|s| s.dist(px, pz) > 6.0)
+                        && if edge == u32::MAX { height_at(self, px, pz) > 2.5 } else { self.ground_at(px, pz).is_some_and(|g| g.h > 12.0 && g.slope < 0.2) }
                 })
-            });
-            if let Some((d, edge, ex, ez)) = way {
-                let hw = self.edges[edge as usize].kind.half_width();
+            };
+            let near = &ways[..ways.len().min(120)];
+            let way = near.iter().find(|w| reachable(false, w)).or_else(|| near.iter().find(|w| reachable(true, w)));
+            if let Some(&(d, edge, ex, ez)) = way {
+                let hw = self.edges.get(edge as usize).map_or(RoadKind::Arterial, |e| e.kind).half_width();
                 let n = (d / 13.0).ceil().max(2.0) as usize;
                 // From the kerb of the street
                 let t0 = (hw * 0.86 / d).min(0.4);
                 let at = |t: f64| (ex + (x - ex) * t, ez + (z - ez) * t);
-                spurs.push(Spur { pts: (0..=n).map(|i| at(t0 + (1.0 - t0) * i as f64 / n as f64)).collect(), kind });
+                let mut pts: Vec<P2> = (0..=n).map(|i| at(t0 + (1.0 - t0) * i as f64 / n as f64)).collect();
+                let rails: Vec<(P2, P2)> = self.rails.iter().flat_map(|r| r.pts.windows(2).map(|w| (w[0], w[1]))).collect();
+                cross_squarely(&mut pts, &rails);
+                spurs.push(Spur { pts, kind, to_quay: false });
             }
         }
         for s in &spurs {
@@ -1792,7 +2018,183 @@ impl CityPlan {
                 self.roads.push(Seg { a: w[0], b: w[1], half_w: s.kind.half_width(), edge: u32::MAX, s0: 0.0 });
             }
         }
-        self.spurs = spurs;
+        self.spurs.extend(spurs);
+    }
+
+    /// Roads from the town to its quays. A quay that neither road nor railway can reach is not built.
+    fn reach_the_shore(&mut self) {
+        for site in crate::seaside::sites_of(&self.hub) {
+            let Some(pts) = self.way_to(&site) else {
+                if self.stations.iter().any(|s| s.seaside && site.dist(s.x, s.z) < 330.0) {
+                    self.sites.push(site);
+                }
+                continue;
+            };
+            for w in pts.windows(2) {
+                self.roads.push(Seg { a: w[0], b: w[1], half_w: RoadKind::Arterial.half_width(), edge: u32::MAX, s0: 0.0 });
+            }
+            self.spurs.push(Spur { pts, kind: RoadKind::Arterial, to_quay: true });
+            self.sites.push(site);
+        }
+    }
+
+    /// The easiest way over land from the streets to a quay, or from the road to another one.
+    fn way_to(&self, site: &SeaSite) -> Option<Vec<P2>> {
+        const STEP: f64 = 22.0;
+        const HW: f64 = 7.4;
+        let start = site.at(0.0, -30.0);
+        let heights: RefCell<HashMap<(i32, i32), f64>> = Default::default();
+        let place = |k: (i32, i32)| (start.0 + k.0 as f64 * STEP, start.1 + k.1 as f64 * STEP);
+        let height = |k: (i32, i32)| *heights.borrow_mut().entry(k).or_insert_with(|| { let p = place(k); height_at(self, p.0, p.1) });
+        let rails: Vec<(P2, P2)> = self.rails.iter().flat_map(|r| r.pts.windows(2).map(|w| (w[0], w[1]))).collect();
+        let free = |p: P2| {
+            self.roads.clear(p.0, p.1, HW + 1.5)
+                && self.stations.iter().all(|s| (s.x - p.0).hypot(s.z - p.1) > 48.0)
+                && self.landmarks.iter().all(|l| (l.x - p.0).hypot(l.z - p.1) > l.radius + HW + 3.0)
+                && self.sites.iter().chain([site]).all(|s| s.dist(p.0, p.1) > HW + 3.0)
+                && self.ground_at(p.0, p.1).is_none_or(|g| g.river < 0.05 && g.canyon < 0.15)
+        };
+        // May the road run straight from `p` to `q`?
+        let straight = |p: P2, q: P2| {
+            let l = (q.0 - p.0).hypot(q.1 - p.1);
+            let n = (l / 9.0).ceil().max(1.0) as usize;
+            let mut last = height_at(self, p.0, p.1);
+            (1..=n).all(|i| {
+                let c = lerp(p, q, i as f64 / n as f64);
+                let h = height_at(self, c.0, c.1);
+                let ok = h > 2.4 && (h - last).abs() < 0.17 * l / n as f64 && free(c);
+                last = h;
+                ok
+            }) && rails_met(p, q, &rails).iter().all(|(t, rail)| {
+                let sin = ((q.0 - p.0) * rail.1 - (q.1 - p.1) * rail.0).abs() / l;
+                sin > 0.55 && l * t.min(1.0 - t) > 12.0
+            })
+        };
+        // Where the road can branch off, seen from a point close by
+        let foot = |p: P2| -> Option<P2> {
+            let mut to: Option<(f64, P2)> = None;
+            if let Some((d, e, s)) = self.roads.nearest(p.0, p.1, 62.0) {
+                let e = &self.edges[e as usize];
+                if e.kind != RoadKind::Highway && s > 9.0 && s < e.len - 9.0 {
+                    let (x, z, ..) = e.at(s);
+                    to = Some((d, (x, z)));
+                }
+            }
+            for s in self.spurs.iter().filter(|s| s.to_quay) {
+                for q in &s.pts[3.min(s.pts.len() - 1)..s.pts.len().saturating_sub(4).max(3.min(s.pts.len() - 1))] {
+                    let d = (q.0 - p.0).hypot(q.1 - p.1);
+                    if d < 62.0 && to.is_none_or(|b| d < b.0) {
+                        to = Some((d, *q));
+                    }
+                }
+            }
+            let (d, q) = to?;
+            // Nothing in between
+            let clear = (1..6).all(|i| {
+                let c = lerp(p, q, i as f64 / 6.0 * ((d - 2.0 * HW - 3.0) / d).max(0.0));
+                self.roads.clear(c.0, c.1, HW + 0.5) && self.tracks.clear(c.0, c.1, 16.0)
+            });
+            (clear && (height_at(self, q.0, q.1) - height_at(self, p.0, p.1)).abs() < 0.15 * d).then_some(q)
+        };
+        let far = self.extent * 2.2 / STEP;
+        let mut cost: HashMap<(i32, i32), (f64, (i32, i32))> = HashMap::from([((0, 0), (0.0, (0, 0)))]);
+        let mut open = BinaryHeap::from([(std::cmp::Reverse(0u64), (0i32, 0i32))]);
+        let mut end = None;
+        while let Some((_, k)) = open.pop() {
+            let c = cost[&k].0;
+            if let Some(q) = foot(place(k)) {
+                end = Some((k, q));
+                break;
+            }
+            for (i, j) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let m = (k.0 + i, k.1 + j);
+                let l = STEP * (i as f64).hypot(j as f64);
+                if m.0.abs().max(m.1.abs()) as f64 > far {
+                    continue;
+                }
+                let (h, p) = (height(m), place(m));
+                let steep = (h - height(k)).abs() / l;
+                if h < 3.0 || steep > 0.15 || !free(p) {
+                    continue;
+                }
+                let next = c + l * (1.0 + 6.0 * steep) + if self.tracks.clear(p.0, p.1, 14.0) { 0.0 } else { 90.0 };
+                if cost.get(&m).is_none_or(|b| next < b.0 - 1e-6) {
+                    cost.insert(m, (next, k));
+                    // Towards the town first
+                    let ahead = (p.0.hypot(p.1) - self.hub.radius * 1.2).max(0.0);
+                    open.push((std::cmp::Reverse(((next + ahead) * 100.0) as u64), m));
+                }
+            }
+        }
+        let (mut k, foot) = end?;
+        let mut way = vec![foot, place(k)];
+        while k != (0, 0) {
+            k = cost[&k].1;
+            way.push(place(k));
+        }
+        // Cut the corners of the grid
+        let mut line = vec![way[0], way[1]];
+        let mut i = 1;
+        while i + 1 < way.len() {
+            let j = (i + 2..way.len()).rev().take_while(|j| *j > i + 1).find(|&j| j - i < 40 && straight(way[i], way[j])).unwrap_or(i + 1);
+            line.push(way[j]);
+            i = j;
+        }
+        line.push(site.at(0.0, 0.4));
+        // Round bends
+        let mut out = vec![line[0]];
+        for w in line.windows(3) {
+            let (a, b) = ((w[1].0 - w[0].0).hypot(w[1].1 - w[0].1), (w[2].0 - w[1].0).hypot(w[2].1 - w[1].1));
+            let cut = (a.min(b) * 0.46).min(46.0);
+            let (p, q) = (lerp(w[1], w[0], cut / a), lerp(w[1], w[2], cut / b));
+            for i in 0..=6 {
+                let t = i as f64 / 6.0;
+                out.push(lerp(lerp(p, w[1], t), lerp(w[1], q, t), t));
+            }
+        }
+        out.push(line[line.len() - 1]);
+        // Even steps, starting at the kerb
+        let mut pts: Vec<P2> = Vec::new();
+        let total: f64 = out.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+        let n = ((total - 4.5) / 12.0).ceil().max(3.0) as usize;
+        for i in 0..=n {
+            let mut s = 4.5 + (total - 4.5) * i as f64 / n as f64;
+            let mut p = out[out.len() - 1];
+            for w in out.windows(2) {
+                let l = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+                if s <= l {
+                    p = lerp(w[0], w[1], s / l.max(1e-9));
+                    break;
+                }
+                s -= l;
+            }
+            pts.push(p);
+        }
+        cross_squarely(&mut pts, &rails);
+        Some(pts)
+    }
+
+    /// Deck of an access road.
+    pub fn spur_deck(&self, s: &Spur) -> Vec<RoadPt> {
+        if !s.to_quay {
+            return self.deck(s.pts.iter().copied(), s.kind);
+        }
+        // Down to the quay without the arch that a bridge over low land would get
+        let mut out = self.deck(s.pts.iter().copied(), RoadKind::Local);
+        // Cut and fill where the ground is too steep, but meet the street and the quay
+        const GRADE: f64 = 0.13;
+        let s: Vec<f64> = out.iter().map(|p| p.s_along).collect();
+        let d: Vec<f64> = s.windows(2).map(|w| w[1] - w[0]).collect();
+        let (mut hi, mut lo): (Vec<f64>, Vec<f64>) = out.iter().map(|p| (p.deck_h, -p.deck_h)).unzip();
+        skyway::grade_limit(&mut hi, &d, GRADE, false);
+        skyway::grade_limit(&mut lo, &d, GRADE, false);
+        let n = s.len();
+        let (street, quay) = (out[0].deck_h, crate::seaside::DECK_M + 0.10);
+        for (i, p) in out.iter_mut().enumerate() {
+            let (a, b) = (GRADE * s[i], GRADE * (s[n - 1] - s[i]));
+            p.deck_h = ((hi[i] - lo[i]) * 0.5).clamp(street - a, street + a).max(2.4).clamp(quay - b, quay + b);
+        }
+        out
     }
 
     /// A fishing harbour where the shore is close, gentle and within reach of a street.
@@ -1830,7 +2232,7 @@ impl CityPlan {
             let out = (-g.0 / l, -g.1 / l);
             let at = |r: f64, f: f64| height(x + out.0 * f + out.1 * r, z + out.1 * f - out.0 * r);
             let land = [(-18.0, -10.0), (18.0, -10.0), (0.0, -20.0), (-18.0, -34.0), (18.0, -34.0), (0.0, -44.0)].map(|p| at(p.0, p.1));
-            if land.iter().any(|h| !(0.3..11.0).contains(h)) || at(0.0, 30.0) > -1.0 {
+            if land.iter().any(|h| !(0.3..11.0).contains(h)) || at(0.0, 30.0) > -1.0 || self.sites.iter().any(|s| s.dist(x, z) < 190.0) {
                 continue;
             }
             shores.push((lo, x, z, out));
@@ -1859,7 +2261,7 @@ impl CityPlan {
                 self.roads.push(Seg { a: w[0], b: w[1], half_w: RoadKind::Local.half_width(), edge: u32::MAX, s0: 0.0 });
             }
             self.harbour = Some((x, z, out, self.spurs.len()));
-            self.spurs.push(Spur { pts, kind: RoadKind::Local });
+            self.spurs.push(Spur { pts, kind: RoadKind::Local, to_quay: false });
             return;
         }
     }
@@ -2098,10 +2500,21 @@ impl CityPlan {
                                 _ => 2.0 + 2.2 * r_use,
                             };
                         let (cx, cz, tx, tz) = e.at(mid.min(e.len));
-                        let r = (hw + width * 0.5 + front + depth) * side;
-                        let (x, z) = (cx - tz * r, cz + tx * r);
+                        let spot = |front: f64| {
+                            let r = (hw + width * 0.5 + front + depth) * side;
+                            (cx - tz * r, cz + tx * r)
+                        };
+                        let (mut x, mut z) = spot(front);
+                        // The steps to the door end short of the pavement
+                        if row == 0 && (arch as usize) < crate::voxel_city::NUM_ENTERABLE_ARCHETYPES {
+                            let rot = lot_rot(tx, tz, side);
+                            for _ in 0..2 {
+                                let room = self.steps_out(x, z, rot, width, height, zone as u8, arch as u8) - width * 0.5;
+                                (x, z) = spot(front.max(room + 0.35));
+                            }
+                        }
                         let lot = NeonLot { x, z, width, height, rot: lot_rot(tx, tz, side), base_h: 0.0, arch: arch as u8, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
-                        if !self.plot_free(&lot, &taken, 0.9, if neon { 0.9 } else { 1.6 }) {
+                        if !self.plot_free(&lot, &taken, 0.9, if neon { 0.9 } else { 1.6 }) || !self.steps_free(&lot, zone as u8) {
                             continue;
                         }
                         taken.push(lot);
@@ -2156,7 +2569,7 @@ impl CityPlan {
                 };
                 let rot = rot + (rnd(4) * 4.0).floor() * PI * 0.5;
                 let lot = NeonLot { x, z, width, height, rot, base_h: 0.0, arch: arch as u8, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
-                if !self.plot_free(&lot, &taken, 0.9, 0.9) {
+                if !self.plot_free(&lot, &taken, 0.9, 0.9) || !self.steps_free(&lot, UrbanZone::Residential as u8) {
                     continue;
                 }
                 let Some((_, edge, s)) = self.street_near(x, z, 120.0) else { continue };
@@ -2341,6 +2754,29 @@ impl CityPlan {
         out
     }
 
+    /// Do the steps to the door end before any pavement?
+    fn steps_free(&self, lot: &NeonLot, zone: u8) -> bool {
+        if lot.arch as usize >= crate::voxel_city::NUM_ENTERABLE_ARCHETYPES {
+            return true;
+        }
+        let out = self.steps_out(lot.x, lot.z, lot.rot, lot.width, lot.height, zone, lot.arch);
+        let f = lot.axes().1;
+        self.roads.clear(lot.x + f[0] * out, lot.z + f[1] * out, -0.25)
+    }
+
+    /// How far the steps to the door of a building reach out from its middle.
+    #[allow(clippy::too_many_arguments)]
+    fn steps_out(&self, x: f64, z: f64, rot: f64, width: f64, height: f64, zone: u8, arch: u8) -> f64 {
+        let spec = EnterableSpec::from_dims(width, height, zone, arch);
+        let height = |x: f64, z: f64| {
+            let d = self.dir_at(x, z);
+            terrain_height(d.x, d.y, d.z, 5.45)
+        };
+        let lot = NeonLot { x, z, width, height: 0.0, rot, base_h: 0.0, arch, roofed: false, zone: 0, seed: 0.0, drop: 0.0 };
+        let base = lot.corners(0.3).iter().map(|c| height(c.0, c.1)).fold(height(x, z), f64::max) + 0.06;
+        spec.half_d + PORCH_M + compute_entry_ramp(self.dir_at(x, z).scale(R_EARTH + base), rot, spec.half_d, spec.floor_y).1
+    }
+
     fn style_at(&self, x: f64, z: f64, g: &Ground) -> RegionStyle {
         let d = self.dir_at(x, z);
         classify_region_style(d.y.clamp(-1.0, 1.0).asin().to_degrees(), d.z.atan2(d.x).to_degrees(), g.h, g.moist)
@@ -2394,6 +2830,10 @@ impl CityPlan {
                 }
             }
         };
+        for s in &self.sites {
+            let (hw, d) = s.kind.size();
+            quad([s.at(-hw, 0.0), s.at(hw, 0.0), s.at(hw, d), s.at(-hw, d)], if s.kind.is_industry() { [150, 146, 138, 180] } else { [214, 186, 136, 190] });
+        }
         for l in &self.lots().list {
             let shade = (l.r_size * 46.0) as u8;
             let col = match (l.kind, l.zone) {
@@ -2427,6 +2867,11 @@ impl CityPlan {
                 last = (q[0], q[1]);
             }
             line(last, p(e.b), hw, col);
+        }
+        for s in self.spurs.iter().filter(|s| s.to_quay) {
+            for w in s.pts.windows(2) {
+                line(w[0], w[1], 6.2, [50, 51, 57, 250]);
+            }
         }
         for r in &self.rails {
             for w in r.pts.windows(2) {

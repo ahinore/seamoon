@@ -23,9 +23,9 @@
 //! 14. **Photovoltaic Solar Power Farm (`太陽光発電ソーラーパーク`)** — rows of tilted deep-blue solar arrays & substation
 
 use crate::math::DVec3;
+use crate::road_net::OrientedBoxCollider;
 use crate::noise::hash3a;
 use crate::road_net::{tangent_to_dir, CellRoadNetwork, CellTerrainCache};
-use crate::settlement::CityHubInfo;
 use crate::street_props::PROP_VERTEX_STRIDE;
 use crate::terrain::{terrain_height, terrain_moisture, R_EARTH};
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
@@ -39,8 +39,10 @@ pub struct CellLandmarks {
     pub lights: Vec<[f32; 4]>,
     /// Reserved `(x, z, radius)` tangent footprints so Phase-2 city buildings never overlap landmarks!
     pub footprints: Vec<(f64, f64, f64)>,
-    /// Access road & freight rail connection anchor points `(x, z, is_port_or_industrial)`!
-    pub access_points: Vec<(f64, f64, bool)>,
+    /// The first so many of them are solid all round.
+    pub towers: usize,
+    /// What stands on the quays.
+    pub blocks: Vec<OrientedBoxCollider>,
 }
 
 pub(crate) struct LmBuilder<'a> {
@@ -244,7 +246,7 @@ impl<'a> LmBuilder<'a> {
 
     /// Emit an approximated UV-band sphere (for LNG spherical gas tanks, domes & radar radomes!).
     #[allow(clippy::too_many_arguments)]
-    fn add_sphere(
+    pub(crate) fn add_sphere(
         &mut self,
         cx: f64,
         cy: f64,
@@ -275,7 +277,7 @@ impl<'a> LmBuilder<'a> {
 
 /// 1. Container Port Wharf, Ship-to-Shore Gantry Cranes & Colorful Stacked Containers (`コンテナ港`).
 /// `+fwd` points directly OUT TO SEA!
-fn emit_container_port(b: &mut LmBuilder<'_>, seed: f64) {
+pub(crate) fn emit_container_port(b: &mut LmBuilder<'_>, seed: f64) {
     let concrete = [0.50, 0.50, 0.48];
     let tarmac = [0.22, 0.23, 0.25];
     let crane_red = [0.84, 0.16, 0.14];
@@ -359,7 +361,7 @@ fn emit_container_port(b: &mut LmBuilder<'_>, seed: f64) {
 
 /// 2. Moored Ocean Container Cargo Ship (`大型貨物船`) anchored right alongside the quay at sea level (`y = 0m`).
 /// Oriented parallel to the quay (`x` = ship length `-36..+36m`, `z` = beam `-8..+8m`).
-fn emit_cargo_ship(b: &mut LmBuilder<'_>, seed: f64) {
+pub(crate) fn emit_cargo_ship(b: &mut LmBuilder<'_>, seed: f64) {
     let hull_red = [0.56, 0.13, 0.11];
     let hull_navy = [0.11, 0.16, 0.24];
     let deck = [0.24, 0.27, 0.29];
@@ -413,7 +415,7 @@ fn emit_cargo_ship(b: &mut LmBuilder<'_>, seed: f64) {
 }
 
 /// 3. Industrial Power Plant: Red/White Aviation Smokestacks, Steam Plumes & Hyperbolic Cooling Towers (`煙突・発電所`).
-fn emit_smokestack_plant(b: &mut LmBuilder<'_>, seed: f64) {
+pub(crate) fn emit_smokestack_plant(b: &mut LmBuilder<'_>, seed: f64) {
     let concrete = [0.48, 0.48, 0.46];
     let hall_steel = [0.32, 0.36, 0.41];
     let red = [0.86, 0.16, 0.14];
@@ -493,7 +495,7 @@ fn emit_smokestack_plant(b: &mut LmBuilder<'_>, seed: f64) {
 }
 
 /// 4. Petrochemical Refinery: Crude Oil Tanks, Spherical LNG Gas Tanks & Blazing Flare Stack (`石油コンビナート`).
-fn emit_refinery_tanks(b: &mut LmBuilder<'_>, _seed: f64) {
+pub(crate) fn emit_refinery_tanks(b: &mut LmBuilder<'_>, _seed: f64) {
     let pad = [0.45, 0.45, 0.43];
     let tank_white = [0.88, 0.89, 0.87];
     let silver = [0.72, 0.75, 0.78];
@@ -546,7 +548,7 @@ fn emit_refinery_tanks(b: &mut LmBuilder<'_>, _seed: f64) {
 }
 
 /// 5. Classic Red-and-White Striped Coastal Lighthouse (`海辺の灯台`) with HDR rotating white beacon!
-fn emit_coastal_lighthouse(b: &mut LmBuilder<'_>) {
+pub(crate) fn emit_coastal_lighthouse(b: &mut LmBuilder<'_>) {
     let stone = [0.46, 0.44, 0.41];
     let white = [0.95, 0.95, 0.94];
     let red = [0.86, 0.14, 0.14];
@@ -670,7 +672,7 @@ fn emit_lattice_tower(b: &mut LmBuilder<'_>, tokyo_style: bool) {
 }
 
 /// 7. Giant Waterfront Ferris Wheel (`大観覧車`, `66 m` tall) with 16 spokes, colorful gondolas & glowing neon rim!
-fn emit_ferris_wheel(b: &mut LmBuilder<'_>) {
+pub(crate) fn emit_ferris_wheel(b: &mut LmBuilder<'_>) {
     let white = [0.94, 0.95, 0.97];
     let steel = [0.46, 0.50, 0.56];
     let plaza = [0.50, 0.49, 0.47];
@@ -1109,30 +1111,18 @@ pub fn build_cell_landmarks(
     key: TileKey,
     road_net: &CellRoadNetwork,
     cache: &CellTerrainCache,
-    city_hubs: &[CityHubInfo],
     cell_dir: DVec3,
     cell_center: DVec3,
-    seed_base: i32,
     mobile: bool,
 ) -> CellLandmarks {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
     let mut lights = Vec::new();
     let mut footprints: Vec<(f64, f64, f64)> = Vec::new();
-    let mut access_points: Vec<(f64, f64, bool)> = Vec::new();
+    let mut blocks: Vec<OrientedBoxCollider> = Vec::new();
 
     let east = road_net.east;
     let north = road_net.north;
-    let max_verts: usize = if mobile { 6_500 } else { 18_000 };
-
-    // Railway lines are planned first and cannot dodge a landmark, so landmarks keep clear of them
-    let half_cell_m = std::f64::consts::FRAC_PI_4 * R_EARTH / (1u64 << key.level) as f64;
-    let rails = crate::rail_net::plan_routes(city_hubs, cell_dir, east, north, half_cell_m * 1.5);
-    // Strict inter-landmark separation: NEVER place two landmarks right next to each other in one city!
-    let is_clear_fp = |x: f64, z: f64, rad: f64, min_gap: f64, fps: &[(f64, f64, f64)]| -> bool {
-        fps.iter().all(|&(ox, oz, orad)| (x - ox).hypot(z - oz) >= (rad + orad + min_gap))
-            && rails.iter().all(|r| r.dist_to(x, z) >= rad + 8.0)
-    };
 
     // -------------------------------------------------------------------------
     // 1. The sights and works of the town plans standing in this cell
@@ -1189,12 +1179,16 @@ pub fn build_cell_landmarks(
                     }
                 }
                 _ => {
-                    if variant < 0.36 {
+                    if variant < 0.28 {
                         emit_control_tower_hangar(&mut lb);
-                    } else if variant < 0.68 {
+                    } else if variant < 0.52 {
                         emit_solar_farm(&mut lb);
-                    } else {
+                    } else if variant < 0.76 {
                         emit_radar_observatory(&mut lb);
+                    } else {
+                        // Two turbines, either side of the middle
+                        lb.origin = lb.pt(-21.0, 0.0, 9.0);
+                        emit_wind_turbine_cluster(&mut lb, variant);
                     }
                 }
             }
@@ -1203,173 +1197,66 @@ pub fn build_cell_landmarks(
     }
 
     // -------------------------------------------------------------------------
-    // 2. COASTAL INDUSTRIAL ZONES, CONTAINER PORTS, MOORED SHIPS,
-    //    LIGHTHOUSES & COASTAL WIND TURBINES (`海沿いの工業地帯・港・灯台・風力`)!
+    let towers = footprints.len();
+    // 2. Quays: ports, refineries, resorts and marine parks (`seaside`)
     // -------------------------------------------------------------------------
-    let c_h = terrain_height(cell_dir.x, cell_dir.y, cell_dir.z, 60.0);
-    if c_h > -180.0 && c_h < 220.0 && verts.len() / PROP_VERTEX_STRIDE < max_verts {
-        let half_m = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.44;
-        let near_city_hub = city_hubs.iter().any(|h| {
-            let dot = h.dir.dot(cell_dir).clamp(-1.0, 1.0);
-            dot.acos() * R_EARTH < 6_500.0
-        });
-
-        let mut best_port: Option<(f64, f64, f64, f64)> = None; // (x, z, yaw_to_sea, score)
-        let mut best_headland: Option<(f64, f64, f64, f64)> = None;
-        let mut best_wind: Option<(f64, f64, f64)> = None;
-
-        let n_scan = 6usize;
-        for gy in 0..n_scan {
-            for gx in 0..n_scan {
-                let fx = -half_m + (2.0 * half_m) * ((gx as f64 + 0.5) / (n_scan as f64));
-                let fz = -half_m + (2.0 * half_m) * ((gy as f64 + 0.5) / (n_scan as f64));
-                let d = tangent_to_dir(cell_dir, east, north, fx, fz);
-                if sphere_dir_to_tile_key(d, key.level) != key {
-                    continue;
-                }
-                let h = terrain_height(d.x, d.y, d.z, 12.0);
-                if h >= 1.5 && h <= 14.0 {
-                    // Probe 4 cardinal sea directions 65m out to find open deep harbor water (`h < -2.5m`)!
-                    let dirs = [(1.0, 0.0, 0.0), (-1.0, 0.0, std::f64::consts::PI), (0.0, 1.0, std::f64::consts::FRAC_PI_2), (0.0, -1.0, -std::f64::consts::FRAC_PI_2)];
-                    let mut deepest_sea = 0.0f64;
-                    let mut sea_yaw = 0.0f64;
-                    let mut land_back_h = -10.0f64;
-                    for &(dx, dz, yaw) in &dirs {
-                        let sd = tangent_to_dir(cell_dir, east, north, fx + dx * 65.0, fz + dz * 65.0);
-                        let sh = terrain_height(sd.x, sd.y, sd.z, 12.0);
-                        if sh < deepest_sea {
-                            deepest_sea = sh;
-                            sea_yaw = yaw;
-                            let bd = tangent_to_dir(cell_dir, east, north, fx - dx * 55.0, fz - dz * 55.0);
-                            land_back_h = terrain_height(bd.x, bd.y, bd.z, 12.0);
-                        }
-                    }
-                    if deepest_sea < -2.5 && land_back_h > 4.0 && land_back_h < 65.0 {
-                        let score = (-deepest_sea).min(30.0) + (14.0 - h);
-                        if best_port.map_or(true, |p| score > p.3) {
-                            best_port = Some((fx, fz, sea_yaw, score));
-                        }
-                    }
-                    if deepest_sea < -4.0 && h >= 5.0 {
-                        let score = h + (-deepest_sea).min(20.0);
-                        if best_headland.map_or(true, |p| score > p.3) {
-                            best_headland = Some((fx, fz, sea_yaw, score));
-                        }
-                    }
-                } else if h >= 20.0 && h <= 140.0 && best_wind.is_none() {
-                    let gs = cache.sample(fx, fz);
-                    if gs.slope < 0.14 && cache.town(d).1 > 1.2 && gs.forest < 0.30 {
-                        best_wind = Some((fx, fz, h));
-                    }
+    for plan in &cache.plans {
+        for site in &plan.sites {
+            let (hw, depth) = site.kind.size();
+            let here = |r: f64, f: f64| {
+                let p = site.at(r, f);
+                plan.dir_at(p.0, p.1)
+            };
+            let flat = |d: DVec3| crate::city_plan::dir_to_tangent(cell_dir, east, north, d);
+            // Every cell nearby keeps its trees off
+            for i in -2..=2 {
+                for j in 0..=2 {
+                    let p = flat(here(hw * 0.44 * i as f64, depth * 0.45 * j as f64));
+                    footprints.push((p.0, p.1, 32.0));
                 }
             }
-        }
-
-        let coast_rnd = hash3a(key.ix as i32, key.iy as i32, key.face as i32, seed_base + 503);
-        let is_industrial_coast = near_city_hub || coast_rnd < 0.42;
-
-        if let Some((px, pz, sea_yaw, _)) = best_port {
-            if is_industrial_coast && is_clear_fp(px, pz, 52.0, 80.0, &footprints) {
-                // 1. Container Port Wharf + Gantry Cranes (`海沿いコンテナ港`) at exact sea level (`h = 0m`)!
-                let (origin, right, up, fwd, _, _) =
-                    make_lm_frame(cell_dir, cell_center, east, north, px, pz, Some(0.0), sea_yaw);
-                let mut lb = LmBuilder {
-                    verts: &mut verts,
-                    indices: &mut indices,
-                    lights: &mut lights,
-                    origin,
-                    right,
-                    up,
-                    fwd,
-                };
-                emit_container_port(&mut lb, coast_rnd);
-                footprints.push((px, pz, 52.0));
-                let (sy, cy) = sea_yaw.sin_cos();
-                // Port gate road & freight rail connection point directly behind the container yard!
-                access_points.push((px - cy * 36.0, pz - sy * 36.0, true));
-
-                // 2. Moored Cargo Ship floating parallel to the quay 29m offshore (`y = 0m`)!
-                let ship_x = px + cy * 29.0;
-                let ship_z = pz + sy * 29.0;
-                let (so, sr, su, sf, _, _) =
-                    make_lm_frame(cell_dir, cell_center, east, north, ship_x, ship_z, Some(0.0), sea_yaw);
-                let mut slb = LmBuilder {
-                    verts: &mut verts,
-                    indices: &mut indices,
-                    lights: &mut lights,
-                    origin: so,
-                    right: sr,
-                    up: su,
-                    fwd: sf,
-                };
-                emit_cargo_ship(&mut slb, coast_rnd);
-
-                // 3. Coastal Industrial Smokestacks OR Refinery Tank Farm right behind the port!
-                let back_x = px - cy * 102.0;
-                let back_z = pz - sy * 102.0;
-                let bd = tangent_to_dir(cell_dir, east, north, back_x, back_z);
-                let bh = terrain_height(bd.x, bd.y, bd.z, 5.45);
-                if bh >= 4.0 && bh <= 85.0 && is_clear_fp(back_x, back_z, 44.0, 12.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
-                    let (bo, br, bu, bf, _, _) =
-                        make_lm_frame(cell_dir, cell_center, east, north, back_x, back_z, Some(bh), sea_yaw);
-                    let mut blb = LmBuilder {
-                        verts: &mut verts,
-                        indices: &mut indices,
-                        lights: &mut lights,
-                        origin: bo,
-                        right: br,
-                        up: bu,
-                        fwd: bf,
-                    };
-                    if coast_rnd < 0.52 {
-                        emit_smokestack_plant(&mut blb, coast_rnd);
-                    } else {
-                        emit_refinery_tanks(&mut blb, coast_rnd);
-                    }
-                    footprints.push((back_x, back_z, 44.0));
+            let mid = here(0.0, depth * 0.5);
+            if sphere_dir_to_tile_key(mid, key.level) != key {
+                continue;
+            }
+            let o = here(0.0, 0.0);
+            let v = here(0.0, 40.0).sub(o);
+            let fwd = v.sub(o.scale(v.dot(o))).normalize();
+            let mut foot = 0.0f64;
+            for i in -3..=3 {
+                for j in 0..=4 {
+                    let d = here(hw * i as f64 / 3.0, depth * j as f64 / 4.0);
+                    foot = foot.min(terrain_height(d.x, d.y, d.z, 12.0) - crate::seaside::DECK_M);
                 }
             }
-        }
-
-        // Coastal Lighthouse on headlands/breakwaters (well separated from ports!)
-        if let Some((hx, hz, hyaw, _)) = best_headland {
-            if coast_rnd > 0.35 && is_clear_fp(hx, hz, 22.0, 220.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
-                let hd = tangent_to_dir(cell_dir, east, north, hx, hz);
-                let hh = terrain_height(hd.x, hd.y, hd.z, 5.45);
-                if hh >= 2.0 && hh <= 35.0 {
-                    let (lo, lr, lu, lf, _, _) =
-                        make_lm_frame(cell_dir, cell_center, east, north, hx, hz, Some(hh), hyaw);
-                    let mut llb = LmBuilder {
-                        verts: &mut verts,
-                        indices: &mut indices,
-                        lights: &mut lights,
-                        origin: lo,
-                        right: lr,
-                        up: lu,
-                        fwd: lf,
-                    };
-                    emit_coastal_lighthouse(&mut llb);
-                    footprints.push((hx, hz, 22.0));
+            let mut b = LmBuilder {
+                verts: &mut verts,
+                indices: &mut indices,
+                lights: &mut lights,
+                origin: o.scale(R_EARTH + crate::seaside::DECK_M).sub(cell_center),
+                right: fwd.cross(o).normalize(),
+                up: o,
+                fwd,
+            };
+            let solid = crate::seaside::emit(&mut b, site, foot, mobile);
+            let (ax, az) = (flat(here(0.0, 0.0)), flat(here(100.0, 0.0)));
+            let l = (az.0 - ax.0).hypot(az.1 - ax.1);
+            let (cs, sn) = ((az.0 - ax.0) / l, (az.1 - ax.1) / l);
+            let deck = crate::seaside::DECK_M;
+            blocks.extend(solid.iter().map(|q| {
+                let p = flat(here(q.0, q.1));
+                OrientedBoxCollider {
+                    x: p.0 as f32, z: p.1 as f32, half_w: q.2 as f32, half_d: q.3 as f32, cos_r: cs as f32, sin_r: sn as f32,
+                    base_h: (deck - 0.5) as f32, top_h: (deck + q.4) as f32,
                 }
-            }
-        }
-
-        // Coastal Wind Turbine Cluster on breezy coastal plains/bluffs!
-        if let Some((wx, wz, wh)) = best_wind {
-            if coast_rnd > 0.55 && is_clear_fp(wx, wz, 36.0, 260.0, &footprints) && verts.len() / PROP_VERTEX_STRIDE < max_verts {
-                let (wo, wr, wu, wf, _, _) =
-                    make_lm_frame(cell_dir, cell_center, east, north, wx, wz, Some(wh), coast_rnd * 6.28);
-                let mut wlb = LmBuilder {
-                    verts: &mut verts,
-                    indices: &mut indices,
-                    lights: &mut lights,
-                    origin: wo,
-                    right: wr,
-                    up: wu,
-                    fwd: wf,
-                };
-                emit_wind_turbine_cluster(&mut wlb, coast_rnd);
-                footprints.push((wx, wz, 36.0));
+            }));
+            // Piers and moles can be walked on
+            for q in site.kind.piers() {
+                let p = flat(here(q.0, q.1));
+                blocks.push(OrientedBoxCollider {
+                    x: p.0 as f32, z: p.1 as f32, half_w: q.2 as f32, half_d: q.3 as f32, cos_r: cs as f32, sin_r: sn as f32,
+                    base_h: (deck - 1.2) as f32, top_h: deck as f32,
+                });
             }
         }
     }
@@ -1379,7 +1266,8 @@ pub fn build_cell_landmarks(
         indices,
         lights,
         footprints,
-        access_points,
+        towers,
+        blocks,
     }
 }
 
@@ -1833,7 +1721,6 @@ pub fn emit_kowloon_yokocho_quarter(
 mod tests {
     use super::*;
     use crate::road_net::build_cell_road_network;
-    use crate::settlement::collect_nearby_city_hubs;
     use crate::tiles::cube_to_sphere_dir;
 
     #[test]
@@ -1903,8 +1790,7 @@ mod tests {
                 let cd = cube_to_sphere_dir(k.face, u0 + scale * 0.5, v0 + scale * 0.5);
                 let cc = cd.scale(R_EARTH);
                 let (rnet, cache) = build_cell_road_network(k, cd, cc);
-                let hubs = collect_nearby_city_hubs(k);
-                let lm = build_cell_landmarks(k, &rnet, &cache, &hubs, cd, cc, 42, false);
+                let lm = build_cell_landmarks(k, &rnet, &cache, cd, cc, false);
                 total_verts += lm.verts.len() / PROP_VERTEX_STRIDE;
                 total_fps += lm.footprints.len();
             }

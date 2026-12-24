@@ -77,6 +77,9 @@
     #help dt { color: var(--soft); } 
     .tools { padding: 0 16px 8px; display: grid; gap: 8px; border-bottom: 1px solid var(--line); }
     #town-search { width: 100%; height: 40px; border-radius: 8px; border: 1px solid var(--line); background: rgba(0, 0, 0, 0.3); padding: 0 12px; font-size: 16px; user-select: text; -webkit-user-select: text; }
+    .tabs { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: rgba(0, 0, 0, 0.3); }
+    .tabs button { flex: 1 1 auto; border: 0; background: none; border-radius: 8px; height: 36px; padding: 0 8px; font-size: 13px; color: var(--soft); white-space: nowrap; }
+    .tabs button[aria-pressed="true"] { background: rgba(160, 200, 255, 0.18); color: inherit; font-weight: 600; }
     .chips { display: flex; gap: 4px; flex-wrap: wrap; }
     #town-note { font-size: 12px; color: var(--soft); }
     #town-list { padding: 4px 8px 12px; }
@@ -148,7 +151,7 @@
   <canvas id="nav-map"></canvas>
   <nav id="bar">
     <button id="btn-menu" type="button" aria-expanded="false">メニュー</button>
-    <button id="btn-towns" type="button" aria-expanded="false">都市へ</button>
+    <button id="btn-towns" type="button" aria-expanded="false">行き先</button>
     <div id="modes">
       <button type="button" data-mode="0">空</button>
       <button type="button" data-mode="4">歩く</button>
@@ -161,17 +164,16 @@
     <header><h2>メニュー</h2><button class="close" type="button">閉じる</button></header>
     <div id="menu-body" class="scroll"></div>
   </section>
-  <section id="towns" class="panel" aria-label="都市の一覧" hidden>
-    <header><h2>都市へ飛ぶ</h2><button class="close" type="button">閉じる</button></header>
+  <section id="towns" class="panel" aria-label="行き先の一覧" hidden>
+    <header><h2>行き先を選ぶ</h2><button class="close" type="button">閉じる</button></header>
     <div class="tools">
-      <input id="town-search" type="search" placeholder="名前で探す" aria-label="名前で探す" autocomplete="off" />
-      <div id="town-tiers" class="chips">
-        <button type="button" data-tier="-1">すべて</button>
-        <button type="button" data-tier="3">大都市</button>
-        <button type="button" data-tier="2">中都市</button>
-        <button type="button" data-tier="1">小都市</button>
-        <button type="button" data-tier="0">村</button>
+      <div id="worlds" class="tabs">
+        <button type="button" data-world="earth">地球の都市</button>
+        <button type="button" data-world="moon">月面都市</button>
+        <button type="button" data-world="space">宇宙ステーション</button>
       </div>
+      <input id="town-search" type="search" placeholder="名前で探す" aria-label="名前で探す" autocomplete="off" />
+      <div id="town-tiers" class="chips"></div>
       <div id="town-order" class="chips">
         <button type="button" data-order="near">近い順</button>
         <button type="button" data-order="people">人口順</button>

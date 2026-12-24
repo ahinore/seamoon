@@ -22,6 +22,7 @@ use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
 use seamoon_core::settlement::{discover_radar_towns, nearest_city, settlement_by_number, Atlas, CityHubInfo};
 use seamoon_core::scatter::sample_surface_map_rgba;
+use seamoon_core::hop::Goal;
 use seamoon_core::structures::{all_structures, StructureKind};
 use seamoon_core::terrain::R_EARTH;
 use wasm_bindgen::prelude::*;
@@ -79,6 +80,7 @@ impl SeamoonEngine {
         let mut sim = FlightSim::new();
         sim.aspect = w as f64 / h as f64;
         let last_stats = RenderStats {
+            goal_ready: true,
             earth_tiles: 0,
             earth_tris: 0,
             earth_max_lvl: 0,
@@ -125,8 +127,8 @@ impl SeamoonEngine {
     }
 
     /// Workers are up (or gone): build terrain and cities off the main thread, or fall back to doing it here.
-    pub fn set_async_builds(&mut self, on: bool) {
-        self.renderer.jobs.set_async(on);
+    pub fn set_async_builds(&mut self, on: bool, builders: usize) {
+        self.renderer.jobs.set_async(on, builders);
     }
 
     /// Jobs to post to the workers, flattened as `[kind, face, level, ix, iy, res]*`.
@@ -320,15 +322,36 @@ impl SeamoonEngine {
         self.sim.spawn_moon_looking_at_earth();
     }
 
-    /// Jump to the next station (`moon_city = false`) or lunar city. Returns its name.
-    pub fn goto_next_structure(&mut self, moon_city: bool) -> String {
+    /// Fly to the next station (`moon_city = false`) or lunar city.
+    pub fn fly_to_next_structure(&mut self, moon_city: bool) {
         let list = all_structures();
         let here = self.last_structure;
         let next = (1..=list.len())
             .map(|k| (here + k) % list.len())
             .find(|&i| (list[i].kind == StructureKind::MoonCity) == moon_city)
             .unwrap_or(0);
-        self.goto_structure(next)
+        self.fly_to_place(next);
+    }
+
+    /// Rise and fly to a city on the Moon or a station, by its number.
+    pub fn fly_to_place(&mut self, i: usize) -> bool {
+        if i >= all_structures().len() {
+            return false;
+        }
+        self.last_structure = i;
+        self.sim.travel(Goal::Site(i));
+        true
+    }
+
+    /// Cities on the Moon and stations: `[number, region, population, distance_km]*`, region 0 being the Moon itself.
+    pub fn places(&self) -> Vec<f64> {
+        let list = all_structures().iter().enumerate();
+        list.flat_map(|(i, s)| [i as f64, s.region() as f64, s.population() as f64, s.center_abs(self.sim.moon_center).dist(self.sim.cam_abs) * 1e-3]).collect()
+    }
+
+    /// `name|type` of a place.
+    pub fn place_name(&self, i: usize) -> String {
+        all_structures().get(i).map_or(String::new(), |s| format!("{}|{}", s.label(), s.form.label()))
     }
 
     /// Jump to the `n`-th station or city.
@@ -374,7 +397,7 @@ impl SeamoonEngine {
     /// Rise into the sky and come down at a town.
     pub fn fly_to_town(&mut self, number: u32) -> bool {
         let Some(h) = settlement_by_number(number) else { return false };
-        self.sim.fly_to(h);
+        self.sim.travel(Goal::Town(h));
         true
     }
 
@@ -388,7 +411,7 @@ impl SeamoonEngine {
         if self.visited_cities.len() > 64 {
             self.visited_cities.remove(0);
         }
-        self.sim.fly_to(h);
+        self.sim.travel(Goal::Town(h));
         true
     }
 
@@ -463,6 +486,7 @@ impl SeamoonEngine {
         self.last_sim_ms = (js_sys::Date::now() - t_sim) as f32;
 
         self.last_stats = self.renderer.render(&self.sim).map_err(|e| JsValue::from_str(&e))?;
+        self.sim.set_hop_ready(self.last_stats.goal_ready);
         Ok(())
     }
 

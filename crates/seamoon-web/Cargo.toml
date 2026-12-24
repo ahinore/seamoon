@@ -19,6 +19,7 @@ features = [
   "Window",
   "Document",
   "HtmlCanvasElement",
+  "Path2d",
   "WebGl2RenderingContext",
   "WebGlBuffer",
   "WebGlFramebuffer",

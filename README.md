@@ -17,7 +17,7 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
 ## Highlights
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~862 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`862 KB` gzipped / ~`2525.5 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~974 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`974 KB` gzipped / ~`2873.3 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -25,15 +25,17 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
   - **Resident simulation (`town_life.rs`)**: Residents have a home and a workplace, commute on foot, by car or by train, and go home again. Cars keep to lanes, signals and safe gaps, give way to each other when turning, and park in marked bays. Clothes, hair and build differ from person to person, pedestrians step around each other, and some people travel to neighbouring towns. Up to 9,000 people are simulated at once and stand for the whole population; an hour lasts 150 real seconds.
   - **Cities of many shapes (`town_shape.rs`)**: Built-up areas stretch along rivers, follow the coast or branch into valleys, so no two outlines are alike. In places several of them join into one huge city.
   - **Regional building cultures (`regional.rs`)**: Eight cultures (Eastern, Desert, Stepped, Northern, Southern, Western, Savanna, Oceanic) differ in their towers and roofs, the colours of walls, roofs and neon, and the sound of city names.
-  - **Life inside the buildings (`interior.rs` + `indoors.rs`)**: Twenty kinds of premises (offices, banks, groceries, clothes shops, restaurants, cafes, bookshops, salons, bars, arcades, gyms, clinics, schools, hotels, galleries, markets, homes, apartment lobbies, factories and warehouses), each with several layouts and finishes. Residents walk in from the street without a break, work at desks, browse the shelves and pay at the till, eat, cook or run machines, and walk back out to the street. Upper storeys have tenants of their own, reached by the stairs or the lift (`O`).
+  - **Life inside the buildings (`interior.rs` + `indoors.rs`)**: Twenty kinds of premises (offices, banks, groceries, clothes shops, restaurants, cafes, bookshops, salons, bars, arcades, gyms, clinics, schools, hotels, galleries, markets, homes, apartment lobbies, factories and warehouses), each with several layouts and finishes. Residents walk in from the street through sliding doors without a break, work at desks, browse the shelves and pay at the till, eat, cook or run machines, and walk back out to the street. Upper storeys have tenants of their own, reached by the stairs or the lift (`O`).
   - **Farming, ranching and fishing (`rural.rs`)**: Where the land suits it, towns are surrounded by paddies, fields, orchards, farmyards and ranches, with a fishing harbour on the coast, each with its own barns, silos or market hall, cows, boats and workers.
+  - **Languages and scripts (`languages.rs` / `signs.rs`)**: Signs are in Japanese in the east and English in the west; the other six cultures write languages and scripts made up for this world. A trade is called the same all over a culture, and has a pictogram of its own.
+  - **On the shore (`seaside.rs`)**: Coastal towns have a container port, a petrochemical complex, a beach resort or a marine park with a big wheel and an aquarium, with people at work or on holiday. Each is tied to its town by a road, and by a railway station where the land allows.
   - **Between towns**: Cities are linked to neighbouring towns by trunk road or railway.
   - **Organic Road Networks (`road_net.rs`)**: Streets from the town plan, inter-city 4-lane expressways, arched concrete river viaducts & piers, and seamless modular 3/4/5/6-way & roundabout intersection prefabs with crosswalks and curbs.
   - **3-Tier Seamless Procedural Architecture (`voxel_city.rs` + `hero_building.rs`)**: 12 architectural archetypes across 6 regional/climate styles seamlessly IGN-crossfading into **full-height enterable 3D Hero Buildings** with grounded slope-conforming stone entrance ramps/stairs, interior lobbies, staircases, furniture, and see-through glass.
   - **Street Furniture & Real-Time Night Lighting (`furniture.rs` + `gpu_items.rs` + `CityLightUBO`)**: About 40 kinds of objects placed to suit the land use: traffic lights, streetlamps, road signs, guardrails, utility poles with wires, bus stops, vending machines, postboxes, bicycles, planters, hedges, fences, sheds, air conditioners, water tanks and solar panels on roofs, playgrounds and gazebos in parks. Each kind has one mesh and takes one instanced draw call; up to 16 nearest 3D streetlamp & neon light sources dynamically illuminate roads, sidewalks, walls, and terrain at dusk/night (zero cost in daylight).
 - **Cyberpunk Megacities (`neon_city.rs`).** Large city cores grow into dense tower districts with signs that match what each building is used for (neon tubes, light boxes, painted boards, cloth, bulb letters and more, `signs.rs`), giant screens, skybridges, sagging cables, back alleys and wet streets that mirror the neon. Each city is a compact ~2.5 km island whose skyline peaks at the centre and at three high-rise districts along the ring expressway, stacked in layers: drivable elevated expressways (`skyway.rs`: a ring plus two diameters crossing at different heights), raised pedestrian decks with footbridges, and garden terraces up the towers.
 - **Living Shorelines.** Offshore swell steepens in the shallows and breaks, with foam and swash wetting the beach.
-- **Landable Space Stations & Moon Cities (`structures.rs`).** 46 procedural stations (including one orbital terminal) circle Earth, the Moon and the space between, in ringed, diamond, broad and pod-cluster families, each with a central bay you can fly into, land in and take off from. Five circular cities fill craters on the Moon.
+- **Landable Space Stations & Moon Cities (`sky_harbour.rs` / `structures.rs` / `moon_city.rs`).** 52 procedural stations circle Earth, the Moon and the space between as harbours of a sea of stars: a runway between canals, moored boats and town houses under a glass roof. They come in twelve forms, among them a jellyfish, a nautilus, a lighthouse with its anchor, a junk under sail, a coral, a floating island, a water lily, a water wheel and a crescent moon. Follow the buoys in to land and take off again. The Moon has 26 cities of five kinds: crater, dome, shaft and mining cities and spaceports.
 - **Rich Procedural Nature, Atmosphere, Clouds & Oceans.** Hillaire 2020 multi-scattering atmosphere LUTs, 3-lobe Henyey–Greenstein + Monte-Carlo multi-scattering volumetric cumulus & high-altitude wind-streaked cirrus clouds, animated ocean waves with Beer–Lambert underwater optics, 2-tier multi-species branching forests (Conifers & Broadleafs + distant quads textured at start-up with photographs of the same 3D trees, up to `19 km`) with PROSPECT backlit foliage transmission, and single-draw-call 3D wind-animated grass meadows.
 - **Realistic Buggy Physics (`B`) & Apollo-Style Automatic Earth ⇄ Moon Voyage (`P`).**
   - **Buggy Mode**: Pacejka tire grip by surface (asphalt / grass / sand / snow), 5-speed automatic transmission, suspension pitch/roll, handbrake drifting (`Space`), turbo (`Shift`), and 3D collision for driving across arched river viaducts and entering buildings.
@@ -47,11 +49,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `3.80 KB` | `13.27 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `18.01 KB` | `54.78 KB` |
-| `assets/worker-*.js` (background world building) | `5.42 KB` | `17.06 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `835.22 KB` | `2440.40 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~862 KB` (`0.84 MB`)** | **`~2525.5 KB` (`2.47 MB`)** |
+| `index.html` (HTML + CSS) | `3.89 KB` | `13.63 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `18.87 KB` | `57.75 KB` |
+| `assets/worker-*.js` (background world building) | `5.67 KB` | `18.04 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `945.50 KB` | `2783.90 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~974 KB` (`0.95 MB`)** | **`~2873.3 KB` (`2.81 MB`)** |
 
 ---
 
@@ -69,15 +71,15 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `Z` / `X` | Roll left / right (6-DOF space camera) |
 | `Shift` / Mouse wheel | Boost / Turbo (Buggy) / adjust speed multiplier |
 | `Tab` | Open / close the **menu** (everything below is also a button there) |
-| `J` | Open the **list of towns**; pick one to rise into the sky and fly there in about 7–15 seconds |
+| `J` | Open the **list of destinations** (towns on Earth, Moon cities, space stations); pick one to fly there without a break (7–15 seconds between towns, up to about 35 between worlds) |
 | `R` | Toggle **Walk** mode |
 | `F` / `G` | Switch view (from behind / own eyes) / transform between car and aircraft |
 | Mouse wheel / `,` / `.` in the view from behind | Change the camera distance (also in the menu; tall screens start a little farther away) |
 | `P` | Toggle automatic **Earth ⇄ Moon Voyage** |
 | `C` | Toggle **Cruise** flight mode |
 | `B` | Toggle surface **Buggy** driving mode |
-| `N` | Jump to the next **space station** |
-| `K` | Jump to the next **Moon city** |
+| `N` | Fly to the next **space station** |
+| `K` | Fly to the next **Moon city** |
 | `U` | Fly to the nearest **cyberpunk city** not visited yet |
 | `L` | Toggle horizon auto-leveling (auto-disables above `25 km` in space) |
 | `T` / `[` `]` | Cycle time of day / adjust sun elevation |
@@ -91,7 +93,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 - **Right screen drag**: Smooth camera look
 - **Pinch**: Change the camera distance in the view from behind
 - **Bottom-right buttons**: follow the mode: `上昇` (up), `下降` (down), `加速` (boost), or `ジャンプ` (jump) and `走る` (run) on foot
-- **Top buttons**: `メニュー` (menu with every function), `都市へ` (list of towns), and `空` / `歩く` / `車` / `飛行機` (fly, walk, car, aircraft)
+- **Top buttons**: `メニュー` (menu with every function), `行き先` (list of towns, Moon cities and stations), and `空` / `歩く` / `車` / `飛行機` (fly, walk, car, aircraft)
 
 ---
 
@@ -106,8 +108,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
-| `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`45`; add `&mode=cruise` to fly the aircraft) |
-| `?mooncity=0` | Start above a Moon city (`0`–`4`) |
+| `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`51`; add `&mode=cruise` to fly the aircraft) |
+| `?mooncity=0` | Start above a Moon city (`0`–`25`) |
 | `?city=1` | Start off the edge of the nearest cyberpunk city (combines with `lat` / `lon`) |
 | `?lat=44.365&lon=-120.595&alt=350` | Teleport to specific Earth latitude/longitude/altitude (m), optional `&hdg=` & `&pitch=` (deg) |
 | `?sunElev=-16` | Set initial solar elevation angle (degrees; negative for night cities) |
@@ -135,8 +137,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/rail_net.rs` | Tracks, stations & trains following the town plans |
 | `crates/seamoon-core/src/road_bed.rs` | Cuttings & embankments that keep the ground clear of roads and rails |
 | `crates/seamoon-core/src/rural.rs` | Fields, orchards, ranches & harbours with their buildings, cows & boats |
+| `crates/seamoon-core/src/seaside.rs` | Siting and building of ports, refineries, resorts & marine parks |
+| `crates/seamoon-core/src/languages.rs` | Languages, scripts and words of the cultures |
+| `crates/seamoon-core/src/sky_harbour.rs` | Quays and shapes of the space stations |
 | `crates/seamoon-core/src/person.rs` & `walker.rs` | Varied looks of residents; movement & collision on foot |
-| `crates/seamoon-core/src/hop.rs` | Automatic flight from town to town |
+| `crates/seamoon-core/src/hop.rs` | Automatic flight between towns, Moon cities and stations (the goal is built on the way; the flight waits up high if need be) |
 | `crates/seamoon-core/src/road_net.rs` | Organic street networks, inter-city expressways, arched river viaducts, 3–6-way & roundabout prefabs, road/building colliders |
 | `crates/seamoon-core/src/voxel_city.rs` | 6 regional architectural styles & 12 greedy-meshed procedural voxel building archetypes |
 | `crates/seamoon-core/src/neon_city.rs` | Megacity neon signs, giant screens, skybridges, pedestrian decks, sky terraces & cables |
@@ -145,7 +150,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/station.rs` | Stations one can walk through, from the forecourt to the platform |
 | `crates/seamoon-core/src/cabin.rs` | Interiors of cars, buses, trucks and trains, and riding in them |
 | `crates/seamoon-core/src/jobs.rs` + `web/worker.ts` | Terrain tiles & city cells built on Web Workers (falls back to the main thread; `?workers=0` forces that) |
-| `crates/seamoon-core/src/structures.rs` | Placement, geometry & collision for space stations, the orbital terminal and crater Moon cities |
+| `crates/seamoon-core/src/structures.rs` | Placement, geometry & collision for space stations and the orbital terminal |
+| `crates/seamoon-core/src/moon_city.rs` | Placement & geometry of the five kinds of Moon city |
 | `crates/seamoon-core/src/hero_building.rs` | Full-height enterable 3D Hero Buildings, interiors, glass & slope-grounded entrance ramps/stairs |
 | `crates/seamoon-core/src/furniture.rs` | Shapes and placement of about 40 kinds of street furniture (streets, gardens, parks, roofs, vacant ground) + 3D night light emitters |
 | `crates/seamoon-core/src/street_props.rs` | Lettered signs along the streets |
@@ -162,7 +168,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-web/src/towns.rs` | Plan textures & resident simulations of nearby towns |
 | `crates/seamoon-web/src/grass.rs` | Single-draw-call 3D wind-animated instanced grass ring |
 | `crates/seamoon-web/src/renderer.rs` | Raw WebGL2 `FrameUBO`/`ShadowUBO`/`CityLightUBO` HDR renderer, adaptive governor, Bloom, TAA & RCAS pipeline |
-| `web/ui.ts` | Menu, mode buttons, list of towns & travel banner |
+| `web/ui.ts` | Menu, mode buttons, list of destinations & travel banner |
 | `web/main.ts` & `web/navMap.ts` | Thin TypeScript shell, desktop/touch input, HUD & altitude-adaptive 2D Surface/Space Map |
 
 ---

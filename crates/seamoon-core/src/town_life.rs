@@ -1206,12 +1206,13 @@ impl TownLife {
 
     /// Somebody at work outdoors, or strolling in a park: position, heading, and whether they are walking.
     fn at_work_outdoors(&self, id: u32, lot: u32) -> ([f64; 3], P2, bool) {
-        const TURN_S: f64 = 38.0;
         let l = &self.sheet.lots[lot as usize];
+        let turn_s = if l.yard != NONE { 38.0 } else { 17.0 };
         let kind = (l.yard != NONE).then(|| self.sheet.yards[l.yard as usize].kind);
         let me = &self.people[id as usize];
         // Everybody at their own rhythm
-        let t = ((self.t - me.since) / TURN_S).max(0.0) * (0.8 + 0.4 * (me.look & 255) as f64 / 255.0);
+        let turn_s = turn_s / (0.8 + 0.4 * (me.look & 255) as f64 / 255.0);
+        let t = ((self.t - me.since) / turn_s).max(0.0);
         let n = t.floor();
         let point = |k: i32| {
             if k < 0 {
@@ -1227,7 +1228,9 @@ impl TownLife {
             }
         };
         let (a, b) = (point(n as i32 - 1), point(n as i32));
-        let u = ((t - n) / 0.7).min(1.0);
+        // At an ordinary pace, then they stay there; a little faster where it is far
+        let walk_s = ((b[0] - a[0]).hypot(b[1] - a[1]) / 1.15).clamp(0.01, turn_s * 0.8);
+        let u = ((t - n) * turn_s / walk_s).min(1.0);
         let d = unit(b[0] - a[0] + 1e-4, b[1] - a[1]);
         let (x, z) = (lerp(a[0], b[0], u), lerp(a[1], b[1], u));
         ([x, z, if kind.is_some() { lerp(a[2], b[2], u) } else { self.lawn(lot, x, z) }], d, u < 1.0)
@@ -2562,7 +2565,9 @@ impl TownLife {
             let bend = (turn.t[0].0 * turn.t[1].1 - turn.t[0].1 * turn.t[1].0).abs();
             let limit = if turn.circle.is_some() { 6.5 } else { lerp(10.0, 5.0, bend) };
             let v = (dr.v + accel * dt).min(limit).min(cap).max(0.0);
-            trip.waited = if v < 0.3 { trip.waited + dt } else { 0.0 };
+            // Once somebody has squeezed past they keep going, or they would block the junction all day
+            let past = (14.0..18.0).contains(&trip.waited);
+            trip.waited = if v < 0.3 || past { trip.waited + dt } else { 0.0 };
             trip.braking = v < dr.v - 0.02 || v < 0.1;
             dr.v = v;
             turn.u += v * dt / turn.len.max(0.5);
@@ -2665,7 +2670,8 @@ impl TownLife {
                                 self.due[next as usize] = (id, self.t, trip.waited);
                             }
                         }
-                        if first && trip.waited > 35.0 {
+                        // In turns: if the street beyond is full, the people must not wait with me
+                        if first && trip.waited > 35.0 && (trip.waited - 35.0) % 24.0 < 9.0 {
                             for arm in [self.lane_end[lane as usize], self.lane_start[next as usize]] {
                                 self.plea[arm as usize] = self.t;
                             }
@@ -3046,6 +3052,21 @@ impl TownLife {
                 let (p, dir, walking) = self.at_work_outdoors(id, lot);
                 if near(&p, ped_d) {
                     put(ActorKind::Pedestrian, p, dir, 0.0, me.dress.height as f64, (me.look % 628) as f32 * 0.01, me.dress.top, if walking { 0.0 } else { -1.0 }, me.dress.code);
+                }
+            }
+        }
+        // On the quays: some work there round the clock, others are on holiday
+        for site in &self.sheet.sites {
+            if !near(&[site.x, site.z, crate::seaside::DECK_M], ped_d + 260.0) {
+                continue;
+            }
+            let crowd = if mobile { site.kind.crowd() / 2 } else { site.kind.crowd() };
+            for k in 0..crowd {
+                let (p, dir, walking) = site.stroller(k, self.t);
+                if near(&p, ped_d) {
+                    let look = crate::person::dress((k as u32).wrapping_mul(2_654_435_761) ^ (site.seed * 1e9) as u32, site.kind.is_industry(), !site.kind.is_industry() && k % 7 == 3);
+                    let look = if site.kind.is_industry() { crate::person::work_clothes(look, true) } else { look };
+                    put(ActorKind::Pedestrian, p, dir, 0.0, look.height as f64, k as f32 * 0.7, look.top, if walking { 0.0 } else { -1.0 }, look.code);
                 }
             }
         }
@@ -3501,7 +3522,7 @@ mod tests {
         let l = t.sheet.lots[shop as usize];
         let (mut seen, mut most, mut jump) = (std::collections::HashSet::new(), 0, 0.0f64);
         let (mut popped, mut in_out) = (Vec::new(), 0);
-        let mut open = false;
+        let (mut open, mut rooms) = (false, Vec::new());
         let mut was: HashMap<u32, [f64; 3]> = HashMap::new();
         for k in 0..6000 {
             t.step(1000.0 + k as f64 * 0.05, (l.front[0], l.front[1]), None);
@@ -3510,9 +3531,14 @@ mod tests {
             let Some(r) = t.rooms.iter().find(|r| r.lot == shop && r.storey == 0) else { continue };
             r.check();
             let mut now = HashMap::new();
-            for f in &r.folk {
-                seen.insert(f.id);
-                now.insert(f.id, l.from_inside(f.p));
+            seen.extend(r.folk.iter().map(|f| f.id));
+            for r in t.rooms.iter().filter(|r| r.storey == 0) {
+                now.extend(r.folk.iter().map(|f| (f.id, t.sheet.lots[r.lot as usize].from_inside(f.p))));
+            }
+            // Rooms come into being and go with everybody in them
+            let shown: Vec<u32> = t.rooms.iter().map(|r| r.lot).collect();
+            if shown != rooms {
+                (rooms, open) = (shown, false);
             }
             for &m in &t.movers {
                 let q = t.people[m as usize].trip.as_ref().unwrap();
@@ -3803,6 +3829,66 @@ mod tests {
         println!("LAND yards={yards} hands={} busy={} jumps={jumps}", t.hands.len(), busy / 6000);
         assert!(yards > 10 && t.hands.len() > 15 && busy > 6000 * 4);
         assert!(jumps < 5);
+    }
+
+    /// Whoever moves their legs gets on: in the streets, in parks and fields, and in the buildings.
+    #[test]
+    fn nobody_walks_on_the_spot() {
+        for (lat, lon) in [(30.7, -109.9), (44.365, -120.595)] {
+            let mut t = town(lat, lon);
+            t.settle(usize::MAX / 2);
+            let park = t.sheet.lots.iter().find(|l| l.kind == LotKind::Park).unwrap();
+            let (eye, h) = ((park.x, park.z), park.door[2] + 1.0);
+            // Way made since they began to walk, and for how long
+            let mut legs: HashMap<(u8, u32), ([f64; 2], f64, f64)> = HashMap::new();
+            let (mut walks, mut stuck) = ([0; 3], Vec::new());
+            const DT: f64 = 1.0 / 20.0;
+            for k in 0..4000 {
+                t.step(1000.0 + k as f64 * DT, eye, None);
+                t.look_inside(eye, h, DT, None);
+                let mut now: Vec<((u8, u32), [f64; 2])> = Vec::new();
+                for &m in &t.movers {
+                    let q = t.people[m as usize].trip.as_ref().unwrap();
+                    if matches!(q.legs.front(), Some(Leg::Walk { .. } | Leg::Train { .. })) && q.scale > 0.9 && !q.idle {
+                        now.push(((0, m), [q.pos[0] + q.aside.0, q.pos[1] + q.aside.1]));
+                    }
+                }
+                for (i, p) in t.people.iter().enumerate() {
+                    if let (Place::Lot(l), true) = (p.at, p.trip.is_none() && p.abroad.is_none()) {
+                        if t.outdoors(l) {
+                            let (q, _, walking) = t.at_work_outdoors(i as u32, l);
+                            if walking {
+                                now.push(((1, i as u32), [q[0], q[1]]));
+                            }
+                        }
+                    }
+                }
+                for r in &t.rooms {
+                    let l = &t.sheet.lots[r.lot as usize];
+                    for f in r.folk.iter().filter(|f| f.walking()) {
+                        let q = l.from_inside([f.p[0] + f.aside.0, f.p[1], f.p[2] + f.aside.1]);
+                        now.push(((2, f.id), [q[0], q[1]]));
+                    }
+                }
+                let mut next = HashMap::new();
+                for (id, p) in now {
+                    let (from, way, s) = legs.get(&id).copied().unwrap_or((p, 0.0, 0.0));
+                    let (mut way, mut s) = (way + (p[0] - from[0]).hypot(p[1] - from[1]), s + DT);
+                    if s >= 2.0 {
+                        walks[id.0 as usize] += 1;
+                        if way < 0.7 {
+                            stuck.push((id, way, p));
+                        }
+                        (way, s) = (0.0, 0.0);
+                    }
+                    next.insert(id, (p, way, s));
+                }
+                legs = next;
+            }
+            println!("ON THE SPOT {} of {walks:?} (street, open air, indoors) {:?}", stuck.len(), &stuck[..stuck.len().min(12)]);
+            assert!(walks[0] > 1000 && walks[1] > 20);
+            assert!(stuck.is_empty(), "{} walk on the spot", stuck.len());
+        }
     }
 
     /// Nobody walks through anybody else, a lamp post or the player.

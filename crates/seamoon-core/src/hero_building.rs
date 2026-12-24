@@ -5,8 +5,13 @@
 //! ground-floor lobbies/rooms, staircases, 2nd-floor open-atrium mezzanines, warm glowing ceiling
 //! fixtures, and zone-themed 3D furniture — all batched into 1 opaque + 1 translucent glass draw call!
 
+use crate::interior::Facility;
 use crate::math::DVec3;
 use crate::terrain::{terrain_height, R_EARTH};
+use crate::voxel_city::{FIRST_TOWER, VOXEL_VERTEX_STRIDE};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// World-space Hero Building vertex stride (17 floats = 68 bytes):
 /// `pos3 + norm3 + matAo2 + localPos3 + bldgCenter3 + meta3(seed, styleZone, axisId)`
@@ -29,7 +34,7 @@ pub fn archetype_envelope(arch: u8) -> (f64, f64, f64) {
         8 => (0.800, 0.800, 0.600), // Regional Layered-Eave Home / Chalet
         9 => (1.000, 0.714, 0.455), // Sawtooth-Roof Industrial Factory + Smokestack
         10 => (1.000, 0.714, 0.667), // Wide Logistics Warehouse
-        // Cyberpunk megastructures (never promoted to a walk-in hero mesh; solid collider)
+        // Cyberpunk megastructures: hollow on the ground floor only
         12 => (1.000, 1.000, 0.900), // Megatower
         13 => (1.000, 1.000, 0.900), // Stacked tenement
         14 => (1.000, 0.572, 0.930), // Linked twin towers
@@ -66,6 +71,9 @@ impl EnterableSpec {
     #[inline]
     pub fn from_dims(width: f64, height: f64, zone: u8, arch: u8) -> Self {
         let (wf, df, body_frac) = archetype_envelope(arch);
+        // The ground floor of a tower takes up the whole plot
+        let is_tower = arch as usize >= FIRST_TOWER;
+        let (wf, df) = if is_tower { (1.0, if arch == 14 { 0.714 } else { 1.0 }) } else { (wf, df) };
         let w = width.clamp(10.0, 48.0);
         let hw = (w * 0.5 * wf).max(4.4);
         let hd = (w * 0.5 * df).max(4.2);
@@ -92,7 +100,7 @@ impl EnterableSpec {
         let mezz_y: f64 = floor_y + gf_h;
         let f2_h: f64 = if is_residential { 3.0 } else { 3.4 };
         // Only add a 2nd-floor mezzanine when the building's Voxel eave `body_top` genuinely fits 2 stories!
-        let has_mezzanine = max_int_top >= mezz_y + 2.55 && hw >= 5.2 && hd >= 4.8;
+        let has_mezzanine = !is_tower && max_int_top >= mezz_y + 2.55 && hw >= 5.2 && hd >= 4.8;
         let mezz_z_max: f64 = 0.0;
         let interior_top = if has_mezzanine {
             (mezz_y + f2_h).min(max_int_top)
@@ -303,6 +311,21 @@ pub struct HeroBuildingMesh {
     pub opaque_indices: Vec<u32>,
     pub glass_verts: Vec<f32>,
     pub glass_indices: Vec<u32>,
+    /// Where the two leaves of the door begin in the opaque and the glass indices. They come last.
+    pub leaves: [[u32; 2]; 2],
+    /// Middle of the threshold, and how far the right leaf slides to open; the left one goes the other way.
+    pub door: [f32; 3],
+    pub slide: [f32; 3],
+}
+
+/// A door leaf from `x0` to `x1` in the plane `z`.
+struct Leaf {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z: f64,
+    facility: Facility,
 }
 
 struct MeshBuilder {
@@ -315,6 +338,9 @@ struct MeshBuilder {
     opaque_indices: Vec<u32>,
     glass_verts: Vec<f32>,
     glass_indices: Vec<u32>,
+    leaves: [[u32; 2]; 2],
+    door: [f32; 3],
+    slide: [f32; 3],
 }
 
 impl MeshBuilder {
@@ -338,11 +364,123 @@ impl MeshBuilder {
             opaque_indices: Vec::with_capacity(3300),
             glass_verts: Vec::with_capacity(180 * HERO_VERTEX_STRIDE),
             glass_indices: Vec::with_capacity(270),
+            leaves: [[u32::MAX; 2]; 2],
+            door: [0.0; 3],
+            slide: [0.0; 3],
         }
     }
 
     fn done(self) -> HeroBuildingMesh {
-        HeroBuildingMesh { opaque_verts: self.opaque_verts, opaque_indices: self.opaque_indices, glass_verts: self.glass_verts, glass_indices: self.glass_indices }
+        HeroBuildingMesh { opaque_verts: self.opaque_verts, opaque_indices: self.opaque_indices, glass_verts: self.glass_verts, glass_indices: self.glass_indices, leaves: self.leaves, door: self.door, slide: self.slide }
+    }
+
+    /// Sliding doors, shut. They run along the inside of the front wall, and must be added last.
+    fn add_doors(&mut self, spec: &EnterableSpec, facility: Facility) {
+        let dw = spec.door_half_w;
+        let slide = (dw - 0.08).min(spec.half_w - spec.wall_t - dw - 0.05).max(0.6);
+        let z = spec.half_d - spec.wall_t - 0.18;
+        for (k, (x0, x1)) in [(-dw - 0.02, -0.006), (0.006, dw + 0.02)].into_iter().enumerate() {
+            self.leaves[0][k] = self.opaque_indices.len() as u32;
+            self.leaves[1][k] = self.glass_indices.len() as u32;
+            self.add_leaf(&Leaf { x0, x1, y0: spec.floor_y + 0.015, y1: spec.floor_y + spec.door_h + 0.03, z, facility });
+        }
+        self.door = self.to_world(0.0, spec.floor_y, spec.half_d);
+        self.slide = self.to_world(slide, 0.0, 0.0);
+    }
+
+    fn add_leaf(&mut self, l: &Leaf) {
+        const STEEL: f32 = 23.0;
+        const OAK: f32 = 9.0;
+        let (z0, z1, h, w) = (l.z, l.z + 0.07, l.y1 - l.y0, l.x1 - l.x0);
+        // Glass from one height to another between the stiles
+        let (frame, stile, lo, hi) = match l.facility {
+            Facility::Home => (OAK, 0.16, h * 0.52, h * 0.90),
+            Facility::Factory | Facility::Warehouse => (6.0, 0.30, h * 0.50, h * 0.66),
+            Facility::Restaurant | Facility::Bar | Facility::Cafe | Facility::Books => (OAK, 0.10, h * 0.26, h * 0.96),
+            _ => (STEEL, 0.11, 0.20, h - 0.12),
+        };
+        self.add_box(l.x0, l.y0, z0, l.x1, l.y0 + lo, z1, frame, 0.86, 0.96);
+        self.add_box(l.x0, l.y0 + hi, z0, l.x1, l.y1, z1, frame, 0.94, 0.98);
+        for x in [l.x0, l.x1 - stile] {
+            self.add_box(x, l.y0 + lo, z0, x + stile, l.y0 + hi, z1, frame, 0.90, 0.98);
+        }
+        if w > 1.7 && hi - lo > 1.0 {
+            let m = (l.x0 + l.x1) * 0.5;
+            self.add_box(m - 0.025, l.y0 + lo, z0 + 0.015, m + 0.025, l.y0 + hi, z1 - 0.015, frame, 0.90, 0.98);
+        }
+        if hi - lo > 1.0 {
+            // Stripe that keeps people from walking into the glass
+            self.add_box(l.x0 + stile, l.y0 + 1.42, z0 + 0.02, l.x1 - stile, l.y0 + 1.50, z1 - 0.02, frame, 0.95, 1.0);
+        }
+        // Handles on both sides, where the leaves meet
+        let x = if l.x0 < 0.0 { l.x1 - stile * 0.5 } else { l.x0 + stile * 0.5 };
+        self.add_box(x - 0.02, l.y0 + 0.85, z0 - 0.05, x + 0.02, l.y0 + 1.35, z1 + 0.05, if frame == STEEL { 21.0 } else { STEEL }, 0.95, 1.0);
+        self.add_glass_z(l.x0 + stile, l.y0 + lo, l.x1 - stile, l.y0 + hi, l.z + 0.035);
+    }
+
+    /// The outside of a tower as it looks from afar, without what lies below `top` inside `hw`, `hd`: that is where
+    /// its ground floor goes.
+    fn add_shell(&mut self, arch: u8, width: f64, height: f64, [hw, top, hd]: [f64; 3]) {
+        type V = [f64; 7];
+        // What is on the far side of a plane (`side * p[axis] > at`), and the rest
+        fn part(poly: &[V], axis: usize, side: f64, at: f64) -> (Vec<V>, Vec<V>) {
+            let (mut out, mut rest) = (Vec::new(), Vec::new());
+            for i in 0..poly.len() {
+                let (p, q) = (&poly[i], &poly[(i + 1) % poly.len()]);
+                let (a, b) = (p[axis] * side - at, q[axis] * side - at);
+                if a >= 0.0 { out.push(*p) }
+                if a <= 0.0 { rest.push(*p) }
+                if a * b < 0.0 {
+                    let t = a / (a - b);
+                    let m: V = std::array::from_fn(|k| p[k] + (q[k] - p[k]) * t);
+                    out.push(m);
+                    rest.push(m);
+                }
+            }
+            (out, rest)
+        }
+        thread_local!(static SHAPES: RefCell<HashMap<u8, Rc<(Vec<f32>, Vec<u16>)>>> = RefCell::new(HashMap::new()));
+        let shape = SHAPES.with_borrow_mut(|m| m.entry(arch).or_insert_with(|| Rc::new(crate::voxel_city::build_voxel_archetype(arch as usize))).clone());
+        let (v, idx) = (&shape.0, &shape.1);
+        let vert = |i: u16| -> (V, f32) {
+            let q = &v[i as usize * VOXEL_VERTEX_STRIDE..][..VOXEL_VERTEX_STRIDE];
+            ([q[0] as f64 * width, q[1] as f64 * height, q[2] as f64 * width, q[3] as f64, q[4] as f64, q[5] as f64, q[7] as f64], q[6])
+        };
+        let mut draw = |poly: &[V], mat: f32| {
+            if poly.len() < 3 {
+                return;
+            }
+            let base = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
+            // Panes that are not carved get their bars from the shader
+            let mat = if mat == 3.0 { 3.25 } else { mat };
+            for p in poly {
+                let (w, n) = (self.to_world(p[0], p[1], p[2]), self.norm_to_world(p[3], p[4], p[5]));
+                let a = [p[3].abs(), p[4].abs(), p[5].abs()];
+                let k = if a[1] >= a[0] && a[1] >= a[2] { 1 } else if a[0] >= a[2] { 0 } else { 2 };
+                let axis = (k * 2) as f32 + if p[3 + k] < 0.0 { 1.0 } else { 0.0 };
+                self.opaque_verts.extend_from_slice(&[
+                    w[0], w[1], w[2], n[0], n[1], n[2], mat, p[6] as f32, p[0] as f32, p[1] as f32, p[2] as f32, 0.0, 0.0, 0.0, self.seed, self.style_zone, axis,
+                ]);
+            }
+            for i in 1..poly.len() as u32 - 1 {
+                self.opaque_indices.extend_from_slice(&[base, base + i, base + i + 1]);
+            }
+        };
+        for q in idx.chunks_exact(6) {
+            // Two triangles that share a diagonal: the four corners in order
+            let four = if q[0] == q[3] && q[2] == q[4] { [q[0], q[1], q[2], q[5]] } else { [q[0], q[4], q[1], q[2]] };
+            let (corners, mat) = (four.map(|i| vert(i).0), vert(q[0]).1);
+            let mut rest = corners.to_vec();
+            for (axis, side, at) in [(1, 1.0, top), (0, 1.0, hw), (0, -1.0, hw), (2, 1.0, hd), (2, -1.0, hd)] {
+                let (out, more) = part(&rest, axis, side, at);
+                // The base has a plinth of its own
+                draw(&if axis == 1 { out } else { part(&out, 1, 1.0, 0.0).0 }, mat);
+                rest = more;
+                if rest.len() < 3 {
+                    break;
+                }
+            }
+        }
     }
 
     #[inline]
@@ -771,6 +909,9 @@ impl MeshBuilder {
 /// Compute exact grounded entrance drop (`entry_drop_m`, from interior `floor_y` down to actual
 /// terrain elevation at the bottom of the entrance ramp) and ramp length (`ramp_len_m`) so EVERY
 /// building entrance on sloped terrain connects 100% flush to the ground!
+/// The landing in front of a door is this deep; steps lead down from its edge.
+pub const PORCH_M: f64 = 1.15;
+
 pub fn compute_entry_ramp(bldg_abs: DVec3, rot_y: f64, half_d: f64, floor_y: f64) -> (f64, f64) {
     let r_len = bldg_abs.len();
     if r_len < 1000.0 {
@@ -785,8 +926,8 @@ pub fn compute_entry_ramp(bldg_abs: DVec3, rot_y: f64, half_d: f64, floor_y: f64
     let (sn, cs) = rot_y.sin_cos();
     let rz = east.scale(-sn).add(south.scale(cs));
 
-    let porch_z = half_d + 1.15;
-    let mut ramp_len = 2.4f64;
+    let porch_z = half_d + PORCH_M;
+    let mut ramp_len = 1.6f64;
     let mut drop_m = floor_y + 0.15;
     // 2 quick iterations find the exact downhill ground intersection along `+local_z`!
     for _ in 0..2 {
@@ -794,7 +935,7 @@ pub fn compute_entry_ramp(bldg_abs: DVec3, rot_y: f64, half_d: f64, floor_y: f64
         let pd = probe_abs.normalize();
         let gh = terrain_height(pd.x, pd.y, pd.z, 5.45);
         drop_m = (anchor_h + floor_y - gh).clamp(0.25, 3.8);
-        ramp_len = (drop_m * 2.85).clamp(2.2, 7.2);
+        ramp_len = (drop_m * 1.8).clamp(1.3, 6.2);
     }
     (drop_m, ramp_len)
 }
@@ -860,7 +1001,7 @@ pub fn build_hero_building_mesh(
     );
     let porch_mat = if is_house { 9.0 } else { 0.0 };
     let (entry_drop, ramp_len) = compute_entry_ramp(bldg_abs, rot_y, hd, fy);
-    let porch_z = hd + 1.15;
+    let porch_z = hd + PORCH_M;
     // Top entrance landing flush with interior floor
     b.add_box(-dw - 0.95, -6.5, hd, dw + 0.95, fy, porch_z, porch_mat, 0.82, 0.98);
     // Smooth stepped stone ramp descending ALL THE WAY down to meet sloped ground flush (`fy - entry_drop - 0.16`)!
@@ -1083,6 +1224,19 @@ pub fn build_hero_building_mesh(
         }
     }
 
+    if arch as usize >= FIRST_TOWER {
+        // A rim round the terrace over the ground floor, then the tower itself
+        let (y0, y1) = (spec.interior_top + 0.10, spec.interior_top + 0.72);
+        b.add_box(-hw - 0.10, y0, hd - 0.26, hw + 0.10, y1, hd + 0.10, trim_mat, 0.86, 0.98);
+        b.add_box(-hw - 0.10, y0, -hd - 0.10, hw + 0.10, y1, -hd + 0.26, trim_mat, 0.86, 0.98);
+        for x in [-hw - 0.10, hw - 0.26] {
+            b.add_box(x, y0, -hd + 0.26, x + 0.36, y1, hd - 0.26, trim_mat, 0.86, 0.98);
+        }
+        b.add_shell(arch, width, height, [hw + 0.12, spec.interior_top + 0.22, hd + 0.12]);
+        b.add_doors(&spec, plan.facility);
+        return b.done();
+    }
+
     // =========================================================================
     // 5. 1:1 ENVELOPE-MATCHED UPPER STORIES & 12-ARCHETYPE ROOF CROWNS (0..height)
     //    Matches `voxel_city.rs` silhouette, setback levels & total height 1:1 -> ZERO LOD size pop!
@@ -1256,6 +1410,7 @@ pub fn build_hero_building_mesh(
         }
     }
 
+    b.add_doors(&spec, plan.facility);
     b.done()
 }
 
@@ -1335,11 +1490,56 @@ mod tests {
         }
     }
 
+    /// Towers have a ground floor one can walk about in, keep their outline above it, and all doors come last.
+    #[test]
+    fn towers_are_hollow_below_and_whole_above() {
+        use crate::voxel_city::{build_voxel_archetype, FIRST_CROWN, VOXEL_VERTEX_STRIDE};
+        for arch in 0..FIRST_CROWN {
+            let (w, h) = (30.0, if arch < 12 { 24.0 } else { 90.0 });
+            for zone in [0u8, 1, 2, 3] {
+                let spec = EnterableSpec::from_dims(w, h, zone, arch as u8);
+                let m = build_hero_building_mesh(DVec3::Y, w, h, 0.0, 0.5, zone as f32 * 8.0, arch as u8);
+                assert!(m.slide.iter().map(|x| x * x).sum::<f32>().sqrt() as f64 > spec.door_half_w * 0.6, "door of {arch} hardly opens");
+                for (v, idx, leaves) in [(&m.opaque_verts, &m.opaque_indices, m.leaves[0]), (&m.glass_verts, &m.glass_indices, m.leaves[1])] {
+                    assert!(leaves[0] < leaves[1] && (leaves[1] as usize) < idx.len());
+                    assert_eq!((leaves[1] - leaves[0]) as usize, idx.len() - leaves[1] as usize);
+                    for i in &idx[leaves[0] as usize..] {
+                        let q = &v[*i as usize * HERO_VERTEX_STRIDE + 8..][..3];
+                        assert!((q[0] as f64).abs() < spec.door_half_w + 0.03 && (q[1] as f64) < spec.floor_y + spec.door_h + 0.1);
+                    }
+                }
+                if arch < FIRST_TOWER {
+                    continue;
+                }
+                assert!(!spec.has_mezzanine && spec.half_w > 5.0 && spec.half_d > 5.0);
+                // Middles of the walls, floors and roofs of the shape afar are found again above
+                let (vv, vi) = build_voxel_archetype(arch);
+                let area = |p: [[f64; 3]; 3], low: f64| {
+                    let (a, b): ([f64; 3], [f64; 3]) = (std::array::from_fn(|i| p[1][i] - p[0][i]), std::array::from_fn(|i| p[2][i] - p[0][i]));
+                    let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                    if p.iter().all(|q| q[1] >= low) { n.map(|x| x * 0.5) } else { [0.0; 3] }
+                };
+                let top = |f: &dyn Fn(usize) -> [f64; 3], n: usize| (0..n).map(|i| f(i)[1]).fold(0.0, f64::max);
+                let far = |i: usize| { let q = &vv[i * VOXEL_VERTEX_STRIDE..]; [q[0] as f64 * w, q[1] as f64 * h, q[2] as f64 * w] };
+                let near = |i: usize| { let q = &m.opaque_verts[i * HERO_VERTEX_STRIDE + 8..]; [q[0] as f64, q[1] as f64, q[2] as f64] };
+                assert!((top(&far, vv.len() / VOXEL_VERTEX_STRIDE) - top(&near, m.opaque_verts.len() / HERO_VERTEX_STRIDE)).abs() < 0.01);
+                let sum = |t: &mut dyn Iterator<Item = [f64; 3]>| t.fold(0.0, |s, n| s + n[0].abs() + n[1].abs() + n[2].abs());
+                let low = spec.interior_top + 1.0;
+                let a = sum(&mut vi.chunks_exact(3).map(|t| area([far(t[0] as usize), far(t[1] as usize), far(t[2] as usize)], low)));
+                let b = sum(&mut m.opaque_indices.chunks_exact(3).map(|t| area([near(t[0] as usize), near(t[1] as usize), near(t[2] as usize)], low)));
+                assert!(b > a * 0.99, "tower {arch}: {b:.0} of {a:.0} m2");
+                // Nothing of the shell stands in the room
+                let open = m.opaque_verts.chunks_exact(HERO_VERTEX_STRIDE).filter(|q| q[6] == 3.25 && (q[9] as f64) < spec.interior_top && (q[8] as f64).abs() < spec.half_w - 0.5 && (q[10] as f64).abs() < spec.half_d - 0.5).count();
+                assert_eq!(open, 0);
+            }
+        }
+    }
+
     #[test]
     fn test_hero_and_voxel_1to1_bounding_envelope_all_12_archetypes() {
-        use crate::voxel_city::{build_voxel_archetype, NUM_ENTERABLE_ARCHETYPES, VOXEL_VERTEX_STRIDE};
+        use crate::voxel_city::{build_voxel_archetype, VOXEL_VERTEX_STRIDE};
         let up = DVec3::Y;
-        for arch in 0..NUM_ENTERABLE_ARCHETYPES {
+        for arch in 0..crate::voxel_city::FIRST_TOWER {
             let zone: u8 = match arch {
                 0 | 1 => 0,
                 2 | 3 | 4 => 1,
@@ -1401,10 +1601,9 @@ mod tests {
 
     #[test]
     fn test_zero_floating_roof_gap_across_all_archetypes_and_heights() {
-        use crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
         let up = DVec3::Y;
         // Sweep every archetype across fine 0.25m height increments including the exact 1.0..1.8m frieze band!
-        for arch in 0..NUM_ENTERABLE_ARCHETYPES {
+        for arch in 0..crate::voxel_city::FIRST_TOWER {
             let zone: u8 = match arch {
                 0 | 1 => 0,
                 2 | 3 | 4 => 1,

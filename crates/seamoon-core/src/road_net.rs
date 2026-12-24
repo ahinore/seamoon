@@ -412,7 +412,7 @@ impl CellRoadCollider {
 
         // Enterable Building Interior Floor, Grounded Sloped Entrance Ramp, Walkable Staircase & 2nd-Floor Mezzanine!
         for b in &self.buildings {
-            let ramp_len = (b.ramp_len as f64).max(2.2);
+            let ramp_len = b.ramp_len as f64;
             let entry_drop = (b.entry_drop as f64).max(0.35);
             if (b.arch as usize) >= crate::voxel_city::NUM_ENTERABLE_ARCHETYPES {
                 continue; // solid megastructure: no walk-in floor
@@ -444,7 +444,7 @@ impl CellRoadCollider {
             }
             let floor_abs = base_h + spec.floor_y;
             let ceil_abs = base_h + spec.interior_top;
-            let porch_z = spec.half_d + 1.15;
+            let porch_z = spec.half_d + crate::hero_building::PORCH_M;
             let ramp_end_z = porch_z + ramp_len;
 
             // Grounded front stone porch & descending sloped entrance ramp (`+Z` portal threshold)
@@ -997,6 +997,10 @@ pub fn classify_settlement_tier(hub_urban: f64) -> SettlementTier {
 pub struct CellRoadNetwork {
     pub segments: Vec<RoadSegment>,
     pub lot_edges: Vec<RoadSegment>,
+    /// The way each of them really takes: `[x, z, metres from its start]`.
+    pub stretches: Vec<Vec<[f64; 3]>>,
+    /// Roads just outside, which the cells around own.
+    pub beyond: Vec<RoadSegment>,
     pub junction_pads: Vec<[f64; 4]>,
     pub prop_junctions: Vec<PropJunctionArm>,
     pub verts: Vec<f32>,
@@ -1009,6 +1013,25 @@ pub struct CellRoadNetwork {
 }
 
 impl CellRoadNetwork {
+    /// Middle and direction of the street at `u` (`0..1`) of stretch `i`, round its bends.
+    pub fn on_stretch(&self, i: usize, u: f64) -> (f64, f64, f64, f64) {
+        let p = &self.stretches[i];
+        let s = u * p[p.len() - 1][2];
+        let k = p.partition_point(|q| q[2] < s).clamp(1, p.len() - 1);
+        let (a, b) = (p[k - 1], p[k]);
+        let l = (b[2] - a[2]).max(1e-6);
+        let v = (s - a[2]) / l;
+        let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+        let n = dx.hypot(dz).max(1e-6);
+        (a[0] + dx * v, a[1] + dz * v, dx / n, dz / n)
+    }
+
+    /// How far stretch `i` strays from the straight line between its ends.
+    pub fn bulge(&self, i: usize) -> f64 {
+        let e = &self.lot_edges[i];
+        self.stretches[i].iter().map(|p| e.dist_to_point(p[0], p[1])).fold(0.0, f64::max)
+    }
+
     /// Height of the shaped ground at a point of the cell.
     fn ground(&self, d: DVec3, x: f64, z: f64) -> f64 {
         self.bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
@@ -1021,6 +1044,8 @@ impl CellRoadNetwork {
         Self {
             segments: Vec::new(),
             lot_edges: Vec::new(),
+            stretches: Vec::new(),
+            beyond: Vec::new(),
             junction_pads: Vec::new(),
             prop_junctions: Vec::new(),
             verts: Vec::new(),
@@ -1576,7 +1601,7 @@ impl CellRoadNetwork {
 
     pub fn is_clear_of_roads(&self, px: f64, pz: f64, radius: f64, margin: f64) -> bool {
         let rm = radius + margin;
-        for seg in &self.segments {
+        for seg in self.segments.iter().chain(&self.beyond) {
             let min_clear = seg.half_w + rm + if seg.is_bridge { 4.5 } else { 0.0 };
             if px < seg.x0.min(seg.x1) - min_clear || px > seg.x0.max(seg.x1) + min_clear
                 || pz < seg.z0.min(seg.z1) - min_clear || pz > seg.z0.max(seg.z1) + min_clear
@@ -2427,9 +2452,6 @@ fn emit_ribbon(
         return;
     }
     let own: Vec<bool> = line.windows(2).map(|w| mine(w[0].d.add(w[1].d).normalize())).collect();
-    if !own.iter().any(|o| *o) {
-        return;
-    }
     let samples: Vec<RoadPt> = line
         .iter()
         .map(|p| {
@@ -2438,6 +2460,17 @@ fn emit_ribbon(
         })
         .collect();
     let hw = kind.half_width();
+    // Half a cell is about 620 m
+    const NEAR_M: f64 = 720.0;
+    for (w, _) in samples.windows(2).zip(&own).filter(|(w, own)| !**own && w[0].x.abs().max(w[0].z.abs()) < NEAR_M) {
+        net.beyond.push(RoadSegment {
+            x0: w[0].x, z0: w[0].z, x1: w[1].x, z1: w[1].z, h0: w[0].deck_h, h1: w[1].deck_h, half_w: hw, kind,
+            is_bridge: w[0].is_bridge || w[1].is_bridge,
+        });
+    }
+    if !own.iter().any(|o| *o) {
+        return;
+    }
     let east = net.east;
     let north = net.north;
     let up = net.up;
@@ -2450,6 +2483,7 @@ fn emit_ribbon(
             if dist >= 50.0 || (i + 1 == n && dist >= 20.0) {
                 let (a, b) = (&samples[start], &samples[i]);
                 if mine(a.d.add(b.d).normalize()) {
+                    net.stretches.push(samples[start..=i].iter().map(|p| [p.x, p.z, p.s_along - a.s_along]).collect());
                     net.lot_edges.push(RoadSegment {
                         x0: a.x, z0: a.z, x1: b.x, z1: b.z, h0: a.deck_h, h1: b.deck_h, half_w: hw, kind,
                         is_bridge: samples[start..=i].iter().any(|p| p.is_bridge),
@@ -2701,7 +2735,7 @@ pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3
         }
         for s in &plan.spurs {
             if s.pts.iter().any(|p| (p.0 - cx).hypot(p.1 - cz) < reach + 30.0) {
-                emit_ribbon(&mut net, cell_center, &plan.deck(s.pts.iter().copied(), s.kind), s.kind, &here, &mine);
+                emit_ribbon(&mut net, cell_center, &plan.spur_deck(s), s.kind, &here, &mine);
             }
         }
         cache.plans.swap(0, pi);

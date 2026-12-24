@@ -755,7 +755,10 @@ impl Atlas {
             }
         }
         let up = from.normalize();
-        let mut out: Vec<(CityHubInfo, f64)> = out.into_iter().map(|h| (h, h.dir.cross(up).len().atan2(h.dir.dot(up)) * R_EARTH)).collect();
+        // Along the ground, but as the crow flies from out in space
+        let space = from.len() > R_EARTH + 200_000.0;
+        let far = |h: &CityHubInfo| if space { h.dir.scale(R_EARTH).dist(from) } else { h.dir.cross(up).len().atan2(h.dir.dot(up)) * R_EARTH };
+        let mut out: Vec<(CityHubInfo, f64)> = out.into_iter().map(|h| (h, far(&h))).collect();
         out.sort_by(|a, b| a.1.total_cmp(&b.1));
         out
     }

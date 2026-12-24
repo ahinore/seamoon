@@ -1,53 +1,60 @@
 //! Fly-in megastructures away from Earth's streets: procedurally generated space stations with a
-//! through-going landing bay, and lunar cities filling a flattened crater.
+//! through-going quay (`sky_harbour`), and the settlements on the Moon (`moon_city`).
 //!
 //! Every structure has a local frame `(right, up, fwd)`, `up` being the radial direction of the body it is
 //! anchored to, so the ordinary gravity / landing-gear / tire code works unchanged on its decks.
 //! `Structure` is a cheap description; [`Structure::build`] generates mesh and colliders on approach.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 use crate::landmarks::LmBuilder;
-use crate::math::{smoothstep, DVec3};
-use crate::moon::{moon_height_natural, R_MOON};
+use crate::math::DVec3;
+use crate::moon::{moon_height, R_MOON};
+use crate::moon_city::moon_sites;
+use crate::moon_orbit::{moon_position_at_angle, MOON_PHASE0};
 use crate::noise::hash3a;
 use crate::road_net::SurfaceHit;
+use crate::sky_harbour::LAMPS;
 use crate::terrain::R_EARTH;
 
 /// Surface materials, decoded by `structure_fs` (stored in the emission slot of the prop vertex format).
-mod mat {
+pub(crate) mod mat {
     pub const HULL: f32 = 0.0;
     pub const INTERIOR: f32 = 1.0;
     pub const GLOW: f32 = 2.0;
+    /// Ground of concrete slabs.
+    pub const PAVING: f32 = 3.0;
     pub const FACADE: f32 = 4.0;
     pub const GLASS: f32 = 5.0;
     pub const SOLAR: f32 = 6.0;
     pub const CITY_FLOOR: f32 = 7.0;
     pub const BEACON: f32 = 8.0;
+    /// Glass whose frame is modelled.
+    pub const GLASS_PLAIN: f32 = 9.0;
+    pub const ROCK: f32 = 10.0;
+    /// Smooth paint, wood or cloth.
+    pub const PAINT: f32 = 11.0;
     /// This and above: signs, see `Sign::code`.
     pub const TEXT: f32 = 16.0;
 }
 
 pub const NUM_EARTH_STATIONS: usize = 24;
-pub const NUM_CISLUNAR_STATIONS: usize = 12;
-pub const NUM_LUNAR_STATIONS: usize = 10;
+pub const NUM_CISLUNAR_STATIONS: usize = 14;
+pub const NUM_LUNAR_STATIONS: usize = 14;
 
 /// Half-width and height of every landing bay; its half-length varies.
-pub const BAY_HALF_W: f64 = 56.0;
+pub const BAY_HALF_W: f64 = 62.0;
 pub const BAY_H: f64 = 48.0;
 
-/// Flat city floor radius inside the crater rim.
-pub const CITY_R: f64 = 2600.0;
-const CITY_RIM_H: f64 = 420.0;
-const CITY_HUB_R: f64 = 240.0;
-const CITY_BAND: f64 = 118.0;
-const CITY_ROAD: f64 = 22.0;
+pub(crate) const CITY_HUB_R: f64 = 240.0;
+pub(crate) const CITY_BAND: f64 = 118.0;
+pub(crate) const CITY_ROAD: f64 = 22.0;
 /// The avenue along local `+fwd` is a runway instead of a street.
-const RUNWAY_HALF_W: f64 = 40.0;
+pub(crate) const RUNWAY_HALF_W: f64 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructureKind {
@@ -57,9 +64,56 @@ pub enum StructureKind {
     MoonCity,
 }
 
+/// What a station or a settlement on the Moon looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Form {
+    Terminal,
+    Jellyfish,
+    Nautilus,
+    Lighthouse,
+    Sailer,
+    Coral,
+    Isle,
+    Wheel,
+    Cylinders,
+    Asteroid,
+    Yard,
+    Petals,
+    Crater,
+    Domes,
+    Shaft,
+    Mine,
+    Port,
+}
+
+impl Form {
+    pub fn label(self) -> &'static str {
+        match self {
+            Form::Terminal => "大型ターミナル",
+            Form::Jellyfish => "くらげ型",
+            Form::Nautilus => "オウムガイ型",
+            Form::Lighthouse => "灯台型",
+            Form::Sailer => "帆船型",
+            Form::Coral => "珊瑚型",
+            Form::Isle => "浮島型",
+            Form::Wheel => "水車型",
+            Form::Cylinders => "円筒コロニー",
+            Form::Asteroid => "小惑星基地",
+            Form::Yard => "造船所",
+            Form::Petals => "睡蓮型",
+            Form::Crater => "クレーター都市",
+            Form::Domes => "ドーム都市",
+            Form::Shaft => "縦穴都市",
+            Form::Mine => "採掘都市",
+            Form::Port => "宇宙港",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Structure {
     pub kind: StructureKind,
+    pub form: Form,
     pub on_moon: bool,
     /// Relative to the centre of the body it is anchored to.
     pub center: DVec3,
@@ -69,8 +123,10 @@ pub struct Structure {
     /// Bounding radius of mesh and colliders.
     pub radius: f64,
     pub bay_half_len: f64,
+    /// Radius of the level ground of a city.
+    pub flat: f64,
     pub neon: [f32; 3],
-    seed: i32,
+    pub(crate) seed: i32,
 }
 
 /// Upright box, rotated about local `up`.
@@ -100,7 +156,8 @@ const BUCKET: f64 = 64.0;
 const REACH: f64 = 6.0;
 
 impl StructureGeo {
-    fn add_solid(&mut self, x: f64, z: f64, hx: f64, hz: f64, yaw: f64, y0: f64, y1: f64) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_solid(&mut self, x: f64, z: f64, hx: f64, hz: f64, yaw: f64, y0: f64, y1: f64) {
         let (sin, cos) = yaw.sin_cos();
         let ex = hx * cos.abs() + hz * sin.abs() + REACH;
         let ez = hx * sin.abs() + hz * cos.abs() + REACH;
@@ -132,7 +189,7 @@ impl StructureGeo {
     }
 
     /// Push a sphere out of the first box it touches: `(push, normal)` in local axes.
-    fn push_out(&self, p: DVec3, r: f64, with_floors: bool) -> Option<(DVec3, DVec3)> {
+    pub(crate) fn push_out(&self, p: DVec3, r: f64, with_floors: bool) -> Option<(DVec3, DVec3)> {
         for (s, u, v) in self.near(p) {
             // A deck underfoot is ground, not a wall
             if p.y + r * 0.5 < s.y0 || p.y - r * 0.5 > s.y1 || (!with_floors && s.y1 <= p.y + 0.35) {
@@ -158,14 +215,14 @@ impl StructureGeo {
 
 /// Stateless pseudo-random stream keyed by the structure seed.
 #[derive(Clone, Copy)]
-struct Rng(i32);
+pub(crate) struct Rng(pub(crate) i32);
 impl Rng {
-    fn at(self, i: i32, j: i32) -> f64 {
+    pub(crate) fn at(self, i: i32, j: i32) -> f64 {
         hash3a(i, j, 17, self.0)
     }
 }
 
-const NEON: [[f32; 3]; 6] = [
+pub(crate) const NEON: [[f32; 3]; 6] = [
     [0.05, 0.80, 1.00],
     [1.00, 0.10, 0.52],
     [1.00, 0.48, 0.08],
@@ -173,7 +230,7 @@ const NEON: [[f32; 3]; 6] = [
     [0.12, 1.00, 0.58],
     [1.00, 0.82, 0.30],
 ];
-const HULLS: [[f32; 3]; 6] = [
+pub(crate) const HULLS: [[f32; 3]; 6] = [
     [0.62, 0.64, 0.67],
     [0.30, 0.33, 0.38],
     [0.66, 0.58, 0.48],
@@ -182,7 +239,7 @@ const HULLS: [[f32; 3]; 6] = [
     [0.74, 0.74, 0.72],
 ];
 
-fn tangent_frame(up: DVec3, yaw: f64) -> (DVec3, DVec3) {
+pub(crate) fn tangent_frame(up: DVec3, yaw: f64) -> (DVec3, DVec3) {
     let ref_a = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
     let e = ref_a.cross(up).normalize();
     let n = up.cross(e).normalize();
@@ -190,53 +247,24 @@ fn tangent_frame(up: DVec3, yaw: f64) -> (DVec3, DVec3) {
     (fwd.cross(up).normalize(), fwd)
 }
 
-/// `(direction, floor altitude above the lunar datum)` of each crater city.
-pub fn moon_cities() -> &'static [(DVec3, f64)] {
-    static C: OnceLock<Vec<(DVec3, f64)>> = OnceLock::new();
-    C.get_or_init(|| {
-        // The first two are where the automatic voyage arrives, one per sunlit hemisphere
-        [(0.28, 0.452, 0.847), (0.28, 0.452, -0.847), (0.80, -0.35, 0.48), (-0.62, 0.30, -0.72), (0.10, -0.86, -0.50)]
-            .iter()
-            .map(|&(x, y, z)| {
-                let d = DVec3::new(x, y, z).normalize();
-                (d, moon_height_natural(d.x, d.y, d.z, 0.0) - 260.0)
-            })
-            .collect()
-    })
-}
-
-/// Reshape natural lunar terrain into the flat floor and raised rim of a city crater.
-pub fn carve_city_crater(x: f64, y: f64, z: f64, natural: f64) -> f64 {
-    let d = DVec3::new(x, y, z);
-    for &(c, floor) in moon_cities() {
-        let t = d.dist(c) * R_MOON / CITY_R;
-        if t < 2.0 {
-            let wall = floor + CITY_RIM_H * smoothstep(1.0, 1.30, t);
-            // Slumped terraces on the inner wall
-            let terrace = 16.0 * (t * 60.0).sin() * smoothstep(1.03, 1.10, t) * (1.0 - smoothstep(1.22, 1.30, t));
-            let w = smoothstep(1.32, 2.0, t);
-            return (wall + terrace) * (1.0 - w) + natural * w;
-        }
-    }
-    natural
-}
-
 /// All structures of the Earth–Moon system: cities first, then the terminal, then the stations.
 pub fn all_structures() -> &'static [Structure] {
     static S: OnceLock<Vec<Structure>> = OnceLock::new();
     S.get_or_init(|| {
         let mut out = Vec::new();
-        for (i, &(d, floor)) in moon_cities().iter().enumerate() {
-            let (right, fwd) = tangent_frame(d, 1.1 + i as f64 * 1.7);
+        for (i, s) in moon_sites().iter().enumerate() {
+            let (right, fwd) = tangent_frame(s.dir, 1.1 + i as f64 * 1.7);
             out.push(Structure {
                 kind: StructureKind::MoonCity,
+                form: s.form,
                 on_moon: true,
-                center: d.scale(R_MOON + floor),
+                center: s.dir.scale(R_MOON + s.floor),
                 right,
-                up: d,
+                up: s.dir,
                 fwd,
-                radius: CITY_R + 700.0,
+                radius: s.r + 700.0,
                 bay_half_len: 0.0,
+                flat: s.r,
                 neon: NEON[i % 6],
                 seed: 7100 + i as i32,
             });
@@ -249,7 +277,17 @@ pub fn all_structures() -> &'static [Structure] {
             let a = i as f64 * 2.399_963 + r.at(0, 2);
             let h = (1.0 - y * y).max(0.0).sqrt();
             let on_moon = i >= NUM_EARTH_STATIONS + NUM_CISLUNAR_STATIONS;
-            let (dir, dist) = if terminal {
+            const FORMS: [Form; 11] = [
+                Form::Wheel, Form::Jellyfish, Form::Lighthouse, Form::Isle, Form::Sailer, Form::Nautilus, Form::Coral, Form::Petals, Form::Asteroid,
+                Form::Cylinders, Form::Yard,
+            ];
+            // The last two on the way to the Moon share its orbit, a sixth of a turn ahead and behind
+            let lagrange = (i + 2).checked_sub(NUM_EARTH_STATIONS + NUM_CISLUNAR_STATIONS).filter(|k| *k < 2);
+            let form = if terminal { Form::Terminal } else if lagrange.is_some() { Form::Cylinders } else { FORMS[i % 11] };
+            let (dir, dist) = if let Some(k) = lagrange {
+                let p = moon_position_at_angle(MOON_PHASE0 + if k == 0 { TAU / 6.0 } else { -TAU / 6.0 });
+                (p, p.len())
+            } else if terminal {
                 // Above the coast where the game starts
                 let (la, lo) = (60.5f64.to_radians(), 193.0f64.to_radians());
                 (DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()), R_EARTH + 420_000.0)
@@ -259,7 +297,7 @@ pub fn all_structures() -> &'static [Structure] {
                 (DVec3::new(h * a.cos(), y, h * a.sin()), R_EARTH + 320_000.0 + 1_800_000.0 * r.at(0, 3).powi(2))
             } else {
                 // Way-points strung along the transfer corridor (the Moon starts out on the -X side)
-                let k = (i - NUM_EARTH_STATIONS) as f64 / (NUM_CISLUNAR_STATIONS - 1) as f64;
+                let k = (i - NUM_EARTH_STATIONS) as f64 / (NUM_CISLUNAR_STATIONS - 3) as f64;
                 let off = |j| (r.at(0, j) - 0.5) * 0.10;
                 (DVec3::new(-1.0, off(4), off(5)), 30.0e6 + 260.0e6 * k)
             };
@@ -267,15 +305,22 @@ pub fn all_structures() -> &'static [Structure] {
             let (right, fwd) = tangent_frame(up, TAU * r.at(0, 6));
             let bay_half_len = if terminal { 230.0 } else { 160.0 + 90.0 * r.at(0, 7) };
             out.push(Structure {
+                form,
                 kind: if terminal { StructureKind::Terminal } else { StructureKind::Station },
                 on_moon,
                 center: up.scale(dist),
                 right,
                 up,
                 fwd,
-                radius: 1150.0,
+                radius: match form {
+                    Form::Wheel => 1500.0,
+                    Form::Cylinders => 1450.0,
+                    Form::Petals => 1300.0,
+                    _ => 1150.0,
+                },
                 bay_half_len,
-                neon: NEON[(r.at(0, 8) * 6.0) as usize % 6],
+                flat: 0.0,
+                neon: LAMPS[(r.at(0, 8) * 5.0) as usize % 5],
                 seed: 9000 + i as i32,
             });
         }
@@ -296,30 +341,75 @@ impl Structure {
         self.right.scale(l.x).add(self.up.scale(l.y)).add(self.fwd.scale(l.z))
     }
 
-    /// Where a visitor should appear, and the direction to look: lined up with the bay, or above the rim.
+    /// Where a visitor should appear, and the direction to look: lined up with the bay, or above the edge of the town.
     pub fn approach(&self) -> (DVec3, DVec3) {
-        match self.kind {
-            StructureKind::MoonCity => (
-                self.center.add(self.to_world(DVec3::new(900.0, 1150.0, -3900.0))),
-                self.to_world(DVec3::new(-0.20, -0.30, 1.0)).normalize(),
-            ),
-            _ => (
-                self.center.add(self.to_world(DVec3::new(0.0, 22.0, -1500.0))),
-                self.fwd,
-            ),
+        if self.kind != StructureKind::MoonCity {
+            return (self.center.add(self.to_world(DVec3::new(0.0, 22.0, -self.radius - 350.0))), self.fwd);
         }
+        let r = self.flat;
+        let (at, high) = match self.form {
+            Form::Crater => (DVec3::new(0.35 * r, 0.44 * r, -1.5 * r), 0.10),
+            Form::Shaft => (DVec3::new(0.30 * r, 0.62 * r, -0.95 * r), -0.10),
+            _ => (DVec3::new(0.30 * r, 0.36 * r, -1.12 * r), 0.0),
+        };
+        let mut p = self.center.add(self.to_world(at));
+        let d = p.normalize();
+        p = d.scale(p.len().max(R_MOON + moon_height(d.x, d.y, d.z, 0.0) + 90.0));
+        (p, self.center.add(self.up.scale(high * r)).sub(p).normalize())
     }
 
     pub fn label(&self) -> String {
-        let n = self.seed % 100;
+        let n = (self.seed % 100) as usize;
+        const CITIES: [&str; 26] = [
+            "ルナ・ネオン", "ツクヨミ", "静海", "カグヤ", "南極環", "いざよい", "アルテミス", "玉兎", "しろがね", "セレーネ", "望月", "ガリレオ", "嫦娥",
+            "ケプラー", "有明", "ルミナ", "月影", "ダイアナ", "朔", "ホイヘンス", "桂", "アポロン", "ヘカテ", "十三夜", "クラヴィス", "銀嶺",
+        ];
+        const STARS: [&str; 24] = [
+            "ヴェガ", "オリオン", "スバル", "アルタイル", "カペラ", "シリウス", "リゲル", "ミラ", "デネブ", "スピカ", "アンタレス", "レグルス", "ポラリス",
+            "カノープス", "プロキオン", "アルデバラン", "ベテルギウス", "カストル", "ポルックス", "フォーマルハウト", "アケルナル", "ミザール", "アルコル", "エニフ",
+        ];
         match self.kind {
-            StructureKind::MoonCity => format!("月面都市 {}", ["ルナ・ネオン", "ツクヨミ", "静海", "カグヤ", "南極環"][n as usize % 5]),
+            StructureKind::MoonCity => format!("月面都市 {}", CITIES[n % 26]),
             StructureKind::Terminal => "軌道ターミナル".to_string(),
-            StructureKind::Station => {
-                const A: [&str; 8] = ["ヴェガ", "オリオン", "スバル", "アルタイル", "カペラ", "シリウス", "リゲル", "ミラ"];
-                format!("{}基地 {:02}", A[n as usize % 8], n)
-            }
+            StructureKind::Station => match n.checked_sub(NUM_EARTH_STATIONS) {
+                None => format!("{}ステーション", STARS[n - 1]),
+                Some(12) => "L4コロニー".to_string(),
+                Some(13) => "L5コロニー".to_string(),
+                Some(k) if k < NUM_CISLUNAR_STATIONS => format!("中継基地 {}", STARS[(k + 5) % 24]),
+                Some(k) => format!("月軌道港 {}", STARS[k - NUM_CISLUNAR_STATIONS]),
+            },
         }
+    }
+
+    /// Where it is: 0 on the Moon, 1 around the Earth, 2 on the way to the Moon, 3 around the Moon.
+    pub fn region(&self) -> u8 {
+        match (self.kind, self.on_moon) {
+            (StructureKind::MoonCity, _) => 0,
+            (_, true) => 3,
+            _ if self.center.len() > 4.0 * R_EARTH => 2,
+            _ => 1,
+        }
+    }
+
+    pub fn population(&self) -> u32 {
+        let k = 0.6 + 0.8 * Rng(self.seed).at(77, 0);
+        let area = (self.flat / 1000.0).powi(2);
+        let n = match self.form {
+            Form::Crater => 52_000.0 * area,
+            Form::Domes => 9_500.0 * area,
+            Form::Shaft => 21_000.0 * area,
+            Form::Mine => 1_900.0 * area,
+            Form::Port => 6_500.0 * area,
+            Form::Cylinders => 88_000.0,
+            Form::Wheel => 24_000.0,
+            Form::Terminal => 9_000.0,
+            Form::Asteroid | Form::Jellyfish => 5_200.0,
+            Form::Nautilus => 11_000.0,
+            Form::Isle => 3_100.0,
+            Form::Yard | Form::Petals => 900.0,
+            _ => 2_600.0,
+        };
+        ((n * k / 100.0).round() * 100.0) as u32
     }
 
     /// Generate mesh and colliders. Deterministic for a given structure.
@@ -333,7 +423,7 @@ impl Structure {
     }
 
     /// Mesh builder whose origin sits at local `(x, y, z)`, turned by `yaw` about `up`.
-    fn at<'a>(&self, g: &'a mut StructureGeo, lights: &'a mut Vec<[f32; 4]>, p: DVec3, yaw: f64) -> LmBuilder<'a> {
+    pub(crate) fn at<'a>(&self, g: &'a mut StructureGeo, lights: &'a mut Vec<[f32; 4]>, p: DVec3, yaw: f64) -> LmBuilder<'a> {
         let (s, c) = yaw.sin_cos();
         LmBuilder {
             verts: &mut g.verts,
@@ -348,596 +438,377 @@ impl Structure {
 
     // ------------------------------------------------------------------ stations
 
-    fn build_station(&self, g: &mut StructureGeo) {
-        let r = Rng(self.seed);
-        let terminal = self.kind == StructureKind::Terminal;
-        let (w, h, l) = (BAY_HALF_W, BAY_H, self.bay_half_len);
-        let yc = h * 0.5;
-        let neon = self.neon;
-        let neon2 = NEON[(r.at(1, 0) * 6.0) as usize % 6];
-        let hull = if terminal { HULLS[5] } else { HULLS[(r.at(1, 1) * 6.0) as usize % 6] };
-        let shade = |k: f64| hull.map(|c| (c as f64 * k) as f32);
-        let accent = neon2.map(|c| c * 0.42 + 0.05);
-        let mut lights = Vec::new();
-
-        // --- Hull: a faceted body of revolution around the bay axis ---
-        // Families: 0 ringed, 1 tall diamond, 2 broad manta, 3 pod cluster
-        let family = if terminal { 0 } else { self.seed % 4 };
-        let n = match family {
-            1 => 4,
-            _ if terminal => 8,
-            _ => [4, 6, 6, 8, 10, 16][(r.at(1, 2) * 6.0) as usize % 6],
-        };
-        // Half a step puts flat faces on top; the diamond stands on its edge instead
-        let phase = if family == 1 { 0.0 } else { 0.5 };
-        let sx = if family == 2 { 1.45 + 0.5 * r.at(1, 6) } else { 1.0 };
-        let step = TAU / n as f64;
-        let ca = (step * 0.5).cos();
-        let r_min = 92.0 / ca;
-        let r_max = r_min + if terminal { 70.0 } else { 40.0 + 170.0 * r.at(1, 3) };
-        let profile = if terminal { 2 } else { (r.at(1, 4) * 5.0) as usize % 5 };
-        const K: usize = 9;
-        let stations: Vec<(f64, f64)> = (0..K)
-            .map(|k| {
-                let t = k as f64 / (K - 1) as f64 * 2.0 - 1.0;
-                let f = match profile {
-                    0 => (1.0 - t * t).max(0.0).sqrt(),
-                    1 => 1.0 - t.abs(),
-                    2 => if k % 4 == 1 || k % 4 == 2 { 1.0 } else { 0.45 },
-                    3 => t * t,
-                    _ => r.at(2, (k as i32 - 4).abs()),
-                };
-                (t * l, r_min + (r_max - r_min) * f)
-            })
-            .collect();
-        {
-            let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
-            let ring = |b: &LmBuilder, i: usize, (z, rad): (f64, f64)| {
-                let a = (i as f64 + phase) * step;
-                b.pt(sx * rad * a.sin(), yc - rad * a.cos(), z)
-            };
-            for (k, s) in stations.windows(2).enumerate() {
-                for i in 0..n {
-                    let (p0, p1) = (ring(&b, i, s[0]), ring(&b, i + 1, s[0]));
-                    let (q0, q1) = (ring(&b, i, s[1]), ring(&b, i + 1, s[1]));
-                    let mid = p0.add(p1).add(q0).add(q1).scale(0.25).sub(b.pt(0.0, yc, (s[0].0 + s[1].0) * 0.5));
-                    let mut nr = q1.sub(p0).cross(q0.sub(p1)).normalize();
-                    if nr.dot(mid) < 0.0 {
-                        nr = nr.neg();
-                    }
-                    let tone = r.at(3 + k as i32, i as i32);
-                    let col = if tone > 0.86 { accent } else { shade(0.72 + 0.34 * tone) };
-                    b.push_quad(p0, p1, q1, q0, nr, col, mat::HULL);
-                }
-            }
-            // End caps: polygon outline joined to the rectangular bay mouth
-            let (ow, oh) = (w + 5.0, yc + 5.0);
-            let mut angles: Vec<f64> = (0..n).map(|i| (i as f64 + phase) * step).collect();
-            let corner = ow.atan2(oh);
-            angles.extend([corner, TAU * 0.5 - corner, TAU * 0.5 + corner, TAU - corner]);
-            angles.extend((0..8).map(|i| i as f64 * TAU / 8.0));
-            angles.sort_by(f64::total_cmp);
-            angles.push(angles[0] + TAU);
-            for (z, rad) in [stations[0], stations[K - 1]] {
-                let outer = |a: f64| {
-                    let d = a - ((a / step - phase + 0.5).round() + phase - 0.5) * step;
-                    let q = rad * ca / d.cos();
-                    (sx * q * a.sin(), yc - q * a.cos())
-                };
-                let inner = |a: f64| {
-                    let (s, c) = a.sin_cos();
-                    let q = (ow / s.abs().max(1e-9)).min(oh / c.abs().max(1e-9));
-                    (q * s, yc - q * c)
-                };
-                let nz = b.fwd.scale(z.signum());
-                for a in angles.windows(2).filter(|a| a[1] - a[0] > 1e-6) {
-                    let p = [outer(a[0]), outer(a[1]), inner(a[1]), inner(a[0])].map(|(x, y)| b.pt(x, y, z));
-                    b.push_quad(p[0], p[1], p[2], p[3], nz, shade(0.80), mat::HULL);
-                }
-                // Glowing mouth: what you aim for on approach
-                let zf = z + z.signum() * 0.8;
-                for (x0, x1, y0, y1) in [(-ow, ow, h, h + 3.0), (-ow, -w, 0.0, h), (w, ow, 0.0, h)] {
-                    b.add_box(x0, x1, y0, y1, zf - 0.8, zf + 0.8, neon, mat::GLOW);
-                }
-            }
-            // Light piping along facet edges
-            let loops: &[usize] = if r.at(1, 5) < 0.5 { &[2, 6] } else { &[4] };
-            for &k in loops {
-                for i in 0..n {
-                    let e = |i: usize| {
-                        let a = (i as f64 + phase) * step;
-                        [sx * (stations[k].1 + 1.0) * a.sin(), yc - (stations[k].1 + 1.0) * a.cos(), stations[k].0]
-                    };
-                    b.add_strut(e(i), e(i + 1), 1.0, neon2, mat::GLOW);
-                }
-            }
-            // Greebles: machinery blocks half sunk into the facets
-            for i in 0..70 {
-                let q = |j| r.at(100 + i, j);
-                let face = ((q(0) * n as f64).floor() + phase + 0.5) * step;
-                let z = (q(1) * 2.0 - 1.0) * l * 0.92;
-                let k = (((z / l + 1.0) * 0.5 * (K - 1) as f64) as usize).min(K - 2);
-                let f = (z - stations[k].0) / (stations[k + 1].0 - stations[k].0);
-                let rad = (stations[k].1 + (stations[k + 1].1 - stations[k].1) * f) * ca;
-                let side = (q(2) - 0.5) * rad * 0.7 * (step * 0.5).tan();
-                let (x, y) = (sx * (rad * face.sin() + side * face.cos()), yc - rad * face.cos() + side * face.sin());
-                let (sx, sy, sz) = (3.0 + 9.0 * q(3), 2.0 + 6.0 * q(4), 4.0 + 18.0 * q(5));
-                b.add_box(x - sx, x + sx, y - sy, y + sy, z - sz, z + sz, shade(0.45 + 0.5 * q(6)), mat::HULL);
-            }
-        }
-        let inr = stations.iter().map(|s| s.1).sum::<f64>() / K as f64 * ca;
-        for s in [-1.0, 1.0] {
-            g.add_solid(s * (w + inr * sx) * 0.5, 0.0, (inr * sx - w) * 0.5, l, 0.0, yc - inr * 0.6, yc + inr * 0.6);
-        }
-        g.add_solid(0.0, 0.0, inr * 0.7, l, 0.0, h, yc + inr);
-
-        self.station_bay(g, r, neon, neon2, if terminal { 240.0 } else { 80.0 }, terminal);
-        self.station_extras(g, r, neon, neon2, hull, inr, r_max * sx, family, terminal);
-    }
-
-    /// The flight deck running straight through the hull, plus open aprons at both ends.
-    fn station_bay(&self, g: &mut StructureGeo, r: Rng, neon: [f32; 3], neon2: [f32; 3], apron: f64, terminal: bool) {
-        let (w, h, l) = (BAY_HALF_W, BAY_H, self.bay_half_len);
-        let end = l + apron;
-        let floor = [0.13, 0.14, 0.16];
-        let wall = [0.30, 0.32, 0.36];
-        let dark = [0.10, 0.11, 0.13];
-        let white = [0.80, 0.90, 1.00];
-        let mut lights = Vec::new();
-        let mut ships = Vec::new();
-        {
-            let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
-            b.add_box(-w, w, -7.0, 0.0, -end, end, floor, mat::INTERIOR);
-            for s in [-1.0, 1.0] {
-                let (x0, x1) = if s < 0.0 { (-w - 3.0, -w) } else { (w, w + 3.0) };
-                b.add_box(x0, x1, 0.0, h, -l, l, wall, mat::INTERIOR);
-                // Ceiling light strips, mezzanine and its rail
-                b.add_box(s * 30.0 - 1.2, s * 30.0 + 1.2, h - 0.9, h - 0.3, -l + 4.0, l - 4.0, white, mat::GLOW);
-                let (m0, m1) = if s < 0.0 { (-w, -w + 7.0) } else { (w - 7.0, w) };
-                b.add_box(m0, m1, 11.0, 12.0, -l + 6.0, l - 6.0, dark, mat::INTERIOR);
-                let e = s * (w - 7.0);
-                b.add_box(e - 0.15, e + 0.15, 12.0, 13.1, -l + 6.0, l - 6.0, neon2, mat::GLOW);
-            }
-            b.add_box(-w, w, h, h + 3.0, -l, l, dark, mat::INTERIOR);
-
-            // Frames every 40 m carry vertical lights; the wall between them alternates lounges and signs
-            let bays = (2.0 * l / 40.0).floor() as i32;
-            for i in 0..=bays {
-                let z = -20.0 * bays as f64 + 40.0 * i as f64;
-                for s in [-1.0f64, 1.0] {
-                    let x = s * (w - 1.3);
-                    b.add_box(x - 1.3, x + 1.3, 0.0, h, z - 1.6, z + 1.6, dark, mat::INTERIOR);
-                    let xi = s * (w - 2.7);
-                    b.add_box(xi - 0.15, xi + 0.15, 1.5, h - 4.0, z - 0.35, z + 0.35, neon, mat::GLOW);
-                    if i == bays {
-                        continue;
-                    }
-                    let zc = z + 20.0;
-                    let q = r.at(200 + i, s as i32 + 2);
-                    let xs = s * (w - 0.25);
-                    let nrm = b.right.scale(-s);
-                    if q < 0.5 {
-                        for y in [16.0, 24.0] {
-                            b.add_box(xs - 0.2, xs + 0.2, y, y + 5.0, zc - 14.0, zc + 14.0, [0.95, 0.62, 0.30], mat::GLOW);
-                        }
-                    } else {
-                        let s1 = crate::signs::Sign::new(crate::interior::Facility::Market, crate::signs::Place::Screen, 0, true, [r.at(300 + i, s as i32) * 0.6, 0.0, r.at(301 + i, 5)]);
-                        let len = s1.chars();
-                        let half = (3.2 * len).min(15.0);
-                        let (id, look) = s1.code(true);
-                        b.add_panel(s * (w - 0.5), zc, 17.0, 17.0 + 2.0 * half / len, nrm, half, id, look);
-                    }
-                    // Cargo stacked under the mezzanine
-                    for c in 0..3 {
-                        let qc = r.at(400 + i * 4 + c, s as i32 + 3);
-                        if qc < 0.55 {
-                            let (x, zz) = (s * (w - 4.0), zc - 10.0 + 9.0 * c as f64);
-                            let col = [[0.72, 0.30, 0.10], [0.16, 0.38, 0.56], [0.58, 0.55, 0.50]][(qc * 5.4) as usize % 3];
-                            b.add_box(x - 1.6, x + 1.6, 0.0, 2.8 + if qc < 0.2 { 2.8 } else { 0.0 }, zz - 3.4, zz + 3.4, col, mat::INTERIOR);
-                        }
-                    }
-                }
-                for s in [-1.0f64, 1.0] {
-                    ships.push((s * 36.0, z + 20.0, r.at(500 + i, s as i32)));
-                }
-            }
-
-            // Runway lighting
-            let m = (end / 12.0) as i32;
-            for i in -m..=m {
-                let z = i as f64 * 12.0;
-                for x in [-17.0, 17.0] {
-                    b.add_box(x - 0.35, x + 0.35, 0.0, 0.16, z - 1.4, z + 1.4, neon, mat::GLOW);
-                }
-                if i % 2 == 0 {
-                    b.add_box(-0.4, 0.4, 0.0, 0.06, z - 3.5, z + 3.5, white.map(|c| c * 0.5), mat::GLOW);
-                }
-            }
-            for s in [-1.0, 1.0] {
-                for k in 0..8 {
-                    let x = -14.0 + 4.0 * k as f64;
-                    b.add_box(x - 1.0, x + 1.0, 0.0, 0.06, s * (end - 24.0) - 9.0, s * (end - 24.0) + 9.0, [0.8, 0.8, 0.8], mat::HULL);
-                }
-                b.add_box(-w, w, -0.8, 0.25, s * end - 0.6, s * end + 0.6, [1.0, 0.18, 0.08], mat::GLOW);
-                // Holographic approach gates
-                for k in 1..=4 {
-                    let z = s * (end + 130.0 * k as f64);
-                    let e = |i: usize| {
-                        let a = (i as f64 + 0.5) * TAU / 6.0;
-                        [62.0 * a.sin(), 24.0 - 40.0 * a.cos(), z]
-                    };
-                    for i in 0..6 {
-                        b.add_strut(e(i), e(i + 1), 0.45, neon, mat::GLOW);
-                    }
-                }
-            }
-            if terminal {
-                // Wide open-air decks with their own pads and control towers
-                for s in [-1.0f64, 1.0] {
-                    let (z0, z1) = if s > 0.0 { (l + 14.0, end) } else { (-end, -l - 14.0) };
-                    for sx in [-1.0f64, 1.0] {
-                        let (x0, x1) = if sx > 0.0 { (w, 170.0) } else { (-170.0, -w) };
-                        b.add_box(x0, x1, -7.0, 0.0, z0, z1, floor, mat::INTERIOR);
-                        b.add_box(sx * 170.0 - 0.6, sx * 170.0 + 0.6, -0.8, 0.3, z0, z1, neon2, mat::GLOW);
-                        for k in 0..3 {
-                            ships.push((sx * 118.0, s * (l + 60.0 + 66.0 * k as f64), r.at(600 + k, (s * 2.0 + sx) as i32)));
-                        }
-                    }
-                }
-                b.add_frustum(150.0, l + 40.0, 0.0, 46.0, 7.0, 5.0, 8, [0.5, 0.52, 0.55], mat::HULL, false);
-                b.add_frustum(150.0, l + 40.0, 46.0, 55.0, 9.0, 13.0, 8, [1.0, 0.72, 0.38], mat::GLOW, false);
-                b.add_frustum(150.0, l + 40.0, 55.0, 58.0, 14.0, 10.0, 8, [0.5, 0.52, 0.55], mat::HULL, true);
-            }
-            // Landing pads: glowing double ring
-            for &(x, z, q) in &ships {
-                let col = if q < 0.45 { [1.0, 0.45, 0.10] } else { [0.15, 1.0, 0.55] };
-                for (ra, wd) in [(13.0, 0.7), (8.5, 0.35)] {
-                    for i in 0..20 {
-                        let p = |i: i32, rr: f64| {
-                            let a = i as f64 * TAU / 20.0;
-                            b.pt(x + rr * a.cos(), 0.08, z + rr * a.sin())
-                        };
-                        let (p0, p1, p2, p3) = (p(i, ra), p(i + 1, ra), p(i + 1, ra + wd), p(i, ra + wd));
-                        let up = b.up;
-                        b.push_quad(p0, p1, p2, p3, up, col, mat::GLOW);
-                    }
-                }
-            }
-        }
-        g.add_solid(0.0, 0.0, w, end, 0.0, -7.0, 0.0);
-        for s in [-1.0, 1.0] {
-            g.add_solid(s * (w + 1.5), 0.0, 1.5, l, 0.0, 0.0, h);
-            if terminal {
-                g.add_solid(0.0, s * (l + 0.5 * apron + 7.0), 170.0, 0.5 * apron - 7.0, 0.0, -7.0, 0.0);
-            }
-        }
-        if terminal {
-            g.add_solid(150.0, l + 40.0, 7.0, 7.0, 0.0, 0.0, 58.0);
-        }
-        for (i, &(x, z, q)) in ships.iter().enumerate() {
-            if q < 0.45 {
-                let col = HULLS[(q * 13.0) as usize % 6];
-                let yaw = if x > 0.0 { TAU * 0.25 } else { -TAU * 0.25 } + (r.at(700, i as i32) - 0.5) * 0.4;
-                let mut b = self.at(g, &mut lights, DVec3::new(x, 0.0, z), yaw);
-                parked_ship(&mut b, 0.8 + 0.5 * r.at(701, i as i32), col, neon2, r.at(702, i as i32));
-                g.add_solid(x, z, 5.0, 8.0, yaw, 0.0, 4.0);
-            }
-        }
-    }
-
-    /// Rings, solar wings, spires and docking arms that give each station its silhouette.
-    #[allow(clippy::too_many_arguments)]
-    fn station_extras(
-        &self, g: &mut StructureGeo, r: Rng, neon: [f32; 3], neon2: [f32; 3], hull: [f32; 3], inr: f64, r_max: f64, family: i32, terminal: bool,
-    ) {
-        let l = self.bay_half_len;
+    /// A wheel to live in: houses and gardens stand on the inside of its rim, under a glass roof.
+    pub(crate) fn wheel(&self, g: &mut StructureGeo, r: Rng, hull: [f32; 3], inr: f64) {
         let yc = BAY_H * 0.5;
         let dim = hull.map(|c| c * 0.62);
         let mut lights = Vec::new();
         let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
-        let rings = match family {
-            _ if terminal => 2,
-            0 => 1 + (r.at(20, 0) * 2.0) as i32,
-            2 => (r.at(20, 0) < 0.3) as i32,
-            _ => 0,
+        let rr = 900.0 + 330.0 * r.at(80, 0);
+        let (hw, th) = (70.0 + 40.0 * r.at(80, 1), 62.0);
+        const N: usize = 72;
+        let p = |i: usize, rad: f64, z: f64| {
+            let a = i as f64 * TAU / N as f64;
+            [rad * a.sin(), yc - rad * a.cos(), z]
         };
-        // Full wheel, polygonal frame, or a wheel broken into arcs
-        let wheel = if terminal { 0 } else { (r.at(20, 3) * 3.0) as usize };
-        if family == 3 {
-            // Satellite habitats on booms, each a faceted double cone
-            let pods = 4 + 2 * (r.at(60, 0) * 2.0) as i32;
-            for i in 0..pods {
-                let a = (i as f64 + 0.5) * TAU / pods as f64;
-                let d = inr + 230.0 + 90.0 * r.at(61, i);
-                let (x, y, z) = (d * a.sin(), yc - d * a.cos(), (r.at(62, i) - 0.5) * l);
-                b.add_strut([inr * 0.7 * a.sin(), yc - inr * 0.7 * a.cos(), z], [x, y, z], 4.5, dim, mat::HULL);
-                let (pr, ph) = (46.0 + 34.0 * r.at(63, i), 40.0 + 50.0 * r.at(64, i));
-                let sides = [5, 6, 8][(r.at(20, 4) * 3.0) as usize % 3];
-                b.add_frustum(x, z, y - ph, y - 5.0, pr * 0.25, pr, sides, dim, mat::HULL, true);
-                b.add_frustum(x, z, y - 5.0, y + 5.0, pr + 2.0, pr + 2.0, sides, neon, mat::GLOW, true);
-                b.add_frustum(x, z, y + 5.0, y + ph, pr, pr * 0.25, sides, hull, mat::HULL, true);
+        for i in 0..N {
+            let am = (i as f64 + 0.5) * TAU / N as f64;
+            let out = b.right.scale(am.sin()).sub(b.up.scale(am.cos()));
+            let f = b.fwd;
+            let town = r.at(81, i as i32 / 6) < 0.6;
+            let land = if town { [0.34, 0.34, 0.36] } else { [0.06, 0.20, 0.07] };
+            // Cross section: floor outside, slanted walls, glass towards the hub
+            let side = |s: f64| out.scale(-0.4).add(f.scale(s)).normalize();
+            for (a, c, nr, col, m) in [
+                ((rr + th, -hw), (rr + th, hw), out, hull, mat::HULL),
+                ((rr + th - 6.0, -hw), (rr + th - 6.0, hw), out.neg(), land, mat::ROCK),
+                ((rr + th, hw), (rr + 8.0, hw * 1.18), f, if i % 6 == 0 { self.neon.map(|c| c * 0.4) } else { hull }, mat::HULL),
+                ((rr + th, -hw), (rr + 8.0, -hw * 1.18), f.neg(), hull, mat::HULL),
+                ((rr + 8.0, hw * 1.18), (rr - 42.0, hw * 0.62), side(1.0), dim, mat::HULL),
+                ((rr + 8.0, -hw * 1.18), (rr - 42.0, -hw * 0.62), side(-1.0), dim, mat::HULL),
+                ((rr - 42.0, -hw * 0.62), (rr - 42.0, hw * 0.62), out.neg(), [0.45, 0.75, 0.95], mat::GLASS_PLAIN),
+            ] {
+                let q = [p(i, a.0, a.1), p(i + 1, a.0, a.1), p(i + 1, c.0, c.1), p(i, c.0, c.1)].map(|v| b.pt(v[0], v[1], v[2]));
+                b.push_quad(q[0], q[1], q[2], q[3], nr, col, m);
             }
-        }
-        for k in 0..rings {
-            let rr = (r_max * (1.45 + 0.5 * r.at(21, k)) + 40.0).min(820.0);
-            let z = if rings == 2 { (k as f64 * 2.0 - 1.0) * l * 0.55 } else { 0.0 };
-            let (hw, th) = (9.0 + 9.0 * r.at(22, k), 7.0 + 5.0 * r.at(23, k));
-            let nseg: usize = if wheel == 1 { 8 } else { 48 };
-            let p = |i: usize, rad: f64, dz: f64| {
-                let a = i as f64 * TAU / nseg as f64;
-                [rad * a.sin(), yc - rad * a.cos(), z + dz]
-            };
-            for i in 0..nseg {
-                if wheel == 2 && i % 12 >= 9 {
-                    continue;
+            for z in [-hw * 0.62, hw * 0.62] {
+                b.add_strut(p(i, rr - 42.0, z), p(i + 1, rr - 42.0, z), 1.6, self.neon, mat::GLOW);
+            }
+            if i % 3 == 0 {
+                b.add_strut(p(i, rr - 42.0, -hw * 0.62), p(i, rr - 42.0, hw * 0.62), 2.2, dim, mat::HULL);
+            }
+            // Paddles of a water wheel
+            if i % 3 == 0 {
+                let q = [p(i, rr + th - 4.0, -hw), p(i, rr + th - 4.0, hw), p(i, rr + th + 58.0, hw * 1.1), p(i, rr + th + 58.0, -hw * 1.1)].map(|v| b.pt(v[0], v[1], v[2]));
+                let n = q[1].sub(q[0]).cross(q[3].sub(q[0])).normalize();
+                for n in [n, n.neg()] {
+                    b.push_quad(q[0], q[1], q[2], q[3], n, [0.38, 0.24, 0.13], mat::PAINT);
                 }
-                let am = (i as f64 + 0.5) * TAU / nseg as f64;
-                let out = b.right.scale(am.sin()).sub(b.up.scale(am.cos()));
-                let q = |b: &LmBuilder, i, rad, dz| {
-                    let v = p(i, rad, dz);
-                    b.pt(v[0], v[1], v[2])
-                };
-                let f = b.fwd;
-                let col = if i % 6 == 0 { neon2.map(|c| c * 0.4 + 0.05) } else { hull };
-                for (ra, rb, za, zb, nr) in [
-                    (rr + th, rr + th, -hw, hw, out),
-                    (rr - th, rr - th, -hw, hw, out.neg()),
-                    (rr - th, rr + th, hw, hw, f),
-                    (rr - th, rr + th, -hw, -hw, f.neg()),
-                ] {
-                    let v = [q(&b, i, ra, za), q(&b, i + 1, ra, za), q(&b, i + 1, rb, zb), q(&b, i, rb, zb)];
-                    b.push_quad(v[0], v[1], v[2], v[3], nr, col, mat::HULL);
-                }
-                for dz in [-hw, hw] {
-                    b.add_strut(p(i, rr - th, dz), p(i + 1, rr - th, dz), 0.8, neon, mat::GLOW);
+                for z in [-hw * 0.8, hw * 0.8] {
+                    b.add_strut(p(i, rr + th + 46.0, z), p(i + 3, rr + th + 46.0, z), 2.4, [0.80, 0.76, 0.66], mat::PAINT);
                 }
             }
-            // Spokes stay clear of the bay axis
-            for i in 0..(4 + 2 * (r.at(24, k) * 2.0) as usize) {
-                let a = (i as f64 + 0.5) * TAU / (4 + 2 * (r.at(24, k) * 2.0) as usize) as f64;
-                let at = |rad: f64| [rad * a.sin(), yc - rad * a.cos(), z];
-                b.add_strut(at(inr * 0.9), at(rr), 3.6, dim, mat::HULL);
+            // Lit windows in the flanks, houses inside
+            for s in [-1.0, 1.0] {
+                let q = |rad: f64, k: f64| { let a = (i as f64 + k) * TAU / N as f64; [rad * a.sin(), yc - rad * a.cos(), s * hw * 1.10] };
+                b.add_strut(q(rr + 36.0, 0.15), q(rr + 36.0, 0.85), 2.4, if r.at(82, i as i32) < 0.7 { [1.0, 0.74, 0.42] } else { [0.5, 0.8, 1.0] }, mat::GLOW);
             }
-        }
-        if terminal || family == 2 || r.at(20, 1) < 0.35 {
-            let z = -l * 0.72;
-            let span = 5;
-            for s in [-1.0f64, 1.0] {
-                let reach = r_max + 60.0 + 52.0 * span as f64;
-                b.add_strut([s * inr * 0.9, yc, z], [s * reach, yc, z], 2.6, dim, mat::HULL);
-                for i in 0..span {
-                    let x = s * (r_max + 60.0 + 52.0 * i as f64);
-                    for d in [-1.0, 1.0] {
-                        let (z0, z1) = (z + d * 8.0, z + d * 118.0);
-                        b.add_box(x - 22.0, x + 22.0, yc - 0.5, yc + 0.5, z0.min(z1), z0.max(z1), [0.03, 0.06, 0.16], mat::SOLAR);
-                    }
+            if town {
+                for k in 0..4 {
+                    let s = |n: i32| r.at(300 + i as i32 * 4 + k, n);
+                    let (z, w, h) = ((s(0) - 0.5) * hw * 1.5, 6.0 + 7.0 * s(1), 14.0 + 40.0 * s(2));
+                    let a = (i as f64 + 0.15 + 0.7 * s(3)) * TAU / N as f64;
+                    let at = |rad: f64| [rad * a.sin(), yc - rad * a.cos(), z];
+                    b.add_strut(at(rr + th - 6.0), at(rr + th - 6.0 - h), w, [0.55, 0.56, 0.60], mat::FACADE);
                 }
-                b.add_box(s * reach - 2.0, s * reach + 2.0, yc - 2.0, yc + 2.0, z - 2.0, z + 2.0, [1.0, 0.08, 0.05], mat::BEACON);
             }
         }
-        for s in [1.0f64, -1.0] {
-            if !terminal && r.at(25, s as i32) < 0.3 {
-                continue;
+        let spokes = 4 + 2 * (r.at(80, 2) * 2.0) as usize;
+        for i in 0..spokes {
+            let a = (i as f64 + 0.5) * TAU / spokes as f64;
+            let at = |rad: f64, z: f64| [rad * a.sin(), yc - rad * a.cos(), z];
+            b.add_strut(at(inr * 0.9, 0.0), at(rr - 40.0, 0.0), 13.0, hull, mat::HULL);
+            for z in [-14.0, 14.0] {
+                b.add_strut(at(inr, z), at(rr - 40.0, z), 1.2, self.neon, mat::GLOW);
             }
-            // Stacked tower; the lower one hangs like a pendant
-            let mut y = yc + s * (inr - 6.0);
-            let mut rad = 34.0 + 26.0 * r.at(26, s as i32);
-            for k in 0..5 {
-                let hgt = (22.0 + 46.0 * r.at(27 + k, s as i32)) * if family == 1 { 1.7 } else { 1.0 };
-                let r2 = rad * (0.62 + 0.3 * r.at(37 + k, s as i32));
-                let (y0, y1, r0, r1) = if s > 0.0 { (y, y + hgt, rad, r2) } else { (y - hgt, y, r2, rad) };
-                b.add_frustum(0.0, 0.0, y0, y1, r0, r1, 8, if k % 2 == 0 { hull } else { dim }, mat::HULL, true);
-                b.add_frustum(0.0, 0.0, y1 - 1.2, y1 + 0.4, r1 + 1.0, r1 + 1.0, 8, neon, mat::GLOW, true);
-                y += s * hgt;
-                rad = r2;
+            for s in [-1.0, 1.0] {
+                b.add_strut(at(inr * 0.9, s * self.bay_half_len * 0.8), at(rr * 0.62, 0.0), 3.0, dim, mat::HULL);
             }
-            b.add_strut([0.0, y, 0.0], [0.0, y + s * 90.0, 0.0], 1.1, dim, mat::HULL);
-            b.add_box(-2.0, 2.0, y + s * 90.0 - 2.0, y + s * 90.0 + 2.0, -2.0, 2.0, [1.0, 0.08, 0.05], mat::BEACON);
-        }
-        // Docking arms with freighters moored alongside
-        let arms = if terminal { 4 } else { (r.at(20, 2) * 4.0) as i32 };
-        for i in 0..arms {
-            let s = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let (y, z) = (yc + if i < 2 { -inr * 0.55 } else { inr * 0.55 }, l * 0.35);
-            let x = s * (inr + 150.0);
-            b.add_strut([s * inr * 0.7, y, z], [x, y, z], 4.0, dim, mat::HULL);
-            b.add_box(x - 7.0, x + 7.0, y - 7.0, y + 7.0, z - 7.0, z + 7.0, hull, mat::HULL);
-            let col = HULLS[(r.at(50, i) * 6.0) as usize % 6];
-            let sz = 60.0 + 50.0 * r.at(51, i);
-            b.add_box(x - 11.0, x + 11.0, y + 10.0, y + 28.0, z - sz, z + sz * 0.7, col, mat::HULL);
-            for k in 0..4 {
-                let zz = z - sz + 12.0 + k as f64 * sz * 0.36;
-                b.add_box(x - 16.0, x + 16.0, y + 7.0, y + 31.0, zz, zz + sz * 0.24, if k % 2 == 0 { dim } else { col }, mat::HULL);
-            }
-            b.add_box(x - 8.0, x + 8.0, y + 13.0, y + 25.0, z - sz - 1.5, z - sz, [0.35, 0.70, 1.0], mat::GLOW);
         }
     }
 
-    // ------------------------------------------------------------------ lunar city
-
-    fn build_city(&self, g: &mut StructureGeo) {
-        let r = Rng(self.seed);
+    /// Two long cylinders beside the bay, land and windows taking turns, mirrors spread behind them.
+    pub(crate) fn cylinders(&self, g: &mut StructureGeo, r: Rng, hull: [f32; 3], inr: f64) {
+        let yc = BAY_H * 0.5;
+        let dim = hull.map(|c| c * 0.62);
         let mut lights = Vec::new();
-        // The floor follows the Moon's curvature
-        let drop = |x: f64, z: f64| -(x * x + z * z) / (2.0 * R_MOON);
-        {
+        let rad = 210.0 + 60.0 * r.at(80, 0);
+        let half = 760.0 + 240.0 * r.at(80, 1);
+        let far = inr + rad + 150.0;
+        for s in [-1.0f64, 1.0] {
+            // Its axis is the axis of the bay; `at` sees it from below
             let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
-            let (nr, na) = (24, 96);
-            let up = b.up;
-            for i in 0..nr {
-                let (r0, r1) = (CITY_R * i as f64 / nr as f64, CITY_R * (i + 1) as f64 / nr as f64);
-                for j in 0..na {
-                    let p = |b: &LmBuilder, rad: f64, j: i32| {
-                        let a = j as f64 * TAU / na as f64;
-                        let (x, z) = (rad * a.sin(), rad * a.cos());
-                        b.pt(x, drop(x, z) + 0.4, z)
-                    };
-                    let q = [p(&b, r0, j), p(&b, r0, j + 1), p(&b, r1, j + 1), p(&b, r1, j)];
-                    b.push_quad(q[0], q[1], q[2], q[3], up, [0.12, 0.125, 0.14], mat::CITY_FLOOR);
+            const N: usize = 36;
+            let turn = r.at(80, 2 + s as i32);
+            let p = |i: usize, q: f64, z: f64| {
+                let a = (i as f64 + turn) * TAU / N as f64;
+                [s * far + q * a.sin(), yc - q * a.cos(), z]
+            };
+            // `(z, radius)` from end to end
+            let ends = [(-half - rad * 0.55, rad * 0.12), (-half - rad * 0.42, rad * 0.6), (-half, rad), (half, rad), (half + rad * 0.42, rad * 0.6), (half + rad * 0.55, rad * 0.12)];
+            let cuts = 12;
+            let mut line = ends[..3].to_vec();
+            line.extend((1..cuts).map(|k| (-half + 2.0 * half * k as f64 / cuts as f64, rad)));
+            line.extend(&ends[3..]);
+            for (k, w) in line.windows(2).enumerate() {
+                let middle = (2..2 + cuts).contains(&k);
+                for i in 0..N {
+                    let window = middle && (i / 6) % 2 == 1;
+                    let am = (i as f64 + turn + 0.5) * TAU / N as f64;
+                    let out = b.right.scale(am.sin()).sub(b.up.scale(am.cos())).add(b.fwd.scale((w[0].1 - w[1].1) / (w[1].0 - w[0].0))).normalize();
+                    let q = [p(i, w[0].1, w[0].0), p(i + 1, w[0].1, w[0].0), p(i + 1, w[1].1, w[1].0), p(i, w[1].1, w[1].0)].map(|v| b.pt(v[0], v[1], v[2]));
+                    let tone = 0.75 + 0.35 * r.at(83 + k as i32, i as i32);
+                    b.push_quad(q[0], q[1], q[2], q[3], out, hull.map(|c| (c as f64 * tone) as f32), if window { mat::GLASS_PLAIN } else { mat::HULL });
+                    if middle {
+                        // Seen through the windows: fields, woods and towns on the far side
+                        let u = r.at(110 + k as i32, i as i32);
+                        let land = if window { [0.30, 0.44, 0.55] } else if u < 0.35 { [0.10, 0.24, 0.08] } else if u < 0.7 { [0.24, 0.28, 0.12] } else { [0.36, 0.34, 0.32] };
+                        let q = [p(i, w[0].1 - 6.0, w[0].0), p(i + 1, w[0].1 - 6.0, w[0].0), p(i + 1, w[1].1 - 6.0, w[1].0), p(i, w[1].1 - 6.0, w[1].0)].map(|v| b.pt(v[0], v[1], v[2]));
+                        if !window {
+                            b.push_quad(q[0], q[1], q[2], q[3], out.neg(), land, mat::ROCK);
+                        }
+                        if window && i % 6 == 3 {
+                            b.add_strut(p(i, rad + 1.0, w[0].0), p(i, rad + 1.0, w[1].0), 1.6, dim, mat::HULL);
+                        }
+                    }
+                }
+                for i in 0..N {
+                    if middle && k % 3 == 2 || k == 2 + cuts {
+                        b.add_strut(p(i, rad + 2.0, w[0].0), p(i + 1, rad + 2.0, w[0].0), 3.0, if k % 2 == 0 { self.neon } else { dim }, if k % 2 == 0 { mat::GLOW } else { mat::HULL });
+                    }
                 }
             }
-            // Central spire: stepped tower wrapped in light, crowned by a mast
-            let mut y = 0.0;
-            let mut rad = 92.0;
-            for k in 0..9 {
-                let hgt = 74.0 - 3.0 * k as f64;
-                let r1 = rad * 0.84;
-                b.add_frustum(0.0, 0.0, y, y + hgt, rad, r1, 12, [0.42, 0.46, 0.54], mat::FACADE, true);
-                b.add_frustum(0.0, 0.0, y + hgt - 2.0, y + hgt + 0.6, r1 + 2.5, r1 + 2.5, 12, if k % 2 == 0 { self.neon } else { NEON[0] }, mat::GLOW, true);
-                y += hgt;
-                rad = r1 * 0.94;
+            // A sun line through the middle
+            b.add_strut([s * far, yc, -half], [s * far, yc, half], 5.0, [1.0, 0.86, 0.62], mat::GLOW);
+            for i in 0..3 {
+                let a = (i as f64 * 12.0 + 9.0 + turn) * TAU / N as f64;
+                let (o, t) = ((a.sin(), -a.cos()), (a.cos(), a.sin()));
+                let (r0, r1) = (rad, rad + half * 0.42);
+                let c = |q: f64, w: f64, z: f64| b.pt(s * far + q * o.0 + w * t.0, yc + q * o.1 + w * t.1, z);
+                let q = [c(r0, -90.0, half), c(r0, 90.0, half), c(r1, 90.0, -half * 0.05), c(r1, -90.0, -half * 0.05)];
+                let nr = q[1].sub(q[0]).cross(q[3].sub(q[0])).normalize();
+                b.push_quad(q[0], q[1], q[2], q[3], nr, [0.30, 0.36, 0.46], mat::SOLAR);
+                b.push_quad(q[0], q[1], q[2], q[3], nr.neg(), dim, mat::HULL);
             }
-            b.add_strut([0.0, y, 0.0], [0.0, y + 170.0, 0.0], 2.0, [0.5, 0.5, 0.55], mat::HULL);
-            b.add_box(-3.0, 3.0, y + 168.0, y + 174.0, -3.0, 3.0, [1.0, 0.08, 0.05], mat::BEACON);
-            // Elevated transit loop over a ring road
-            let rr = CITY_HUB_R + 9.0 * CITY_BAND + CITY_ROAD * 0.5;
-            for i in 0..144 {
-                let at = |i: i32, y: f64| {
-                    let a = i as f64 * TAU / 144.0;
-                    let (x, z) = (rr * a.sin(), rr * a.cos());
-                    [x, drop(x, z) + y, z]
-                };
-                b.add_strut(at(i, 44.0), at(i + 1, 44.0), 2.4, [0.55, 0.57, 0.62], mat::HULL);
-                b.add_strut(at(i, 41.0), at(i + 1, 41.0), 0.5, self.neon, mat::GLOW);
-                if i % 3 == 1 {
-                    b.add_strut(at(i, 0.0), at(i, 42.0), 1.3, [0.35, 0.37, 0.42], mat::HULL);
-                }
+            for z in [-0.6, 0.0, 0.6] {
+                b.add_strut([s * inr * 0.8, yc, z * self.bay_half_len], [s * (far - rad), yc, z * self.bay_half_len], 9.0, dim, mat::HULL);
             }
         }
-        g.add_solid(0.0, 0.0, 74.0, 74.0, 0.0, -2.0, 74.0);
-        g.add_solid(0.0, 0.0, 40.0, 40.0, 0.0, 0.0, 600.0);
+    }
 
-        let bands = ((CITY_R - 130.0 - CITY_HUB_R) / CITY_BAND) as i32;
-        for k in 0..bands {
-            let rin = CITY_HUB_R + k as f64 * CITY_BAND + CITY_ROAD;
-            let depth = CITY_BAND - CITY_ROAD;
-            let rmid = rin + depth * 0.5;
-            let blocks = city_blocks(rmid);
-            for j in 0..blocks {
-                let q = |c: i32| r.at(1000 + k * 512 + j, c);
-                let a0 = j as f64 * TAU / blocks as f64;
-                let half_street = |on: bool| if on { 13.0 } else { 6.0 };
-                let per = blocks / 12;
-                let (sa, sb) = (half_street(j % per == 0), half_street((j + 1) % per == 0));
-                let arc = TAU * rmid / blocks as f64 - sa - sb;
-                let mid = a0 + (sa + arc * 0.5) / rmid;
-                let falloff = 1.0 - (rmid / CITY_R).powf(0.75);
-                let place = |along: f64, out: f64| {
-                    let a = mid + along / rmid;
-                    let rad = rmid + out;
-                    (rad * a.sin(), rad * a.cos(), a)
-                };
-                let clear = |x: f64, z: f64, m: f64| z < 0.0 || x.abs() > RUNWAY_HALF_W + m;
-
-                if q(0) < 0.10 && k > 1 {
-                    // Pressurised garden dome
-                    let rad = (depth.min(arc) * 0.5 - 3.0).min(44.0);
-                    let (x, z, a) = place(0.0, 0.0);
-                    if clear(x, z, rad) {
-                        let mut b = self.at(g, &mut lights, DVec3::new(x, drop(x, z), z), a);
-                        b.add_frustum(0.0, 0.0, 0.0, 3.0, rad + 2.0, rad + 1.0, 20, [0.6, 0.62, 0.66], mat::HULL, false);
-                        b.add_frustum(0.0, 0.0, 3.0, 3.6, rad + 1.2, rad + 1.2, 20, self.neon, mat::GLOW, false);
-                        b.add_frustum(0.0, 0.0, 0.0, 1.2, rad, rad, 16, [0.05, 0.16, 0.05], mat::INTERIOR, true);
-                        for t in 0..12 {
-                            let (ta, tr) = (q(20 + t) * TAU, rad * 0.8 * q(40 + t).sqrt());
-                            let th = 5.0 + 9.0 * q(60 + t);
-                            b.add_frustum(tr * ta.cos(), tr * ta.sin(), 1.0, th, 3.4, 0.4, 5, [0.05, 0.26, 0.09], mat::INTERIOR, false);
-                        }
-                        for s in 0..6 {
-                            let (e0, e1) = (s as f64 * TAU / 24.0, (s + 1) as f64 * TAU / 24.0);
-                            b.add_frustum(0.0, 0.0, 3.0 + rad * 0.8 * e0.sin(), 3.0 + rad * 0.8 * e1.sin(),
-                                rad * e0.cos(), (rad * e1.cos()).max(0.05), 20, [0.45, 0.75, 0.95], mat::GLASS, false);
-                        }
-                        g.add_solid(x, z, rad * 0.72, rad * 0.72, a, -2.0, 3.0 + rad * 0.7);
-                    }
-                    continue;
+    /// The bay is driven through a rock; homes and lamps are dug into it.
+    pub(crate) fn asteroid(&self, g: &mut StructureGeo, r: Rng, r0: f64) {
+        let (l, yc) = (self.bay_half_len, BAY_H * 0.5);
+        let mut lights = Vec::new();
+        let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
+        const N: usize = 40;
+        const K: usize = 22;
+        let big = 330.0 + 230.0 * r.at(80, 0);
+        let squash = 0.65 + 0.3 * r.at(80, 1);
+        let tint = [[0.30, 0.27, 0.24], [0.26, 0.26, 0.27], [0.34, 0.27, 0.21]][(r.at(80, 2) * 3.0) as usize % 3];
+        let at = |i: usize, k: usize| {
+            let i = i % N;
+            let a = i as f64 * TAU / N as f64;
+            let t = k as f64 / K as f64 * 2.0 - 1.0;
+            let body = (1.0 - t.abs().powf(2.6)).max(0.0).sqrt();
+            let d = DVec3::new(a.sin(), a.cos(), t * 1.3);
+            let n = crate::noise::fbm3(d.x * 1.6, d.y * 1.6, d.z * 1.6, self.seed, 4) + 0.35 * crate::noise::ridged3(d.x * 3.1, d.y * 3.1, d.z * 3.1, self.seed + 5, 3);
+            let q = r0 + (big - r0) * body * (0.80 + 0.75 * n).clamp(0.35, 1.5);
+            [q * a.sin(), yc - q * a.cos() * (1.0 + (squash - 1.0) * body), t * l * (1.0 + 0.35 * body * n)]
+        };
+        for k in 0..K {
+            for i in 0..N {
+                let q = [at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1)].map(|v| b.pt(v[0], v[1], v[2]));
+                let mid = q[0].add(q[2]).scale(0.5).sub(b.pt(0.0, yc, 0.0));
+                let mut nr = q[2].sub(q[0]).cross(q[3].sub(q[1])).normalize();
+                if nr.dot(mid) < 0.0 {
+                    nr = nr.neg();
                 }
-                let cols = ((arc / 44.0).round() as i32).max(1);
-                for c in 0..cols {
-                    for row in 0..2 {
-                        let s = |n: i32| r.at(5000 + k * 512 + j, 16 * (c * 2 + row) + n);
-                        if s(0) < 0.05 {
-                            continue;
+                let tone = 0.8 + 0.4 * r.at(200 + k as i32, i as i32);
+                b.push_quad(q[0], q[1], q[2], q[3], nr, tint.map(|c: f64| (c * tone) as f32), mat::ROCK);
+            }
+        }
+        // Ends of the tunnel
+        for k in [0, K] {
+            for i in 0..N {
+                let (p, q) = (at(i, k), at(i + 1, k));
+                let rim = |v: [f64; 3]| { let (x, y) = (v[0], v[1] - yc); let d = x.hypot(y); [68.0 * x / d, yc + 50.0 * y / d, v[2]] };
+                let v = [p, q, rim(q), rim(p)].map(|v| b.pt(v[0], v[1], v[2]));
+                let n = b.fwd.scale(if k == 0 { -1.0 } else { 1.0 });
+                b.push_quad(v[0], v[1], v[2], v[3], n, tint.map(|c| c as f32), mat::ROCK);
+            }
+        }
+        // Dwellings, domes and masts on the surface
+        for j in 0..90 {
+            let s = |n: i32| r.at(400 + j, n);
+            let (i, k) = ((s(0) * N as f64) as usize, 3 + (s(1) * (K - 6) as f64) as usize);
+            let p = at(i, k);
+            let c = [0.0, yc, p[2] * 0.8];
+            let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let o = |h: f64| [p[0] + d[0] / len * h, p[1] + d[1] / len * h, p[2] + d[2] / len * h];
+            let (w, h) = (6.0 + 12.0 * s(2), 10.0 + 60.0 * s(3).powi(3));
+            if s(4) < 0.72 {
+                b.add_strut(o(-14.0), o(h), w, [0.50, 0.52, 0.56], mat::FACADE);
+                b.add_strut(o(h - 1.5), o(h - 0.3), w + 0.8, if s(5) < 0.5 { self.neon } else { [1.0, 0.72, 0.38] }, mat::GLOW);
+            } else if s(4) < 0.9 {
+                b.add_strut(o(-6.0), o(4.0), w * 1.3, HULLS[(s(6) * 6.0) as usize % 6], mat::HULL);
+                b.add_strut(o(4.0), o(5.0), w * 1.1, [0.30, 0.90, 1.0], mat::GLOW);
+            } else {
+                b.add_strut(o(-5.0), o(90.0), 1.3, [0.55, 0.56, 0.60], mat::HULL);
+                b.add_strut(o(90.0), o(94.0), 2.0, [1.0, 0.08, 0.05], mat::BEACON);
+            }
+        }
+    }
+
+    /// Scaffolds on both sides with hulls growing in them.
+    pub(crate) fn yard(&self, g: &mut StructureGeo, r: Rng, hull: [f32; 3], inr: f64) {
+        let yc = BAY_H * 0.5;
+        let steel = [0.72, 0.50, 0.12];
+        let dim = hull.map(|c| c * 0.62);
+        let mut lights = Vec::new();
+        let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
+        for s in [-1.0f64, 1.0] {
+            let docks = 1 + (r.at(80, s as i32) * 2.0) as i32;
+            for d in 0..docks {
+                let (w, h) = (74.0, 70.0);
+                let x = s * (inr + 150.0 + 190.0 * d as f64);
+                let l = 380.0 + 160.0 * r.at(81 + d, s as i32);
+                let n = (l / 48.0) as i32;
+                let c = [[x - w, yc - h], [x + w, yc - h], [x + w, yc + h], [x - w, yc + h]];
+                for i in 0..=n {
+                    let z = -l + 2.0 * l * i as f64 / n as f64;
+                    for k in 0..4 {
+                        let (p, q) = (c[k], c[(k + 1) % 4]);
+                        b.add_strut([p[0], p[1], z], [q[0], q[1], z], 2.2, steel, mat::HULL);
+                        if i < n {
+                            let z1 = z + 2.0 * l / n as f64;
+                            b.add_strut([p[0], p[1], z], [p[0], p[1], z1], 2.6, steel, mat::HULL);
+                            b.add_strut([p[0], p[1], z], [q[0], q[1], z1], 1.1, dim, mat::HULL);
                         }
-                        let lot = (arc / cols as f64, depth * 0.5);
-                        let (x, z, a) = place((c as f64 + 0.5) * lot.0 - arc * 0.5, (row as f64 - 0.5) * lot.1);
-                        let (hx, hz) = (lot.0 * (0.34 + 0.12 * s(1)), lot.1 * (0.34 + 0.11 * s(2)));
-                        if !clear(x, z, hx.hypot(hz)) {
-                            continue;
-                        }
-                        let mut hgt = 14.0 + (26.0 + 210.0 * falloff) * (0.18 + 0.95 * s(3).powi(2));
-                        if s(4) > 0.965 {
-                            hgt = hgt * 1.5 + 60.0;
-                        }
-                        let tone = 0.62 + 0.38 * s(5);
-                        let col = [[0.50, 0.54, 0.62], [0.36, 0.42, 0.52], [0.60, 0.58, 0.56]][(s(6) * 3.0) as usize % 3]
-                            .map(|v: f64| (v * tone) as f32);
-                        let y = drop(x, z);
-                        let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), a);
-                        let step = if hgt > 48.0 { hgt * (0.45 + 0.35 * s(7)) } else { hgt };
-                        tower(&mut b, hx, hz, -1.0, step, col, mat::FACADE);
-                        if step < hgt {
-                            tower(&mut b, hx * 0.70, hz * 0.70, step, hgt, col, mat::FACADE);
-                            if s(8) < 0.5 {
-                                let t = NEON[(s(9) * 6.0) as usize % 6];
-                                tower(&mut b, hx + 0.5, hz + 0.5, step - 1.6, step + 0.4, t, mat::GLOW);
+                    }
+                    let m = [c[2][0] - w, yc + h - 5.0];
+                    b.add_box(m[0] - 26.0, m[0] + 26.0, m[1], m[1] + 1.2, z - 1.5, z + 1.5, [1.0, 0.92, 0.75], mat::GLOW);
+                }
+                // The ship: plated from the stern on, bare ribs towards the bow
+                let done = 0.25 + 0.6 * r.at(84 + d, s as i32);
+                let ribs = 26;
+                let size = |t: f64| 46.0 * (1.0 - (t * 2.0 - 1.0).abs().powf(3.0)).max(0.05).sqrt();
+                let col = HULLS[(r.at(86 + d, s as i32) * 6.0) as usize % 6];
+                for i in 0..ribs {
+                    let (t0, t1) = (i as f64 / ribs as f64, (i + 1) as f64 / ribs as f64);
+                    let p = |k: i32, t: f64| {
+                        let a = (k as f64 + 0.5) * TAU / 8.0;
+                        [x + size(t) * a.sin(), yc - 8.0 - size(t) * 0.8 * a.cos(), (t * 2.0 - 1.0) * l * 0.88]
+                    };
+                    for k in 0..8 {
+                        if t0 < done {
+                            let q = [p(k, t0), p(k + 1, t0), p(k + 1, t1), p(k, t1)].map(|v| b.pt(v[0], v[1], v[2]));
+                            let mid = q[0].add(q[2]).scale(0.5).sub(b.pt(x, yc - 8.0, (t0 * 2.0 - 1.0) * l * 0.88));
+                            let mut nr = q[2].sub(q[0]).cross(q[3].sub(q[1])).normalize();
+                            if nr.dot(mid) < 0.0 {
+                                nr = nr.neg();
+                            }
+                            b.push_quad(q[0], q[1], q[2], q[3], nr, col, mat::HULL);
+                        } else {
+                            b.add_strut(p(k, t0), p(k + 1, t0), 1.4, STEEL, mat::HULL);
+                            if k % 2 == 0 {
+                                b.add_strut(p(k, t0), p(k, t1), 1.0, STEEL, mat::HULL);
                             }
                         }
-                        if hgt > 150.0 {
-                            tower(&mut b, 0.7, 0.7, hgt, hgt + 34.0, [0.4, 0.4, 0.45], mat::HULL);
-                            tower(&mut b, 1.5, 1.5, hgt + 33.0, hgt + 36.0, [1.0, 0.08, 0.05], mat::BEACON);
-                        }
-                        g.add_solid(x, z, hx, hz, a, y - 1.0, y + step);
-                        if step < hgt {
-                            g.add_solid(x, z, hx * 0.70, hz * 0.70, a, y + step, y + hgt);
+                    }
+                    if (t0 - done).abs() < 0.03 {
+                        for k in 0..4 {
+                            let v = p(k * 2, t0);
+                            b.add_box(v[0] - 1.6, v[0] + 1.6, v[1] - 1.6, v[1] + 1.6, v[2] - 1.6, v[2] + 1.6, [0.7, 0.85, 1.0], mat::BEACON);
                         }
                     }
                 }
+                for k in 0..3 {
+                    let a = k as f64 * TAU / 3.0;
+                    let (ex, ey) = (x + 14.0 * a.sin(), yc - 8.0 - 14.0 * a.cos());
+                    b.add_box(ex - 6.0, ex + 6.0, ey - 6.0, ey + 6.0, -l * 0.94, -l * 0.86, dim, mat::HULL);
+                    b.add_box(ex - 4.0, ex + 4.0, ey - 4.0, ey + 4.0, -l * 0.945, -l * 0.94, self.neon, mat::GLOW);
+                }
+                for z in [-0.5, 0.5] {
+                    b.add_strut([s * inr * 0.8, yc, z * self.bay_half_len], [x - s * w, yc, z * self.bay_half_len], 6.0, dim, mat::HULL);
+                }
             }
         }
-        // Ring of pylons along the foot of the crater wall
-        for i in 0..36 {
-            let a = (i as f64 + 0.5) * TAU / 36.0;
-            let (x, z) = ((CITY_R - 45.0) * a.sin(), (CITY_R - 45.0) * a.cos());
-            let y = drop(x, z);
-            let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), a);
-            b.add_frustum(0.0, 0.0, -2.0, 96.0, 15.0, 6.0, 6, [0.45, 0.48, 0.55], mat::HULL, true);
-            for yy in [30.0, 62.0, 94.0] {
-                b.add_frustum(0.0, 0.0, yy, yy + 2.0, 16.0 - yy * 0.09, 16.0 - yy * 0.09, 6, self.neon, mat::GLOW, true);
-            }
-            b.add_box(-1.5, 1.5, 98.0, 101.0, -1.5, 1.5, [1.0, 0.08, 0.05], mat::BEACON);
-            g.add_solid(x, z, 10.0, 10.0, a, y - 2.0, y + 96.0);
+        // Bridge over the bay and its cranes
+        let y = yc + inr;
+        b.add_box(-34.0, 34.0, y - 10.0, y + 34.0, -46.0, 46.0, hull, mat::HULL);
+        b.add_box(-35.0, 35.0, y + 20.0, y + 27.0, -47.0, 47.0, [1.0, 0.72, 0.38], mat::GLOW);
+        for s in [-1.0, 1.0] {
+            b.add_strut([0.0, y + 34.0, s * 20.0], [0.0, y + 150.0, s * 20.0], 4.0, steel, mat::HULL);
+            b.add_strut([-s * 60.0, y + 140.0, s * 20.0], [s * 250.0, y + 140.0, s * 20.0], 3.2, steel, mat::HULL);
+            b.add_strut([s * 210.0, y + 140.0, s * 20.0], [s * 210.0, y + 70.0, s * 20.0], 0.6, dim, mat::HULL);
+            b.add_box(-2.0, 2.0, y + 150.0, y + 154.0, s * 20.0 - 2.0, s * 20.0 + 2.0, [1.0, 0.08, 0.05], mat::BEACON);
         }
-        // Spaceport beside the runway threshold
-        for i in 0..8 {
-            let (x, z) = (if i % 2 == 0 { -30.0 } else { 30.0 }, CITY_R - 420.0 + 48.0 * (i / 2) as f64);
-            let mut b = self.at(g, &mut lights, DVec3::new(x, drop(x, z) + 0.4, z), if i % 2 == 0 { -1.57 } else { 1.57 });
-            if r.at(900, i) < 0.6 {
-                parked_ship(&mut b, 0.9, HULLS[i as usize % 6], self.neon, r.at(901, i));
+    }
+
+    /// Sails to catch the sun, spread like a flower around the bay.
+    pub(crate) fn petals(&self, g: &mut StructureGeo, r: Rng, hull: [f32; 3], inr: f64) {
+        let (l, yc) = (self.bay_half_len, BAY_H * 0.5);
+        let dim = hull.map(|c| c * 0.62);
+        let mut lights = Vec::new();
+        let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
+        let n = [6, 8, 10, 12][(r.at(80, 0) * 4.0) as usize % 4];
+        let layers = 1 + (r.at(80, 1) * 2.0) as i32;
+        let gold = [[0.42, 0.28, 0.08], [0.03, 0.06, 0.16], [0.10, 0.12, 0.16]][(r.at(80, 2) * 3.0) as usize % 3];
+        for y in 0..layers {
+            let long = (560.0 + 330.0 * r.at(81, 0)) * if y == 0 { 1.0 } else { 0.62 };
+            let sweep = (0.18 + 0.4 * r.at(82, y)) * if y == 0 { 1.0 } else { -1.0 };
+            let z = l * if y == 0 { 0.35 } else { -0.55 };
+            for i in 0..n {
+                let a = (i as f64 + 0.5 * y as f64 + 0.25) * TAU / n as f64;
+                let (o, t) = ((a.sin(), -a.cos()), (a.cos(), a.sin()));
+                let p = |u: f64, v: f64| {
+                    // Widest past the middle, bent backwards
+                    let q = inr + 20.0 + long * u;
+                    let w = v * long * TAU / n as f64 * 0.42 * (u * (1.25 - u) * 3.2 + 0.06).max(0.0).sqrt() * (1.0 - u * u * 0.5);
+                    [q * o.0 + w * t.0, yc + q * o.1 + w * t.1, z - sweep * long * u * u]
+                };
+                const M: usize = 6;
+                for k in 0..M {
+                    let (u0, u1) = (k as f64 / M as f64, (k + 1) as f64 / M as f64);
+                    for (v0, v1) in [(-1.0, 0.0), (0.0, 1.0)] {
+                        let q = [p(u0, v0), p(u0, v1), p(u1, v1), p(u1, v0)].map(|v| b.pt(v[0], v[1], v[2]));
+                        let nr = q[2].sub(q[0]).cross(q[3].sub(q[1])).normalize();
+                        let nr = if nr.dot(b.fwd) < 0.0 { nr.neg() } else { nr };
+                        b.push_quad(q[0], q[1], q[2], q[3], nr, gold, mat::SOLAR);
+                        // Petals blush towards their tips
+                        let blush = [0.80 - 0.10 * u0 as f32, 0.74 - 0.52 * u0 as f32, 0.70 - 0.32 * u0 as f32];
+                        b.push_quad(q[0], q[1], q[2], q[3], nr.neg(), blush, mat::PAINT);
+                    }
+                    b.add_strut(p(u0, 0.0), p(u1, 0.0), 3.4 - 2.2 * u0, hull, mat::HULL);
+                    for v in [-1.0, 1.0] {
+                        b.add_strut(p(u0, v), p(u1, v), 1.0, self.neon, mat::GLOW);
+                    }
+                }
+                let e = p(1.0, 0.0);
+                b.add_box(e[0] - 2.5, e[0] + 2.5, e[1] - 2.5, e[1] + 2.5, e[2] - 2.5, e[2] + 2.5, [1.0, 0.08, 0.05], mat::BEACON);
             }
         }
-        // The paved floor itself, for wheels and landing gear (slabs small enough to track the curvature)
-        let slab = 130.0;
-        let m = (CITY_R / slab).ceil() as i32;
-        for iz in -m..=m {
-            for ix in -m..=m {
-                let (x, z) = (ix as f64 * slab, iz as f64 * slab);
-                if x.hypot(z) < CITY_R + slab {
-                    let y = drop(x, z) + 0.4;
-                    g.add_solid(x, z, slab * 0.5, slab * 0.5, 0.0, y - 30.0, y);
+        // Drum of living quarters around the bay
+        for z in [-0.75, 0.75] {
+            const N: usize = 24;
+            let q = inr + 46.0;
+            let p = |i: usize, q: f64, dz: f64| {
+                let a = i as f64 * TAU / N as f64;
+                [q * a.sin(), yc - q * a.cos(), z * l + dz]
+            };
+            for i in 0..N {
+                b.add_strut(p(i, q, 0.0), p(i + 1, q, 0.0), 13.0, hull, mat::HULL);
+                b.add_strut(p(i, q + 13.6, 0.0), p(i + 1, q + 13.6, 0.0), 1.6, if i % 4 == 0 { self.neon } else { [1.0, 0.74, 0.42] }, mat::GLOW);
+                if i % 6 == 0 {
+                    b.add_strut(p(i, inr * 0.9, 0.0), p(i, q, 0.0), 5.0, dim, mat::HULL);
                 }
             }
         }
     }
+
 }
 
+const STEEL: [f32; 3] = [0.42, 0.45, 0.50];
+
 /// Blocks around a ring of radius `r`: a multiple of the 12 radial avenues. Mirrored in `structure_fs`.
-fn city_blocks(r: f64) -> i32 {
+pub(crate) fn city_blocks(r: f64) -> i32 {
     12 << ((TAU * r / 12.0 / 100.0).log2().floor().max(0.0) as i32)
 }
 
 /// Box without a bottom face.
-fn tower(b: &mut LmBuilder<'_>, hx: f64, hz: f64, y0: f64, y1: f64, col: [f32; 3], m: f32) {
+pub(crate) fn tower(b: &mut LmBuilder<'_>, hx: f64, hz: f64, y0: f64, y1: f64, col: [f32; 3], m: f32) {
     let c = [(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)];
     let n = [b.fwd.neg(), b.right, b.fwd, b.right.neg()];
     for i in 0..4 {
@@ -951,7 +822,7 @@ fn tower(b: &mut LmBuilder<'_>, hx: f64, hz: f64, y0: f64, y1: f64, col: [f32; 3
 }
 
 /// Small spacecraft standing on its skids, nose along local `+fwd`.
-fn parked_ship(b: &mut LmBuilder<'_>, k: f64, col: [f32; 3], glow: [f32; 3], shape: f64) {
+pub(crate) fn parked_ship(b: &mut LmBuilder<'_>, k: f64, col: [f32; 3], glow: [f32; 3], shape: f64) {
     let dark = col.map(|c| c * 0.4);
     let mut bx = |x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, c: [f32; 3], m: f32| {
         b.add_box(x0 * k, x1 * k, y0 * k, y1 * k, z0 * k, z1 * k, c, m);
@@ -973,13 +844,31 @@ fn parked_ship(b: &mut LmBuilder<'_>, k: f64, col: [f32; 3], glow: [f32; 3], sha
     }
 }
 
+fn colliders(i: usize) -> Rc<StructureGeo> {
+    let mut g = all_structures()[i].build();
+    g.verts = Vec::new();
+    g.indices = Vec::new();
+    Rc::new(g)
+}
+
 /// Colliders of whatever structures are close enough to touch.
 #[derive(Default)]
 pub struct StructureWorld {
     loaded: RefCell<Vec<(usize, Rc<StructureGeo>)>>,
+    /// Somebody is on the way there.
+    expected: Cell<Option<usize>>,
 }
 
 impl StructureWorld {
+    /// Have the colliders of a structure ready before anybody gets there.
+    pub fn expect(&self, i: usize) {
+        self.expected.set(Some(i));
+        let mut l = self.loaded.borrow_mut();
+        if l.iter().all(|e| e.0 != i) {
+            l.push((i, colliders(i)));
+        }
+    }
+
     /// Keep colliders loaded around `pos`. Returns metres to the nearest structure's bounding sphere.
     pub fn update(&self, pos: DVec3, moon_center: DVec3) -> f64 {
         let mut best = f64::INFINITY;
@@ -989,11 +878,10 @@ impl StructureWorld {
             best = best.min(d);
             let have = l.iter().position(|e| e.0 == i);
             if d < 2_500.0 && have.is_none() {
-                let mut g = s.build();
-                g.verts = Vec::new();
-                g.indices = Vec::new();
-                l.push((i, Rc::new(g)));
-            } else if d > 9_000.0 {
+                l.push((i, colliders(i)));
+            } else if d < 2_500.0 && self.expected.get() == Some(i) {
+                self.expected.set(None);
+            } else if d > 9_000.0 && self.expected.get() != Some(i) {
                 if let Some(k) = have {
                     l.swap_remove(k);
                 }
@@ -1046,8 +934,9 @@ mod tests {
         for s in all_structures().iter().filter(|s| s.kind != StructureKind::MoonCity) {
             let g = s.build();
             assert!(g.verts.iter().all(|v| v.is_finite()));
-            assert!(g.verts.len() / 10 < 60_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 80_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
+            println!("STATION {} {:?} region {} pop {} verts {} solids {}", s.label(), s.form, s.region(), s.population(), g.verts.len() / 10, g.solids.len());
             sizes.insert(g.verts.len());
             // The whole centreline is solid deck with nothing in the way
             let end = s.bay_half_len + 70.0;
@@ -1059,30 +948,54 @@ mod tests {
             // ...and the side walls are not passable
             assert!(g.push_out(DVec3::new(BAY_HALF_W - 1.0, 5.0, 3.0), 3.0, false).is_some());
         }
-        assert!(sizes.len() > 40, "only {} distinct stations", sizes.len());
+        assert!(sizes.len() > 45, "only {} distinct stations", sizes.len());
     }
 
     #[test]
-    fn moon_city_sits_on_a_flat_crater_floor_inside_a_rim() {
+    fn moon_cities_are_varied_and_stand_on_level_ground() {
+        let mut forms = std::collections::HashMap::new();
+        let mut names = std::collections::HashSet::new();
+        for s in all_structures() {
+            assert!(names.insert(s.label()), "{} twice", s.label());
+        }
         for s in all_structures().iter().filter(|s| s.kind == StructureKind::MoonCity) {
             let h = |x: f64, z: f64| {
                 let d = s.center.add(s.to_world(DVec3::new(x, 0.0, z))).normalize();
                 crate::moon::moon_height(d.x, d.y, d.z, 0.0)
             };
-            let floor = s.center.len() - R_MOON;
-            for (x, z) in [(0.0, 0.0), (1500.0, 900.0), (-2500.0, 0.0)] {
-                assert!((h(x, z) - floor).abs() < 0.05, "floor off by {}", h(x, z) - floor);
+            let (floor, r) = (s.center.len() - R_MOON, s.flat);
+            for (x, z) in [(0.45, 0.4), (0.6, 0.35), (-0.97, 0.0)] {
+                assert!((h(x * r, z * r) - floor).abs() < 0.05, "{} floor off by {}", s.label(), h(x * r, z * r) - floor);
             }
-            assert!(h(0.0, CITY_R * 1.3) - floor > 380.0);
+            match s.form {
+                Form::Crater => assert!(h(0.0, r * 1.3) - floor > 280.0),
+                Form::Shaft => assert!(h(0.0, 0.0) - floor < -250.0),
+                _ => assert!((h(0.0, 0.0) - floor).abs() < 0.05),
+            }
+            let t0 = std::time::Instant::now();
             let g = s.build();
-            assert!(g.solids.len() > 3000, "{} solids", g.solids.len());
+            println!(
+                "CITY {} {:?} r {:.0} pop {} verts {} solids {} in {:.1} ms, hill {:.0} m",
+                s.label(), s.form, r, s.population(), g.verts.len() / 10, g.solids.len(), t0.elapsed().as_secs_f64() * 1e3, h(0.0, 2.1 * r) - floor
+            );
+            assert!(g.verts.iter().all(|v| v.is_finite()));
+            assert!(g.solids.len() > 300, "{} solids", g.solids.len());
             assert!(g.verts.len() / 10 < 400_000, "{} verts", g.verts.len() / 10);
-            // Runway avenue is clear from the threshold to the inner city
+            assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
+            // The runway is clear, and there is ground under it
             for i in 0..100 {
-                let z = 800.0 + 1700.0 * i as f64 / 99.0;
+                let z = r * (0.46 + 0.49 * i as f64 / 99.0);
                 let y = -z * z / (2.0 * R_MOON);
-                assert!(g.push_out(DVec3::new(0.0, y + 4.0, z), 4.0, false).is_none(), "z={z}");
+                assert!(g.push_out(DVec3::new(0.0, y + 4.0, z), 4.0, false).is_none(), "{} z={z}", s.label());
+                assert!(g.deck(DVec3::new(0.0, y + 4.0, z), y + 4.0).is_some_and(|d| (d - y).abs() < 1.5), "{} z={z}", s.label());
             }
+            // Nobody arrives inside a hill or a tower
+            let (p, look) = s.approach();
+            let d = p.normalize();
+            assert!(p.len() - R_MOON > crate::moon::moon_height(d.x, d.y, d.z, 0.0) + 80.0);
+            assert!(look.dot(s.center.sub(p).normalize()) > 0.8);
+            *forms.entry(s.form).or_insert(0) += 1;
         }
+        assert!(forms.len() == 5 && forms.values().all(|n| *n >= 3), "{forms:?}");
     }
 }

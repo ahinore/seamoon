@@ -72,27 +72,31 @@ async function boot() {
   applyCanvasSize();
 
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
-  // One worker for terrain tiles, one for the much slower city cells and town plans. If either fails, build in place as before.
+  // One worker for terrain tiles, one for the much slower city cells and town plans, and where there are cores to spare
+  // another one for cells. If either fails, build in place as before.
   const workers: Worker[] = [];
+  const busy = [0, 0, 0];
   const stopWorkers = (why: unknown) => {
     console.warn('Background world building disabled:', why);
     for (const w of workers.splice(0)) w.terminate();
-    engine.set_async_builds(false);
+    engine.set_async_builds(false, 1);
   };
   if (params.get('workers') !== '0') {
     try {
       let up = 0;
-      for (let i = 0; i < 2; i++) {
+      const count = !isTouchDevice && navigator.hardwareConcurrency >= 6 ? 3 : 2;
+      for (let i = 0; i < count; i++) {
         const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
         workers.push(w);
         w.onerror = (e) => stopWorkers(e.message);
         w.onmessage = (e: MessageEvent<{ job: Uint32Array; bytes: Uint8Array; error?: string } | null>) => {
           if (!workers.includes(w)) return;
           if (!e.data) {
-            if (++up === 2) engine.set_async_builds(true);
+            if (++up === count) engine.set_async_builds(true, count - 1);
           } else if (e.data.error) {
             stopWorkers(e.data.error);
           } else {
+            busy[workers.indexOf(w)]--;
             engine.deliver_job(e.data.job, e.data.bytes);
           }
         };
@@ -105,7 +109,10 @@ async function boot() {
   function postJobs() {
     const jobs = engine.take_jobs();
     for (let i = 0; i < jobs.length && workers.length; i += 6) {
-      workers[jobs[i] >= 3 ? 1 : 0].postMessage({ job: jobs.slice(i, i + 6), mobile: isTouchDevice });
+      // Town plans always go to the same one
+      const n = jobs[i] < 3 ? 0 : jobs[i] === 3 && workers.length > 2 && busy[2] < busy[1] ? 2 : 1;
+      busy[n]++;
+      workers[n].postMessage({ job: jobs.slice(i, i + 6), mobile: isTouchDevice });
     }
   }
 

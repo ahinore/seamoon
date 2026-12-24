@@ -3,7 +3,7 @@
 
 use crate::city_plan::{dir_to_tangent, LotKind, PARKING_HALF_DEPTH};
 use crate::neon_city::{build_neon_megastructures, LotGrid, NeonLot};
-use crate::hero_building::{compute_entry_ramp, EnterableSpec};
+use crate::hero_building::{compute_entry_ramp, EnterableSpec, PORCH_M};
 use crate::landmarks::{build_cell_landmarks, emit_kowloon_yokocho_quarter, emit_shopping_mall_at};
 use crate::math::DVec3;
 use crate::noise::hash3a;
@@ -46,6 +46,7 @@ pub struct TileScatter {
     pub neon_seed: i32,
     /// Continuous 3D railway track polylines inside this cell for running articulated voxel trains!
     pub rail_tracks: Vec<RailTrackPath>,
+    pub level_crossings: Vec<crate::rail_net::LevelCrossing>,
     /// Street furniture, garden and roof items (see `furniture`), sorted into blocks.
     pub items: Vec<f32>,
     pub item_blocks: Vec<crate::furniture::ItemBlock>,
@@ -86,6 +87,7 @@ impl Default for TileScatter {
             neon_lots: LotGrid::default(),
             neon_seed: 0,
             rail_tracks: Vec::new(),
+            level_crossings: Vec::new(),
             items: Vec::new(),
             item_blocks: Vec::new(),
             prop_lights: Vec::new(),
@@ -225,7 +227,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let mut sky = (Vec::new(), Vec::new());
     for plan in terrain_cache.plans.clone() {
         if !plan.skyway.is_empty() {
-            crate::skyway::add_to_cell(&plan.skyway, key, &mut road_net, cell_center, &mut sky.0, &mut sky.1, &mut out.prop_lights, &mut cyl_colliders);
+            crate::skyway::add_to_cell(&plan, key, &mut road_net, cell_center, &mut sky.0, &mut sky.1, &mut out.prop_lights, &mut cyl_colliders);
         }
     }
 
@@ -233,10 +235,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         key,
         &road_net,
         &terrain_cache,
-        &city_hubs,
         cd,
         cell_center,
-        seed_base,
         mobile,
     );
     out.landmark_verts = lm.verts;
@@ -246,7 +246,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     out.landmark_indices.extend(sky.1.iter().map(|i| i + base_v));
     out.prop_lights.extend(lm.lights);
     // Register solid cylinder colliders for ALL 14 landmark types (ports, towers, factories, stadiums, etc.)!
-    for &(lx, lz, lr) in &lm.footprints {
+    for &(lx, lz, lr) in &lm.footprints[..lm.towers] {
         let lh = terrain_cache.sample(lx, lz).h.max(0.0);
         cyl_colliders.push(CylinderCollider {
             x: lx as f32,
@@ -258,30 +258,17 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     }
     let mut lm_footprints = lm.footprints;
 
-    // Connect drivable asphalt access roads directly to coastal ports, industrial plants & stadiums FIRST
-    // so the Railway Network knows every road and automatically emits flush `踏切` or elevated `高架`!
-    for &(ax, az, is_ind) in &lm.access_points {
-        road_net.connect_access_road(
-            &terrain_cache,
-            cell_center,
-            cd,
-            ax,
-            az,
-            if is_ind { RoadKind::Arterial } else { RoadKind::Local },
-        );
-    }
+    extra_oboxes.extend(lm.blocks);
     let has_roads = !road_net.segments.is_empty();
 
     // Build Train Stations, Intra-City / Inter-City Railways, Grade-Separated Overpasses (`高架`),
     // Level Crossings (`踏切`) & Port Freight Rail Spurs!
     // (Trunk lines also cross cells without a single road)
-    let rail = if has_roads || !lm.access_points.is_empty() || !city_hubs.is_empty() {
+    let rail = if has_roads || !city_hubs.is_empty() {
         let r = build_cell_rail_network(
             key,
             &road_net.segments,
             &city_hubs,
-            &lm.access_points,
-            &lm_footprints,
             cd,
             cell_center,
             r_east,
@@ -296,6 +283,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         out.prop_lights.extend(r.lights.iter().copied());
         lm_footprints.extend_from_slice(&r.footprints);
         out.rail_tracks = r.tracks.clone();
+        out.level_crossings = r.crossing_points.clone();
 
         r
     } else {
@@ -314,6 +302,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     let in_cell = |d: DVec3| sphere_dir_to_tile_key(d, SCATTER_LEVEL) == key;
     let plans = terrain_cache.plans.clone();
     let mut neon_lots = LotGrid::default();
+    let mut car_parks: Vec<NeonLot> = Vec::new();
     let mut placed_footprints = lm_footprints.clone();
     let mut sites: Vec<crate::furniture::Site> = Vec::new();
     let mut parks: Vec<crate::furniture::ParkSite> = Vec::new();
@@ -430,6 +419,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     continue;
                 }
                 LotKind::Parking(n) => {
+                    car_parks.push(NeonLot { x: bx, z: bz, width, height: 0.0, rot: l.rot, base_h: 0.0, arch: 0, roofed: false, zone: 0, seed: 0.0, drop: 0.0 });
                     if let Some(k) = Kerb::near(&road_net, bx, bz, 40.0) {
                         let (sx, sz) = k.lane();
                         road_net.add_parking_lot(
@@ -531,7 +521,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             sites.push(crate::furniture::Site {
                 lot,
                 neon,
-                hull: [spec.half_w, spec.half_d, spec.half_d + 1.15 + ramp_len],
+                hull: [spec.half_w, spec.half_d, spec.half_d + PORCH_M + ramp_len],
                 deck: crate::regional::deck(arch).filter(|_| crown.is_none()).map(|(y, w)| (height * y, width * w * 0.5)),
             });
             if neon {
@@ -546,7 +536,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 seed: l.r_size as f32,
             });
             // Path from the doorstep to the pavement
-            let door_off = spec.half_d + 1.15 + ramp_len - 0.15;
+            let door_off = spec.half_d + PORCH_M + ramp_len - 0.15;
             let (door_x, door_z) = (bx + fwd_x * door_off, bz + fwd_z * door_off);
             if l.row < 9 && pending_alleys.len() < max_alleys {
                 if let Some(k) = Kerb::near(&road_net, door_x, door_z, 66.0).filter(|k| k.dist - k.half_w > 1.8) {
@@ -570,7 +560,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     s.dist_to_point(e.x0 + (e.x1 - e.x0) * t, e.z0 + (e.z1 - e.z0) * t) < s.half_w + e.half_w + 2.5
                 })
             });
-            if under_skyway || hash3a(i as i32, 3, 17, seed_base) > 0.88 {
+            if under_skyway || road_net.bulge(i) > 0.8 || hash3a(i as i32, 3, 17, seed_base) > 0.88 {
                 continue;
             }
             decked[i] = true;
@@ -582,6 +572,14 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             });
         }
     }
+    let mut posts = Vec::new();
+    for w in &neon_lots.walks {
+        w.columns(|x, z| road_net.is_clear_of_roads(x, z, 0.2, -0.16) && !neon_lots.near(x, z, 56.0).any(|(_, l)| l.hinders(x, z, 0.35)) && !car_parks.iter().any(|l| l.hinders(x, z, 0.35)), &mut posts);
+    }
+    cyl_colliders.extend(posts.iter().map(|p| CylinderCollider {
+        x: p[0] as f32, z: p[1] as f32, radius: 0.25, base_h: (p[2] - 8.5) as f32, top_h: p[2] as f32,
+    }));
+    neon_lots.posts = posts;
     out.neon_lots = neon_lots;
     out.neon_seed = seed_base;
 
@@ -1158,4 +1156,58 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize, towns
     }
 
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steps, columns and the like keep off the pavements.
+    #[test]
+    fn pavements_are_free() {
+        let (mut spots, mut hits, mut steps, mut blocked) = (0, 0, 0, 0);
+        for (lat, lon) in [(44.365, -120.595), (30.7, -109.9), (35.7, 139.7), (48.8, 2.3)] {
+            let c = crate::settlement::city_cell_near(lat, lon);
+            for hub in crate::settlement::settlements_around(c, 3).into_iter().take(2) {
+                let key = sphere_dir_to_tile_key(hub.dir, SCATTER_LEVEL);
+                let cell = build_tile_scatter(key, false).1;
+                let col = &cell.collider;
+                for b in &col.buildings {
+                    if b.arch as usize >= crate::voxel_city::NUM_ENTERABLE_ARCHETYPES {
+                        continue;
+                    }
+                    let spec = EnterableSpec::from_dims(b.width as f64, (b.top_h - b.base_h) as f64, b.zone, b.arch);
+                    let out = spec.half_d + PORCH_M + b.ramp_len as f64;
+                    let (sn, cs) = (b.rot as f64).sin_cos();
+                    let (x, z) = (b.x as f64 - sn * out, b.z as f64 - cs * out);
+                    let over = col.segments.iter().filter(|s| !s.is_bridge && s.kind != RoadKind::Alley).any(|s| s.dist_to_point(x, z) < s.half_w - 0.3);
+                    steps += 1;
+                    if over {
+                        blocked += 1;
+                    }
+                }
+                for s in col.segments.iter().filter(|s| !s.is_bridge && matches!(s.kind, RoadKind::Local | RoadKind::Arterial)) {
+                    let (dx, dz) = (s.x1 - s.x0, s.z1 - s.z0);
+                    let l = dx.hypot(dz);
+                    let off = crate::town_sheet::walk_offset(s.kind);
+                    for side in [-1.0, 1.0] {
+                        for t in [0.25, 0.75] {
+                            let (x, z) = (s.x0 + dx * t - dz / l * off * side, s.z0 + dz * t + dx / l * off * side);
+                            spots += 1;
+                            for q in col.cylinders.iter().filter(|q| q.radius < 20.0) {
+                                let h = s.h0 + (s.h1 - s.h0) * t;
+                                if (q.base_h as f64) < h + 1.5 && (q.top_h as f64) > h + 0.5 && (q.x as f64 - x).hypot(q.z as f64 - z) < (q.radius as f64).min(0.45) + 0.2 {
+                                    hits += 1;
+                                    println!("{}: post r {} of {:.1} m, {:.2} m off a line {off:.2} m from the axis of a {:?} {:.0} m long", hub.name(), q.radius, q.top_h as f64 - h, (q.x as f64 - x).hypot(q.z as f64 - z), s.kind, l);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("PAVEMENTS {spots} spots, {steps} flights of steps, {blocked} of them on the pavement, {hits} obstacles");
+        assert!(spots > 1000 && steps > 200);
+        assert!(hits * 1000 < spots && blocked * 100 < steps);
+    }
 }

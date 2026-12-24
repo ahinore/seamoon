@@ -48,6 +48,16 @@ pub struct RailTrackPath {
     pub run: TrainRun,
 }
 
+/// Where a road crosses a railway on the level.
+#[derive(Clone, Copy, Debug)]
+pub struct LevelCrossing {
+    pub x: f64,
+    pub z: f64,
+    /// Sine of the angle between road and rails.
+    pub sin: f64,
+    pub kind: RoadKind,
+}
+
 pub struct CellRailNetwork {
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
@@ -58,8 +68,8 @@ pub struct CellRailNetwork {
     /// 2D railway track centerline segments `[x0, z0, x1, z1]` inside & near this cell for STRICT
     /// exclusive building / tree / prop clearance (ZERO buildings pierced by tracks!).
     pub rail_segments: Vec<[f64; 4]>,
-    /// Exact level crossing (`踏切`) coordinates `(x, z)` placed in this cell.
-    pub crossing_points: Vec<(f64, f64)>,
+    /// Level crossings (`踏切`) in this cell.
+    pub crossing_points: Vec<LevelCrossing>,
     /// Solid 3D collision primitives for tracks (outside crossings), viaduct piers, catenary poles,
     /// crossing signal masts, and station platforms/headhouses!
     pub rail_barriers: Vec<RailBarrierCollider>,
@@ -257,45 +267,54 @@ fn intersect_seg_2d(
     let rz = bz0 - az0;
     let ta = (rx * dbz - rz * dbx) / denom;
     let tb = (rx * daz - rz * dax) / denom;
-    if (0.0..=1.0).contains(&ta) && (0.0..=1.0).contains(&tb) {
+    // Tracks have points right on the middle of a road: neither piece may miss it by a rounding error
+    let on = -1e-6..=1.0 + 1e-6;
+    if on.contains(&ta) && on.contains(&tb) {
         Some((ax0 + dax * ta, az0 + daz * ta, ta, tb))
     } else {
         None
     }
 }
 
+/// The bed of the rails lies this deep below the road at a level crossing; their heads are 0.32 m above it.
+const FLUSH_M: f64 = 0.24;
+
 /// Emit one complete Japanese-style Railroad Level Crossing (`踏切`):
-/// - Flush steel/concrete crossing deck (`踏切板`) + yellow/black hazard edges + gentle asphalt approach ramps
+/// - Flush concrete boards (`踏切板`) that leave the rails free
 /// - Twin yellow-and-black striped warning signal masts on BOTH road approaches (`+fwd` & `-fwd`)
 /// - Iconic X-shaped yellow/black Crossbuck signs (`踏切警標 ×`)
 /// - Twin alternating flashing red warning lamps (`警報灯`, `emis = 10.0 / 11.0`)
 /// - Yellow/black striped crossing gate mechanism box & raised barrier boom arm (`遮断機・遮断桿`)!
 /// Local frame: `+fwd` = along road, `+right` = across road, origin = crossing center at rail height.
 fn emit_railroad_crossing(b: &mut RailBuilder<'_>, road_hw: f64) {
-    let deck_col = [0.24, 0.25, 0.27];
-    let ramp_col = [0.16, 0.17, 0.19];
+    let board = [0.40, 0.40, 0.39];
+    let apron = [0.17, 0.18, 0.20];
     let yellow = [0.96, 0.78, 0.08];
     let black = [0.12, 0.13, 0.15];
     let red_lamp = [1.00, 0.14, 0.10];
     let white = [0.94, 0.95, 0.96];
 
-    let hw = (road_hw + 0.45).clamp(4.0, 10.5);
-
-    // 1. Flush Drivable Grade-Crossing Deck Slab (`踏切板`) + smooth approach aprons!
-    b.add_box(-hw, hw, -0.45, 0.34, -2.35, 2.35, deck_col, 0.0);
-    for i in 0..8 {
-        let x0 = -hw + (i as f64) * (2.0 * hw / 8.0);
-        let x1 = x0 + (2.0 * hw / 8.0);
-        let c = if i % 2 == 0 { yellow } else { black };
-        b.add_box(x0, x1, 0.32, 0.37, 2.15, 2.48, c, 0.0);
-        b.add_box(x0, x1, 0.32, 0.37, -2.48, -2.15, c, 0.0);
+    // 1. Concrete boards between and beside the rails, a finger's breadth above the asphalt, in panels along the
+    // track. The gaps at the rails leave room for the wheel flanges.
+    let hw = (road_hw + 0.25).clamp(4.0, 10.5);
+    let panels = (2.0 * hw / 2.4).round().max(2.0);
+    let w = 2.0 * hw / panels;
+    for (z0, z1) in [(-2.0, -0.94), (-0.56, 0.56), (0.94, 2.0)] {
+        for i in 0..panels as usize {
+            let x = -hw + i as f64 * w;
+            b.add_box(x + 0.025, x + w - 0.025, -0.4, 0.07, z0, z1, board, 0.0);
+        }
     }
-    b.add_box(-hw, hw, -0.45, 0.16, 2.35, 4.10, ramp_col, 0.0);
-    b.add_box(-hw, hw, -0.45, 0.16, -4.10, -2.35, ramp_col, 0.0);
+    b.add_box(-hw, hw, -0.4, 0.035, -2.45, -2.0, apron, 0.0);
+    b.add_box(-hw, hw, -0.4, 0.035, 2.0, 2.45, apron, 0.0);
+    // Edge of the walkway along the crossing
+    for x in [-hw, hw - 0.14] {
+        b.add_box(x, x + 0.14, 0.0, 0.085, -2.45, 2.45, yellow, 0.0);
+    }
 
     // 2. Twin Railroad Crossing Signal Masts + Crossbucks + Alternating Red Lamps + Striped Gates!
     for &side in &[-1.0f64, 1.0f64] {
-        let mx = side * (road_hw - 0.15).max(3.6);
+        let mx = side * (road_hw + 0.35);
         let mz = side * 4.15;
 
         b.add_box(mx - 0.34, mx + 0.34, -0.85, 0.32, mz - 0.34, mz + 0.34, [0.42, 0.43, 0.44], 0.0);
@@ -343,77 +362,6 @@ fn emit_railroad_crossing(b: &mut RailBuilder<'_>, road_hw: f64) {
 
 /// Emit a detailed 3D Train Station (`駅`) aligned along track direction (`+fwd`), with track running at `x = 0`!
 /// Side platforms flank both sides (`x = -5.4..-2.3` and `x = +2.3..+5.4`) with arched canopy, station building & night lights.
-fn emit_freight_station(b: &mut RailBuilder<'_>) {
-    let (is_central, is_freight) = (false, true);
-    let concrete = [0.64, 0.64, 0.62];
-    let yellow = [0.94, 0.78, 0.14];
-    let steel = [0.34, 0.38, 0.44];
-    let canopy = if is_central { [0.84, 0.88, 0.92] } else { [0.56, 0.62, 0.68] };
-    let sign_blue = if is_freight { [0.16, 0.52, 0.28] } else { [0.10, 0.42, 0.84] };
-    let warm_lit = [1.0, 0.90, 0.68];
-
-    let half_l = if is_central { 24.0 } else { 18.0 };
-
-    // Twin raised concrete boarding platforms flanking the track (`x = ±2.35 .. ±6.2m`), grounded `-3.5m`!
-    for &side in &[-1.0f64, 1.0f64] {
-        let x0 = if side < 0.0 { -6.4 } else { 2.35 };
-        let x1 = if side < 0.0 { -2.35 } else { 6.4 };
-        b.add_box(x0, x1, -3.5, 1.25, -half_l, half_l, concrete, 0.0);
-        // Yellow tactile safety strip along the platform edge facing the rails
-        let tx0 = if side < 0.0 { -2.85 } else { 2.42 };
-        let tx1 = if side < 0.0 { -2.42 } else { 2.85 };
-        b.add_box(tx0, tx1, 1.24, 1.32, -half_l + 0.4, half_l - 0.4, yellow, 0.0);
-
-        // Canopy support columns + glowing overhead platform light strips + station name signboard!
-        let col_x = side * 4.4;
-        for &cz in &[-half_l * 0.72, 0.0, half_l * 0.72] {
-            b.add_box(col_x - 0.22, col_x + 0.22, 1.25, 5.4, cz - 0.22, cz + 0.22, steel, 0.0);
-        }
-        b.add_box(x0 - 0.2, x1 + 0.2, 5.2, 5.65, -half_l + 1.0, half_l - 1.0, canopy, 0.0);
-        // Warm overhead fluorescent light bar under the platform canopy (`emis = 1.0`)
-        b.add_box(col_x - 0.35, col_x + 0.35, 4.95, 5.18, -half_l + 3.0, half_l - 3.0, warm_lit, 1.0);
-        // Illuminated Station Name Board (`駅名標`) hanging under the canopy!
-        b.add_box(col_x - 0.14, col_x + 0.14, 3.6, 4.45, -2.4, 2.4, sign_blue, 1.0);
-        b.add_box(col_x - 0.18, col_x + 0.18, 3.85, 4.20, -1.8, 1.8, [0.98, 0.98, 0.96], 1.0);
-    }
-
-    // Overhead Enclosed Concourse Footbridge spanning across the tracks (`y: 5.6..9.0m`)!
-    b.add_box(-7.5, 7.5, 5.5, 9.2, -3.4, 3.4, [0.76, 0.78, 0.80], 0.0);
-    b.add_box(-7.7, 7.7, 6.4, 8.3, -3.55, 3.55, warm_lit, 1.0);
-    b.add_box(-7.9, 7.9, 9.2, 9.8, -3.8, 3.8, steel, 0.0);
-
-    // Station Main Headhouse Building beside the west platform (`x = -15.5..-6.4m`)!
-    if is_central {
-        // Grand Modern Glass-and-Steel Central Terminal Concourse + Clock Facade!
-        b.add_box(-16.5, -6.3, -3.5, 11.2, -14.0, 14.0, [0.78, 0.80, 0.82], 0.0);
-        b.add_box(-16.8, -16.2, 2.2, 9.4, -11.5, 11.5, [0.76, 0.90, 0.98], 1.0);
-        b.add_box(-17.4, -5.8, 11.2, 12.6, -14.8, 14.8, steel, 0.0);
-        // Glowing station rooftop sign & clock medallion facing the plaza (`-x`)!
-        b.add_box(-17.2, -16.4, 12.6, 14.6, -6.5, 6.5, sign_blue, 1.0);
-        b.add_box(-17.5, -16.8, 12.9, 14.3, -1.2, 1.2, [1.0, 0.94, 0.72], 1.0);
-    } else if is_freight {
-        // Port/Industrial Freight Loading Warehouse & Overhead Loading Gantry
-        b.add_box(-15.5, -6.3, -3.5, 7.6, -12.0, 12.0, [0.42, 0.46, 0.50], 0.0);
-        b.add_box(-15.8, -6.0, 7.6, 8.4, -12.4, 12.4, [0.24, 0.28, 0.32], 0.0);
-        b.add_box(-15.8, -15.4, 5.2, 6.6, -9.0, 9.0, warm_lit, 1.0);
-    } else {
-        // Clean Suburban Commuter Station House
-        b.add_box(-13.5, -6.3, -3.5, 6.8, -9.0, 9.0, [0.80, 0.78, 0.74], 0.0);
-        b.add_box(-13.8, -13.3, 1.8, 5.2, -6.5, 6.5, warm_lit, 1.0);
-        b.add_box(-14.0, -5.9, 6.8, 7.8, -9.5, 9.5, sign_blue, 0.0);
-    }
-
-    let lp0 = b.pt(0.0, 4.8, 0.0);
-    let lp1 = b.pt(-12.0, 6.0, 0.0);
-    b.lights.push([lp0.x as f32, lp0.y as f32, lp0.z as f32, 1.0]);
-    b.lights.push([lp1.x as f32, lp1.y as f32, lp1.z as f32, 1.0]);
-}
-
-/// Compute smoothed rail track elevations along 2D waypoints `(x, z)` in cell tangent meters,
-/// automatically designing:
-/// - **Concrete Railway Overpasses (`高架立体交差`, +6.0m headroom)** over rivers, 4-lane highways,
-///   low bridges, and any shallow-angle / parallel road overlap (`|sin(angle)| < 0.44`), AND
-/// - **Flush Grade-Level Crossings (`踏切`)** matched smoothly to `road_h` for clean surface crossings!
 fn sample_rail_elevation_profile(
     cell_dir: DVec3,
     east: DVec3,
@@ -421,6 +369,7 @@ fn sample_rail_elevation_profile(
     raw_pts: &[(f64, f64)],
     road_segments: &[RoadSegment],
     step_m: f64,
+    is_freight: bool,
 ) -> (Vec<(f64, f64)>, Vec<f64>, Vec<bool>, Vec<bool>) {
     let mut pts_2d: Vec<(f64, f64)> = Vec::new();
     pts_2d.push(raw_pts[0]);
@@ -434,6 +383,33 @@ fn sample_rail_elevation_profile(
             pts_2d.push((w[0].0 + dx * t, w[0].1 + dz * t));
         }
     }
+    // The rails lie flush with a road from kerb to kerb: a point in its middle and one on either side
+    let mut fine: Vec<(f64, f64)> = Vec::with_capacity(pts_2d.len() + 16);
+    for w in pts_2d.windows(2) {
+        fine.push(w[0]);
+        let ((x0, z0), (x1, z1)) = (w[0], w[1]);
+        let l = (x1 - x0).hypot(z1 - z0).max(1e-6);
+        let mut at: Vec<f64> = Vec::new();
+        for s in road_segments.iter().filter(|s| !s.is_bridge && !matches!(s.kind, RoadKind::Highway | RoadKind::Alley)) {
+            // Just past either end of the piece too, whose verge may reach in
+            let far = s.half_w + 2.5;
+            let (ex, ez) = ((x1 - x0) / l * far, (z1 - z0) / l * far);
+            let (a, b) = ((x0 - ex, z0 - ez), (x1 + ex, z1 + ez));
+            if a.0.max(b.0) < s.x0.min(s.x1) || a.0.min(b.0) > s.x0.max(s.x1) || a.1.max(b.1) < s.z0.min(s.z1) || a.1.min(b.1) > s.z0.max(s.z1) {
+                continue;
+            }
+            if let Some((_, _, t, _)) = intersect_seg_2d(a.0, a.1, b.0, b.1, s.x0, s.z0, s.x1, s.z1) {
+                let mid = t * (l + 2.0 * far) - far;
+                at.extend([mid - far, mid, mid + far]);
+            }
+        }
+        at.retain(|s| *s > 0.8 && *s < l - 0.8);
+        at.sort_by(f64::total_cmp);
+        at.dedup_by(|a, b| *a - *b < 0.8);
+        fine.extend(at.iter().map(|s| (x0 + (x1 - x0) * s / l, z0 + (z1 - z0) * s / l)));
+    }
+    fine.push(pts_2d[pts_2d.len() - 1]);
+    let pts_2d = fine;
     let n = pts_2d.len();
     let mut h_raw = vec![0.0f64; n];
     let mut is_river = vec![false; n];
@@ -497,7 +473,8 @@ fn sample_rail_elevation_profile(
                 }
 
                 // Highways, low bridges, or truly near-parallel overlaps (< 16 deg) -> Concrete Overpass (`高架`)!
-                let need_overpass = rseg.kind == RoadKind::Highway || rseg.is_bridge || sin_ang < 0.28;
+                // Roads do not know about goods lines, so they cannot turn square to them: those go over the top.
+                let need_overpass = rseg.kind == RoadKind::Highway || rseg.is_bridge || sin_ang < if is_freight { 0.97 } else { 0.28 };
                 if need_overpass {
                     let deck_h = (road_h + 5.8).max(h_raw[i] + 5.4);
                     overpass_target[i] = overpass_target[i].max(deck_h);
@@ -514,17 +491,17 @@ fn sample_rail_elevation_profile(
 
     // Apply gentle cosine approach ramps (`±105m`) + 5 smoothing passes -> ZERO rollercoaster viaduct humps!
     let mut h_rail = h_raw.clone();
-    let ramp_half_pts = ((105.0 / step_m).ceil() as isize).clamp(4, 8);
+    const RAMP_M: f64 = 105.0;
+    let mut along = vec![0.0f64; n];
+    for i in 1..n {
+        along[i] = along[i - 1] + (pts_2d[i].0 - pts_2d[i - 1].0).hypot(pts_2d[i].1 - pts_2d[i - 1].1);
+    }
     for i in 0..n {
         if overpass_target[i] > 0.0 {
             let peak_lift = (overpass_target[i] - h_raw[i]).max(5.2);
-            for d in -ramp_half_pts..=ramp_half_pts {
-                let j = i as isize + d;
-                if j < 0 || (j as usize) >= n {
-                    continue;
-                }
-                let ju = j as usize;
-                let u = ((d.abs() as f64) / (ramp_half_pts as f64)).clamp(0.0, 1.0);
+            let (lo, hi) = (along.partition_point(|s| *s < along[i] - RAMP_M), along.partition_point(|s| *s <= along[i] + RAMP_M));
+            for ju in lo..hi {
+                let u = (along[ju] - along[i]).abs() / RAMP_M;
                 // Smooth raised-cosine bridge approach profile (`1.0` at center -> `0.0` at ±105m)
                 let w = 0.5 * (1.0 + (u * std::f64::consts::PI).cos());
                 let cand = h_raw[ju] + peak_lift * w;
@@ -550,12 +527,12 @@ fn sample_rail_elevation_profile(
         }
     }
 
-    // Flush-match level-crossing vertices cleanly to exact road surface elevation (`road_h + 0.02`)
+    // Flush-match level-crossing vertices cleanly to exact road surface elevation, with the rail heads just above it,
     // whenever the track is NOT elevated on a nearby overpass!
     for i in 0..n {
         if let Some(rh) = flush_road_h[i] {
             if h_rail[i] - h_raw[i] < 1.8 {
-                h_rail[i] = rh + 0.02;
+                h_rail[i] = rh - FLUSH_M;
             } else {
                 on_level_crossing[i] = false;
             }
@@ -655,13 +632,14 @@ fn emit_rail_geometry(
     east: DVec3,
     north: DVec3,
     raw_pts: &[(f64, f64)],
+    is_freight: bool,
     mobile: bool,
 ) {
     if raw_pts.len() < 2 {
         return;
     }
     let (pts_2d, h_rail, is_elevated, on_level_crossing) =
-        sample_rail_elevation_profile(cell_dir, east, north, raw_pts, road_segments, 18.0);
+        sample_rail_elevation_profile(cell_dir, east, north, raw_pts, road_segments, 18.0, is_freight);
     let n = pts_2d.len();
 
     let ballast_col = [0.36, 0.34, 0.32];
@@ -731,8 +709,7 @@ fn emit_rail_geometry(
         };
 
         let hw = if bridge { 2.45 } else { 2.05 };
-        // Keep flush deck clean inside level crossings (suppress tall raised ballast hump on asphalt!)
-        let bed_top = if in_crossing { 0.04 } else { 0.14 };
+        let bed_top = 0.14;
         rb.add_box(-hw, hw, bed_drop, bed_top, -0.25, len3 + 0.25, bed_col, 0.0);
         rb.add_box(-0.84, -0.66, bed_top, bed_top + 0.18, -0.15, len3 + 0.15, rail_col, 0.0);
         rb.add_box(0.66, 0.84, bed_top, bed_top + 0.18, -0.15, len3 + 0.15, rail_col, 0.0);
@@ -828,19 +805,21 @@ fn emit_rail_geometry(
                     let rdx = (rseg.x1 - rseg.x0) / rlen;
                     let rdz = (rseg.z1 - rseg.z0) / rlen;
                     let cd = tangent_to_dir(cell_dir, east, north, ix, iz);
-                    let deck_h = rail_h.max(road_h);
+                    let deck_h = road_h;
                     let origin = cd.scale(R_EARTH + deck_h).sub(cell_center);
                     let cup = cd;
                     let rfwd_raw = east.scale(rdx).add(north.scale(rdz));
-                    let rfwd = rfwd_raw.sub(cup.scale(rfwd_raw.dot(cup))).normalize();
-                    let rright = rfwd.cross(cup).normalize();
+                    let level = rfwd_raw.sub(cup.scale(rfwd_raw.dot(cup))).normalize();
+                    let rright = level.cross(cup).normalize();
+                    // The boards follow the slope of the road
+                    let rfwd = level.add(cup.scale((rseg.h1 - rseg.h0) / rlen)).normalize();
                     let mut cb = RailBuilder {
                         verts: &mut out.verts,
                         indices: &mut out.indices,
                         lights: &mut out.lights,
                         origin,
                         right: rright,
-                        up: cup,
+                        up: rright.cross(rfwd).normalize(),
                         fwd: rfwd,
                     };
                     emit_railroad_crossing(&mut cb, rseg.half_w);
@@ -850,7 +829,7 @@ fn emit_rail_geometry(
                     let rfx = rfwd.dot(east);
                     let rfz = rfwd.dot(north);
                     for &side in &[-1.0f64, 1.0f64] {
-                        let mx_l = side * (rseg.half_w - 0.15).max(3.6);
+                        let mx_l = side * (rseg.half_w + 0.35);
                         let mz_l = side * 4.15;
                         out.cylinders.push(CylinderCollider {
                             x: (ix + rrx * mx_l + rfx * mz_l) as f32,
@@ -861,7 +840,8 @@ fn emit_rail_geometry(
                         });
                     }
                     placed_crossings.push((ix, iz));
-                    out.crossing_points.push((ix, iz));
+                    let sin = ((x1 - x0) * rdz - (z1 - z0) * rdx).abs() / seg_l;
+                    out.crossing_points.push(LevelCrossing { x: ix, z: iz, sin, kind: rseg.kind });
                     out.footprints.push((ix, iz, rseg.half_w + 6.5));
                 }
             }
@@ -904,7 +884,7 @@ fn register_full_train_route(
     extended.push((p_end.0 + (p_end.0 - p_prev.0) / d1 * ext, p_end.1 + (p_end.1 - p_prev.1) / d1 * ext));
 
     let (pts_2d, h_rail, _, _) =
-        sample_rail_elevation_profile(cell_dir, east, north, &extended, road_segments, 18.0);
+        sample_rail_elevation_profile(cell_dir, east, north, &extended, road_segments, 18.0, is_freight);
     let mut path_pts = Vec::with_capacity(pts_2d.len());
     let mut total_len = 0.0f64;
     for i in 0..pts_2d.len() {
@@ -949,6 +929,8 @@ pub struct Station {
     /// Unit direction of the track.
     pub dir: (f64, f64),
     pub is_central: bool,
+    /// Close to the quay the town has on the shore.
+    pub seaside: bool,
 }
 
 impl Station {
@@ -1050,13 +1032,66 @@ pub fn stations_of(hub: &CityHubInfo) -> Vec<Station> {
             (None, None)
         };
         let axis = works.or(outer).unwrap_or_else(|| lines.first().map_or((c.0 + 1.0, c.1), |g| dir_to_tangent(hub.dir, hub.east, hub.north, g.dir)));
-        let mut out = vec![Station { x: c.0, z: c.1, dir: dir(c, axis), is_central: true }];
-        out.extend([works, outer].iter().flatten().map(|&p| Station { x: p.0, z: p.1, dir: dir(p, c), is_central: false }));
+        let mut out = vec![Station { x: c.0, z: c.1, dir: dir(c, axis), is_central: true, seaside: false }];
+        out.extend([works, outer].iter().flatten().map(|&p| Station { x: p.0, z: p.1, dir: dir(p, c), is_central: false, seaside: false }));
+        if out.len() + lines.len() <= 5 {
+            out.extend(seaside_station(hub, &out, &|p, axis| off_line(axis, p)));
+        }
+
+        // The way in is on the side where the town is
+        for s in out.iter_mut().filter(|s| !s.seaside) {
+            let (a, b) = (s.forecourt(), Station { dir: (-s.dir.0, -s.dir.1), ..*s }.forecourt());
+            if b.0.hypot(b.1) < a.0.hypot(a.1) {
+                s.dir = (-s.dir.0, -s.dir.1);
+            }
+        }
         out
     })
 }
 
+/// The stop by the first quay of a town, on level ground behind it.
+fn seaside_station(hub: &CityHubInfo, others: &[Station], off_line: &dyn Fn((f64, f64), (f64, f64)) -> bool) -> Option<Station> {
+    let site = *crate::seaside::sites_of(hub).first()?;
+    let c = others[0];
+    let height = |x: f64, z: f64| {
+        let d = tangent_to_dir(hub.dir, hub.east, hub.north, x, z);
+        terrain_height(d.x, d.y, d.z, 12.0)
+    };
+    for f in [-62.0, -84.0, -110.0, -140.0, -175.0, -215.0] {
+        for r in [62.0, -62.0, 86.0, -86.0, 112.0, -112.0, 145.0, -145.0] {
+            let p = site.at(r, f);
+            let l = (c.x - p.0).hypot(c.z - p.1);
+            let to = ((c.x - p.0) / l, (c.z - p.1) / l);
+            // The whole platform, the forecourt and the buffer stop
+            let hs = [(0.0, 0.0), (24.0, 0.0), (-24.0, 0.0), (0.0, 22.0), (0.0, -22.0)].map(|q| height(p.0 + to.0 * q.0 - to.1 * q.1, p.1 + to.1 * q.0 + to.0 * q.1));
+            let (lo, hi) = hs.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+            let stop = (p.0 - to.0 * 62.0, p.1 - to.1 * 62.0);
+            if lo < 4.0 || hi - lo > 3.6 || height(stop.0, stop.1) < 3.0 || site.dist(stop.0, stop.1) < 9.0 || site.dist(p.0, p.1) < 40.0 || !off_line(p, to) {
+                continue;
+            }
+            let track = build_station_aligned_track((c.x, c.z), Some(c.dir), p, Some(to), 0.0);
+            let far = |q: (f64, f64), room: f64| track.iter().all(|t| (t.0 - q.0).hypot(t.1 - q.1) > room);
+            let dry = track.iter().step_by(2).all(|t| (-12.0..880.0).contains(&height(t.0, t.1)));
+            let steep = track.windows(2).step_by(2).any(|w| (height(w[0].0, w[0].1) - height(w[1].0, w[1].1)).abs() > 0.16 * (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1));
+            // Clear of the other stations, and not twice over the road to the quay
+            if dry && !steep && others[1..].iter().all(|s| far((s.x, s.z), 62.0)) && far(site.at(0.0, -16.0), 26.0) {
+                let mut s = Station { x: p.0, z: p.1, dir: to, is_central: false, seaside: true };
+                // The way in on the side of the road
+                let gate = site.at(0.0, -40.0);
+                let d = |s: &Station| { let q = s.forecourt(); (q.0 - gate.0).hypot(q.1 - gate.1) };
+                let t = Station { dir: (-to.0, -to.1), ..s };
+                if d(&t) < d(&s) {
+                    s = t;
+                }
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// One railway line, in the tangent plane it was planned for.
+
 pub struct PlannedRoute {
     pub id: u64,
     /// Station A -> station B centreline.
@@ -1278,8 +1313,6 @@ pub fn build_cell_rail_network(
     key: TileKey,
     road_segments: &[RoadSegment],
     city_hubs: &[CityHubInfo],
-    port_and_ind_points: &[(f64, f64, bool)],
-    lm_footprints: &[(f64, f64, f64)],
     cell_dir: DVec3,
     cell_center: DVec3,
     east: DVec3,
@@ -1309,7 +1342,7 @@ pub fn build_cell_rail_network(
                 continue;
             }
             let sh = terrain_height(sd.x, sd.y, sd.z, 5.45);
-            if sh < 18.0 || sh > 900.0 {
+            if sh < if st.seaside { 2.5 } else { 18.0 } || sh > 900.0 {
                 continue;
             }
             let origin = sd.scale(R_EARTH + sh + LIFT_M).sub(cell_center);
@@ -1333,7 +1366,7 @@ pub fn build_cell_rail_network(
                 rb.add_box(x0, x1, y0, y1, z0, z1, p.col, p.glow);
             }
             for l in &shape.labels {
-                let sign = crate::signs::Sign::board(l.text);
+                let sign = crate::signs::Sign::board(l.text, hub.culture() as u8);
                 let (id, look) = sign.code(true);
                 let (w, h) = (l.size * sign.chars() * 0.5 * l.to, l.size * 0.5);
                 let base = (rb.verts.len() / PROP_VERTEX_STRIDE) as u32;
@@ -1373,151 +1406,8 @@ pub fn build_cell_rail_network(
 
     // 2. Intra-city and trunk lines. Each cell draws the rails inside it and registers the full route.
     for route in plan_routes(city_hubs, cell_dir, east, north, half_cell_m * 1.5) {
-        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, &route.track(), mobile);
+        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, &route.track(), false, mobile);
         register_full_train_route(&mut out, route.id, road_segments, cell_dir, east, north, &route.pts, false, route.run);
-    }
-
-    // 3. Port & Coastal Industrial Freight Rail Spur (`港湾・工業地帯への貨物引き込み線`)!
-    // Place the Freight Station cleanly beside the port gate (`+34..84m` along track) and strictly clear
-    // of the port's own arterial access road, landmarks & other stations!
-    let mut freight_lines = 0;
-    for &(px, pz, is_port) in port_and_ind_points {
-        if !is_port {
-            continue;
-        }
-        let target = hub_centrals
-            .iter()
-            .min_by(|a, b| (a.0 - px).hypot(a.1 - pz).total_cmp(&(b.0 - px).hypot(b.1 - pz)))
-            .map(|h| (h.0, h.1, h.2, h.3));
-        let (tx, tz, t_axis, tdir) = if let Some((cx, cz, c_axis, cdir)) = target {
-            // Only this cell knows about the port, so its spur must not leave the cell
-            if cx.abs().max(cz.abs()) < half_cell_m * 0.8 {
-                (cx, cz, Some(c_axis), cdir)
-            } else {
-                (px * 0.25, pz * 0.25, None, cell_dir)
-            }
-        } else {
-            (px * 0.25, pz * 0.25, None, cell_dir)
-        };
-        if (tx - px).hypot(tz - pz) < 110.0 {
-            continue;
-        }
-        let ang = (tz - pz).atan2(tx - px);
-        let (sa0, ca0) = ang.sin_cos();
-        let rx0 = sa0;
-        let rz0 = -ca0;
-        let mut placed_port_st: Option<(f64, f64)> = None;
-        for &(shift_along, shift_side) in &[
-            (36.0f64, 0.0f64),
-            (36.0, 26.0),
-            (36.0, -26.0),
-            (60.0, 0.0),
-            (60.0, 28.0),
-            (60.0, -28.0),
-            (84.0, 0.0),
-        ] {
-            let qx = px + ca0 * shift_along + rx0 * shift_side;
-            let qz = pz + sa0 * shift_along + rz0 * shift_side;
-            if qx.abs() > half_cell_m + 50.0 || qz.abs() > half_cell_m + 50.0 {
-                continue;
-            }
-            let mut blocked = lm_footprints.iter().any(|&(lx, lz, lr)| (qx - lx).hypot(qz - lz) < lr + 22.0)
-                || out.footprints.iter().any(|&(fx, fz, fr)| (qx - fx).hypot(qz - fz) < fr + 30.0)
-                || !out.is_clear_of_rails(qx, qz, 24.0, 4.0);
-            if !blocked {
-                for &along in &[-20.0f64, -10.0, 0.0, 10.0, 20.0] {
-                    for &across in &[-4.4f64, 4.4] {
-                        let ex = qx + ca0 * along + rx0 * across;
-                        let ez = qz + sa0 * along + rz0 * across;
-                        if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(ex, ez) < s.half_w + 5.5) {
-                            blocked = true;
-                            break;
-                        }
-                    }
-                    if blocked { break; }
-                }
-            }
-            if !blocked {
-                for &along in &[-10.0f64, 0.0, 10.0] {
-                    let ex = qx + ca0 * along - rx0 * 11.5;
-                    let ez = qz + sa0 * along - rz0 * 11.5;
-                    if road_segments.iter().any(|s| s.kind != RoadKind::Alley && s.dist_to_point(ex, ez) < s.half_w + 6.0) {
-                        blocked = true;
-                        break;
-                    }
-                }
-            }
-            if !blocked {
-                let sd = tangent_to_dir(cell_dir, east, north, qx, qz);
-                if sphere_dir_to_tile_key(sd, key.level) == key {
-                    let sh = terrain_height(sd.x, sd.y, sd.z, 5.45);
-                    if sh >= 4.0 && sh <= 900.0 {
-                        placed_port_st = Some((qx, qz));
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((psx, psz)) = placed_port_st else {
-            continue;
-        };
-        let p_ang = (tz - psz).atan2(tx - psx);
-        let p_dir_2d = (p_ang.cos(), p_ang.sin());
-        let pdir = tangent_to_dir(cell_dir, east, north, psx, psz);
-        let sh = terrain_height(pdir.x, pdir.y, pdir.z, 5.45).max(3.2);
-        let origin = pdir.scale(R_EARTH + sh + 0.35).sub(cell_center);
-        let up = pdir;
-        let fwd_raw = east.scale(p_dir_2d.0).add(north.scale(p_dir_2d.1));
-        let fwd = fwd_raw.sub(up.scale(fwd_raw.dot(up))).normalize();
-        let right = fwd.cross(up).normalize();
-        let mut rb = RailBuilder {
-            verts: &mut out.verts,
-            indices: &mut out.indices,
-            lights: &mut out.lights,
-            origin,
-            right,
-            up,
-            fwd,
-        };
-        emit_freight_station(&mut rb);
-        out.footprints.push((psx, psz, 24.0));
-        let rx_2d = right.dot(east);
-        let rz_2d = right.dot(north);
-        let st_h = sh + 0.35;
-        for &(ox, hw_b, hd_b, top_b) in &[
-            (-4.38f64, 2.05f64, 18.0f64, 5.6f64),
-            (4.38f64, 2.05f64, 18.0f64, 5.6f64),
-            (-10.9f64, 4.6f64, 12.2f64, 8.4f64),
-        ] {
-            out.oriented_boxes.push(OrientedBoxCollider {
-                x: (psx + rx_2d * ox) as f32,
-                z: (psz + rz_2d * ox) as f32,
-                half_w: hw_b as f32,
-                half_d: hd_b as f32,
-                cos_r: rx_2d as f32,
-                sin_r: rz_2d as f32,
-                base_h: (st_h - 3.5) as f32,
-                top_h: (st_h + top_b) as f32,
-            });
-        }
-        out.station_points.push((psx - rx_2d * 23.5, psz - rz_2d * 23.5));
-
-        let pts = build_station_aligned_track((psx, psz), Some(p_dir_2d), (tx, tz), t_axis, 0.0);
-        let mut geom_pts = Vec::with_capacity(pts.len() + 1);
-        geom_pts.push((psx - p_dir_2d.0 * 24.0, psz - p_dir_2d.1 * 24.0));
-        geom_pts.extend_from_slice(&pts);
-        // Buffer stop past the inland end, where the engine comes to rest
-        let (p, q) = (pts[pts.len() - 2], pts[pts.len() - 1]);
-        let l = (q.0 - p.0).hypot(q.1 - p.1).max(1e-6);
-        geom_pts.push((q.0 + (q.0 - p.0) / l * 30.0, q.1 + (q.1 - p.1) / l * 30.0));
-        let skip_c: &[(f64, f64)] = if t_axis.is_some() { &[(tx, tz)] } else { &[] };
-        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, skip_c, cell_dir, cell_center, east, north, &geom_pts, mobile);
-        let rid = hash_route_id(pdir, tdir, 4);
-        // Goods trains take turns in the slot that is left for them
-        let slot = t_axis.map(|_| Slot { at: ((SLOTS - 1) as f64 + (freight_lines % 2 * SLOTS) as f64) * SLOT_S, every: 2.0 * SLOTS as f64 * SLOT_S });
-        freight_lines += 1;
-        let run = TrainRun::new(line_len(&pts), true, [None, slot], (rid % 97) as f64);
-        register_full_train_route(&mut out, rid, road_segments, cell_dir, east, north, &pts, true, run);
     }
 
     out
@@ -1650,6 +1540,28 @@ mod tests {
         }
     }
 
+    /// Streets and country roads cross the rails at right angles.
+    #[test]
+    fn level_crossings_are_square() {
+        let mut found = std::collections::HashMap::<&str, Vec<f64>>::new();
+        for (lat, lon) in [(30.7f64, -109.9f64), (44.365, -120.595), (30.0434, -107.00781), (35.0, 139.0)] {
+            let mid = crate::settlement::city_cell_near(lat, lon);
+            for (dx, dy) in (-5i32..=5).flat_map(|x| (-5i32..=5).map(move |y| (x, y))) {
+                let k = TileKey { ix: (mid.ix as i32 + dx) as u32, iy: (mid.iy as i32 + dy) as u32, ..mid };
+                let sc = crate::scatter::build_tile_scatter(k, true).1;
+                for c in &sc.level_crossings {
+                    let name = match c.kind { RoadKind::Local => "local", RoadKind::Arterial => "arterial", _ => "other" };
+                    found.entry(name).or_default().push(c.sin.clamp(0.0, 1.0).asin().to_degrees());
+                }
+            }
+        }
+        for (name, v) in &mut found {
+            v.sort_by(f64::total_cmp);
+            println!("CROSSINGS {name}: {} of them, least {:.1} deg, median {:.1}", v.len(), v[0], v[v.len() / 2]);
+            assert!(v[0] > 75.0 && v[v.len() / 10] > 89.0, "{name} roads cross the rails askew");
+        }
+    }
+
     #[test]
     fn test_rail_network_and_stations_in_city() {
         let ck = crate::settlement::city_cell_near(44.365, -120.595);
@@ -1671,7 +1583,7 @@ mod tests {
                 let cc = cd.scale(R_EARTH);
                 let (rnet, _) = build_cell_road_network(k, cd, cc);
                 let hubs = collect_nearby_city_hubs(k);
-                let rail = build_cell_rail_network(k, &rnet.segments, &hubs, &[], &[], cd, cc, rnet.east, rnet.north, false);
+                let rail = build_cell_rail_network(k, &rnet.segments, &hubs, cd, cc, rnet.east, rnet.north, false);
                 let vc = rail.verts.len() / PROP_VERTEX_STRIDE;
                 assert_eq!(rail.verts.len() % PROP_VERTEX_STRIDE, 0);
                 assert_eq!(rail.indices.len() % 3, 0);

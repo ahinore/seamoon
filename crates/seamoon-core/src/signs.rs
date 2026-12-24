@@ -1,13 +1,15 @@
 //! What the signs of the towns say and how they are made: each trade has its own words, colours and kinds of sign.
 
-use crate::interior::{facility, Facility};
-use crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
+use crate::interior::Facility;
+use crate::languages::{print, spell, vocabulary, Glyph, NARROW};
+use crate::regional::CULTURES;
 
-/// Characters per word at most: the width of a column of the atlas.
+/// Characters per word at most.
 pub const MAX_LEN: usize = 8;
-/// The atlas has four columns of words.
-pub const ATLAS_COLS: usize = 4;
-pub const ATLAS_ROWS: usize = 40;
+/// Letters side by side in the atlas.
+pub const ATLAS_COLS: usize = 32;
+/// The number of a word and the flag for horizontal signs fit into a half float.
+pub const MAX_WORDS: usize = 1024;
 
 /// Colours known to the shader as `SIGN_PAL`.
 const MAGENTA: u8 = 0;
@@ -80,7 +82,7 @@ pub struct Sign {
     pub form: Form,
 }
 
-/// Words for a trade, and its single characters.
+/// Words for a trade in the east, and its single characters.
 const TRADES: [(Facility, &[&str], &[&str]); 19] = [
     (Facility::Office, &["月海商事", "潮見設計", "星舟出版", "帆船保険", "青凪不動産", "法律事務所", "会計事務所", "LUNATEC"], &["事"]),
     (Facility::Bank, &["月海銀行", "潮見銀行", "信用金庫", "両替所", "BANK"], &["銀"]),
@@ -117,63 +119,111 @@ pub enum Board {
 }
 const BOARDS: [&str; 5] = ["1番のりば", "2番のりば", "中央駅", "駅入口", "出口"];
 
-/// Every word in the order of the atlas. Vertical setting stands the long-vowel bar upright, so words with one come
-/// a second time for horizontal signs, marked by the flag.
-pub fn atlas_words() -> Vec<(&'static str, bool)> {
-    let all = || TRADES.iter().flat_map(|t| t.1.iter().chain(t.2)).chain(&ADVERTS).chain(&BOARDS).copied();
-    all().map(|w| (w, false)).chain(all().filter(|w| w.contains('ー')).map(|w| (w, true))).collect()
+/// The words of one culture, as numbers in the atlas.
+struct Pool {
+    /// Words and single characters of each trade, in the order of `TRADES`.
+    trades: Vec<(Vec<u16>, Vec<u16>)>,
+    names: Vec<u16>,
+    brands: Vec<u16>,
+    boards: Vec<u16>,
 }
 
-struct Atlas {
-    len: Vec<u8>,
-    /// The copy for horizontal signs.
-    flat: Vec<u16>,
+struct Entry {
+    text: String,
+    letters: Vec<u16>,
+    narrow: bool,
+    /// The copy for horizontal signs: vertical setting stands the long-vowel bar upright.
+    flat: u16,
 }
 
-fn atlas() -> &'static Atlas {
+/// All that is written on signs. The texture holds each letter once and the words as rows of letters.
+pub struct Atlas {
+    pub glyphs: Vec<Glyph>,
+    words: Vec<Entry>,
+    pools: Vec<Pool>,
+}
+
+impl Atlas {
+    fn add(&mut self, text: &str, letters: Vec<Glyph>) -> u16 {
+        assert!((1..=MAX_LEN).contains(&letters.len()), "{text} does not fit");
+        let narrow = letters[0].narrow;
+        let letters = letters.into_iter().map(|g| match self.glyphs.iter().position(|o| *o == g) {
+            Some(i) => i as u16,
+            None => {
+                self.glyphs.push(g);
+                self.glyphs.len() as u16 - 1
+            }
+        });
+        let letters: Vec<u16> = letters.collect();
+        if let Some(i) = self.words.iter().position(|w| w.letters == letters) {
+            return i as u16;
+        }
+        let at = self.words.len() as u16;
+        self.words.push(Entry { text: text.to_string(), letters, narrow, flat: at });
+        at
+    }
+
+    fn east(&mut self, text: &str) -> u16 {
+        let at = self.add(text, print(text, true));
+        if text.contains('ー') {
+            self.words[at as usize].flat = self.add(text, print(text, false));
+        }
+        at
+    }
+
+    /// For each word its letters, two bytes each: the low byte, then the high one with 128 for a running script.
+    pub fn table(&self) -> Vec<u8> {
+        let mut t = vec![0; MAX_WORDS * MAX_LEN * 2];
+        for (w, row) in self.words.iter().zip(t.chunks_exact_mut(MAX_LEN * 2)) {
+            for (g, c) in w.letters.iter().zip(row.chunks_exact_mut(2)) {
+                c[0] = *g as u8;
+                c[1] = (g >> 8) as u8 | if w.narrow { 128 } else { 0 };
+            }
+        }
+        t
+    }
+}
+
+pub fn atlas() -> &'static Atlas {
     static ATLAS: std::sync::OnceLock<Atlas> = std::sync::OnceLock::new();
     ATLAS.get_or_init(|| {
-        let words = atlas_words();
-        let flat = words.iter().enumerate().map(|(i, w)| words.iter().position(|v| v.0 == w.0 && v.1).unwrap_or(i) as u16);
-        Atlas { len: words.iter().map(|w| w.0.chars().count() as u8).collect(), flat: flat.collect() }
+        let mut a = Atlas { glyphs: Vec::new(), words: Vec::new(), pools: Vec::new() };
+        for c in CULTURES {
+            let pool = if c as u8 == 0 {
+                let mut all = |l: &[&str]| l.iter().map(|w| a.east(w)).collect::<Vec<_>>();
+                Pool { trades: TRADES.iter().map(|t| (all(t.1), all(t.2))).collect(), names: Vec::new(), brands: all(&ADVERTS), boards: all(&BOARDS) }
+            } else {
+                let v = vocabulary(c);
+                let mut all = |l: &[String]| l.iter().map(|w| a.add(w, spell(c, w))).collect::<Vec<_>>();
+                Pool { trades: v.trades.iter().map(|t| (all(&t.0), all(&t.1))).collect(), names: all(&v.names), brands: all(&v.brands), boards: all(&v.station) }
+            };
+            a.pools.push(pool);
+        }
+        assert!(a.words.len() <= MAX_WORDS, "{} words", a.words.len());
+        a
     })
 }
 
-/// Where the words of a trade begin, how many there are, and how many single characters follow.
-fn range(of: Facility) -> (usize, usize, usize) {
-    let of = if of == Facility::Home { Facility::Lobby } else { of };
-    let mut at = 0;
-    for t in &TRADES {
-        if t.0 == of {
-            return (at, t.1.len(), t.2.len());
-        }
-        at += t.1.len() + t.2.len();
-    }
-    unreachable!("a trade without words")
-}
-
-fn adverts() -> usize {
-    TRADES.iter().map(|t| t.1.len() + t.2.len()).sum()
-}
-
 impl Sign {
-    /// `r`: three random numbers in `0..1`.
+    /// `culture` decides the language; `r`: three random numbers in `0..1`.
     pub fn new(of: Facility, place: Place, culture: u8, neon: bool, r: [f64; 3]) -> Sign {
         let pick = |n: usize, r: f64| ((r * n as f64) as usize).min(n - 1);
-        let (first, words, marks) = range(of);
-        let list = atlas_words_of(first, words);
-        // Outside the east half of the owners write in Latin letters
-        let latin = culture != 0 && r[0] < 0.5;
+        let from = |l: &[u16], r: f64| l[pick(l.len(), r)] as usize;
+        let trade = if of == Facility::Home { Facility::Lobby } else { of };
+        let a = atlas();
+        let pool = &a.pools[culture as usize % a.pools.len()];
+        let (words, marks) = &pool.trades[TRADES.iter().position(|t| t.0 == trade).expect("a trade without words")];
+        let r0 = (r[0] * 7.3).fract();
         let word = match place {
-            Place::Mark => first + words + pick(marks, r[0]),
-            Place::Screen if r[0] < 0.6 => adverts() + pick(ADVERTS.len(), r[0] / 0.6),
-            _ => {
-                let fits: Vec<usize> = (0..words)
-                    .filter(|&i| latin == list[i].is_ascii() || !latin && culture == 0)
-                    .filter(|&i| place != Place::Door || (2..=4).contains(&list[i].chars().count()))
-                    .collect();
-                first + if fits.is_empty() { pick(words, (r[0] * 7.3).fract()) } else { fits[pick(fits.len(), (r[0] * 7.3).fract())] }
+            Place::Mark => from(marks, r[0]),
+            Place::Screen if r[0] < 0.6 => from(&pool.brands, r[0] / 0.6),
+            Place::Fascia | Place::Blade | Place::Roof if !pool.names.is_empty() && r[0] < 0.22 => from(&pool.names, r[0] / 0.22),
+            Place::Door => {
+                let short = |w: &u16| (2..=if culture == 0 { 4 } else { 6 }).contains(&a.words[*w as usize].letters.len());
+                let fits: Vec<u16> = words.iter().copied().filter(short).collect();
+                from(if fits.is_empty() { words } else { &fits }, r0)
             }
+            _ => from(words, r0),
         };
         let (colours, forms) = manner(of);
         let form = match place {
@@ -190,20 +240,23 @@ impl Sign {
         Sign { word, pal, form }
     }
 
-    pub fn board(b: Board) -> Sign {
-        Sign { word: adverts() + ADVERTS.len() + b as usize, pal: NAVY, form: Form::Box }
+    pub fn board(b: Board, culture: u8) -> Sign {
+        let a = atlas();
+        Sign { word: a.pools[culture as usize % a.pools.len()].boards[b as usize] as usize, pal: NAVY, form: Form::Box }
     }
 
+    /// Length of the word for a height of one.
     pub fn chars(&self) -> f64 {
-        atlas().len[self.word] as f64
+        let w = &atlas().words[self.word];
+        w.letters.len() as f64 * if w.narrow { NARROW } else { 1.0 }
     }
 
-    /// The last two numbers of a vertex: `word + 512 * horizontal`, and `16 + form + 16 * (length - 1) + 128 * colour`.
+    /// The last two numbers of a vertex: `word + 1024 * horizontal`, and `16 + form + 16 * (length - 1) + 128 * colour`.
     /// Both stay below 2048, where half floats still hold every whole number.
     pub fn code(&self, horizontal: bool) -> (f32, f32) {
-        let a = atlas();
-        let word = if horizontal { a.flat[self.word] as usize } else { self.word };
-        ((word + if horizontal { 512 } else { 0 }) as f32, (16 + self.form as usize + 16 * (a.len[self.word] as usize - 1) + 128 * self.pal as usize) as f32)
+        let w = &atlas().words[self.word];
+        let word = if horizontal { w.flat as usize + MAX_WORDS } else { self.word };
+        (word as f32, (16 + self.form as usize + 16 * (w.letters.len() - 1) + 128 * self.pal as usize) as f32)
     }
 
     /// Colour of the light it throws on the street, as in `collect_nearest_city_lights`.
@@ -221,17 +274,6 @@ impl Sign {
     pub fn shines(&self) -> bool {
         !matches!(self.form, Form::Board | Form::Plate | Form::Cloth)
     }
-}
-
-fn atlas_words_of(first: usize, n: usize) -> &'static [&'static str] {
-    let mut at = 0;
-    for t in &TRADES {
-        if at == first {
-            return &t.1[..n];
-        }
-        at += t.1.len() + t.2.len();
-    }
-    &[]
 }
 
 /// Colours and kinds of sign usual in a trade.
@@ -260,63 +302,61 @@ fn manner(of: Facility) -> (&'static [u8], &'static [Form]) {
     }
 }
 
-/// What a building is for, also where one cannot go in.
-pub fn purpose(zone: u8, arch: u8, seed: f32) -> Facility {
-    if (arch as usize) < NUM_ENTERABLE_ARCHETYPES {
-        return facility(zone, arch, seed);
-    }
-    let p = (seed as f64 * 71.31).fract();
-    match zone {
-        2 => Facility::Lobby,
-        3 => if p < 0.6 { Facility::Factory } else { Facility::Warehouse },
-        _ => {
-            let of = [(0.36, Facility::Office), (0.52, Facility::Hotel), (0.62, Facility::Bank), (0.74, Facility::Market), (0.86, Facility::Arcade), (0.94, Facility::Restaurant)];
-            of.iter().find(|o| p < o.0).map_or(Facility::Gallery, |o| o.1)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::Shape;
     use std::collections::HashSet;
 
-    /// Signs name the trade of the building; words, colours and kinds vary; everything survives the half floats of
-    /// the vertices.
+    /// Signs name the trade of the building in the language of the place; words, colours and kinds vary; everything
+    /// survives the half floats of the vertices.
     #[test]
     fn signs_match_the_trade() {
-        let words = atlas_words();
-        assert_eq!(words[Sign::board(Board::Exit).word].0, "出口");
-        assert!(words.len() <= ATLAS_COLS * ATLAS_ROWS && words.len() < 512, "{} words", words.len());
-        assert!(words.iter().all(|w| (1..=MAX_LEN).contains(&w.0.chars().count())));
+        let a = atlas();
+        assert_eq!(a.words[Sign::board(Board::Exit, 0).word].text, "出口");
+        assert_eq!(a.words[Sign::board(Board::Exit, 5).word].text, "EXIT");
+        let table = a.table();
         let (mut seen, mut forms, mut n) = (HashSet::new(), HashSet::new(), 0);
-        for (of, names, marks) in &TRADES {
-            let mut looks = HashSet::new();
-            for i in 0..400 {
-                let r = [0.0, 1.0, 2.0].map(|k| ((i as f64 * 0.618 + k * 0.37) * 12.9898).sin().abs() * 437.58 % 1.0);
-                let place = [Place::Fascia, Place::Blade, Place::Roof, Place::Mark, Place::Door][i % 5];
-                for (culture, neon) in [(0, true), (3, false)] {
-                    let s = Sign::new(*of, place, culture, neon, r);
-                    let w = words[s.word].0;
-                    assert!(names.contains(&w) || marks.contains(&w), "{of:?} says {w}");
-                    assert_eq!(place == Place::Mark, marks.contains(&w));
+        for (k, (of, ..)) in TRADES.iter().enumerate() {
+            for culture in 0..8u8 {
+                let pool = &a.pools[culture as usize];
+                let (names, marks) = &pool.trades[k];
+                let mut looks = HashSet::new();
+                for i in 0..400 {
+                    let r = [0.0, 1.0, 2.0].map(|k| ((i as f64 * 0.618 + k * 0.37) * 12.9898).sin().abs() * 437.58 % 1.0);
+                    let place = [Place::Fascia, Place::Blade, Place::Roof, Place::Mark, Place::Door][i % 5];
+                    let s = Sign::new(*of, place, culture, i % 2 == 0, r);
+                    let (w, id) = (&a.words[s.word], s.word as u16);
+                    assert!(names.contains(&id) || marks.contains(&id) || pool.names.contains(&id), "{of:?} says {}", w.text);
+                    assert_eq!(place == Place::Mark, marks.contains(&id));
                     for h in [false, true] {
-                        let (a, b) = s.code(h);
-                        assert!(a < 2048.0 && b < 2048.0);
-                        let (b, a) = (b as usize - 16, a as usize);
-                        assert_eq!((b % 16, b / 16 % 8 + 1, b / 128), (s.form as usize, w.chars().count(), s.pal as usize));
-                        assert_eq!((words[a % 512].0, a / 512), (w, h as usize));
-                        assert!(!w.contains('ー') || words[a % 512].1 == h);
+                        let (x, y) = s.code(h);
+                        assert!(x < 2048.0 && y < 2048.0);
+                        let (y, x) = (y as usize - 16, x as usize);
+                        assert_eq!((y % 16, y / 16 % 8 + 1, y / 128), (s.form as usize, w.letters.len(), s.pal as usize));
+                        assert_eq!((&a.words[x % 1024].text, x / 1024), (&w.text, h as usize));
+                        // The table spells the word, with the long-vowel bar the right way up
+                        let row = &table[x % 1024 * 16..][..w.letters.len() * 2];
+                        let text: Vec<Glyph> = row.chunks(2).map(|c| a.glyphs[c[0] as usize + (c[1] as usize % 128) * 256]).collect();
+                        assert!(text.iter().all(|g| !matches!(g.shape, Shape::Font { ch: 'ー', upright } if upright == h)));
+                        assert!(row.chunks(2).all(|c| (c[1] > 127) == w.narrow) && text.iter().all(|g| g.narrow == w.narrow));
+                        // Japanese in the east only, letters of the system font there and in the west only
+                        let font = text.iter().any(|g| matches!(g.shape, Shape::Font { .. }));
+                        assert_eq!(font, culture == 0 || culture == 5 && place != Place::Mark);
+                        assert!(culture == 0 || w.text.is_ascii());
                     }
                     seen.insert(s.word);
                     forms.insert(s.form as usize);
                     looks.insert((s.word, s.pal, s.form as usize));
                     n += 1;
                 }
+                assert!(looks.len() > 20, "{of:?} of {culture}: only {} different signs", looks.len());
             }
-            assert!(looks.len() > 25, "{of:?}: only {} different signs", looks.len());
         }
-        println!("SIGNS {} words, {} of them seen on {n} signs of {} kinds", words.len(), seen.len(), forms.len());
-        assert!(seen.len() + ADVERTS.len() + BOARDS.len() + 4 >= words.iter().filter(|w| !w.1).count() && forms.len() >= 11);
+        // No two cultures share a word, but for the Latin ones in Japan
+        let own = |c: usize| a.pools[c].trades.iter().flat_map(|t| t.0.iter().copied()).collect::<HashSet<u16>>();
+        assert!((0..8).all(|i| (0..i).all(|j| (i, j) == (5, 0) || own(i).is_disjoint(&own(j)))));
+        println!("SIGNS {} words of {} letters, {} of them seen on {n} signs of {} kinds", a.words.len(), a.glyphs.len(), seen.len(), forms.len());
+        assert!(forms.len() >= 11);
     }
 }

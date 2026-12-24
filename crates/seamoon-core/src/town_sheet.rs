@@ -11,6 +11,7 @@ use crate::neon_city::{LotGrid, NeonLot};
 use crate::rail_net::PlannedRoute;
 use crate::road_net::{roundabout_dims, RoadKind};
 use crate::rural::Rural;
+use crate::seaside::SeaSite;
 use crate::settlement::CityHubInfo;
 use crate::road_bed::{RoadBed, FINE_M};
 use crate::terrain::{terrain_height, R_EARTH};
@@ -216,6 +217,8 @@ pub struct TownSheet {
     pub lawns: Vec<Lawn>,
     pub bays: Vec<SheetBay>,
     pub stations: Vec<SheetStation>,
+    /// Quays, where there are always people about.
+    pub sites: Vec<SeaSite>,
     pub lines: Vec<SheetLine>,
     /// Expressways: `x, z, height, arc length`; `sky[i]` is `(first, count, closed)`.
     pub sky_pts: Vec<[f64; 4]>,
@@ -233,7 +236,7 @@ impl TownSheet {
             let d = p.dir_at(x, z);
             bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
         };
-        let mut t = TownSheet { id: hub.id, extent: p.extent, picture: p.picture(PICTURE), ..Default::default() };
+        let mut t = TownSheet { id: hub.id, extent: p.extent, picture: p.picture(PICTURE), sites: p.sites.clone(), ..Default::default() };
 
         for (i, e) in p.edges.iter().enumerate() {
             let first = t.pts.len() as u32;
@@ -412,7 +415,7 @@ impl TownSheet {
                 if let (Rural::Harbour, Some((.., spur))) = (k, p.harbour) {
                     open = true;
                     t.vias.truncate(first_via as usize);
-                    for q in &p.deck(p.spurs[spur].pts.iter().copied(), RoadKind::Local) {
+                    for q in &p.spur_deck(&p.spurs[spur]) {
                         t.vias.push([q.x, q.z, q.deck_h + 0.04]);
                     }
                     via.1 = t.vias.len() as u32 - via.0;
@@ -443,7 +446,7 @@ impl TownSheet {
             let base = terrain_height(d.x, d.y, d.z, FINE_M) + LIFT_M;
             let first = t.vias.len() as u32;
             if let Some(s) = p.spurs.iter().find(|s| s.pts.last().is_some_and(|q| (q.0 - fx).hypot(q.1 - fz) < 1.0)) {
-                let deck = p.deck(s.pts.iter().copied(), s.kind);
+                let deck = p.spur_deck(s);
                 for w in deck.windows(2) {
                     let l = (w[1].x - w[0].x).hypot(w[1].z - w[0].z).max(1e-6);
                     // On the pavement

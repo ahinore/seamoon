@@ -1,6 +1,6 @@
 //! GPU meshes for space stations and lunar cities (`seamoon_core::structures`), one draw call each.
 
-use seamoon_core::flight::FlightSim;
+use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
 use seamoon_core::street_props::PROP_VERTEX_STRIDE;
@@ -47,17 +47,25 @@ impl GpuStructures {
         let list = all_structures();
         let dist = |i: usize| list[i].center_abs(sim.moon_center).dist(sim.cam_abs);
         self.loaded.retain(|(i, m)| {
-            let keep = dist(*i) < DRAW_DIST * 1.2;
+            let keep = dist(*i) < DRAW_DIST * 1.2 || sim.expected_structure() == Some(*i);
             if !keep {
                 m.dispose(gl);
             }
             keep
         });
-        let next = (0..list.len())
-            .filter(|i| self.loaded.iter().all(|e| e.0 != *i))
-            .map(|i| (i, dist(i)))
-            .filter(|e| e.1 < DRAW_DIST)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
+        // On an automatic flight its goal is built at the start, and nothing else while underway
+        let goal = sim.expected_structure();
+        let next = if let Some(g) = goal {
+            Some((g, 0.0)).filter(|e| self.loaded.iter().all(|l| l.0 != e.0))
+        } else if sim.mode == FlightMode::Hop {
+            None
+        } else {
+            (0..list.len())
+                .filter(|i| self.loaded.iter().all(|e| e.0 != *i))
+                .map(|i| (i, dist(i)))
+                .filter(|e| e.1 < DRAW_DIST)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        };
         let Some((i, d)) = next else { return };
         if self.loaded.len() >= MAX_LOADED {
             // Swap out the farthest only for something clearly closer
@@ -85,6 +93,9 @@ impl GpuStructures {
         for (i, m) in &self.loaded {
             let s = &all_structures()[*i];
             let c = s.center_abs(sim.moon_center);
+            if c.dist(sim.cam_abs) > DRAW_DIST * 1.2 {
+                continue;
+            }
             let sun = sim.sun_dir();
             let city = s.kind == StructureKind::MoonCity;
             let (lit, night) = if city {
@@ -102,7 +113,7 @@ impl GpuStructures {
             gl.uniform3f(self.u_offset.as_ref(), o[0], o[1], o[2]);
             let (r, u, f) = (s.right.to_f32(), s.up.to_f32(), s.fwd.to_f32());
             gl.uniform_matrix3fv_with_f32_array(self.u_axes.as_ref(), false, &[r, u, f].concat());
-            gl.uniform4f(self.u_struct.as_ref(), city as u8 as f32, s.bay_half_len as f32, lit as f32, night as f32);
+            gl.uniform4f(self.u_struct.as_ref(), city as u8 as f32, (s.bay_half_len + s.flat) as f32, lit as f32, night as f32);
             gl.uniform4f(self.u_neon.as_ref(), s.neon[0], s.neon[1], s.neon[2], shine as f32);
             m.draw(gl);
         }

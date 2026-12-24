@@ -34,6 +34,8 @@ pub struct Towns {
     u_east: Option<WebGlUniformLocation>,
     u_north: Option<WebGlUniformLocation>,
     list: Vec<Town>,
+    /// The last to go when there is no room.
+    keep: Vec<CityHubInfo>,
     pub lives: TownLives,
     /// Counts arrivals of new sheets.
     pub revision: u32,
@@ -44,7 +46,21 @@ fn key_of(h: &CityHubInfo) -> TileKey {
     TileKey { face: h.id.0, level: 11, ix: h.id.1 as u32, iy: h.id.2 as u32 }
 }
 
+/// Settlements close enough to `up` to see their map on the ground, nearest first.
+fn near_ones(up: DVec3) -> Vec<CityHubInfo> {
+    let edge = |h: &CityHubInfo| h.dir.dist(up) * R_EARTH - h.radius;
+    let mut near = known_settlements(up, 3, 1);
+    near.retain(|h| edge(h) < PICTURE_REACH);
+    near.sort_by(|a, b| edge(a).total_cmp(&edge(b)));
+    near.truncate(TOWNS);
+    near
+}
+
 impl Towns {
+    pub fn has(&self, hub: &CityHubInfo) -> bool {
+        self.list.iter().any(|t| t.hub.id == hub.id)
+    }
+
     pub fn new(gl: &GL, earth_prog: &WebGlProgram, mobile: bool) -> Result<Self, String> {
         let texture = gl.create_texture().ok_or("create town map texture failed")?;
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&texture));
@@ -66,6 +82,7 @@ impl Towns {
             u_north: at("uTownNorth"),
             texture,
             list: Vec::new(),
+            keep: Vec::new(),
             lives: TownLives::default(),
             revision: 0,
             mobile,
@@ -74,16 +91,24 @@ impl Towns {
 
     /// Fetch the sheets of the nearest settlements and bring those within sight to life.
     pub fn update(&mut self, gl: &GL, sim: &FlightSim, alt_km: f64, jobs: &mut JobQueue) -> Result<(), String> {
+        let goal = sim.outlook().and_then(|o| o.town.map(|h| (h, o.place.normalize())));
         if sim.on_moon || alt_km > 60.0 {
             self.lives.towns.clear();
+            if let Some((h, up)) = goal.filter(|g| jobs.is_async() && !self.has(&g.0)) {
+                self.keep = near_ones(up);
+                jobs.request(JobKind::Town, key_of(&h), 0);
+            }
             return Ok(());
         }
         let up = sim.cam_abs.normalize();
-        let edge = |h: &CityHubInfo| h.dir.dist(up) * R_EARTH - h.radius;
-        let mut near = known_settlements(up, 3, 1);
-        near.retain(|h| edge(h) < PICTURE_REACH);
-        near.sort_by(|a, b| edge(a).total_cmp(&edge(b)));
-        near.truncate(TOWNS);
+        let mut near = near_ones(up);
+        if let Some((h, _)) = goal {
+            // The goal comes first, the farthest of the others last
+            near.retain(|n| n.id != h.id);
+            near.truncate(TOWNS - 1);
+            near.insert(0, h);
+        }
+        self.keep.clone_from(&near);
         if let Some(h) = near.iter().find(|h| !self.list.iter().any(|t| t.hub.id == h.id)) {
             if jobs.is_async() {
                 jobs.request(JobKind::Town, key_of(h), 0);
@@ -120,7 +145,8 @@ impl Towns {
             return Ok(());
         }
         if self.list.len() == TOWNS {
-            let far = (0..TOWNS).max_by(|&a, &b| self.list[a].hub.dir.dist(up).total_cmp(&self.list[b].hub.dir.dist(up))).unwrap();
+            let kept = |t: usize| self.keep.iter().any(|h| h.id == self.list[t].hub.id);
+            let far = (0..TOWNS).max_by(|&a, &b| kept(b).cmp(&kept(a)).then(self.list[a].hub.dir.dist(up).total_cmp(&self.list[b].hub.dir.dist(up)))).unwrap();
             self.list.swap_remove(far);
         }
         let layer = (0..TOWNS).find(|l| self.list.iter().all(|t| t.layer != *l)).unwrap();

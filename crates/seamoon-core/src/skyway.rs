@@ -6,7 +6,9 @@
 //! emits just the pieces whose midpoint it owns.
 
 use crate::landmarks::LmBuilder;
+use crate::city_plan::{dir_to_tangent, LotKind};
 use crate::math::DVec3;
+use crate::neon_city::NeonLot;
 use crate::road_net::{CellRoadNetwork, CylinderCollider, RoadKind, RoadSegment};
 use crate::terrain::R_EARTH;
 use crate::tiles::{sphere_dir_to_tile_key, TileKey};
@@ -92,7 +94,7 @@ fn beside(l: &SkyLine, p: DVec3) -> (f64, f64, f64) {
 /// long-range landmark mesh (structure, piers, light strips).
 #[allow(clippy::too_many_arguments)]
 pub fn add_to_cell(
-    lines: &[SkyLine],
+    plan: &crate::city_plan::CityPlan,
     key: TileKey,
     net: &mut CellRoadNetwork,
     cell_center: DVec3,
@@ -101,7 +103,11 @@ pub fn add_to_cell(
     lights: &mut Vec<[f32; 4]>,
     piers: &mut Vec<CylinderCollider>,
 ) {
+    let lines = &plan.skyway[..];
     let (east, north, up) = (net.east, net.north, net.up);
+    let lots: Vec<NeonLot> = plan.lots().list.iter().filter(|l| l.kind != LotKind::Park).map(|l| NeonLot {
+        x: l.x, z: l.z, width: l.width, height: l.height, rot: l.rot, base_h: 0.0, arch: l.arch, roofed: false, zone: 0, seed: 0.0, drop: 0.0,
+    }).collect();
     let flat = |d: DVec3| {
         let r = d.scale(R_EARTH).sub(cell_center);
         (r.dot(east), r.dot(north))
@@ -190,20 +196,29 @@ pub fn add_to_cell(
             if (s0 / PIER_M).floor() != (along / PIER_M).floor() && clear > 4.0 {
                 let across = out;
                 let fwd = across.cross(d0).normalize();
+                let ahead = fwd.dot(p1.0.sub(p0.0)).signum();
                 let w = line.half_w[i];
                 let feet: &[f64] = if w < 5.0 { &[0.0] } else { &[-4.6, 4.6] };
+                let slope = (p1.1 - p0.1) / (along - s0);
                 for &s in feet {
-                    let c = d0.scale(R_EARTH + p0.1 - 1.2).sub(cell_center).add(across.scale(s));
-                    let (px, pz) = (c.dot(east), c.dot(north));
-                    let cd = c.add(cell_center).normalize();
-                    // Never plant a column in a street or through a deck below
-                    let through = lines.iter().enumerate().any(|(k, l)| {
-                        let (d, h, w) = beside(l, cd);
-                        k != li && d < w + 1.6 && h < p0.1
-                    });
-                    if through || !net.is_clear_of_roads(px, pz, 0.8, 0.3) {
-                        continue;
-                    }
+                    let place = |a: f64, s: f64| {
+                        let c = d0.scale(R_EARTH + p0.1 - 1.2 + slope * a).sub(cell_center).add(across.scale(s)).add(fwd.scale(a * ahead));
+                        (c, c.dot(east), c.dot(north))
+                    };
+                    // Never plant a column in a street, in a house or its doorway, or through a deck below
+                    let free = |c: DVec3, px: f64, pz: f64| {
+                        let cd = c.add(cell_center).normalize();
+                        let (x, z) = dir_to_tangent(plan.hub.dir, plan.hub.east, plan.hub.north, cd);
+                        net.is_clear_of_roads(px, pz, 0.8, 0.3)
+                            && !lots.iter().any(|l| l.hinders(x, z, 1.1))
+                            && !lines.iter().enumerate().any(|(k, l)| {
+                                let (d, h, w) = beside(l, cd);
+                                k != li && d < w + 1.6 && h < p0.1
+                            })
+                    };
+                    let sides = if s == 0.0 { [0.0, 1.8, -1.8] } else { [s, s * 0.68, s * 1.26] };
+                    let spot = [0.0, 4.0, -4.0, 8.0, -8.0, 12.0].iter().flat_map(|&a| sides.map(|s| (a, s))).map(|(a, s)| place(a, s)).find(|&(c, x, z)| free(c, x, z));
+                    let Some((c, px, pz)) = spot else { continue };
                     let mut col = LmBuilder { verts: b.verts, indices: b.indices, lights: b.lights, origin: c, right: across, up: d0, fwd };
                     col.add_box(-0.75, 0.75, -clear - 3.0, 0.0, -0.75, 0.75, steel, 0.0);
                     col.add_box(-0.8, 0.8, -clear * 0.5, -clear * 0.5 + 0.22, -0.8, 0.8, glow, 9.0);

@@ -79,6 +79,8 @@ pub struct QuadTreeLod {
     resident: HashMap<TileKey, u64>,
     morph_t: HashMap<TileKey, f32>,
     frame: u64,
+    /// Looking through the tiles for a later view (`prefetch`).
+    ahead: bool,
 }
 
 impl QuadTreeLod {
@@ -88,6 +90,7 @@ impl QuadTreeLod {
             morph_t: HashMap::with_capacity(cfg.cache_limit + 128),
             cfg,
             frame: 0,
+            ahead: false,
         }
     }
 
@@ -242,6 +245,30 @@ impl QuadTreeLod {
         }
     }
 
+    /// Tiles still missing for a view the camera will have later, most important first. Those already there are kept.
+    pub fn prefetch(&mut self, cam_body: DVec3, right: DVec3, up: DVec3, fwd: DVec3, fov_y: f64, aspect: f64, viewport_h: f64) -> Vec<(TileKey, f64)> {
+        let planes = build_frustum_planes(cam_body, right, up, fwd, fov_y, aspect);
+        let horizon_cos = ((self.cfg.radius + self.cfg.max_elev) / cam_body.len()).min(1.0);
+        let horizon_cos = if cam_body.len() > self.cfg.radius + self.cfg.max_elev { horizon_cos } else { -0.45 };
+        let proj_scale = viewport_h.min(1080.0) / (2.0 * (fov_y * 0.5).tan());
+        let (mut drawn, mut morphs, mut kept, mut missing) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.ahead = true;
+        for face in 0..6u8 {
+            self.visit(
+                TileKey { face, level: 0, ix: 0, iy: 0 }, cam_body, cam_body.normalize(), horizon_cos, &planes, None, proj_scale, 1e18, 0.0,
+                &mut drawn, &mut morphs, &mut kept, &mut missing, &mut 0, &mut 0,
+            );
+        }
+        self.ahead = false;
+        for k in drawn.iter().map(|d| &d.0).chain(&kept) {
+            if let Some(slot) = self.resident.get_mut(k) {
+                *slot = self.frame;
+            }
+        }
+        missing.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        missing
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn visit(
         &self,
@@ -311,7 +338,7 @@ impl QuadTreeLod {
         // `mote` rule: a family opens into grandchildren ONLY after its parent has finished sliding!
         // (Faster slide when >2x coarser than target so initial spawn still reaches L16 quickly!)
         let need_t = if ratio > 2.2 { 0.65 } else { 0.96 };
-        let parent_ready = key.level == 0 || cur_t >= need_t;
+        let parent_ready = key.level == 0 || self.ahead || cur_t >= need_t;
 
         let all_children_ready = parent_ready
             && key.level < self.cfg.max_level

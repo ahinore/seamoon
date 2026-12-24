@@ -9,7 +9,6 @@ use crate::neon_city::NeonLot;
 use crate::noise::hash3a;
 use crate::road_net::{tangent_to_dir, CellRoadNetwork, CylinderCollider, RoadKind, RoadSegment};
 use crate::terrain::R_EARTH;
-use crate::voxel_city::NUM_ENTERABLE_ARCHETYPES;
 use std::collections::HashMap;
 
 macro_rules! items {
@@ -639,7 +638,7 @@ struct Furnisher<'a> {
     north: DVec3,
     /// Height of the ground and distance to the nearest kerb.
     ground: &'a dyn Fn(f64, f64) -> (f64, f64),
-    segs: &'a [RoadSegment],
+    segs: Vec<RoadSegment>,
     seg_grid: HashMap<(i32, i32), Vec<u32>>,
     pads: &'a [[f64; 4]],
     taken: HashMap<(i32, i32), Vec<Hindrance>>,
@@ -685,6 +684,13 @@ impl<'a> Furnisher<'a> {
             let d = (x - s.x0 - dx * t).hypot(z - s.z0 - dz * t) - s.half_w;
             if best.is_none_or(|b| d < b.1) { Some((s.h0 + (s.h1 - s.h0) * t, d)) } else { best }
         })
+    }
+
+    /// Is this where cars drive? The outer third of a street is pavement.
+    fn in_traffic(&self, x: f64, z: f64) -> bool {
+        self.seg_grid.get(&square(x, z)).is_some_and(|v| v.iter().map(|&i| &self.segs[i as usize]).any(|s| {
+            !s.is_bridge && s.kind != RoadKind::Alley && s.dist_to_point(x, z) < s.half_w * (s.kind.asphalt_frac() + 0.04)
+        }))
     }
 
     /// Where something put down here stands.
@@ -776,9 +782,9 @@ pub fn furnish(
 ) -> Furnishing {
     let mut w = Furnisher {
         out: Furnishing::default(), raw: Vec::new(), dir, center, east: net.east, north: net.north, ground,
-        segs: &net.segments, seg_grid: HashMap::new(), pads: &net.junction_pads, taken: HashMap::new(), off_rails,
+        segs: net.segments.iter().chain(&net.beyond).copied().collect(), seg_grid: HashMap::new(), pads: &net.junction_pads, taken: HashMap::new(), off_rails,
     };
-    for (i, s) in net.segments.iter().enumerate() {
+    for (i, s) in net.segments.iter().chain(&net.beyond).enumerate() {
         let r = s.half_w + 3.0;
         let ((i0, j0), (i1, j1)) = (square(s.x0.min(s.x1) - r, s.z0.min(s.z1) - r), square(s.x0.max(s.x1) + r, s.z0.max(s.z1) + r));
         for a in i0..=i1 {
@@ -798,8 +804,7 @@ pub fn furnish(
         w.block(Hindrance { x: s.lot.x, z: s.lot.z, ax, half: [hw + 0.1, front + 0.1], r: 0.0 });
         // The steps, and room to walk out of them to the pavement
         let mid = (front + foot + 3.0) * 0.5;
-        let door: f64 = if (s.lot.arch as usize) < NUM_ENTERABLE_ARCHETYPES { 3.0 } else { 3.6 };
-        w.block(Hindrance { x: s.lot.x + az[0] * mid, z: s.lot.z + az[1] * mid, ax, half: [door.min(hw), (foot + 3.0 - front) * 0.5], r: 0.0 });
+        w.block(Hindrance { x: s.lot.x + az[0] * mid, z: s.lot.z + az[1] * mid, ax, half: [3.0f64.min(hw), (foot + 3.0 - front) * 0.5], r: 0.0 });
     }
     solids.iter().for_each(|s| w.block_circle(s.0, s.1, s.2));
     trees.iter().for_each(|t| w.block_circle(t.0, t.1, 0.7));
@@ -807,7 +812,7 @@ pub fn furnish(
     junctions(&mut w, net, mobile);
     for (i, e) in net.lot_edges.iter().enumerate() {
         if !e.is_bridge && !matches!(e.kind, RoadKind::Highway | RoadKind::Alley) && e.len() > 16.0 {
-            street(&mut w, e, i as i32, seed, mobile, zone_at, decked(i));
+            street(&mut w, net, e, i as i32, seed, mobile, zone_at, decked(i));
         }
     }
     parks.iter().enumerate().for_each(|(i, p)| park(&mut w, *p, i as i32, seed, mobile));
@@ -932,14 +937,21 @@ fn junctions(w: &mut Furnisher, net: &CellRoadNetwork, mobile: bool) {
     }
 }
 
-fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, zone_at: ZoneAt, decked: bool) {
+#[allow(clippy::too_many_arguments)]
+fn street(w: &mut Furnisher, net: &CellRoadNetwork, e: &RoadSegment, i: i32, seed: i32, mobile: bool, zone_at: ZoneAt, decked: bool) {
     let len = e.len();
     let (dx, dz) = ((e.x1 - e.x0) / len, (e.z1 - e.z0) / len);
     let main = e.kind == RoadKind::Arterial;
     // Point `s` along the street, `off` outside of its middle on one side, and the way things face there
     // (their left, -x, is the street)
-    let at = |side: f64, s: f64, off: f64| (e.x0 + dx * s + dz * side * off, e.z0 + dz * s - dx * side * off);
-    let facing = |side: f64| (dx * side, dz * side);
+    let at = |side: f64, s: f64, off: f64| {
+        let (x, z, dx, dz) = net.on_stretch(i as usize, s / len);
+        (x + dz * side * off, z - dx * side * off)
+    };
+    let facing = |side: f64, s: f64| {
+        let (_, _, dx, dz) = net.on_stretch(i as usize, s / len);
+        (dx * side, dz * side)
+    };
     let Some((_, neon)) = zone_at((e.x0 + e.x1) * 0.5, (e.z0 + e.z1) * 0.5) else { return };
     let white = PAINT[0];
 
@@ -948,14 +960,17 @@ fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, z
     let pole_side = if hash3a((e.x0 * dz - e.z0 * dx) as i32 / 40, 7, 71, seed) < 0.5 { 1.0 } else { -1.0 };
     if wired {
         let n = (len / 27.0).round().max(1.0);
-        let spots: Vec<_> = (0..=n as i32).map(|k| (k, at(pole_side, 1.0 + (len - 2.0) * k as f64 / n, e.half_w - 0.12))).collect();
+        let spots: Vec<_> = (0..=n as i32).map(|k| {
+            let s = 1.0 + (len - 2.0) * k as f64 / n;
+            (k, s, at(pole_side, s, e.half_w - 0.12))
+        }).collect();
         let mut last: Option<(f64, f64, f64)> = None;
-        for (k, (x, z)) in spots {
+        for (k, s, (x, z)) in spots {
             let end = k == n as i32;
             // The next stretch puts up the pole at its own start
             let h = w.footing(x, z);
-            if !end || w.in_junction(x, z, 9.0) {
-                w.place(Item::Pole, x, z, h, facing(pole_side), 1.0, 0.0, 1.0, white);
+            if (!end || w.in_junction(x, z, 9.0)) && !w.in_traffic(x, z) {
+                w.place(Item::Pole, x, z, h, facing(pole_side, s), 1.0, 0.0, 1.0, white);
                 w.block_circle(x, z, 0.35);
                 w.solid(Item::Pole, x, z);
             }
@@ -973,7 +988,7 @@ fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, z
             let (x, z) = at(side, len * part, e.half_w + 1.0);
             if zone_at(x, z).is_some_and(|q| q.0 != 3) && w.free(x, z, 1.9) && !w.in_junction(x, z, 3.0) && w.street(x, z).is_none_or(|q| q.1 > 0.5) {
                 let (h, r) = (w.footing(at(side, len * part, e.half_w - 0.2).0, at(side, len * part, e.half_w - 0.2).1), hash3a(i, 32, 71, seed));
-                w.place(Item::BusStop, x, z, h, facing(side), 1.0, 0.0, 1.0, PAINT[1 + (r * 8.0) as usize % 8]);
+                w.place(Item::BusStop, x, z, h, facing(side, len * part), 1.0, 0.0, 1.0, PAINT[1 + (r * 8.0) as usize % 8]);
                 w.solid(Item::Bench, x, z);
                 w.block_circle(x, z, 2.2);
                 break;
@@ -992,14 +1007,14 @@ fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, z
         }
         let (x, z) = at(side, s, e.half_w - 0.35);
         let Some((zone, _)) = zone_at(x, z) else { continue };
-        if w.in_junction(x, z, 2.0) || !w.free(x, z, 0.3) {
+        if w.in_junction(x, z, 2.0) || !w.free(x, z, 0.3) || w.in_traffic(x, z) {
             continue;
         }
         let tall = main || zone == 3;
         let it = if tall { Item::TallLamp } else { Item::StreetLamp };
-        let f = facing(side);
+        let f = facing(side, s);
         let p = w.put(it, x, z, f, 1.0, white);
-        w.light(p, x, z, (-dz * side, dx * side), if tall { 2.0 } else { 1.4 }, if tall { 7.25 } else { 5.65 }, (main || zone != 2) as i32 as f32);
+        w.light(p, x, z, (-f.1, f.0), if tall { 2.0 } else { 1.4 }, if tall { 7.25 } else { 5.65 }, (main || zone != 2) as i32 as f32);
         w.solid(it, x, z);
         w.block_circle(x, z, 0.4);
     }
@@ -1010,7 +1025,7 @@ fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, z
             let n = (len / 13.0) as i32;
             for k in 0..n {
                 let (x, z) = at(side, len * (k as f64 + 0.5) / n as f64 + 1.5, e.half_w - 0.15);
-                if zone_at(x, z).is_some_and(|q| q.0 != 3) && w.free(x, z, 1.5) && !w.in_junction(x, z, 4.0) {
+                if zone_at(x, z).is_some_and(|q| q.0 != 3) && w.free(x, z, 1.5) && !w.in_junction(x, z, 4.0) && !w.in_traffic(x, z) {
                     let v = hash3a(i, k, 81 + side as i32, seed);
                     let h = w.footing(x, z);
                     w.out.trees.push([x, z, h, 5.6 + 1.6 * v]);
@@ -1048,7 +1063,7 @@ fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, z
             });
             let Some((_, (x, z))) = spot else { continue };
             // Not on the asphalt of a side street
-            if w.street(x, z).is_some_and(|q| q.1 < -0.6) {
+            if w.in_traffic(x, z) || w.street(x, z).is_some_and(|q| q.1 < -0.6) {
                 continue;
             }
             let paint = PAINT[(r(3) * 10.0) as usize % 10];
@@ -1059,21 +1074,22 @@ fn street(w: &mut Furnisher, e: &RoadSegment, i: i32, seed: i32, mobile: bool, z
             };
             if it == Bicycle {
                 // A few of them side by side
+                let g = facing(side, s);
                 for b in 0..1 + (r(4) * 4.0) as i32 {
                     let (x, z) = at(side, s + b as f64 * 0.62, e.half_w + depth + 0.25);
                     if w.free(x, z, 0.28) && w.street(x, z).is_none_or(|q| q.1 > -0.4) {
-                        w.put(it, x, z, (dz * side, -dx * side), 1.0, PAINT[(r(5 + b) * 10.0) as usize % 10]);
+                        w.put(it, x, z, (g.1, -g.0), 1.0, PAINT[(r(5 + b) * 10.0) as usize % 10]);
                         w.block_circle(x, z, 0.28);
                     }
                 }
                 continue;
             }
-            let f = facing(side);
+            let f = facing(side, s);
             w.put(it, x, z, f, 1.0, paint);
             if it == Vending {
                 let h = w.footing(x, z);
                 let p = tangent_to_dir(w.dir, w.east, w.north, x, z).scale(R_EARTH + h).sub(w.center);
-                w.light(p, x, z, (-dz * side, dx * side), 0.65, 1.35, 8.0);
+                w.light(p, x, z, (-f.1, f.0), 0.65, 1.35, 8.0);
             }
             w.solid(it, x, z);
             w.block_circle(x, z, it.radius() + 0.25);
@@ -1257,6 +1273,54 @@ impl Furnisher<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lamps, trees, poles and whatever else stands along the streets keep off the lanes, also where these bend.
+    #[test]
+    fn nothing_stands_in_the_traffic() {
+        for (lat, lon) in [(30.7f64, -109.9f64), (44.365, -120.595), (35.0, 139.0), (0.0, -150.0)] {
+            let mid = crate::settlement::city_cell_near(lat, lon);
+            let (mut lanes, mut things) = (Vec::new(), Vec::new());
+            let mut home: Option<(DVec3, DVec3, DVec3)> = None;
+            for (dx, dy) in (-4i32..=4).flat_map(|x| (-4i32..=4).map(move |y| (x, y))) {
+                let k = crate::tiles::TileKey { ix: (mid.ix as i32 + dx) as u32, iy: (mid.iy as i32 + dy) as u32, ..mid };
+                let c = crate::scatter::build_tile_scatter(k, false).1.collider;
+                let d = c.center.normalize();
+                let (o, e, n) = *home.get_or_insert((d, c.east, c.north));
+                let at = |x: f64, z: f64| crate::city_plan::dir_to_tangent(o, e, n, tangent_to_dir(d, c.east, c.north, x, z));
+                for s in c.segments.iter().filter(|s| !s.is_bridge && s.kind != RoadKind::Alley) {
+                    let ((x0, z0), (x1, z1)) = (at(s.x0, s.z0), at(s.x1, s.z1));
+                    lanes.push(RoadSegment { x0, z0, x1, z1, ..*s });
+                }
+                for q in &c.cylinders {
+                    let (x, z) = at(q.x as f64, q.z as f64);
+                    things.push((x, z, q.base_h as f64, q.top_h as f64, q.radius));
+                }
+            }
+            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+            for (i, s) in lanes.iter().enumerate() {
+                let r = s.half_w;
+                let ((i0, j0), (i1, j1)) = (square(s.x0.min(s.x1) - r, s.z0.min(s.z1) - r), square(s.x0.max(s.x1) + r, s.z0.max(s.z1) + r));
+                for c in (i0..=i1).flat_map(|a| (j0..=j1).map(move |b| (a, b))) {
+                    grid.entry(c).or_default().push(i);
+                }
+            }
+            let mut bad = Vec::new();
+            for t in &things {
+                for s in grid.get(&square(t.0, t.1)).into_iter().flatten().map(|&i| &lanes[i]) {
+                    let d = s.dist_to_point(t.0, t.1);
+                    let h = (s.h0 + s.h1) * 0.5;
+                    if d < s.half_w * s.kind.asphalt_frac() - 0.1 && t.2 < h + 2.5 && t.3 > h + 0.4 {
+                        bad.push((t.4, t.3 - t.2, s.kind, d, t.0 as i32, t.1 as i32));
+                        break;
+                    }
+                }
+            }
+            // Towers stand at the end of their own road
+            bad.retain(|b| b.0 < 20.0);
+            println!("IN TRAFFIC {} of {} things at {lat} {lon}: {:?}", bad.len(), things.len(), &bad[..bad.len().min(14)]);
+            assert!(bad.len() * 100_000 <= things.len());
+        }
+    }
 
     #[test]
     fn every_item_has_a_small_sound_mesh() {

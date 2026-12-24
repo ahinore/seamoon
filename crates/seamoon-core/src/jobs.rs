@@ -205,6 +205,7 @@ pub fn encode_cell(b: &CellBuild) -> Vec<u8> {
     w.slice(&c.rail_barriers);
     w.slice(&c.bed.segs);
     w.slice(&c.bed.pads);
+    w.slice(&c.bed.quays);
     for m in &b.meshes {
         w.slice(&m.verts);
         w.slice(&m.indices);
@@ -241,7 +242,7 @@ pub unsafe fn decode_cell(bytes: &[u8]) -> CellBuild {
         cylinders: r.vec(),
         oriented_boxes: r.vec(),
         rail_barriers: r.vec(),
-        bed: RoadBed::of(r.vec(), r.vec(), FINE_M),
+        bed: RoadBed::of(r.vec(), r.vec(), r.vec(), FINE_M),
     };
 
     let mut meshes: [PackedMesh; 4] = Default::default();
@@ -270,6 +271,7 @@ pub fn encode_town(t: &TownSheet) -> Vec<u8> {
     w.slice(&t.lawns);
     w.slice(&t.bays);
     w.slice(&t.stations);
+    w.slice(&t.sites);
     w.slice(&t.lines);
     w.slice(&t.sky_pts);
     w.slice(&t.sky);
@@ -295,6 +297,7 @@ pub unsafe fn decode_town(bytes: &[u8]) -> TownSheet {
         lawns: r.vec(),
         bays: r.vec(),
         stations: r.vec(),
+        sites: r.vec(),
         lines: r.vec(),
         sky_pts: r.vec(),
         sky: r.vec(),

@@ -127,6 +127,8 @@ fn halton(mut index: u32, base: u32) -> f32 {
 pub const FOV_Y: f64 = std::f64::consts::FRAC_PI_3;
 
 pub struct RenderStats {
+    /// Everything is built where an automatic flight is heading.
+    pub goal_ready: bool,
     pub earth_tiles: usize,
     pub earth_tris: usize,
     pub earth_max_lvl: u8,
@@ -790,6 +792,28 @@ impl WebGlRenderer {
             }
         }
         let moon_lod_ms = (js_sys::Date::now() - t_m0) as f32;
+
+        // The place an automatic flight is heading for is built while still on the way
+        let mut goal_ready = true;
+        if let Some(o) = sim.outlook().filter(|_| self.jobs.is_async()) {
+            let (lod, kind, res) = if o.moon {
+                (&mut self.moon_lod, JobKind::Moon, self.moon_gpu.res)
+            } else {
+                (&mut self.earth_lod, JobKind::Earth, self.earth_gpu.res)
+            };
+            let missing = lod.prefetch(o.place, o.right, o.up, o.fwd, fov_y, aspect, h as f64);
+            goal_ready = missing.len() < 6;
+            for &(k, _) in missing.iter().take(24) {
+                self.jobs.request_ahead(kind, k, res);
+            }
+            if let Some(hub) = &o.town {
+                for (k, _) in self.sea_lod.prefetch(o.place, o.right, o.up, o.fwd, fov_y, aspect, h as f64).into_iter().take(4) {
+                    self.jobs.request_ahead(JobKind::Sea, k, self.sea_gpu.res);
+                }
+                goal_ready &= self.towns.has(hub);
+                goal_ready &= self.scatter.prefetch(&o, hub, &mut self.jobs) == 0;
+            }
+        }
 
         let t_e0 = js_sys::Date::now();
         let earth_plan = self.earth_lod.update_with_lookahead(
@@ -1471,6 +1495,7 @@ impl WebGlRenderer {
         self.governor.end_frame(now_end - t_frame_start, build_ms as f64, earth_built + sea_built + moon_built);
 
         Ok(RenderStats {
+            goal_ready,
             earth_tiles: earth_drawn,
             earth_tris: earth_drawn * ((self.earth_gpu.index_count as usize) / 3),
             earth_max_lvl: earth_plan.max_drawn_level,

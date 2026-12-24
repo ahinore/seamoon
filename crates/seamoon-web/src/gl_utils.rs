@@ -327,13 +327,17 @@ pub fn create_empty_vao(gl: &GL) -> Result<WebGlVertexArrayObject, String> {
     gl.create_vertex_array().ok_or_else(|| "create_vertex_array failed".into())
 }
 
-/// Letter the sign atlas with the system Japanese font: four columns of words, one word per row of 8 characters.
+/// Draw the letters of all languages, each once: `ATLAS_COLS` side by side in cells of 64 pixels. Two more rows of cells
+/// follow: the words as letter numbers (see `Atlas::table`), read by the shader texel by texel, and nothing.
 /// Mipmapped so distant signs average out instead of sparkling.
 pub fn build_sign_atlas(gl: &GL) -> Result<WebGlTexture, String> {
-    use seamoon_core::signs::{atlas_words, ATLAS_COLS, ATLAS_ROWS, MAX_LEN};
+    use seamoon_core::languages::{Shape, NARROW};
+    use seamoon_core::signs::{atlas, ATLAS_COLS};
     use wasm_bindgen::JsCast;
     const CELL: f64 = 64.0;
-    let (w, h) = (CELL * (ATLAS_COLS * MAX_LEN) as f64, CELL * ATLAS_ROWS as f64);
+    let signs = atlas();
+    let rows = signs.glyphs.len().div_ceil(ATLAS_COLS);
+    let (w, h) = (CELL * ATLAS_COLS as f64, CELL * (rows + 2) as f64);
     let err = |_| "sign atlas canvas failed".to_string();
     let doc = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     let canvas: web_sys::HtmlCanvasElement =
@@ -345,27 +349,46 @@ pub fn build_sign_atlas(gl: &GL) -> Result<WebGlTexture, String> {
     ctx.set_fill_style_str("#000");
     ctx.fill_rect(0.0, 0.0, w, h);
     ctx.set_fill_style_str("#fff");
+    ctx.set_stroke_style_str("#fff");
     ctx.set_font("bold 52px \"Yu Gothic\",\"Hiragino Kaku Gothic ProN\",\"Noto Sans CJK JP\",\"Noto Sans JP\",\"Meiryo\",sans-serif");
     ctx.set_text_align("center");
     ctx.set_text_baseline("middle");
-    for (i, (word, flat)) in atlas_words().into_iter().enumerate() {
-        let (row, first) = (i % ATLAS_ROWS, i / ATLAS_ROWS * MAX_LEN);
-        for (k, ch) in word.chars().enumerate() {
-            let col = first + k;
-            ctx.save();
-            ctx.translate((col as f64 + 0.5) * CELL, (row as f64 + 0.5) * CELL).map_err(err)?;
-            if ch == 'ー' && !flat {
-                // Vertical setting: the long-vowel bar stands upright
-                ctx.rotate(std::f64::consts::FRAC_PI_2).map_err(err)?;
+    ctx.set_line_width(11.0);
+    ctx.set_line_join("round");
+    ctx.set_line_cap("round");
+    for (i, g) in signs.glyphs.iter().enumerate() {
+        ctx.save();
+        ctx.translate((i % ATLAS_COLS) as f64 * CELL, (i / ATLAS_COLS) as f64 * CELL).map_err(err)?;
+        ctx.begin_path();
+        ctx.rect(0.0, 0.0, CELL, CELL);
+        ctx.clip();
+        // Narrow letters are drawn wide, as the sign will squeeze them
+        let wide = if g.narrow { NARROW } else { 1.0 };
+        ctx.scale(1.0 / wide, 1.0).map_err(err)?;
+        match g.shape {
+            Shape::Font { ch, upright } => {
+                ctx.translate(CELL * 0.5 * wide, CELL * 0.5).map_err(err)?;
+                if upright {
+                    // Vertical setting: the long-vowel bar stands upright
+                    ctx.rotate(std::f64::consts::FRAC_PI_2).map_err(err)?;
+                }
+                ctx.fill_text_with_max_width(&ch.to_string(), 0.0, 3.0, if g.narrow { 39.0 } else { CELL }).map_err(err)?;
             }
-            ctx.fill_text(&ch.to_string(), 0.0, 3.0).map_err(err)?;
-            ctx.restore();
+            Shape::Strokes(path) => {
+                ctx.scale(CELL / 100.0, CELL / 100.0).map_err(err)?;
+                ctx.stroke_with_path(&web_sys::Path2d::new_with_path_string(path).map_err(err)?);
+            }
         }
+        ctx.restore();
     }
     let tex = gl.create_texture().ok_or("sign atlas texture failed")?;
     gl.bind_texture(GL::TEXTURE_2D, Some(&tex));
     gl.tex_image_2d_with_u32_and_u32_and_html_canvas_element(
         GL::TEXTURE_2D, 0, GL::R8 as i32, GL::RED, GL::UNSIGNED_BYTE, &canvas,
+    ).map_err(err)?;
+    let table = signs.table();
+    gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_u8_array(
+        GL::TEXTURE_2D, 0, 0, h as i32 - CELL as i32, w as i32, (table.len() / w as usize) as i32, GL::RED, GL::UNSIGNED_BYTE, Some(&table),
     ).map_err(err)?;
     gl.generate_mipmap(GL::TEXTURE_2D);
     gl.tex_parameteri(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, GL::LINEAR_MIPMAP_LINEAR as i32);

@@ -1,7 +1,7 @@
 //! Queue between the renderer and the Web Workers that build terrain tiles and city cells.
 //! JavaScript only ferries messages; without workers the renderer builds everything itself.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use seamoon_core::jobs::{build_cell, build_tile, build_town, encode_cell, encode_tile, encode_town};
 use seamoon_core::tiles::{BodyKind, TileKey};
@@ -17,7 +17,7 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    /// Built by the second worker, delivered one per frame.
+    /// Built by the slower workers, delivered one per frame.
     fn slow(self) -> bool {
         matches!(self, JobKind::Cell | JobKind::Town)
     }
@@ -26,6 +26,7 @@ impl JobKind {
 const JOB_WORDS: usize = 6;
 /// Kept short so that priorities stay fresh while the camera moves.
 const MAX_TILES: usize = 12;
+/// For each worker that builds them.
 const MAX_CELLS: usize = 2;
 const MAX_TOWNS: usize = 1;
 const UPLOADS_PER_FRAME: usize = 5;
@@ -33,7 +34,9 @@ const UPLOADS_PER_FRAME: usize = 5;
 #[derive(Default)]
 pub struct JobQueue {
     on: bool,
-    pending: HashSet<(JobKind, TileKey)>,
+    builders: usize,
+    /// What is under way, and whether it is only needed later.
+    pending: HashMap<(JobKind, TileKey), bool>,
     outbox: Vec<u32>,
     inbox: VecDeque<(JobKind, TileKey, Vec<u8>)>,
 }
@@ -48,21 +51,41 @@ impl JobQueue {
         self.on
     }
 
-    pub fn set_async(&mut self, on: bool) {
+    /// `builders` workers build cells.
+    pub fn set_async(&mut self, on: bool, builders: usize) {
         self.on = on;
+        self.builders = builders;
         self.pending.clear();
         self.outbox.clear();
     }
 
     /// Ask for one build; ignored while it is already under way or the queue is full.
     pub fn request(&mut self, kind: JobKind, key: TileKey, res: usize) {
-        let queued = self.pending.iter().filter(|p| if kind.slow() { p.0 == kind } else { !p.0.slow() }).count();
+        let queued = self.pending.iter().filter(|(p, later)| if kind.slow() { p.0 == kind } else { !p.0.slow() && !**later }).count();
         let max = match kind {
-            JobKind::Cell => MAX_CELLS,
+            JobKind::Cell => MAX_CELLS * self.builders,
             JobKind::Town => MAX_TOWNS,
+            // What only flies past must not hold up the goal
+            _ if self.pending.values().any(|later| *later) => MAX_TILES / 3,
             _ => MAX_TILES,
         };
-        if queued < max && self.pending.insert((kind, key)) {
+        if queued < max {
+            self.push(kind, key, res, false);
+        }
+    }
+
+    /// Ask for something needed only later, next to what is needed now.
+    pub fn request_ahead(&mut self, kind: JobKind, key: TileKey, res: usize) {
+        if kind.slow() {
+            self.request(kind, key, res);
+        } else if self.pending.values().filter(|later| **later).count() < MAX_TILES {
+            self.push(kind, key, res, true);
+        }
+    }
+
+    fn push(&mut self, kind: JobKind, key: TileKey, res: usize, later: bool) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.pending.entry((kind, key)) {
+            e.insert(later);
             self.outbox.extend_from_slice(&[kind as u32, key.face as u32, key.level as u32, key.ix, key.iy, res as u32]);
         }
     }
