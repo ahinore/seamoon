@@ -160,7 +160,9 @@ impl Arc {
             return dir.scale(radius(self.moon) + h);
         }
         // Never through a mountain
-        let floor = ground(self.moon, dir) + 90.0 * smoothstep(0.0, 0.12, u);
+        // and by the end no higher above the ground than where one stops
+        let spare = 90.0 + ((self.h1 * 0.6).min(90.0) - 90.0) * smoothstep(0.45, 0.97, u);
+        let floor = ground(self.moon, dir) + spare * smoothstep(0.0, 0.12, u);
         let w = 40.0;
         let h = if u >= 1.0 {
             self.g1 + self.h1
@@ -243,6 +245,9 @@ pub struct Hop {
 
 /// Nobody is kept waiting longer than this.
 const HOLD_MAX_S: f64 = 20.0;
+
+/// Time taken to come to rest at the end.
+const SETTLE_S: f64 = 4.0;
 
 /// The view at the end of a flight, relative to the centre of the body it is on.
 #[derive(Clone, Copy, Debug)]
@@ -427,7 +432,10 @@ impl Hop {
         if wait && self.rate < 0.3 {
             self.waited += dt;
         }
-        self.t += dt * self.rate;
+        // The last metres go by ever more slowly
+        let left = self.duration - self.t;
+        let soft = if left > 0.0 { (left / (0.5 * SETTLE_S)).sqrt().clamp(0.05, 1.0) } else { 1.0 };
+        self.t += dt * self.rate * soft;
         let t = self.t.min(self.duration);
         let centre = |m: bool| if m { moon } else { DVec3::ZERO };
         let (mut pos, mut ahead, mut up) = (DVec3::ZERO, DVec3::ZERO, DVec3::Y);
@@ -531,6 +539,31 @@ mod tests {
     }
     use crate::flight::{FlightMode, FlightSim, InputState};
     use crate::settlement::city_near;
+
+    /// Places close to the ground: gently down to them, also on the very last step, and no jump on taking over.
+    #[test]
+    fn settles_softly_at_every_sight() {
+        let mut sim = FlightSim::new();
+        for (i, s) in SIGHTS.iter().enumerate() {
+            sim.teleport_earth(s.lat + if i % 2 == 0 { 3.0 } else { -14.0 }, s.lon + 4.0, 400.0, 90.0, -8.0);
+            sim.travel(Goal::Sight(i));
+            let (mut p, mut v, mut worst) = (sim.cam_abs, DVec3::ZERO, 0.0f64);
+            let (mut after, mut steps) = (0, 0);
+            while after < 30 {
+                sim.step(1.0 / 60.0, &InputState::default());
+                let now = sim.cam_abs.sub(p);
+                steps += 1;
+                // On the way down, not at the start
+                if steps > 300 && height(&sim) < s.high + 60.0 {
+                    worst = worst.max(now.sub(v).len());
+                }
+                (p, v) = (sim.cam_abs, now);
+                after += (sim.mode == FlightMode::Free) as i32;
+            }
+            assert!(worst < 0.2, "{}: jolts by {worst:.2} m", s.name);
+            assert!(sim.altitude_m < 0.0 || (height(&sim) - s.high).abs() < 5.0, "{} ends at {:.0} m", s.name, height(&sim));
+        }
+    }
 
     /// Height above the ground of the nearer body.
     fn height(sim: &FlightSim) -> f64 {

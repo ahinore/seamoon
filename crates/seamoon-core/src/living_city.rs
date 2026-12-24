@@ -30,7 +30,7 @@ pub const ACTOR_VERTEX_STRIDE: usize = 10;
 /// - `[12..16]`: `tint.rgb` (paint color) + `unused`
 pub const ACTOR_INSTANCE_STRIDE: usize = 16;
 
-pub const NUM_ACTOR_KINDS: usize = 14;
+pub const NUM_ACTOR_KINDS: usize = 17;
 
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +49,9 @@ pub enum ActorKind {
     Sailboat = 11,
     Cow = 12,
     FishingBoat = 13,
+    PlayerShip = 14,
+    PlayerSub = 15,
+    PlayerSpaceship = 16,
 }
 
 pub(crate) struct VoxelActorBuilder {
@@ -112,7 +115,7 @@ impl VoxelActorBuilder {
 
     /// Push a quad whose triangle winding is automatically verified outward-facing in `actor_vs` space!
     #[inline]
-    fn push_quad_auto(&mut self, p: [[f32; 3]; 4], n: [f32; 3], col: [f32; 3], flag: f32) {
+    pub(crate) fn push_quad_auto(&mut self, p: [[f32; 3]; 4], n: [f32; 3], col: [f32; 3], flag: f32) {
         let base = (self.verts.len() / ACTOR_VERTEX_STRIDE) as u16;
         for pt in p {
             self.verts.extend_from_slice(&[
@@ -345,8 +348,13 @@ fn build_voxel_player_airplane() -> (Vec<f32>, Vec<u16>) {
     // Accent fuselage racing stripe
     b.add_box(-0.81, 0.81, -0.05, 0.18, -4.5, 3.2, accent, -1.0);
     // Bubble Glass Fighter/Sport Cockpit Canopy
-    b.add_box(-0.56, 0.56, 0.62, 1.24, 0.3, 2.8, canopy, 0.0);
-    b.add_box(-0.46, 0.46, 0.72, 1.14, 0.5, 2.6, [0.48, 0.82, 0.96], 1.0);
+    b.add_box(-0.56, 0.56, 0.69, 1.24, 0.3, 2.8, canopy, -17.0);
+    b.add_box(-0.46, 0.46, 0.80, 1.25, 0.5, 2.6, [0.30, 0.60, 0.78], -17.0);
+    // What is under it
+    b.add_box(-0.50, 0.50, 0.68, 0.685, 0.4, 2.7, [0.05, 0.06, 0.07], 0.0);
+    b.add_box(-0.30, 0.30, 0.68, 1.12, 0.75, 0.92, dark, 0.0);
+    b.add_box(-0.44, 0.44, 0.68, 0.86, 2.15, 2.45, dark, 0.0);
+
 
     // Swept Multi-Segment Main Wings (`wingspan = 12.4 m`, `x = -6.2 .. +6.2m`)!
     b.add_box(-2.4, 2.4, -0.18, 0.14, -1.2, 1.4, white, 0.0);
@@ -508,6 +516,9 @@ pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
         build_voxel_sailboat(),
         crate::rural::build_cow(),
         crate::rural::build_fishing_boat(),
+        crate::craft_mesh::build_ship(),
+        crate::craft_mesh::build_sub(),
+        crate::craft_mesh::build_spaceship(),
     ]
 }
 

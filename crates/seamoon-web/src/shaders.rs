@@ -780,6 +780,25 @@ float tundraPolygons(float warm, float snow, float slope) {
 }
 
 
+// Towns at night from orbit: separate points of light, one at most per cell of `cell` km, the more of them the
+// denser the country is settled. `r` is their radius and `px` the size of a pixel (km): smaller ones get dimmer.
+float townDots(vec3 up, float cell, float r, float px, float settled) {
+  vec3 q = up * (6371.0 / cell);
+  vec3 c = floor(q - 0.5);
+  float wide = max(r, px * 0.75), sum = 0.0;
+  for (int i = 0; i < 8; i++) {
+    vec3 o = c + vec3(float(i & 1), float((i >> 1) & 1), float(i >> 2));
+    vec3 h = fract(sin(vec3(dot(o, vec3(127.1, 311.7, 74.7)), dot(o, vec3(269.5, 183.3, 246.1)), dot(o, vec3(113.5, 271.9, 124.6)))) * 43758.5453);
+    float size = fract(h.x * 57.31 + h.y * 13.7);
+    if (h.z > settled * 1.15) continue;
+    // On the ground, wherever in the cell it is
+    vec3 at = normalize(o + 0.2 + 0.6 * h.yzx) * (6371.0 / cell);
+    float d = distance(at, q) * cell / (wide * (0.55 + 0.9 * size));
+    sum += (0.25 + 0.75 * size * size) * exp(-d * d);
+  }
+  return sum * min(1.0, (r * r) / (px * px * 0.5625));
+}
+
 void main() {
   vec3 N0 = normalize(vNormal);
   vec3 N = N0;
@@ -1133,6 +1152,14 @@ void main() {
       vec3 ironOchre = vec3(0.44, 0.28, 0.17);
       vec3 alpineRock = mix(slateDark, graniteLit, strata);
       alpineRock = mix(alpineRock, ironOchre, smoothstep(0.68, 0.90, n64.x * 0.6 + strataB * 0.4) * 0.36);
+      if (canyonW > 0.02) {
+        // Thick beds of different stone, level all along the canyon
+        float bed = elev * 0.0125 + (n64.x - 0.5) * 0.22;
+        float id = floor(bed), h = fract(sin(id * 91.7) * 4375.5), edge = smoothstep(0.0, 0.10, fract(bed));
+        vec3 a = mix(vec3(0.50, 0.21, 0.12), vec3(0.74, 0.55, 0.38), h * h), b = vec3(fract(sin((id - 1.0) * 91.7) * 4375.5));
+        b = mix(vec3(0.50, 0.21, 0.12), vec3(0.74, 0.55, 0.38), b * b);
+        redRock = mix(redRock, mix(b, a, edge), 0.66) * (0.86 + 0.24 * strata);
+      }
       vec3 rockCol = mix(alpineRock, redRock, canyonW);
       // Moss & lichen clinging to flatter horizontal rock ledges below snowline
       float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist);
@@ -1237,6 +1264,11 @@ void main() {
   float riverMask = (elev > -4.0)
     ? smoothstep(0.34, 0.56, riverW + (n16.x - 0.5) * 0.14 * w16 + (n4.x - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.08 * w1)
     : 0.0;
+  if (riverMask > 0.0 && camAltKm < 60.0) {
+    // Water lies level: none on the face of a cliff that rises out of it
+    vec3 faceN = cross(dFdx(vWorld), dFdy(vWorld));
+    riverMask *= smoothstep(0.80, 0.93, abs(dot(faceN, up)) / max(length(faceN), 1e-9));
+  }
   normalGain *= (1.0 - riverMask);
   if (w64 > 0.002 && normalGain > 0.01) {
     vec3 g = n64.yzw  * (0.26 * w64)
@@ -1321,8 +1353,18 @@ void main() {
       // Neon districts read as magenta / cyan / amber quarters from the air, merging to gold from orbit
       vec3 district = (cMid < 0.46) ? vec3(0.10, 0.46, 0.90) : ((cMid < 0.60) ? vec3(0.85, 0.10, 0.48) : vec3(1.00, 0.56, 0.18));
       lightCol = mix(district, lightCol, smoothstep(12.0, 90.0, camAltKm));
-      float altGain = mix(0.16, 2.05, smoothstep(2.0, 65.0, camAltKm));
-      col += lightCol * pattern * nightMask * farCityLightW * altGain * (1.0 - planW);
+      float altGain = mix(0.16, 1.1, smoothstep(2.0, 65.0, camAltKm));
+      float orbit = smoothstep(60.0, 260.0, camAltKm);
+      vec3 lights = lightCol * pattern * altGain * (1.0 - orbit);
+      if (orbit > 0.0) {
+        float px = length(fwidth(up)) * 6371.0 * 0.7;
+        float u = clamp(urbanPlanetary, 0.0, 1.0);
+        float metro = townDots(up, 330.0, 17.0, px, u * 0.75);
+        float towns = townDots(up, 95.0, 5.0, px, u * 0.80);
+        lights += orbit * (vec3(1.00, 0.76, 0.42) * metro * 1.5 + vec3(1.00, 0.62, 0.27) * towns * 1.0 + vec3(1.00, 0.55, 0.22) * u * u * 0.006);
+      }
+      col += lights * nightMask * farCityLightW * (1.0 - planW);
+
     }
   }
 
@@ -1352,9 +1394,8 @@ void main() {
     float cov = evalOrbitalCloudCover(up, timeSec);
     float cloudLit = smoothstep(-0.08, 0.18, sunH) * max(dot(up, sunDir), 0.0);
     vec3 cloudCol = vec3(0.95, 0.97, 1.0) * (sunIrrad * cloudLit * 1.1 + skyMs * 0.35 * dayAmt);
-    // Thin cloud tops above glowing night metropolises catch a subtle warm city underglow!
-    float nightC = smoothstep(0.06, -0.10, sunH);
-    cloudCol += vec3(1.00, 0.68, 0.28) * urbanPlanetary * nightC * (0.42 * (1.0 - cov * 0.5));
+    // At night only the Moon shows them, faintly
+    cloudCol += NIGHT_AMB * 0.9 * (1.0 - dayAmt);
     col = mix(col, cloudCol, cov * spaceCloudW * 0.82);
   }
 
@@ -1413,6 +1454,7 @@ vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, 
 /// Shared swell model. `uWave[i] = (k.xyz, phase)`; amplitudes in metres for a moderate sea.
 const SEA_WAVE_GLSL: &str = r#"
 uniform vec4 uWave[8];
+// As in `waves.rs`
 const float WAVE_AMP[8] = float[8](0.44, 0.31, 0.24, 0.16, 0.095, 0.058, 0.034, 0.018);
 const float WAVE_LEN[8] = float[8](96.0, 61.0, 41.0, 27.0, 17.0, 11.0, 7.0, 4.3);
 
@@ -1481,6 +1523,7 @@ pub fn sea_fs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
+         uniform vec4 uWake;\nuniform vec4 uWakeDir;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin float vDepth;\nin float vRiver;\nin float vPxPerM;\nin vec3 vBase;\nin float vLift;\n\
          out vec4 fragColor;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{RIVER_WATER_GLSL}\n{SEA_WAVE_GLSL}\n{}",
@@ -1662,6 +1705,22 @@ void main() {
     // Froth has relief: thick clots stay white, thin sheets let the water tint through
     vec3 froth = foamLit * mix(vec3(0.62, 0.74, 0.76), vec3(1.0), smoothstep(0.30, 0.85, n2 * 0.6 + n1 * 0.4));
     col = mix(col, froth, clamp(foam, 0.0, 0.94) * shoreVis);
+  }
+  if (uWake.w > 1.0) {
+    // Wake of the player's ship: churned water behind the stern, and a wave to either side of it
+    vec3 q = vWorld - uWake.xyz;
+    float back = -dot(q, uWakeDir.xyz), way = back - 6.0;
+    float sideW = dot(q, normalize(cross(uWakeDir.xyz, up))) + 0.5 * uWakeDir.w * back * abs(back);
+    float power = min(uWake.w / 16.0, 1.0);
+    if (back > -8.0 && back < 260.0 && abs(sideW) < 70.0) {
+      float n = pNoise3Grad(detailP * 0.5 + vec3(timeSec * 0.12), 2048.0).x * 0.6 + pNoise3Grad(detailP * 1.0, 4096.0).x * 0.4;
+      float mid = step(0.0, way) * (1.0 - smoothstep(1.5 + way * 0.03, 2.6 + way * 0.06, abs(sideW))) * exp(-max(way, 0.0) / 55.0);
+      float arm = abs(sideW) - (0.4 + max(back + 8.0, 0.0) * 0.26), wide = 0.45 + max(back, 0.0) * 0.022;
+      float arms = exp(-arm * arm / (wide * wide)) * exp(-max(back, 0.0) / 48.0) * 0.8;
+      float churn = max(mid, arms) * power;
+      col = mix(col, foamLit, clamp(churn * smoothstep(0.66 - churn * 0.42, 0.98 - churn * 0.30, n + 0.10), 0.0, 0.86));
+      crestFoam = max(crestFoam, churn * 0.5);
+    }
   }
   if (crestFoam > 0.01) {
     float cn = pNoise3Grad(detailP * (1.0 / 4.0) + vec3(timeSec * 0.07), 1024.0).x * 0.6 + pNoise3Grad(detailP * 1.0, 4096.0).x * 0.4;
@@ -3649,6 +3708,64 @@ vec3 personColour(vec3 enc, float code, vec3 top) {
 }
 "#;
 
+/// Moving parts of the player's vehicles, and how they fold up to become another one.
+const CRAFT_GLSL: &str = r#"
+// Turn in the plane of up and ahead around a hinge
+void nod(inout vec3 p, inout vec3 n, vec2 hinge, float a) {
+  float c = cos(a), s = sin(a);
+  vec2 r = p.yz - hinge;
+  p.yz = hinge + vec2(r.x * c + r.y * s, r.y * c - r.x * s);
+  n.yz = vec2(n.y * c + n.z * s, n.z * c - n.y * s);
+}
+
+// `pack` holds how far the door is open (0..100) + 128 times the legs (0..100), and turns of the propeller behind the
+// point; for the car the door comes on top of its wheels
+void craftPart(inout vec3 p, inout vec3 n, float flag, float pack) {
+  float door = mod(floor(pack), 128.0) * 0.01, legs = floor(pack / 128.0) * 0.01;
+  if (flag > -13.5) {
+    float a = fract(pack) * 6.2831853, c = cos(a), s = sin(a);
+    p.xy = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+    n.xy = vec2(n.x * c - n.y * s, n.x * s + n.y * c);
+  } else if (flag > -14.5) {
+    p.y = mix(-0.30 + (p.y + 0.4) * 0.05, p.y, legs);
+    p.xz *= mix(0.9, 1.0, legs);
+  } else if (flag > -15.5) nod(p, n, vec2(-0.62, -1.80), mix(-0.125, 0.555, door));
+  else if (flag > -16.5) {
+    float a = floor(pack / 4096.0) / 15.0 * 1.15, c = cos(a), s = sin(a);
+    vec2 r = p.xz - vec2(0.93, 0.62);
+    p.xz = vec2(0.93, 0.62) + vec2(r.x * c - r.y * s, r.y * c + r.x * s);
+    n.xz = vec2(n.x * c - n.z * s, n.z * c + n.x * s);
+  } else if (flag > -17.5) nod(p, n, vec2(0.69, 0.30), door * 0.95);
+  else if (flag > -18.5) p.x += door * 0.93;
+  else nod(p, n, vec2(3.42, 1.25), door * -1.9);
+}
+
+// `code` = 10 x number of the vehicle (1 car .. 5 spaceship) + how far it is unfolded. At 0 all of them are the same
+// compact body; from there first the length grows, then the height, then everything that sticks out.
+float craftFold(inout vec3 p, vec3 n, float code) {
+  const vec4 SIZE[5] = vec4[5](vec4(1.10, 0.80, 2.35, 0.82), vec4(6.2, 1.2, 5.8, 0.10), vec4(2.3, 2.6, 8.4, 1.6), vec4(2.4, 2.4, 8.6, 0.3), vec4(5.2, 1.9, 7.2, 0.3));
+  const vec3 CORE = vec3(1.3, 0.85, 3.3);
+  int k = clamp(int(code * 0.1) - 1, 0, 4);
+  float m = fract(code * 0.1) * 10.0;
+  m = clamp(m, 0.0, 1.0);
+  vec4 z = SIZE[k];
+  float mid = k == 0 ? 0.82 : 0.0;
+  vec3 far = min(abs(p - vec3(0.0, z.w, 0.0)) / z.xyz, 1.0);
+  float grow = smoothstep(0.0, 0.62, m);
+  float tall = smoothstep(0.12 + 0.22 * far.z, 0.62 + 0.22 * far.z, m);
+  float wide = smoothstep(0.18 + 0.30 * far.x, 0.66 + 0.32 * far.x, m);
+  vec3 q = p;
+  q.z *= mix(min(CORE.z / z.z, 1.0), 1.0, grow);
+  q.x *= mix(min(CORE.x / z.x, 1.0), 1.0, wide);
+  q.y = mix(mid + (p.y - z.w) * min(CORE.y / z.y, 1.0), p.y, tall);
+  // The panels come apart meanwhile
+  float busy = sin(m * 3.1415926);
+  float which = fract(sin(dot(floor(p * 0.9) + n * 3.0, vec3(12.99, 78.23, 37.72))) * 43758.5);
+  p = q + n * busy * 0.16 * which;
+  return busy;
+}
+"#;
+
 /// Instanced Living-City & 3rd-Person Voxel Actor Vertex Shader (Cars, Buses, Trucks, Trains, Pedestrians, Player Buggy & Airplane).
 pub fn actor_vs() -> String {
     format!(
@@ -3664,7 +3781,7 @@ pub fn actor_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColFlag;\nout float vPhase;\nout float vMorphGlow;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PERSON_GLSL}\n{OVER_GROUND_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PERSON_GLSL}\n{CRAFT_GLSL}\n{OVER_GROUND_GLSL}\n{}",
         r#"
 void main() {
   vec3 fwd = normalize(iFwdPhase.xyz);
@@ -3686,6 +3803,8 @@ void main() {
   // PlayerBuggy spinning/steering wheels (`flag = -4..-7`), and walking/sitting citizens (`flag = -2 / -3`)!
   if (person) {
     lp = personPose(lp, ln, flag, iUpPad.w, iTintPad.w, iFwdPhase.w, uPlanetUpTime.w);
+  } else if (flag < -12.5) {
+    craftPart(lp, ln, flag, iTintPad.w);
   } else if (flag < -10.5) {
     float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
     float slideDir = (flag < -11.5) ? 1.0 : -1.0;
@@ -3721,7 +3840,7 @@ void main() {
     ln = vec3(ln.x, ln.y * cs - ln.z * sn, ln.y * sn + ln.z * cs);
     // 2. Steer Front-Left (-4) & Front-Right (-5) wheels around kingpin (+Y) matching steering angle!
     if (flag > -5.5) {
-      float steerNorm = floor(wheelPack) / 4095.0;
+      float steerNorm = mod(floor(wheelPack), 4096.0) / 4095.0;
       float steerAng = (steerNorm * 2.0 - 1.0) * 0.70;
       float cy = cos(steerAng), sy = sin(steerAng);
       rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
@@ -3733,7 +3852,9 @@ void main() {
   // Smooth GPU-animated 3D Buggy <-> Airplane mechanical transformation (`iUpPad.w`)!
   float morph = flag < -19.5 ? 0.0 : iUpPad.w;
   float morphGlow = 0.0;
-  if (morph > 0.001) {
+  if (morph > 9.5) {
+    morphGlow = craftFold(lp, ln, morph);
+  } else if (morph > 0.001) {
     // PlayerAirplane unfolding from Buggy hull (`m = 0 -> folded`, `m = 1 -> full swept jet`)
     float m = clamp(morph, 0.0, 1.0);
     float wOpen = smoothstep(0.14, 0.94, m);
@@ -3782,13 +3903,13 @@ void main() {
   vec3 col = aColFlag.rgb;
   if (person) {
     col = personColour(aColFlag.rgb, iUpPad.w, iTintPad.rgb);
-  } else if (flag < -0.5 && flag > -1.5) {
+  } else if (flag < -0.5 && flag > -1.5 || flag < -15.5 && flag > -16.5 && col.r > 0.99) {
     col *= iTintPad.rgb; // painted car/bus/truck/train/jacket/animal/hull body!
   } else if (flag < -7.5 && flag > -9.5 && abs(aPos.x) < 0.85) {
     col *= iTintPad.rgb; // bird inner-wing plumage tint (dark wingtips stay crisp)!
   } else if (flag < -9.5 && flag > -10.5 && aPos.y < 0.96) {
     col *= iTintPad.rgb; // hinged car door lower painted panel!
-  } else if (flag < -10.5 && aPos.y >= 1.24 && aPos.y <= 1.74) {
+  } else if (flag < -10.5 && flag > -12.5 && aPos.y >= 1.24 && aPos.y <= 1.74) {
     col *= iTintPad.rgb; // sliding train/bus door livery stripe!
   }
 
@@ -4136,6 +4257,82 @@ void main() {
     )
 }
 
+/// The sheet of a waterfall; `aFlow` = metres across, seconds fallen, share of the pool.
+pub fn falls_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec3 aOut;\nlayout(location = 2) in vec3 aFlow;\n\
+         {FRAME_UBO_GLSL}\nuniform vec3 uRel;\nuniform sampler2D uTransmittanceLut;\nuniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vOut;\nout vec3 vFlow;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 p = aPos + uRel;
+  float dist = distance(p, uCamPosAlt.xyz);
+  // Far off the ground is drawn coarser and the edge less steep: stay in front of it
+  p += aOut * min(dist * 0.005, 70.0) * smoothstep(300.0, 1500.0, dist) * step(0.0, aFlow.y);
+  vec3 up = uPlanetUpTime.xyz, sunDir = uSunDirInt.xyz;
+  float km = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(km, 0.01)) + (p - uCamPosAlt.xyz) * 0.001;
+  float r = max(length(roKm), ATMO_RE + 0.01), sunH = dot(up, sunDir), day = smoothstep(-0.14, 0.14, sunH);
+  float cloud = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, km);
+  vSunLit = sampleTransmittance(uTransmittanceLut, r, sunH) * uSunDirInt.w * 0.135 * cloud;
+  vAmbSky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  vWorld = p;
+  vOut = aOut;
+  vFlow = aFlow;
+  gl_Position = uViewProj * vec4(p, 1.0);
+}
+"#
+    )
+}
+
+pub fn falls_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vOut;\nin vec3 vFlow;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nout vec4 fragColor;\n{}",
+        r#"
+float fh(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+float fn(vec2 p) {
+  vec2 i = floor(p), f = p - i;
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(fh(i), fh(i + vec2(1, 0)), f.x), mix(fh(i + vec2(0, 1)), fh(i + vec2(1, 1)), f.x), f.y);
+}
+void main() {
+  float t = uPlanetUpTime.w, x = vFlow.x, fall = vFlow.y, pool = vFlow.z;
+  vec3 up = uPlanetUpTime.xyz, sun = uSunDirInt.xyz;
+  float dist = distance(vWorld, uCamPosAlt.xyz), fine = 1.0 - smoothstep(300.0, 1600.0, dist);
+  // Threads that keep their place in the falling water: they run with the time it left the edge
+  float left = fall - t;
+  float a = fn(vec2(x * 0.11, left * 1.1)), b = fn(vec2(x * 0.42 + 7.0, left * 2.3)), c = mix(0.5, fn(vec2(x * 1.7, left * 5.0)), fine);
+  float thread = a * 0.42 + b * 0.36 + c * 0.22;
+  float torn = smoothstep(0.1, 3.4, max(fall, 0.0));
+  float white = clamp(smoothstep(0.60 - 0.42 * torn, 0.86 - 0.28 * torn, thread) + 0.25 * torn, 0.0, 1.0);
+  // Through the lip the light shines green
+  white *= smoothstep(-0.05, 0.35, fall);
+  vec3 water = mix(vec3(0.018, 0.085, 0.130), vec3(0.08, 0.34, 0.33), smoothstep(-0.35, 0.45, fall) * (1.0 - 0.7 * torn));
+  float alpha = 1.0;
+  vec3 N = normalize(vOut + up * 0.35);
+  if (pool > 0.0) {
+    // Boiling foam that breaks up on its way out
+    float f = fn(vec2(x * 0.16, pool * 9.0 - t * 0.55)) * 0.6 + fn(vec2(x * 0.6, pool * 34.0 - t * 1.6)) * 0.4;
+    white = 0.92;
+    alpha = smoothstep(pool - 0.28, pool + 0.12, f + 0.18);
+    N = up;
+  } else if (fall < 0.0) {
+    alpha = smoothstep(-0.8, -0.1, fall);
+    N = up;
+  }
+  if (fall < 0.6) alpha *= smoothstep(560.0, 530.0, abs(x));
+  if (alpha < 0.999 && fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) >= alpha) discard;
+  vec3 albedo = mix(water, vec3(0.90, 0.94, 0.96), white) * (0.80 + 0.32 * thread);
+  float sunVis = dot(up, sun) > -0.02 && dist < 700.0 ? sampleSunShadow(vWorld, N, sun) : 1.0;
+  float lit = 0.30 + 0.70 * clamp(dot(N, sun) * 0.7 + 0.3, 0.0, 1.0);
+  fragColor = vec4(albedo * (vSunLit * lit * sunVis + vAmbSky * 0.9), 1.0);
+}
+"#
+    )
+}
+
 pub fn wild_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{DEEP_GLSL}\n\
@@ -4247,6 +4444,8 @@ void main() {
       p += up * (0.35 + 2.6 * q.x * q.x + 0.3 * wob.x - uKind.w);
     }
     float d = length(p), edge = 1.0 - smoothstep(box * 0.36, box * 0.5, d);
+    // Petals, leaves and pollen come from the trees: none of them above the crowns
+    if (kind == 4 || kind == 5 || kind == 10) edge *= 1.0 - smoothstep(4.5, 9.0, uKind.w + dot(p, up));
     p += cam;
     if (kind == 1) {
       vec3 v = normalize(vel);
@@ -4322,6 +4521,13 @@ void main() {
       size = s * (0.035 + 0.22 * life);
       a = smoothstep(0.0, 0.06, life) * (1.0 - life) * 0.75;
       col = vec4(vec3(0.004, 0.004, 0.005) + diverLamp(p, normalize(cam - p)) * 0.035 + vec3(0.7, 0.14, 0.02) * exp(-life * 26.0) * 0.6, 1.0);
+    } else if (kind == 24) {
+      // Spray over the pool of a waterfall
+      float life = fract(id / n + t * 0.045 + r.w);
+      p = foot + up * (4.0 + life * (55.0 + 75.0 * r.y)) + wind * (life * life * 60.0) + (r.xyz - 0.5) * vec3(120.0, 26.0, 120.0);
+      size = 16.0 + 48.0 * life;
+      a = smoothstep(0.0, 0.12, life) * (1.0 - life) * 0.55;
+      col = vec4(light * 1.05, 1.0);
     } else {
       // Lava bombs
       float cyc = t * 0.16 + r.w;
@@ -5963,7 +6169,7 @@ pub fn shadow_actor_vs() -> String {
          layout(location = 5) in vec4 iUpPad;\n\
          layout(location = 6) in vec4 iTintPad;\n\
          {FRAME_UBO_GLSL}\n\
-         uniform mat4 uLightVP;\n{PERSON_GLSL}\n{}",
+         uniform mat4 uLightVP;\n{PERSON_GLSL}\n{CRAFT_GLSL}\n{}",
         r#"
 void main() {
   if (aColFlag.a < -19.5 && !personPart(aColFlag.g, iUpPad.w)) {
@@ -5977,9 +6183,11 @@ void main() {
 
   vec3 lp = aPos;
   float flag = aColFlag.a;
+  vec3 ln = vec3(0.0);
   if (flag < -19.5) {
-    vec3 ln = vec3(0.0);
     lp = personPose(lp, ln, flag, iUpPad.w, iTintPad.w, iFwdPhase.w, uPlanetUpTime.w);
+  } else if (flag < -12.5) {
+    craftPart(lp, ln, flag, iTintPad.w);
   } else if (flag < -10.5) {
     float doorOpen = clamp(iTintPad.w, 0.0, 1.0);
     float slideDir = (flag < -11.5) ? 1.0 : -1.0;
@@ -6010,7 +6218,7 @@ void main() {
     float cs = cos(spinAng), sn = sin(spinAng);
     rel = vec3(rel.x, rel.y * cs - rel.z * sn, rel.y * sn + rel.z * cs);
     if (flag > -5.5) {
-      float steerNorm = floor(wheelPack) / 4095.0;
+      float steerNorm = mod(floor(wheelPack), 4096.0) / 4095.0;
       float steerAng = (steerNorm * 2.0 - 1.0) * 0.70;
       float cy = cos(steerAng), sy = sin(steerAng);
       rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
@@ -6019,7 +6227,9 @@ void main() {
   }
 
   float morph = flag < -19.5 ? 0.0 : iUpPad.w;
-  if (morph > 0.001) {
+  if (morph > 9.5) {
+    craftFold(lp, vec3(0.0), morph);
+  } else if (morph > 0.001) {
     float m = clamp(morph, 0.0, 1.0);
     float wOpen = smoothstep(0.14, 0.94, m);
     float tOpen = smoothstep(0.22, 0.98, m);

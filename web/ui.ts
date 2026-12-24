@@ -2,7 +2,7 @@ import type { SeamoonEngine } from './pkg/seamoon_web.js';
 import type { NavMapOverlay } from './navMap';
 
 /** `FlightMode` in the engine. */
-export const MODE = { fly: 0, plane: 1, buggy: 2, voyage: 3, walk: 4, hop: 5 } as const;
+export const MODE = { fly: 0, plane: 1, buggy: 2, voyage: 3, walk: 4, hop: 5, ship: 6, sub: 7, space: 8 } as const;
 const TIERS = ['村', '小都市', '中都市', '大都市'];
 /** Numbers per place in `places`. */
 const PLACE_ROW = 4;
@@ -54,21 +54,30 @@ const distance = (km: number) => (km >= 100_000 ? `${(km / 10_000).toFixed(1)}�
 
 const HELP: Record<number, [string, string][]> = {
   [MODE.fly]: [['W A S D', '前後左右に移動'], ['E / Q', '上昇・下降'], ['Shift', '加速'], ['ホイール', '速さの倍率'], ['Z / X', '傾ける'], ['クリック', 'マウスで見回す(Escで解除)']],
-  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ・段差を登る'], ['O', '車やバスに乗る・座る・降りる'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)'], ['ホイール , .', 'カメラの距離']],
+  [MODE.walk]: [['W A S D', '歩く'], ['Shift', '走る'], ['Space', 'ジャンプ・段差を登る'], ['O', '近くの乗り物に乗る・座る・降りる'], ['E / Q', '左右を向く'], ['クリック', 'マウスで見回す(Escで解除)'], ['ホイール , .', 'カメラの距離']],
   [MODE.buggy]: [['W / S', 'アクセル・ブレーキと後退'], ['A / D', 'ハンドル'], ['Space', 'ドリフト'], ['Shift', 'ターボ'], ['ホイール , .', 'カメラの距離']],
   [MODE.plane]: [['W / S', '機首を下げる・上げる'], ['A / D', '傾けて旋回'], ['E / Q', '推力を増やす・減らす'], ['Z / X', 'ラダー'], ['Shift', 'アフターバーナー'], ['ホイール , .', 'カメラの距離']],
+  [MODE.ship]: [['W / S', '前進・後退'], ['A / D', '舵'], ['Shift', 'ターボ'], ['Space', '止まる'], ['マウス', 'まわりを見る'], ['ホイール , .', 'カメラの距離']],
+  [MODE.sub]: [['W / S', '前進・後退'], ['A / D', '舵'], ['E / Q', '浮上・潜航'], ['Shift', '全速'], ['Space', '止まる'], ['マウス', 'まわりを見る'], ['ホイール , .', 'カメラの距離']],
+  [MODE.space]: [['W / S', '推力を増やす・減らす'], ['A / D', '左右に旋回'], ['マウス', '機首の向き'], ['E / Q', '上昇・下降と着陸'], ['Z / X', '傾ける'], ['Shift', 'ブースト'], ['Space', '止まる'], ['ホイール , .', 'カメラの距離']],
 };
 const TOUCH_HELP: Record<number, [string, string][]> = {
   [MODE.fly]: [['左の円', '前後左右に移動'], ['画面をなぞる', '見回す'], ['右のボタン', '上昇・下降・加速']],
   [MODE.walk]: [['左の円', '歩く'], ['画面をなぞる', '見回す'], ['右のボタン', 'ジャンプ・走る'], ['下に出るボタン', '乗る・座る・降りる'], ['2本指でつまむ', 'カメラの距離']],
   [MODE.buggy]: [['左の円', 'アクセルとハンドル'], ['右のボタン', 'ドリフト・ブレーキ・ターボ'], ['2本指でつまむ', 'カメラの距離']],
   [MODE.plane]: [['左の円', '機首の上下と旋回'], ['右のボタン', '推力・アフターバーナー'], ['2本指でつまむ', 'カメラの距離']],
+  [MODE.ship]: [['左の円', '前進・後退と舵'], ['右のボタン', '止まる・ターボ'], ['画面をなぞる', 'まわりを見る'], ['2本指でつまむ', 'カメラの距離']],
+  [MODE.sub]: [['左の円', '前進・後退と舵'], ['右のボタン', '浮上・潜航・全速'], ['画面をなぞる', 'まわりを見る'], ['2本指でつまむ', 'カメラの距離']],
+  [MODE.space]: [['左の円', '推力と旋回'], ['画面をなぞる', '機首の向き'], ['右のボタン', '上昇・下降・傾き・ブースト'], ['2本指でつまむ', 'カメラの距離']],
 };
 const HINT: Record<number, string> = {
   [MODE.fly]: 'WASD 移動 ・ E/Q 上昇下降 ・ Shift 加速 ・ クリックで見回す',
   [MODE.walk]: 'WASD 歩く ・ Shift 走る ・ Space ジャンプ ・ 電車は開いたドアから乗れます',
   [MODE.buggy]: 'W アクセル ・ S ブレーキ ・ A/D ハンドル ・ Space ドリフト ・ Shift ターボ',
   [MODE.plane]: 'W/S 機首 ・ A/D 旋回 ・ E/Q 推力 ・ Shift アフターバーナー',
+  [MODE.ship]: 'W/S 前進・後退 ・ A/D 舵 ・ Shift ターボ ・ Space 止まる',
+  [MODE.sub]: 'W/S 前進・後退 ・ A/D 舵 ・ E 浮上 ・ Q 潜航 ・ Space 止まる',
+  [MODE.space]: 'W/S 推力 ・ A/D 旋回 ・ マウス 機首 ・ E/Q 上昇下降 ・ Shift ブースト ・ Space 止まる',
 };
 
 /** Menu, mode buttons, list of destinations and the banner shown on the way to one. */
@@ -173,19 +182,16 @@ export class Ui {
 
   private setMode(m: number) {
     const { engine } = this.host;
-    const now = engine.mode_id();
-    if (m === now || this.travelling) return;
-    if (m === MODE.fly) this.leave(now);
-    else if (m === MODE.walk) engine.toggle_walk();
-    else if (m === MODE.buggy) engine.toggle_buggy();
-    else engine.toggle_cruise();
+    if (m !== engine.mode_id() && !this.travelling) engine.go(m);
   }
 
-  private leave(now: number) {
-    const { engine } = this.host;
-    if (now === MODE.plane) engine.toggle_cruise();
-    else if (now === MODE.buggy) engine.toggle_buggy();
-    else if (now === MODE.walk) engine.toggle_walk();
+  /** The craft that shares most with the one in use: land and air, on and under water. */
+  private transform() {
+    const other: Record<number, number> = {
+      [MODE.buggy]: MODE.plane, [MODE.plane]: MODE.buggy, [MODE.ship]: MODE.sub, [MODE.sub]: MODE.ship, [MODE.space]: MODE.plane,
+    };
+    const to = other[this.host.engine.mode_id()];
+    if (to !== undefined) this.setMode(to);
   }
 
   private buildMenu() {
@@ -211,11 +217,14 @@ export class Ui {
         { label: '月面都市', key: 'K', code: 'KeyK', choices: [{ label: '次へ飛ぶ', run: away(() => e.fly_to_next_structure(true)) }] },
       ]],
       ['乗り物', [
-        { label: '歩く', key: 'R', code: 'KeyR', choices: [{ label: '歩く', on: () => e.mode_id() === MODE.walk, run: swap(MODE.walk) }] },
-        { label: '車やバスに乗る・降りる', key: 'O', code: 'KeyO', choices: [{ label: '乗る・座る・降りる', run: () => this.ride() }] },
+        { label: '歩く・降りる', key: 'R', code: 'KeyR', choices: [{ label: '歩く', on: () => e.mode_id() === MODE.walk, run: swap(MODE.walk) }] },
+        { label: '近くの乗り物に乗る・降りる', key: 'O', code: 'KeyO', choices: [{ label: '乗る・座る・降りる', run: () => this.ride() }] },
         { label: '車', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
         { label: '飛行機', key: 'C', code: 'KeyC', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.plane, run: swap(MODE.plane) }] },
-        { label: '車と飛行機を切り替え', key: 'G', code: 'KeyG', choices: [{ label: '変形', run: () => { if (!this.travelling) e.transform_craft(); } }] },
+        { label: '船', key: '5', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.ship, run: swap(MODE.ship) }] },
+        { label: '潜水艦', key: '6', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.sub, run: swap(MODE.sub) }] },
+        { label: '宇宙船', key: '7', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.space, run: swap(MODE.space) }] },
+        { label: '対になる乗り物へ変形', key: 'G', code: 'KeyG', choices: [{ label: '変形', run: () => this.transform() }] },
         { label: '自由飛行の速さ', key: 'ホイール', choices: [
           { label: '半分', run: () => e.adjust_speed_mult(0.5) },
           { label: '2倍', run: () => e.adjust_speed_mult(2) },
@@ -288,6 +297,13 @@ export class Ui {
     }
     if (code === 'Comma' || code === 'Period') {
       this.zoomBy(code === 'Comma' ? 0.8 : 1.25);
+      this.sync();
+      return true;
+    }
+    // Digits stand for the buttons at the top, from the left
+    const n = /^(?:Digit|Numpad)([1-7])$/.exec(code);
+    if (n) {
+      this.setMode([MODE.fly, MODE.walk, MODE.buggy, MODE.plane, MODE.ship, MODE.sub, MODE.space][Number(n[1]) - 1]);
       this.sync();
       return true;
     }
@@ -463,6 +479,11 @@ export class Ui {
       $('banner-text').textContent = arrived && done ? `${done[1]}に着きました` : '移動を止めました';
       this.bannerUntil = now + 4000;
     }
+    const notice = this.travelling ? '' : engine.notice();
+    if (notice) {
+      $('banner-text').textContent = notice;
+      this.bannerUntil = now + 300;
+    }
     $('banner').hidden = now > this.bannerUntil;
     $('banner-stop').hidden = !this.travelling;
     const ride = mode === MODE.walk ? engine.ride_label() : '';
@@ -478,10 +499,12 @@ export class Ui {
     const names: Record<string, string[]> = {
       [MODE.fly]: ['上昇', '下降', '加速'], [MODE.plane]: ['推力 +', '推力 −', '全開'],
       [MODE.buggy]: ['ドリフト', 'ブレーキ', 'ターボ'], [MODE.walk]: ['ジャンプ', '', '走る'],
+      [MODE.ship]: ['止まる', '', 'ターボ'], [MODE.sub]: ['浮上', '潜航', '全速'], [MODE.space]: ['上昇', '下降', 'ブースト'],
     };
     const [up, down, boost] = names[known];
     $('act-up').textContent = up;
     $('act-down').textContent = down;
     $('act-boost').textContent = boost;
+    $('act-speed').textContent = known === MODE.fly ? '速さ 2倍' : '止まる';
   }
 }

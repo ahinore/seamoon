@@ -142,10 +142,10 @@ async function boot() {
   }
   if (params.has('dbg')) (window as unknown as { sm: unknown }).sm = engine;
   if (params.has('wx')) engine.set_weather(nth('wx'));
-  if (params.get('mode') === 'cruise') engine.toggle_cruise();
-  else if (params.get('mode') === 'buggy') engine.toggle_buggy();
-  else if (params.get('mode') === 'walk') engine.toggle_walk();
-  else if (params.get('mode') === 'voyage') engine.toggle_voyage();
+  const start: Record<string, number> = { cruise: MODE.plane, buggy: MODE.buggy, walk: MODE.walk, ship: MODE.ship, sub: MODE.sub, space: MODE.space };
+  const wish = params.get('mode') ?? '';
+  if (start[wish] !== undefined) engine.go(start[wish]);
+  else if (wish === 'voyage') engine.toggle_voyage();
 
   window.addEventListener('resize', () => applyCanvasSize(engine));
 
@@ -157,6 +157,7 @@ async function boot() {
   let touchUp = false;
   let touchDown = false;
   let touchBoost = false;
+  let touchHalt = false;
   let touchRoll = 0;
 
   const ui = new Ui({
@@ -197,7 +198,7 @@ async function boot() {
   });
 
   // Seen from behind a craft or a walker, the wheel moves the camera; flying freely, it sets the speed
-  const chasing = () => engine.third_person() && ([MODE.walk, MODE.buggy, MODE.plane] as number[]).includes(engine.mode_id());
+  const chasing = () => engine.third_person() && engine.mode_id() !== MODE.fly;
   window.addEventListener('wheel', (e) => {
     if (inPanel(e) || e.deltaY === 0) return;
     if (chasing()) ui.zoomBy(Math.exp(Math.max(-1, Math.min(1, e.deltaY / 100)) * 0.13));
@@ -306,7 +307,8 @@ async function boot() {
   bindHold('act-boost', (v) => { touchBoost = v; });
   bindHold('act-roll-l', (v) => { touchRoll = v ? -1 : 0; });
   bindHold('act-roll-r', (v) => { touchRoll = v ? 1 : 0; });
-  document.getElementById('act-speed')!.addEventListener('click', () => engine.adjust_speed_mult(2.0));
+  document.getElementById('act-speed')!.addEventListener('click', () => { if (engine.mode_id() === MODE.fly) engine.adjust_speed_mult(2.0); });
+  bindHold('act-speed', (v) => { touchHalt = v; });
 
   // Floating label over the closest station / lunar city
   const markerEl = document.getElementById('marker') as HTMLDivElement;
@@ -448,15 +450,17 @@ async function boot() {
 
     const mode = engine.mode_id();
     const isBuggy = mode === MODE.buggy;
-    const isWalk = mode === MODE.walk;
+    // Where Space and the upper button do something else than rise
+    const flat = isBuggy || mode === MODE.walk || mode === MODE.ship;
+    const rises = mode === MODE.fly || mode === MODE.plane;
     let kf = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
     if (isBuggy && touchDown) kf = -1;
     const ks = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    const kv = (keys.has('KeyE') || (!isBuggy && !isWalk && keys.has('Space')) ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
-             + (!isBuggy && !isWalk && touchUp ? 1 : 0) - (!isBuggy && !isWalk && touchDown ? 1 : 0);
+    const kv = (keys.has('KeyE') || (rises && keys.has('Space')) ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
+             + (!flat && touchUp ? 1 : 0) - (!flat && touchDown ? 1 : 0);
     const kr = (keys.has('KeyZ') ? -1 : 0) + (keys.has('KeyX') ? 1 : 0) + touchRoll;
     const boost = keys.has('ShiftLeft') || keys.has('ShiftRight') || touchBoost;
-    const handbrake = keys.has('Space') || ((isBuggy || isWalk) && touchUp);
+    const handbrake = keys.has('Space') || (touchHalt && mode !== MODE.fly) || (flat && touchUp);
 
     engine.set_move_input(
       Math.max(-1, Math.min(1, kf + stickY)),

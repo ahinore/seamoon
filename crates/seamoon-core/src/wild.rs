@@ -170,6 +170,7 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
         .collect();
     let (east, north) = hub_frame(mid);
     let salt = SEED + 5201 + key.level as i32 * 7 + key.face as i32 * 131;
+    let wonder = crate::wonders::near(mid).is_some();
     for k in 0..fine * fine {
         let (i, j) = (k % fine, k / fine);
         let r = |n: i32| hash3a((key.ix * fine as u32 + i as u32) as i32, (key.iy * fine as u32 + j as u32) as i32, n, salt);
@@ -182,6 +183,9 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
         let mut roll = r(2);
         let Some(rule) = (if big { large(*biome) } else { small(*biome) }).iter().find(|q| { roll -= q.share; roll < 0.0 }) else { continue };
         let d = sample(key, i as f64 + 0.1 + 0.8 * r(3), j as f64 + 0.1 + 0.8 * r(4), fine as f64);
+        if wonder && crate::wonders::cover(d).is_some_and(|c| c.0 > 0.1) {
+            continue;
+        }
         place(&mut out, rule, d, *biome, east, north, &r, land);
     }
     extras(&mut out, &sites, coarse, land);

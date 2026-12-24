@@ -209,6 +209,8 @@ pub struct WebGlRenderer {
     u_wild_reach: Option<WebGlUniformLocation>,
     pub wild: crate::gpu_wild::Wild,
     pub nature: crate::nature::Nature,
+    falls: crate::falls::Falls,
+    u_wake: [Option<WebGlUniformLocation>; 2],
     u_mist: Option<WebGlUniformLocation>,
     u_sky_show: Option<WebGlUniformLocation>,
     u_item_fade: Option<WebGlUniformLocation>,
@@ -273,22 +275,10 @@ pub struct WebGlRenderer {
 /// Eight deep-water swell components as `(k.xyz [rad/m], phase)`. Wave vectors are snapped to the
 /// 4096 m origin-mod lattice so phases never jump when the floating origin wraps.
 fn sea_wave_uniforms(sim: &FlightSim, up: DVec3) -> [f32; 32] {
-    const LAMBDA: [f64; 8] = [96.0, 61.0, 41.0, 27.0, 17.0, 11.0, 7.0, 4.3];
-    const ANGLE: [f64; 8] = [0.0, 0.35, -0.45, 0.7, -0.2, 1.0, -0.9, 0.3];
-    let refa = if up.y.abs() < 0.92 { DVec3::Y } else { DVec3::new(1.0, 0.0, 0.0) };
-    let east = refa.cross(up).normalize();
-    let north = up.cross(east);
-    let q = std::f64::consts::TAU / 4096.0;
     let mut out = [0.0f32; 32];
-    for i in 0..8 {
-        let (s, c) = (0.607 + ANGLE[i]).sin_cos();
-        let k = east.scale(c).add(north.scale(s)).scale(std::f64::consts::TAU / LAMBDA[i]);
-        let snap = |v: f64| (v / q).round() * q;
-        let omega = (9.81 * std::f64::consts::TAU / LAMBDA[i]).sqrt();
-        out[i * 4] = snap(k.x) as f32;
-        out[i * 4 + 1] = snap(k.y) as f32;
-        out[i * 4 + 2] = snap(k.z) as f32;
-        out[i * 4 + 3] = (sim.sim_time * omega).rem_euclid(std::f64::consts::TAU) as f32;
+    for (o, (k, omega)) in out.chunks_exact_mut(4).zip(seamoon_core::waves::trains(up)) {
+        let phase = (sim.sim_time * omega).rem_euclid(std::f64::consts::TAU);
+        o.copy_from_slice(&[k.x as f32, k.y as f32, k.z as f32, phase as f32]);
     }
     out
 }
@@ -357,6 +347,7 @@ impl WebGlRenderer {
         let item_prog = link_program(&gl, &prop_vs(true), &prop_fs(), "street_items")?;
         let wild_prog = link_program(&gl, &crate::shaders::wild_vs(), &crate::shaders::wild_fs(), "wild")?;
         let nature = crate::nature::Nature::new(&gl)?;
+        let falls = crate::falls::Falls::new(&gl)?;
         let wild = crate::gpu_wild::Wild::new(&gl)?;
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
@@ -372,12 +363,12 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
         for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog] {
@@ -409,7 +400,7 @@ impl WebGlRenderer {
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        for p in [&wild_prog, nature.program()] {
+        for p in [&wild_prog, nature.program(), falls.program()] {
             set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uDepthTex", 4)]);
         }
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
@@ -448,6 +439,7 @@ impl WebGlRenderer {
         let u_sea_wave = gl.get_uniform_location(&sea_prog, "uWave");
         let u_prop_fade = gl.get_uniform_location(&prop_prog, "uFadeRange");
         let u_item_fade = gl.get_uniform_location(&item_prog, "uFadeRange");
+        let u_wake = ["uWake", "uWakeDir"].map(|n| gl.get_uniform_location(&sea_prog, n));
         let u_wild_reach = gl.get_uniform_location(&wild_prog, "uReach");
         let (u_mist, u_sky_show) = (gl.get_uniform_location(&composite_prog, "uMist"), gl.get_uniform_location(&composite_prog, "uSkyShow"));
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
@@ -591,6 +583,8 @@ impl WebGlRenderer {
             u_wild_reach,
             wild,
             nature,
+            falls,
+            u_wake,
             u_mist,
             u_sky_show,
             structures,
@@ -924,7 +918,11 @@ impl WebGlRenderer {
         self.structures.update(gl, sim);
         self.towns.update(gl, sim, earth_alt_km as f64, &mut self.jobs)?;
         self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality, &self.towns, &self.scatter);
-        self.scatter.prepare_actors(gl, sim, earth_alt_km, &mut self.towns.lives);
+        let crafts = sim.crafts_shown(&|p, alt| {
+            if sim.on_moon { FlightSim::default_surface_hit(p, true, sim.moon_center) } else { self.scatter.query_earth_surface(p, alt) }
+        });
+        self.scatter.prepare_actors(gl, sim, earth_alt_km, &mut self.towns.lives, &crafts);
+
         self.dust.update(gl, sim);
         let scatter_ms = (js_sys::Date::now() - t_sc0) as f32;
         let build_ms = (js_sys::Date::now() - t0) as f32;
@@ -934,7 +932,7 @@ impl WebGlRenderer {
         // In Forward-Z (iOS Safari without EXT_clip_control), tighten near/far dynamically so
         // Earth terrain + ocean get ~120x better depth precision and ZERO Z-fighting or sky clipping!
         let has_3p_craft = sim.third_person
-            && matches!(sim.mode, seamoon_core::flight::FlightMode::Cruise | seamoon_core::flight::FlightMode::Buggy | seamoon_core::flight::FlightMode::Walk);
+            && sim.mode.followed();
         let (eff_near, eff_far) = if self.reversed_z {
             (sim.near_plane, sim.far_plane)
         } else {
@@ -1207,6 +1205,9 @@ impl WebGlRenderer {
             gl.enable(GL::CULL_FACE);
         }
 
+        self.falls.update(gl, sim);
+        draw_calls += self.falls.draw(gl, sim);
+
         // 4d0c. Instanced Living-City Voxel Cars, Buses, Trucks, Multi-Car Trains, Walking Pedestrians
         //       & 3rd-Person Player Voxel Buggy / Voxel Airplane!
         if self.scatter.actors.iter().any(|a| a.inst_count > 0) {
@@ -1321,6 +1322,14 @@ impl WebGlRenderer {
             }
             gl.use_program(Some(&self.sea_prog));
             gl.uniform4fv_with_f32_array(self.u_sea_wave.as_ref(), &sea_wave_uniforms(sim, earth_up));
+            {
+                let h = &sim.hull;
+                let sails = sim.craft().is_some_and(|c| c.swims()) && h.afloat && h.alt > -2.5;
+                let (p, d) = (h.pos_abs.sub(sim.origin).to_f32(), h.fwd().to_f32());
+                let speed = if sails { h.speed_mps.max(0.0) } else { 0.0 };
+                gl.uniform4f(self.u_wake[0].as_ref(), p[0], p[1], p[2], speed as f32);
+                gl.uniform4f(self.u_wake[1].as_ref(), d[0], d[1], d[2], (h.turn / speed.max(3.0)) as f32);
+            }
             for &(key, _) in &sea_plan.draw_list {
                 if let Some(tile) = self.sea_gpu.tiles.get(&key) {
                     if !tile.drawable { continue; }
@@ -1504,7 +1513,7 @@ impl WebGlRenderer {
         }
 
         // 9. Weather, smoke and what drifts in air and water
-        draw_calls += self.nature.draw(gl, (w, h), &self.empty_vao, sim, &self.wild.vents, under_roof, self.mobile);
+        draw_calls += self.nature.draw(gl, (w, h), &self.empty_vao, sim, &self.wild.vents, &self.falls.spray, under_roof, self.mobile);
 
         self.prev_vp = vp_unjittered;
         self.prev_origin = sim.origin;

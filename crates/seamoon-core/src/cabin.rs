@@ -439,7 +439,8 @@ pub(crate) fn buggy_cockpit(b: &mut VoxelActorBuilder) {
     b.add_box(-1.02, 1.02, 0.36, 0.98, -2.25, -1.18, PAINT, -1.0);
     b.add_box(-1.02, 1.02, 0.36, 0.48, -1.18, 0.62, carbon, 0.0);
     for x in [-1.02, 0.84] {
-        b.add_box(x, x + 0.18, 0.48, 0.98, -1.18, 0.62, PAINT, -1.0);
+        // The right one opens
+        b.add_box(x, x + 0.18, 0.48, 0.98, -1.18, 0.62, PAINT, if x > 0.0 { -16.0 } else { -1.0 });
     }
     b.add_box(-0.84, 0.84, 1.48, 1.56, -1.20, 0.64, PAINT, -1.0);
     for x in [-0.85, 0.77] {
@@ -451,7 +452,7 @@ pub(crate) fn buggy_cockpit(b: &mut VoxelActorBuilder) {
     b.add_pane([0.0, 0.0, 1.0], [-0.84, 0.84, 0.98, 1.48, 0.65, 0.65], glass, 0.0);
     b.add_pane([0.0, 0.0, -1.0], [-0.84, 0.84, 0.98, 1.48, -1.21, -1.21], glass, 0.0);
     b.add_pane([-1.0, 0.0, 0.0], [-0.86, -0.86, 0.98, 1.48, -1.18, 0.62], glass, 0.0);
-    b.add_pane([1.0, 0.0, 0.0], [0.86, 0.86, 0.98, 1.48, -1.18, 0.62], glass, 0.0);
+    b.add_pane([1.0, 0.0, 0.0], [0.86, 0.86, 0.98, 1.48, -1.18, 0.62], glass, -16.0);
     dashboard(b, 0.82, 0.38, 0.98, 0.50);
     for x in [-0.38, 0.38] {
         bucket_seat(b, x, 0.64, -0.10, seat);

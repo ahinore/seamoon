@@ -6,6 +6,7 @@
 //!   1/6G lunar regolith, touchdown landing dust bursts, and thick curling white-grey drift tire smoke!
 //! - Back-to-front depth-sorted 1-draw-call WebGL2 instanced volumetric billowing billboards (`<0.04 ms` CPU).
 
+use seamoon_core::craft::Craft;
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::DVec3;
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
@@ -130,6 +131,68 @@ impl DustParticleSystem {
     fn spawn(&mut self, p: DustParticle) {
         self.pool[self.cursor] = p;
         self.cursor = (self.cursor + 1) % self.max_particles;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn puff(&mut self, on_moon: bool, pos_body: DVec3, vel: DVec3, max_age: f32, size: [f32; 2], color: [f32; 3], opacity: f32, is_smoke: f32) {
+        let (rot, seed) = (self.rand01() as f32 * 6.28, self.rand01() as f32 * 100.0);
+        let max_age = max_age * (0.75 + 0.5 * self.rand01() as f32);
+        self.spawn(DustParticle { pos_body, vel, age: 0.0, max_age, size0: size[0], size1: size[1], rot, rot_vel: seed * 0.02 - 1.0, color, opacity, seed, is_smoke, on_moon });
+    }
+
+    /// Spray and wake of the ship, bubbles behind the submarine, dust under the spaceship.
+    fn emit_hull(&mut self, sim: &FlightSim, center: DVec3, dt: f64) {
+        let Some(k) = sim.craft().filter(|k| matches!(k, Craft::Ship | Craft::Sub | Craft::Space)) else { return };
+        let h = &sim.hull;
+        let p = h.pos_abs.sub(center);
+        let (up, fwd, right) = (p.normalize(), h.fwd(), h.right());
+        let foam = [0.90f32, 0.94, 0.97];
+        if h.splash > 2.5 {
+            let n = (h.splash * 3.0).min(40.0) as usize;
+            for i in 0..n {
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                let out = right.scale(a.cos()).add(fwd.scale(a.sin()));
+                let v = out.scale(2.0 + 4.0 * self.rand01()).add(up.scale(h.splash.min(16.0) * (0.3 + 0.5 * self.rand01())));
+                self.puff(false, p.add(right.scale(a.cos() * 2.4)).add(fwd.scale(a.sin() * 7.0)), v, 1.3, [0.6, 3.6], foam, 0.7, 0.0);
+            }
+        }
+        let speed = h.speed_mps.abs();
+        let rate = match k {
+            Craft::Space if h.above < 26.0 && !h.grounded => 46.0 * (1.0 - h.above / 26.0),
+            Craft::Space => 0.0,
+            _ if !h.afloat || sim.on_moon || speed < 1.5 => 0.0,
+            Craft::Ship => 10.0 + speed * 3.4,
+            _ => 8.0 + speed * 1.6,
+        };
+        self.emit_accum = (self.emit_accum + rate * dt).min(6.0);
+        while self.emit_accum >= 1.0 {
+            self.emit_accum -= 1.0;
+            let (a, b, side) = (self.rand01(), self.rand01(), if self.cursor & 1 == 0 { -1.0 } else { 1.0 });
+            match k {
+                Craft::Space => {
+                    let t = a * std::f64::consts::TAU;
+                    let out = right.scale(t.cos()).add(fwd.scale(t.sin()));
+                    let wet = !sim.on_moon && h.alt - h.above < 0.3;
+                    let c = if sim.on_moon { [0.62, 0.63, 0.66] } else if wet { foam } else { [0.62, 0.54, 0.41] };
+                    let at = p.sub(up.scale(h.above + 2.2)).add(out.scale(3.0 + 3.0 * b));
+                    self.puff(sim.on_moon, at, out.scale(6.0 + 7.0 * b).add(up.scale(0.8)), 1.4, [1.0, 5.0], c, 0.36, 0.0);
+                }
+                Craft::Ship if a < 0.6 => {
+                    // Thrown aside by the bow
+                    let at = p.add(fwd.scale(5.6 - 3.0 * b)).add(right.scale(side * (1.3 + 0.8 * b))).add(up.scale(0.25));
+                    let v = h.vel.scale(0.55).add(right.scale(side * (1.0 + speed * 0.12))).add(up.scale(0.8 + speed * 0.07 * (0.5 + b)));
+                    self.puff(false, at, v, 0.7, [0.10, 0.30 + 0.009 * speed as f32], foam, 0.30, 0.0);
+                }
+                Craft::Ship => {
+                    let at = p.sub(fwd.scale(8.4)).add(right.scale((b - 0.5) * 2.6)).add(up.scale(0.1));
+                    self.puff(false, at, h.vel.scale(0.45).add(up.scale(0.8 + speed * 0.06)), 0.7, [0.18, 0.7], foam, 0.30, 0.0);
+                }
+                _ => {
+                    let at = p.sub(fwd.scale(9.2)).add(right.scale((a - 0.5) * 1.4)).add(up.scale((b - 0.5) * 1.4));
+                    self.puff(false, at, h.vel.scale(0.15).add(up.scale(0.5)), 1.8, [0.25, 0.9], [0.55, 0.74, 0.80], 0.26, 0.0);
+                }
+            }
+        }
     }
 
     pub fn update(&mut self, gl: &GL, sim: &FlightSim) {
@@ -290,8 +353,12 @@ impl DustParticleSystem {
             }
         } else {
             self.prev_grounded = true;
-            self.emit_accum = 0.0;
+            if !matches!(sim.craft(), Some(Craft::Ship | Craft::Sub | Craft::Space)) {
+                self.emit_accum = 0.0;
+            }
         }
+
+        self.emit_hull(sim, body_center, dt);
 
         // 2. Integrate active particles & collect indices for back-to-front sorting
         self.sort_idx.clear();

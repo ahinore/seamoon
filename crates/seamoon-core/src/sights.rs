@@ -25,7 +25,7 @@ const fn s(realm: usize, name: &'static str, what: &'static str, biome: Biome, l
     Sight { name, what, realm, biome, lat, lon, high, heading, pitch }
 }
 
-pub const SIGHTS: [Sight; 36] = [
+pub const SIGHTS: [Sight; 40] = [
     s(0, "金の砂の海", "砂丘", Biome::Dunes, 33.756, 131.991, 30.0, 192.0, -8.0),
     s(0, "風紋の谷", "砂丘", Biome::Dunes, 28.492, 139.518, 26.0, 108.0, -8.0),
     s(0, "赤い石門の荒野", "奇岩とサボテン", Biome::Badlands, 38.348, 104.598, 7.0, 40.0, -3.0),
@@ -36,7 +36,7 @@ pub const SIGHTS: [Sight; 36] = [
     s(1, "象の道の草原", "サバンナ", Biome::Savanna, 26.776, 141.847, 7.0, 95.0, -3.0),
     s(1, "雲霧の密林", "熱帯雨林", Biome::Rainforest, 16.773, 148.331, 3.0, 40.0, -2.0),
     s(1, "緑の大伽藍", "熱帯雨林", Biome::Rainforest, 17.459, 143.153, 3.0, 120.0, -2.0),
-    s(1, "千本桜の里山", "桜の森", Biome::Blossom, 54.954, 71.959, 8.0, 40.0, -1.0),
+    s(1, "千本桜の里山", "桜の森", Biome::Blossom, 54.9541, 71.9592, 6.0, 40.0, -1.0),
     s(1, "錦の森", "紅葉の森", Biome::Autumn, 46.943, -26.253, 3.0, 40.0, -2.0),
     s(1, "さやぎの竹林", "竹林", Biome::Bamboo, 45.459, 69.572, 5.0, 40.0, 0.0),
     s(1, "風の大草原", "ステップ", Biome::Steppe, 61.495, 6.462, 8.0, 40.0, -3.0),
@@ -47,6 +47,10 @@ pub const SIGHTS: [Sight; 36] = [
     s(2, "山あいの鏡湖", "湖", Biome::LakeShore, 44.6160, 103.2397, 18.0, 0.0, -8.0),
     s(2, "流木の浜", "海岸", Biome::Beach, 8.60948, 47.02186, 4.0, 22.0, -2.0),
     s(3, "火を噴く山", "活火山", Biome::Volcanic, 1.700, 140.099, 420.0, 180.0, -5.0),
+    s(3, "赤い段々の大渓谷", "大渓谷", Biome::Badlands, 1.0117, 113.9400, 28.0, 112.0, -13.0),
+    s(3, "地の裂け目の大渓谷", "大渓谷", Biome::Badlands, 11.7518, -145.3424, 28.0, 105.0, -13.0),
+    s(3, "轟く白壁の大瀑布", "大瀑布", Biome::Savanna, 16.2885, 137.9896, 42.0, 128.0, -3.0),
+    s(3, "霧立つ馬蹄の大瀑布", "大瀑布", Biome::Meadow, 40.0914, 98.6849, 46.0, 258.0, -10.0),
     s(3, "花咲く高嶺", "高山帯", Biome::Alpine, 48.546, -18.504, 8.0, 322.0, -4.0),
     s(3, "羊の岩尾根", "高山帯", Biome::Alpine, 52.306, -7.943, 9.0, 52.0, -4.0),
     s(4, "極光の凍土", "ツンドラ", Biome::Tundra, 69.508, -172.412, 8.0, 15.0, 4.0),
@@ -90,9 +94,12 @@ mod tests {
         let mut bad = Vec::new();
         for s in &SIGHTS {
             let q = site_at(s.dir());
-            if s.biome != Biome::Volcanic && q.biome() != s.biome {
+            if !matches!(s.what, "活火山" | "大渓谷" | "大瀑布") && q.biome() != s.biome {
                 bad.push(format!("{} is {:?} at {:.0} m", s.name, q.biome(), q.h));
             }
+            let wonder = crate::wonders::near(s.dir()).map(|w| w.kind);
+            assert_eq!(wonder == Some(crate::wonders::Kind::Canyon), s.what == "大渓谷", "{}", s.name);
+            assert_eq!(wonder == Some(crate::wonders::Kind::Falls), s.what == "大瀑布", "{}", s.name);
             assert!((s.realm == 5) == (q.h < 0.0), "{} at {:.0} m", s.name, q.h);
         }
         assert!(bad.is_empty(), "{bad:#?}");

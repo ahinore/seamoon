@@ -204,8 +204,10 @@ impl WalkerState {
         let far = CAM_M * back;
         let head = self.pos_abs.add(up.scale(1.52));
         let mut free = 0.3;
-        while free < far {
-            let d = (free + if free < 6.0 { 0.3 } else { 0.5 }).min(far);
+        // Coming closer takes a moment as well
+        let reach = far.max(self.cam_dist);
+        while free < reach {
+            let d = (free + if free < 6.0 { 0.3 } else { 0.5 }).min(reach);
             let q = head.sub(view.scale(d));
             let alt = q.dist(c) - r;
             let hit = surface(q, alt);
@@ -217,7 +219,8 @@ impl WalkerState {
             }
             free = d;
         }
-        self.cam_dist = free.min(self.cam_dist + (4.0 + 2.0 * self.cam_dist) * dt);
+        let d = self.cam_dist;
+        self.cam_dist = free.min(if d > far { far + (d - far) * (-3.0 * dt).exp() } else { far.min(d + (4.0 + 2.0 * d) * dt) });
         (head.sub(view.scale(self.cam_dist)), view, up)
     }
 }

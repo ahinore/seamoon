@@ -169,6 +169,9 @@ pub fn lake_at(d: DVec3, height: impl Fn(DVec3) -> f64, moist: impl Fn(DVec3) ->
         return None;
     }
     let c = l.spot.dir;
+    if crate::wonders::near(c).is_some() {
+        return None;
+    }
     let m = moist(c);
     l.oasis = m < -0.16;
     if l.oasis {

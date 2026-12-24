@@ -165,7 +165,7 @@ impl Nature {
     /// Everything see-through, back to front as far as that matters, over the finished picture (small moving things
     /// would not survive temporal smoothing). `vents` as in `Wild`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, gl: &GL, size: (i32, i32), empty: &WebGlVertexArrayObject, sim: &FlightSim, vents: &[(DVec3, f64, bool)], under_roof: bool, mobile: bool) -> usize {
+    pub fn draw(&self, gl: &GL, size: (i32, i32), empty: &WebGlVertexArrayObject, sim: &FlightSim, vents: &[(DVec3, f64, bool)], spray: &[DVec3], under_roof: bool, mobile: bool) -> usize {
         if sim.on_moon || sim.altitude_m > 30_000.0 {
             return 0;
         }
@@ -190,6 +190,11 @@ impl Nature {
             if at.dist(sim.cam_abs) < 60_000.0 {
                 plume(20, at, 1.0, 90, 1.0);
                 plume(23, at, 1.0, 120, 1.0);
+            }
+        }
+        if !wet {
+            for p in spray.iter().filter(|p| p.dist(sim.cam_abs) < 25_000.0) {
+                plume(24, *p, 1.0, if mobile { 9 } else { 16 }, 1.0);
             }
         }
         for (p, size, smoker) in vents.iter().rev() {

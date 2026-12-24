@@ -7,7 +7,7 @@
 //! - World-anchored `f64` texel snapping eliminates shadow-edge crawling/swimming while moving!
 //! - Total VRAM: ~6 MB desktop (`1024² × 3` `DEPTH16`), ~1.5 MB mobile (`512² × 3` `DEPTH16`).
 
-use seamoon_core::flight::{FlightMode, FlightSim};
+use seamoon_core::flight::FlightSim;
 use seamoon_core::math::{DVec3, Mat4};
 use seamoon_core::scatter::IMPOSTOR_QUAD_INDICES;
 use seamoon_core::tiles::TileKey;
@@ -284,7 +284,7 @@ impl ShadowCascades {
             };
             // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero orbital drift!).
             // Keep C0 updated every single frame in 3rd-person Buggy/Cruise so player craft shadows glide at 60 FPS!
-            let moving_craft = sim.third_person && matches!(sim.mode, FlightMode::Buggy | FlightMode::Cruise | FlightMode::Walk);
+            let moving_craft = sim.third_person && sim.mode.followed();
             let should_update = match c {
                 0 => moving_craft || sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
                 1 => sun_changed || moved_dist > 60.0 || (self.frame % 5) == 2,

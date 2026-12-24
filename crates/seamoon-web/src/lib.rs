@@ -2,6 +2,7 @@
 
 mod atmosphere;
 mod dust;
+mod falls;
 mod gl_utils;
 mod gpu_items;
 mod gpu_scatter;
@@ -22,6 +23,7 @@ use seamoon_core::living_city::ActorKind;
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
+use seamoon_core::road_net::SurfaceHit;
 use seamoon_core::settlement::{discover_radar_towns, nearest_city, settlement_by_number, Atlas, CityHubInfo};
 use seamoon_core::scatter::sample_surface_map_rgba;
 use seamoon_core::hop::Goal;
@@ -200,74 +202,46 @@ impl SeamoonEngine {
         self.renderer.towns.lives.towns.clear();
     }
 
-    pub fn toggle_cruise(&mut self) -> bool {
-        if self.sim.mode == FlightMode::Buggy {
-            self.transform_craft();
-            return true;
-        }
-        if self.sim.mode == FlightMode::Cruise {
-            self.sim.set_mode(FlightMode::Free);
-            false
-        } else {
-            if !self.sim.on_moon {
-                self.renderer.ensure_local_collider_cells(self.sim.cam_abs, false);
-                let renderer = &self.renderer;
-                self.sim.enter_cruise_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
-            } else {
-                self.sim.set_mode(FlightMode::Cruise);
-            }
-            true
-        }
+    /// Go over to another mode: get in or out of a vehicle, call one, change its shape, or let go of everything.
+    pub fn go(&mut self, mode: u8) {
+        use FlightMode::*;
+        let Some(want) = [Free, Walk, Buggy, Cruise, Ship, Sub, Space].into_iter().find(|m| *m as u8 == mode) else { return };
+        self.near_player(|sim, r| {
+            let mc = sim.moon_center;
+            sim.request(want, &|p, alt| Self::ground(r, p, alt, want == Walk, mc), &|p, alt, rad, br| Self::blocked(r, p, alt, rad, br));
+        });
     }
 
-    pub fn toggle_buggy(&mut self) -> bool {
-        if self.sim.mode == FlightMode::Cruise {
-            self.transform_craft();
-            return true;
-        }
-        if self.sim.mode == FlightMode::Buggy {
-            self.sim.set_mode(FlightMode::Free);
-            false
-        } else {
-            if !self.sim.on_moon {
-                self.renderer.ensure_local_collider_cells(self.sim.cam_abs, true);
-                let renderer = &self.renderer;
-                self.sim.enter_buggy_with_surface(&|p, alt| renderer.query_earth_surface(p, alt));
-            } else {
-                self.sim.set_mode(FlightMode::Buggy);
-            }
-            true
-        }
-    }
-
-    /// Get out and walk, or take off again.
-    pub fn toggle_walk(&mut self) -> bool {
-        if self.sim.mode == FlightMode::Walk {
-            self.sim.set_mode(FlightMode::Free);
-            return false;
-        }
+    /// Run `f` with the country around the player at hand; on the Moon it is made up as one goes.
+    fn near_player(&mut self, f: impl Fn(&mut FlightSim, Option<&WebGlRenderer>)) {
         if self.sim.on_moon {
-            self.sim.set_mode(FlightMode::Walk);
-        } else {
-            self.renderer.ensure_local_collider_cells(self.sim.player_pos(), self.sim.agl_m < NEAR_GROUND_M);
-            let renderer = &self.renderer;
-            self.sim.enter_walk_with_surface(&|p, alt| renderer.query_earth_foothold(p, alt));
+            return f(&mut self.sim, None);
         }
-        true
+        self.renderer.ensure_local_collider_cells(self.sim.player_pos(), self.sim.agl_m < NEAR_GROUND_M);
+        f(&mut self.sim, Some(&self.renderer));
     }
 
-    /// Mutually transform Buggy <-> Airplane preserving exact 3D inertial velocity & spring camera!
-    pub fn transform_craft(&mut self) -> u8 {
-        if !self.sim.on_moon {
-            let probe_pos = self.sim.player_pos();
-            self.renderer.ensure_local_collider_cells(probe_pos, true);
-            let renderer = &self.renderer;
-            self.sim.transform_craft(&|p, alt| renderer.query_earth_surface(p, alt)) as u8
-        } else {
-            let on_moon = self.sim.on_moon;
-            let mc = self.sim.moon_center;
-            self.sim.transform_craft(&|p, _alt| FlightSim::default_surface_hit(p, on_moon, mc)) as u8
+    fn ground(r: Option<&WebGlRenderer>, p: DVec3, alt: f64, on_foot: bool, moon_center: DVec3) -> SurfaceHit {
+        match r {
+            Some(r) if on_foot => r.query_earth_foothold(p, alt),
+            Some(r) => r.query_earth_surface(p, alt),
+            None => FlightSim::default_surface_hit(p, true, moon_center),
         }
+    }
+
+    fn blocked(r: Option<&WebGlRenderer>, p: DVec3, alt: f64, rad: f64, on_bridge: bool) -> Option<(DVec3, DVec3)> {
+        let r = r?;
+        r.resolve_earth_obstacles(p, alt, rad, on_bridge).or_else(|| r.wild.push_out(p, rad))
+    }
+
+    /// Something the player should know now, or nothing.
+    pub fn notice(&self) -> String {
+        self.sim.notice().into()
+    }
+
+    /// Is the player just getting in or out?
+    pub fn boarding(&self) -> bool {
+        self.sim.boarding().is_some()
     }
 
     pub fn toggle_third_person(&mut self) -> bool {
@@ -501,10 +475,10 @@ impl SeamoonEngine {
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
         let t_sim = js_sys::Date::now();
-        if matches!(self.sim.mode, FlightMode::Buggy | FlightMode::Cruise | FlightMode::Walk) && !self.sim.on_moon {
+        if self.sim.mode.followed() && !self.sim.on_moon {
             let probe_pos = self.sim.player_pos();
             let on_foot = self.sim.mode == FlightMode::Walk;
-            let need = if on_foot { self.sim.agl_m < NEAR_GROUND_M } else { self.sim.mode != FlightMode::Cruise };
+            let need = if self.sim.mode == FlightMode::Buggy { true } else { self.sim.mode != FlightMode::Cruise && self.sim.agl_m < NEAR_GROUND_M };
             self.renderer.ensure_local_collider_cells(probe_pos, need);
             let renderer = &self.renderer;
             self.sim.step_with_surface(
@@ -528,7 +502,7 @@ impl SeamoonEngine {
 
     /// Move with the vehicle the player is on, or get on a train through its open doors.
     fn ride(&mut self, dt: f64) {
-        if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+        if self.sim.mode != FlightMode::Walk || self.sim.on_moon || self.sim.boarding().is_some() {
             self.sim.ride = None;
             return;
         }
@@ -577,7 +551,10 @@ impl SeamoonEngine {
 
     /// What the ride button would do now, or nothing.
     pub fn ride_label(&self) -> String {
-        if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+        if let Some(k) = self.sim.craft_near() {
+            return format!("{}に乗る", k.name());
+        }
+        if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk || self.sim.on_moon {
             return String::new();
         }
         if let Some(r) = &self.sim.ride {
@@ -599,7 +576,7 @@ impl SeamoonEngine {
 
     /// The floors the lift in front of the player goes to, one per line, that of the player marked with `*`.
     pub fn lift_floors(&self) -> String {
-        if self.sim.mode != FlightMode::Walk || self.sim.on_moon || self.sim.ride.is_some() {
+        if self.sim.mode != FlightMode::Walk || self.sim.on_moon || self.sim.ride.is_some() || self.sim.craft_near().is_some() || self.boarding() {
             return String::new();
         }
         self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).map_or(String::new(), |l| l.floors.join("\n"))
@@ -612,8 +589,10 @@ impl SeamoonEngine {
     }
 
     pub fn ride_button(&mut self) {
-
-        if self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+        if let Some(k) = self.sim.craft_near() {
+            return self.sim.board(k);
+        }
+        if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk || self.sim.on_moon {
             return;
         }
         if let Some(r) = self.sim.ride {
@@ -785,7 +764,19 @@ impl SeamoonEngine {
                 self.fps_ema,
             );
         }
+        let h = &self.sim.hull;
+        let hull = |name: &str, more: String| format!("{name} {} ・ {more} ・ {:.0}fps", spd_str.trim(), self.fps_ema);
+        match self.sim.mode {
+            FlightMode::Ship => return hull("船", format!("水深 {:.0} m{}", h.above.max(0.0), if h.boost { " [ターボ]" } else { "" })),
+            FlightMode::Sub => return hull("潜水艦", format!("深さ {:.0} m ・ 海底まで {:.0} m", (-h.alt).max(0.0), h.above.max(0.0))),
+            FlightMode::Space => {
+                let state = if h.grounded { " [着陸中]" } else if h.boost { " [ブースト]" } else { "" };
+                return hull("宇宙船", format!("{body} {alt_str} ・ 推力 {:.0}%{state}", h.lever * 100.0));
+            }
+            _ => {}
+        }
         let mode_tag = match self.sim.mode {
+
             FlightMode::Free => "",
             FlightMode::Cruise => "CRUISE",
             FlightMode::Buggy => "BUGGY",
@@ -796,6 +787,7 @@ impl SeamoonEngine {
                 None => "徒歩",
             },
             FlightMode::Voyage | FlightMode::Hop => "自動飛行",
+            FlightMode::Ship | FlightMode::Sub | FlightMode::Space => "",
         };
         format!(
             "{}{body} {alt_str} ・ {spd_str} ・ {:.0}fps",

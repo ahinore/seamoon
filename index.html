@@ -35,6 +35,8 @@
     #bar button:disabled { opacity: 0.45; cursor: default; }
     #modes { display: flex; }
     #modes button { border-radius: 0; margin-left: -1px; }
+    #modes button::before { content: attr(data-key); margin-right: 5px; font-size: 10px; font-weight: 400; opacity: 0.6; }
+    body.show-pad #modes button::before { display: none; }
     #modes button:first-child { border-radius: 10px 0 0 10px; margin-left: 0; }
     #modes button:last-child { border-radius: 0 10px 10px 0; }
     #hud {
@@ -99,6 +101,20 @@
       #banner { top: auto; bottom: calc(var(--b) + 160px); max-width: calc(100vw - 20px); font-size: 14px; }
     }
     @media (max-width: 390px) { #bar button { padding: 0 8px; font-size: 12px; } }
+    /* Too narrow for one row: the modes get their own */
+    @media (max-width: 900px) {
+      #bar { flex-wrap: wrap; max-width: calc(100vw - 20px); }
+      #modes { flex-basis: 100%; }
+      #hud { top: calc(var(--t) + 94px); }
+      .panel { top: calc(var(--t) + 94px); }
+    }
+    @media (min-width: 561px) and (max-width: 900px) { #banner { top: calc(var(--t) + 150px); } }
+    @media (max-width: 560px) {
+      #modes button { flex: 1 1 auto; padding: 0 4px; font-size: 12px; }
+      #modes button::before { display: none; }
+      #nav-map { top: calc(var(--t) + 94px) !important; }
+      #hud { max-width: calc(100vw - 170px); }
+    }
     #reticle {
       position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
       width: 52px; height: 22px; pointer-events: none; z-index: 12; display: none;
@@ -134,7 +150,7 @@
       height: 48px; border-radius: 12px; font-size: 13px; font-weight: 600; touch-action: none;
     }
     .act-btn.pressed { background: var(--on); border-color: var(--on); color: var(--on-text); }
-    body[data-mode="4"] #act-down, body:not([data-mode="0"]) #act-speed, body[data-mode="2"] .roll, body[data-mode="4"] .roll { display: none; }
+    body[data-mode="4"] #act-down, body[data-mode="6"] #act-down, body:not([data-mode="0"]):not([data-mode="7"]):not([data-mode="8"]) #act-speed, body[data-mode="2"] .roll, body[data-mode="4"] .roll, body[data-mode="6"] .roll, body[data-mode="7"] .roll { display: none; }
     body[data-mode="3"] #touch-ui, body[data-mode="5"] #touch-ui { display: none; }
     #err-banner {
       display: none; position: fixed; inset: 20px; z-index: 99;
@@ -153,10 +169,13 @@
     <button id="btn-menu" type="button" aria-expanded="false">メニュー</button>
     <button id="btn-towns" type="button" aria-expanded="false">行き先</button>
     <div id="modes">
-      <button type="button" data-mode="0">空</button>
-      <button type="button" data-mode="4">歩く</button>
-      <button type="button" data-mode="2">車</button>
-      <button type="button" data-mode="1">飛行機</button>
+      <button type="button" data-mode="0" data-key="1">空</button>
+      <button type="button" data-mode="4" data-key="2">歩く</button>
+      <button type="button" data-mode="2" data-key="3">車</button>
+      <button type="button" data-mode="1" data-key="4">飛行機</button>
+      <button type="button" data-mode="6" data-key="5">船</button>
+      <button type="button" data-mode="7" data-key="6">潜水艦</button>
+      <button type="button" data-mode="8" data-key="7">宇宙船</button>
     </div>
   </nav>
   <button id="ride" type="button" hidden><kbd>O</kbd><span id="ride-text"></span></button>

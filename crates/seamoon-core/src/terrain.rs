@@ -148,10 +148,11 @@ pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
 
 /// Without lakes.
 fn dry_height(d: DVec3, spacing: f64) -> f64 {
-    biome::raise(d, base_height(d.x, d.y, d.z, spacing), spacing)
+    crate::wonders::shape(d, biome::raise(d, base_height(d.x, d.y, d.z, spacing), spacing), spacing)
 }
 
-fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
+/// Continents, mountains, valleys and rivers, before anything special is put there.
+pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     let c_raw = grad_fbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, R_EARTH / 1.4, spacing);
     let c = c_raw + coastal_breakup(x, y, z, c_raw, spacing);
     let land = smoothstep(0.05, 0.13, c);
@@ -292,7 +293,13 @@ pub fn terrain_features(
     let c_raw = grad_fbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, 0.0, 0.0);
     let c = c_raw + coastal_breakup(x, y, z, c_raw, 0.0);
     let land = smoothstep(0.05, 0.13, c);
-    let rc = sample_river_and_canyon(x, y, z, land, h.max(2.0), moisture, 0.0);
+    let mut rc = sample_river_and_canyon(x, y, z, land, h.max(2.0), moisture, 0.0);
+    let own = crate::wonders::cover(DVec3::new(x, y, z));
+    if let Some((_, rock, hold)) = own {
+        rc.river *= 1.0 - hold;
+        rc.river_prox *= 1.0 - hold;
+        rc.canyon = (rc.canyon * (1.0 - hold)).max(rock);
+    }
 
     let lat_rad = y.clamp(-1.0, 1.0).asin();
     let lat_norm = lat_rad.abs() / (std::f64::consts::PI * 0.5);
@@ -302,6 +309,7 @@ pub fn terrain_features(
     let ground = biome::ground(spot, h, slope, moisture);
     let lake = biome::lake_at(spot, |c| dry_height(c, 60.0), |c| terrain_moisture(c.x, c.y, c.z));
     let still = lake.map_or(0.0, |l| l.2).max(if ground[1] > 0.3 { biome::pools(x, y, z) * smoothstep(0.3, 0.6, ground[1]) } else { 0.0 });
+    let still = own.map_or(still, |o| (still * (1.0 - o.2)).max(o.0));
 
     let mut urban = 0.0;
     // Realistic urban siting: strictly INLAND above the sandy beach band (h >= 24m),

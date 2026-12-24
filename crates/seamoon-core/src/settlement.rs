@@ -149,6 +149,9 @@ fn site(id: TileId) -> Option<Site> {
 
 fn survey(id: TileId) -> Option<Site> {
     let (dir, live) = best_probe(11, id.0, id.1, id.2)?;
+    if crate::wonders::keep_clear(dir) {
+        return None;
+    }
     let (east, north) = hub_frame(dir);
     let (mut good, mut elev, mut water) = (0, 0.0, Water::None);
     let mut sectors = [(0.0f64, 0.0f64); 8];

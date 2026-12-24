@@ -4,6 +4,7 @@
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use seamoon_core::craft::{Craft, Shown};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, build_storey_mesh, local_in_building, EnterableSpec, Tower, HERO_VERTEX_STRIDE};
 use seamoon_core::living_city::{
@@ -930,7 +931,7 @@ impl GpuScatterSystem {
 
     /// Update live moving voxel traffic (cars, buses, cargo trucks, articulated 4-car trains, walking pedestrians)
     /// AND the 3rd-person Voxel Player Buggy / Voxel Player Airplane every frame (<0.25 ms CPU)!
-    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives) {
+    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives, crafts: &[Shown]) {
         for b in &mut self.actor_scratch {
             b.clear();
         }
@@ -960,6 +961,7 @@ impl GpuScatterSystem {
             // 1. The people of the towns around, on their way to work, to the shops and home
             let player = match sim.mode {
                 FlightMode::Buggy | FlightMode::Cruise => Some((craft_abs, 1.9)),
+                FlightMode::Ship | FlightMode::Sub | FlightMode::Space => Some((craft_abs, 4.0)),
                 FlightMode::Walk if sim.ride.is_none() => Some((craft_abs, seamoon_core::walker::BODY_R)),
                 _ => None,
             };
@@ -1032,23 +1034,29 @@ impl GpuScatterSystem {
         }
         self.player_ped = None;
         let roofed = lives.indoors(sim.walker.pos_abs);
-        let seat = sim.ride.and_then(|r| r.seat);
+        let seat = sim.ride.is_some_and(|r| r.seat.is_some()) || sim.boarding().is_some_and(|b| b.sitting);
         let in_car = sim.ride.is_some_and(|r| !seamoon_core::cabin::cabin(r.kind).unwrap().roomy);
         if sim.third_person && sim.mode == FlightMode::Walk && sim.walker.cam_dist > 0.7 && !in_car {
             let (w, l) = (&sim.walker, seamoon_core::person::player_look());
             let buf = &mut self.actor_scratch[ActorKind::Pedestrian as usize];
             self.player_ped = Some(buf.len() / ACTOR_INSTANCE_STRIDE);
             let up = sim.local_up();
-            let sink = if seat.is_some() { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else { 0.0 };
+            let sink = if seat { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else { 0.0 };
             push_actor_instance_full(
-                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + if roofed { seamoon_core::person::INDOORS } else { 0.0 }, l.top, if seat.is_some() { 2.0 } else { -2.0 - w.swing as f32 },
+                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + if roofed { seamoon_core::person::INDOORS } else { 0.0 }, l.top, if seat { 2.0 } else { -2.0 - w.swing as f32 },
             );
         }
         let walker = (sim.mode == FlightMode::Walk && sim.ride.is_none()).then(|| sim.walker.pos_abs.sub(sim.origin).to_f32());
         let dt = (sim.sim_time - std::mem::replace(&mut self.doors_at, sim.sim_time)).clamp(0.0, 0.1) as f32;
         self.hero_buildings.work_doors(&self.actor_scratch[ActorKind::Pedestrian as usize], walker, sim.origin, sim.cam_abs, dt);
-        // Third-Person Voxel Player Craft (Buggy <-> Airplane with smooth 3D mechanical morph!)
-        if sim.mode == FlightMode::Buggy || sim.third_person && sim.mode == FlightMode::Cruise {
+        // The player's vehicles, those left standing as well. Car and plane have a change of shape of their own
+        let halfway = sim.mode == FlightMode::Buggy || sim.third_person && sim.mode == FlightMode::Cruise;
+        let halfway = halfway && (0.005..0.995).contains(&sim.transform_morph_eased());
+        let own = sim.craft().filter(|_| halfway);
+        for c in crafts.iter().filter(|c| Some(c.craft) != own) {
+            self.push_craft(sim, c);
+        }
+        if halfway {
             let (valid, buggy_pos, aero_pos, fwd, up) = if sim.mode == FlightMode::Buggy {
                 let valid = sim.vehicle.pos_abs.len_sq() > 1.0;
                 let bp = sim.vehicle.pos_abs;
@@ -1110,6 +1118,25 @@ impl GpuScatterSystem {
             self.actors[i].scratch.extend_from_slice(&self.actor_scratch[i]);
             self.actors[i].upload(gl);
         }
+    }
+
+    fn push_craft(&mut self, sim: &FlightSim, c: &Shown) {
+        let (kind, number, tint) = match c.craft {
+            Craft::Buggy => (ActorKind::PlayerBuggy, 1.0, [0.92, 0.18, 0.16]),
+            Craft::Plane => (ActorKind::PlayerAirplane, 2.0, [0.14, 0.48, 0.96]),
+            Craft::Ship => (ActorKind::PlayerShip, 3.0, [0.05, 0.22, 0.46]),
+            Craft::Sub => (ActorKind::PlayerSub, 4.0, [0.96, 0.66, 0.08]),
+            Craft::Space => (ActorKind::PlayerSpaceship, 5.0, [0.90, 0.36, 0.10]),
+        };
+        let pack = if c.craft == Craft::Buggy {
+            let driven = sim.mode == FlightMode::Buggy;
+            let (steer, roll) = if driven { ((sim.vehicle.steer_angle * 1.12).clamp(-0.68, 0.68), sim.vehicle.wheel_spin_rad) } else { (0.0, -c.spin * std::f64::consts::TAU) };
+            pack_buggy_wheel_state(steer, roll) + 4096.0 * (c.door * 15.0).round() as f32
+        } else {
+            ((c.door * 100.0).round() + 128.0 * (c.legs * 100.0).round() + c.spin.rem_euclid(1.0).min(0.99)) as f32
+        };
+        let fold = if c.open < 1.0 { number * 10.0 + c.open.clamp(0.0, 0.999) as f32 } else { 0.0 };
+        push_actor_instance_full(&mut self.actor_scratch[kind as usize], c.pos.sub(sim.origin), 1.0, c.fwd, c.glow as f32, c.up, fold, tint, pack);
     }
 
     /// Collect the 16 closest active 3D streetlamp / intersection / neon sign light sources around `cam_abs`

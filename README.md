@@ -17,7 +17,7 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
 ## Highlights
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1089 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`1089 KB` gzipped / ~`3219.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1172 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`1172 KB` gzipped / ~`3447.8 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -38,10 +38,15 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
   - **Environments**: dunes, red badlands, salt flats and oases; rainforest, savanna, meadow, steppe, woods, bamboo, cherry blossom, autumn colours and taiga; marsh, mangrove, lakes and beaches; alpine heights, volcanoes, glaciers, tundra and pack ice; coral reefs, sea grass, kelp forests, sandy floors, the abyss and hot vents.
   - **Living things**: 56 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
   - **Weather and sky**: rain, snow, sandstorms, mist, lightning, rainbows, aurora, petals, falling leaves, fireflies, and volcanoes with smoke and lava. It follows the environment, or your choice under Weather in the menu.
-  - **Sights (`sights.rs`)**: 36 natural places in the list of destinations. At those in the sea the flight ends with a dive.
+  - **Sights (`sights.rs`)**: 40 natural places in the list of destinations. At those in the sea the flight ends with a dive.
+  - **Great canyons and falls (`wonders.rs`)**: Stepped canyons about 40 km long, and horseshoe falls 1 km wide and 95 m high, with a broad river above and a gorge below.
 - **Living Shorelines.** Offshore swell steepens in the shallows and breaks, with foam and swash wetting the beach.
 - **Landable Space Stations & Moon Cities (`sky_harbour.rs` / `structures.rs` / `moon_city.rs`).** 52 procedural stations circle Earth, the Moon and the space between as harbours of a sea of stars: a runway between canals, moored boats and town houses under a glass roof. They come in twelve forms, among them a jellyfish, a nautilus, a lighthouse with its anchor, a junk under sail, a coral, a floating island, a water lily, a water wheel and a crescent moon. Follow the buoys in to land and take off again. The Moon has 26 cities of five kinds: crater, dome, shaft and mining cities and spaceports.
 - **Rich Procedural Nature, Atmosphere, Clouds & Oceans.** Hillaire 2020 multi-scattering atmosphere LUTs, 3-lobe Henyey–Greenstein + Monte-Carlo multi-scattering volumetric cumulus & high-altitude wind-streaked cirrus clouds, animated ocean waves with Beer–Lambert underwater optics, 2-tier multi-species branching forests (Conifers & Broadleafs + distant quads textured at start-up with photographs of the same 3D trees, up to `19 km`) with PROSPECT backlit foliage transmission, and single-draw-call 3D wind-animated grass meadows.
+- **Five vehicles that change into each other (`craft.rs` / `hull.rs`).** Car, aircraft, ship, submarine and spaceship, each with controls of its own; change from one into another on the move.
+  - **Call and board**: Choose a vehicle on foot and it comes to you; you walk up and climb in by its door, ladder or ramp. Left behind, it stays where it is: walk up and press `O` to get back in.
+  - **Ship and submarine**: They ride the swell and stop short of the shallows. The submarine dives down to just above the sea bed.
+  - **Spaceship**: Takes off and lands vertically and flies on into space and to the Moon; the farther from the ground, the faster.
 - **Realistic Buggy Physics (`B`) & Apollo-Style Automatic Earth ⇄ Moon Voyage (`P`).**
   - **Buggy Mode**: Pacejka tire grip by surface (asphalt / grass / sand / snow), 5-speed automatic transmission, suspension pitch/roll, handbrake drifting (`Space`), turbo (`Shift`), and 3D collision for driving across arched river viaducts and entering buildings.
   - **Automatic Voyage**: 4-stage cinematic flight — coastal climb through clouds, full-globe showcase, sunlit Bézier cislunar transfer with pre-aligned horizon roll, and curved Apollo glideslope landing with half-lit Earth (or Moon) rising dead-center.
@@ -54,11 +59,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `3.91 KB` | `13.69 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `19.12 KB` | `59.44 KB` |
-| `assets/worker-*.js` (background world building) | `5.70 KB` | `18.14 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1060.52 KB` | `3127.80 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1089 KB` (`1.06 MB`)** | **`~3219.1 KB` (`3.14 MB`)** |
+| `index.html` (HTML + CSS) | `4.15 KB` | `14.88 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `19.69 KB` | `61.75 KB` |
+| `assets/worker-*.js` (background world building) | `5.69 KB` | `18.14 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1141.99 KB` | `3353.03 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1172 KB` (`1.14 MB`)** | **`~3447.8 KB` (`3.37 MB`)** |
 
 ---
 
@@ -69,16 +74,17 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | Input | Action |
 |---|---|
 | Click canvas | Capture / release pointer-lock mouse look (`Esc` to release) |
-| `W` `A` `S` `D` / Arrow keys | Move / pitch & bank (Cruise) / throttle, brake-reverse & steer (Buggy) |
-| `E` / `Q` | Ascend / descend along local up (Flight) |
-| `Space` | Ascend (Flight) / **Handbrake drift** (Buggy) / jump (Walk: clears ledges of about 1.6 m) |
-| `O` | On foot: board, sit down in, or leave a car, bus, truck or train. In front of a lift: choose a floor |
+| `W` `A` `S` `D` / Arrow keys | Move / pitch & bank (Cruise) / throttle, brake-reverse & steer (Buggy) / ahead, astern & rudder (Ship, Submarine) / thrust & turn (Spaceship) |
+| `E` / `Q` | Ascend / descend along local up (Flight, Spaceship) / surface and dive (Submarine) |
+| `Space` | Ascend (Flight) / **Handbrake drift** (Buggy) / jump (Walk: clears ledges of about 1.6 m) / stop (Ship, Submarine, Spaceship) |
+| `1`–`7` | The buttons at the top: fly, walk, car, aircraft, ship, submarine, spaceship. On foot this calls the vehicle; inside one it changes shape |
+| `O` | On foot: get back into your own vehicle, or board, sit down in, or leave a car, bus, truck or train. In front of a lift: choose a floor |
 | `Z` / `X` | Roll left / right (6-DOF space camera) |
 | `Shift` / Mouse wheel | Boost / Turbo (Buggy) / adjust speed multiplier |
 | `Tab` | Open / close the **menu** (everything below is also a button there) |
 | `J` | Open the **list of destinations** (towns on Earth, nature, Moon cities, space stations); pick one to fly there without a break (7–15 seconds between towns, up to about 35 between worlds) |
-| `R` | Toggle **Walk** mode |
-| `F` / `G` | Switch view (from behind / own eyes) / transform between car and aircraft |
+| `R` | Toggle **Walk** mode (a vehicle stops and you get out) |
+| `F` / `G` | Switch view (from behind / own eyes) / transform into the matching vehicle (car and aircraft, ship and submarine, and so on) |
 | Mouse wheel / `,` / `.` in the view from behind | Change the camera distance (also in the menu; tall screens start a little farther away) |
 | `P` | Toggle automatic **Earth ⇄ Moon Voyage** |
 | `C` | Toggle **Cruise** flight mode |
@@ -98,7 +104,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 - **Right screen drag**: Smooth camera look
 - **Pinch**: Change the camera distance in the view from behind
 - **Bottom-right buttons**: follow the mode: `上昇` (up), `下降` (down), `加速` (boost), or `ジャンプ` (jump) and `走る` (run) on foot
-- **Top buttons**: `メニュー` (menu with every function), `行き先` (list of towns, Moon cities and stations), and `空` / `歩く` / `車` / `飛行機` (fly, walk, car, aircraft)
+- **Top buttons**: `メニュー` (menu with every function), `行き先` (list of towns, Moon cities and stations), and `空` / `歩く` / `車` / `飛行機` / `船` / `潜水艦` / `宇宙船` (fly, walk, car, aircraft, ship, submarine, spaceship)
 
 ---
 
@@ -110,6 +116,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=voyage` | Start the Earth → Moon automatic voyage immediately |
 | `?mode=cruise` | Start in Cruise flight mode |
 | `?mode=buggy` | Start in Surface Buggy mode |
+| `?mode=ship` / `?mode=sub` / `?mode=space` | Start in the ship, submarine or spaceship (for the first two give `lat` / `lon` near the sea) |
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
@@ -134,7 +141,10 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/biome.rs` / `trees.rs` | The 28 environments, and the trees of each |
 | `crates/seamoon-core/src/wild_mesh.rs` | Shapes of 56 plants, rocks and corals and 60 animals |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | Where plants and rocks stand / groups of animals and how they move |
-| `crates/seamoon-core/src/sights.rs` | The 36 natural sights |
+| `crates/seamoon-core/src/sights.rs` | The 40 natural sights |
+| `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | Land of the great canyons and falls / the falling water |
+| `crates/seamoon-core/src/craft.rs` / `hull.rs` | Calling, boarding, leaving and changing vehicles / how ship, submarine and spaceship move |
+| `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | Shapes of ship, submarine and spaceship / the swell they ride, the same as drawn |
 | `crates/seamoon-web/src/gpu_wild.rs` / `nature.rs` | Drawing wildlife / weather, aurora, rainbows and smoke |
 | `crates/seamoon-core/src/terrain.rs` | Earth elevation, biomes, canyons, slope-aware rivers, forests & urban zones |
 | `crates/seamoon-core/src/moon.rs` & `moon_orbit.rs` | Lunar heightfield, multi-scale craters, regolith albedo & 5.14° inclined orbit |
