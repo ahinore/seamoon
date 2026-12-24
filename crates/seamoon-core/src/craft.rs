@@ -330,6 +330,9 @@ impl FlightSim {
         self.notice.as_ref().filter(|n| n.1 > self.sim_time).map_or("", |n| &n.0)
     }
 
+    /// Is one vehicle just turning into another?
+    pub fn changing_shape(&self) -> bool { self.shift.is_some() }
+
     /// `(middle of the body, velocity, ahead, up)` of the vehicle in use.
     fn motion(&self) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
         let (c, _) = self.body();

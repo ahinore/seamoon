@@ -453,6 +453,13 @@ impl HeroBuildings {
         }
     }
 
+    /// The nearest front door, and how far it stands open.
+    pub fn door_near(&self, p: DVec3) -> Option<(DVec3, f32)> {
+        let door = |h: &GpuHero| h.job.abs.add(DVec3::new(h.door[0] as f64, h.door[1] as f64, h.door[2] as f64));
+        let near = self.active.iter().filter_map(|(k, _)| self.meshes.get(k)).filter(|h| h.job.abs.dist(p) < 60.0);
+        near.map(|h| (door(h), h.open)).filter(|d| d.0.dist(p) < 25.0).min_by(|a, b| a.0.dist(p).total_cmp(&b.0.dist(p)))
+    }
+
     /// Mesh one queued building; true when enough are ready to be worth a repack.
     fn build_queued(&mut self, gl: &GL, frame: u64) -> bool {
         let Some(j) = self.queue.pop_front() else { return false };
@@ -907,6 +914,16 @@ impl GpuScatterSystem {
     pub fn trains_near(&self, p: DVec3, reach: f64, sim_time: f64) -> Vec<Carrier> {
         let cells = self.train_cells(p.normalize().scale(R_EARTH));
         train_cars(&cells, p, reach, sim_time).into_iter().filter(|c| !c.freight).map(|c| c.body).collect()
+    }
+
+    /// Level crossings within earshot.
+    pub fn level_crossings(&self, p: DVec3) -> Vec<DVec3> {
+        let cells = self.cache.values().filter(|c| c.center.dist(p) < 1_600.0);
+        let all = cells.flat_map(|c| {
+            let l = &c.data.collider;
+            c.data.level_crossings.iter().map(move |x| c.center.add(l.east.scale(x.x)).add(l.north.scale(x.z)).normalize().scale(p.len()))
+        });
+        all.filter(|x| x.dist(p) < 220.0).collect()
     }
 
     /// The same for somebody on foot, who also stands on platforms, stairs, roofs and tracks.

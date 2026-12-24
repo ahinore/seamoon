@@ -158,6 +158,25 @@ impl Nature {
         ];
     }
 
+    pub fn biome(&self) -> Option<Biome> {
+        self.site.as_ref().map(|s| s.2)
+    }
+
+    /// Rain, snow, sand and mist, 0..1.
+    pub fn strength(&self) -> [f64; 4] {
+        self.now
+    }
+
+    /// Direction from the middle of the Earth.
+    pub fn volcano(&self) -> Option<DVec3> {
+        self.volcano
+    }
+
+    /// How close a river or a lake is, 0..1.
+    pub fn fresh_water(&self) -> f64 {
+        self.site.as_ref().map_or(0.0, |s| s.1.river.max(if s.1.lake.is_some() { 0.45 } else { 0.0 }))
+    }
+
     pub fn label(&self) -> String {
         format!("{:?} {:.2?} {:.2?} volcano {}", self.site.as_ref().map(|s| s.2), self.now, self.fine, self.volcano.is_some())
     }

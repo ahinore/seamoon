@@ -1953,10 +1953,13 @@ impl TownLife {
 
     /// Is this point, in the town's coordinates, in one of those buildings?
     fn under_roof(&self, p: &[f64; 3]) -> bool {
-        self.rooms.iter().filter(|r| r.storey == 0).any(|r| {
-            let (q, half) = (self.sheet.lots[r.lot as usize].to_inside(*p), r.plan.half());
-            q[0].abs() < half.0 && q[2].abs() < half.1 && (-0.5..90.0).contains(&q[1])
-        })
+        self.rooms.iter().filter(|r| r.storey == 0).any(|r| self.in_room(r, p))
+    }
+
+    /// In the building of this room, on whatever storey.
+    fn in_room(&self, r: &Room, p: &[f64; 3]) -> bool {
+        let (q, half) = (self.sheet.lots[r.lot as usize].to_inside(*p), r.plan.half());
+        q[0].abs() < half.0 && q[2].abs() < half.1 && (-0.5..90.0).contains(&q[1])
     }
 
     /// At home in a building whose ground floor is something else.
@@ -3279,6 +3282,42 @@ impl TownLives {
     pub fn here(&self, cam_abs: DVec3) -> Option<&TownLife> {
         let d = cam_abs.normalize();
         self.towns.iter().min_by(|a, b| a.hub.dir.dist(d).total_cmp(&b.hub.dir.dist(d)))
+    }
+
+    /// People within a stone's throw, cars within 150 m, and the four nearest of those that move:
+    /// `(person, place, speed, kind)`.
+    pub fn heard(&self, p: DVec3) -> (usize, usize, Vec<(u32, DVec3, f64, ActorKind)>) {
+        let (mut folk, mut traffic, mut near) = (0, 0, Vec::new());
+        for t in &self.towns {
+            let h = &t.hub;
+            let (x, z) = crate::city_plan::dir_to_tangent(h.dir, h.east, h.north, p.normalize());
+            let y = p.len() - R_EARTH;
+            for &m in &t.movers {
+                let Some(trip) = t.people[m as usize].trip.as_ref() else { continue };
+                let q = trip.pos;
+                let d = (q[0] - x).hypot(q[1] - z).hypot(q[2] - y);
+                match trip.legs.front() {
+                    Some(Leg::Walk { .. }) if d < 28.0 => folk += 1,
+                    Some(Leg::Drive(c)) if d < 150.0 && trip.scale > 0.5 => {
+                        traffic += 1;
+                        near.push((d, m, tangent_to_dir(h.dir, h.east, h.north, q[0], q[1]).scale(R_EARTH + q[2]), c.v, t.vehicle(m)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (folk, traffic, near.into_iter().take(4).map(|(_, m, p, v, k)| (m, p, v, k)).collect())
+    }
+
+    /// The trade of the room somebody is in, and how many people are there.
+    pub fn room_at(&self, p: DVec3) -> Option<(crate::interior::Facility, usize)> {
+        self.towns.iter().find_map(|t| {
+            let (x, z) = crate::city_plan::dir_to_tangent(t.hub.dir, t.hub.east, t.hub.north, p.normalize());
+            let at = [x, z, p.len() - R_EARTH];
+            // The storey whose floor is closest below
+            t.rooms.iter().filter(|r| t.in_room(r, &at)).max_by_key(|r| r.storey).map(|r| (r.plan.facility, r.folk.len()))
+        })
     }
 
     /// Is the player in a lit room?

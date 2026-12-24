@@ -1,5 +1,6 @@
 import type { SeamoonEngine } from './pkg/seamoon_web.js';
 import type { NavMapOverlay } from './navMap';
+import type { Sound } from './sound';
 
 /** `FlightMode` in the engine. */
 export const MODE = { fly: 0, plane: 1, buggy: 2, voyage: 3, walk: 4, hop: 5, ship: 6, sub: 7, space: 8 } as const;
@@ -17,6 +18,7 @@ const ROW = 4;
 export interface UiHost {
   engine: SeamoonEngine;
   navMap: NavMapOverlay;
+  sound: Sound;
   touch: boolean;
   quality(): number;
   setQuality(q: number): void;
@@ -142,6 +144,7 @@ export class Ui {
   /** Buttons give the keyboard back to the game after a click, but stay reachable by Tab inside the panels. */
   private onClick(b: HTMLElement, run: () => void) {
     b.addEventListener('click', (e) => {
+      this.host.sound.cue('tick');
       run();
       if (e.detail > 0) b.blur();
       this.sync();
@@ -262,6 +265,12 @@ export class Ui {
         { label: '詳しい数値', key: 'H', code: 'KeyH', cycle: () => h.setDetails(!h.details()), choices: onOff(() => h.details(), () => h.setDetails(!h.details())) },
       ]],
     ];
+    const { sound } = h, steps = ['なし', '小', '中', '大'];
+    groups.splice(2, 0, ['音', [
+      { label: '音', key: 'Y', code: 'KeyY', cycle: () => sound.toggle(), choices: onOff(() => !sound.muted, () => sound.toggle()) },
+      { label: '効果音', choices: steps.map((label, i) => ({ label, on: () => sound.effects === i, run: () => sound.setEffects(i) })) },
+      { label: 'BGM', choices: steps.map((label, i) => ({ label, on: () => sound.tunes === i, run: () => sound.setTunes(i) })) },
+    ]]);
     const body = $('menu-body');
     for (const [title, items] of groups) {
       body.append(el('h3', '', title));
@@ -316,6 +325,7 @@ export class Ui {
   }
 
   show(what: 'menu' | 'towns' | 'lift' | null) {
+    if (what && what !== this.open) this.host.sound.cue('open');
     this.open = what;
     $('menu').hidden = what !== 'menu';
     $('towns').hidden = what !== 'towns';
@@ -477,6 +487,7 @@ export class Ui {
       const done = $('banner-text').textContent!.match(/^(.*)へ/);
       const arrived = engine.travel_arrived();
       $('banner-text').textContent = arrived && done ? `${done[1]}に着きました` : '移動を止めました';
+      if (arrived) this.host.sound.cue('arrive');
       this.bannerUntil = now + 4000;
     }
     const notice = this.travelling ? '' : engine.notice();

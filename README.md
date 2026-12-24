@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1172 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1206 KB to load)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -37,7 +37,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1172 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`1172 KB` gzipped / ~`3448.0 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1206 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1206 KB` gzipped / ~`3539.6 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -71,19 +71,21 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **Buggy Mode**: Pacejka tire grip by surface (asphalt / grass / sand / snow), 5-speed automatic transmission, suspension pitch/roll, handbrake drifting (`Space`), turbo (`Shift`), and 3D collision for driving across arched river viaducts and entering buildings.
   - **Automatic Voyage**: 4-stage cinematic flight — coastal climb through clouds, full-globe showcase, sunlit Bézier cislunar transfer with pre-aligned horizon roll, and curved Apollo glideslope landing with half-lit Earth (or Moon) rising dead-center.
 - **High-Detail Lunar Surface.** Multi-scale orbital craters visible from Earth seamlessly blend into 5-octave Moon-anchored dusty regolith grit (`64 m` → `0.25 m`), rock flecks, and 3-octave 4096 m-periodic 3D Voronoi micro-craters (`256 m` / `32 m` / `6.4 m`) shaded with Hapke / Lommel–Seeliger lunar reflectance.
+- **Sound and Music, All Computed (`web/sound/`).** There is not a single recording. Wind, rain, surf, waterfalls and crickets, steps that follow the ground underfoot, level crossings and trains, a voice for each vehicle and the calls of animals are heard according to place and distance. They are muffled indoors and under water, and the outside falls silent in the vacuum of space and on the Moon. A quiet score is composed on the spot for the wild, towns, the sea, space and the Moon, by day or night and by the culture of the town, with long rests in between.
 - **Desktop & Mobile Touch Ready.** Free Flight (6-DOF in space, auto-leveling below `25 km`), walking (`R`) and five vehicles (`1`–`7`), an **altitude-adaptive wide-area 2D Surface Topographic & City Map** (`R:10 km` on the ground → `R:1,800 km` at `200 km` altitude) / Space Map (`M`), and a dual-thumb touch HUD for iPhone / Android.
 
 ### Runtime Download Size
 
-Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **4 files**:
+Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **5 files**:
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.15 KB` | `14.88 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `19.69 KB` | `61.75 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `31.65 KB` | `91.32 KB` |
 | `assets/worker-*.js` (background world building) | `5.69 KB` | `18.14 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1142.07 KB` | `3353.18 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1172 KB` (`1.14 MB`)** | **`~3448.0 KB` (`3.37 MB`)** |
+| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.39 KB` | `23.79 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1155.02 KB` | `3391.43 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1206 KB` (`1.18 MB`)** | **`~3539.6 KB` (`3.46 MB`)** |
 
 ---
 
@@ -115,6 +117,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `L` | Toggle horizon auto-leveling (auto-disables above `25 km` in space) |
 | `T` / `[` `]` | Cycle time of day / adjust sun elevation |
 | `V` | Cycle render quality (`Fast` / `Balanced` / `High`) |
+| `Y` | Sound on / off (volumes of effects and music are under 音 in the menu) |
 | `M` | Cycle the map: small → large with town names → off (Earth–Moon map in space) |
 | `H` | Toggle detailed HUD telemetry |
 
@@ -211,6 +214,10 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-web/src/grass.rs` | Single-draw-call 3D wind-animated instanced grass ring |
 | `crates/seamoon-web/src/renderer.rs` | Raw WebGL2 `FrameUBO`/`ShadowUBO`/`CityLightUBO` HDR renderer, adaptive governor, Bloom, TAA & RCAS pipeline |
 | `web/ui.ts` | Menu, mode buttons, list of destinations & travel banner |
+| `web/sound/index.ts` / `state.ts` / `mixer.ts` | Start and volumes / surroundings as told by the engine / playback and reverberation |
+| `web/sound/ambience.ts` / `music.ts` | Ambience, action and vehicle effects / music written as it plays |
+| `web/sound/synth.ts` / `dsp.ts` / `notes.ts` / `bankWorker.ts` | Synthesis of all samples, on a Web Worker and on demand |
+| `crates/seamoon-web/src/sound.rs` | What can be heard around the player: weather, water, cars, trains, animals |
 | `web/main.ts` & `web/navMap.ts` | Thin TypeScript shell, desktop/touch input, HUD & altitude-adaptive 2D Surface/Space Map |
 
 ---

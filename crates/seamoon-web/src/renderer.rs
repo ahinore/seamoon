@@ -1578,6 +1578,19 @@ impl WebGlRenderer {
         self.scatter.query_earth_foothold(pos_abs, alt)
     }
 
+    /// Where the water of the falls comes down.
+    pub fn spray(&self) -> &[DVec3] {
+        &self.falls.spray
+    }
+
+    pub fn level_crossings(&self, p: DVec3) -> Vec<DVec3> {
+        self.scatter.level_crossings(p)
+    }
+
+    pub fn door_near(&self, p: DVec3) -> Option<(DVec3, f32)> {
+        self.scatter.hero_buildings.door_near(p)
+    }
+
     pub fn trains_near(&self, p: DVec3, reach: f64, sim_time: f64) -> Vec<Carrier> {
         self.scatter.trains_near(p, reach, sim_time)
     }

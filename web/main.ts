@@ -1,5 +1,6 @@
 import init, { SeamoonEngine } from './pkg/seamoon_web.js';
 import { NavMapOverlay } from './navMap';
+import { Sound } from './sound';
 import { MODE, Ui } from './ui';
 
 const params = new URLSearchParams(location.search);
@@ -160,8 +161,10 @@ async function boot() {
   let touchHalt = false;
   let touchRoll = 0;
 
+  const sound = new Sound(engine, isTouchDevice);
+  if (params.has('dbg')) (window as unknown as { sound: unknown }).sound = sound;
   const ui = new Ui({
-    engine, navMap, touch: isTouchDevice,
+    engine, navMap, sound, touch: isTouchDevice,
     quality: () => quality,
     setQuality: (q) => { quality = q; engine.set_quality(q); applyCanvasSize(engine); },
     details: () => showDetails,
@@ -481,6 +484,7 @@ async function boot() {
     postJobs();
     updateMarker();
     ui.update(now);
+    sound.update(now);
 
     let navMs = 0;
     hudTick++;

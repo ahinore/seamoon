@@ -592,6 +592,24 @@ impl Fauna {
     }
 
     /// The kinds of animal that live around, for the tests and the notes on a place.
+    /// Kinds of animals within earshot, and where the nearest band of each is; the closest eight.
+    pub fn heard(&self, p: DVec3) -> Vec<(Beast, DVec3)> {
+        let mut near: Vec<(Beast, DVec3)> = Vec::new();
+        for b in self.cells.values().flatten() {
+            let Some(m) = b.members.first() else { continue };
+            let h = if m.h.is_nan() { b.h } else { m.h };
+            let at = b.dir(m.p[0], m.p[1]).scale(R_EARTH + h);
+            match near.iter_mut().find(|n| n.0 == b.sp.beast) {
+                Some(n) if n.1.dist(p) <= at.dist(p) => {}
+                Some(n) => n.1 = at,
+                None => near.push((b.sp.beast, at)),
+            }
+        }
+        near.sort_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)));
+        near.truncate(8);
+        near
+    }
+
     pub fn residents(&self) -> Vec<Beast> {
         let mut k: Vec<Beast> = self.cells.values().flatten().map(|b| b.sp.beast).collect();
         k.sort_by_key(|b| *b as u8);

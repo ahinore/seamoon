@@ -279,6 +279,11 @@ impl Wild {
         None
     }
 
+    /// Kinds of animals within earshot, and where the nearest of each is.
+    pub fn heard(&self, p: DVec3) -> Vec<(seamoon_core::wild_mesh::Beast, DVec3)> {
+        self.fauna.heard(p)
+    }
+
     pub fn around(&self) -> String {
         format!("{} plants, {} animals, {:?}", self.flora.count, self.fauna.count, self.fauna.residents())
     }

@@ -15,6 +15,7 @@ mod jobs;
 mod renderer;
 mod shaders;
 mod shadows;
+mod sound;
 mod towns;
 mod tree_impostors;
 
@@ -51,6 +52,7 @@ pub struct SeamoonEngine {
     visited_cities: Vec<DVec3>,
     /// Known towns of the globe, once the list has been opened.
     atlas: Option<Atlas>,
+    ears: sound::Ears,
 }
 
 /// Up here nobody needs to know yet what is on the ground.
@@ -123,6 +125,7 @@ impl SeamoonEngine {
             last_structure: all_structures().len() - 1,
             visited_cities: Vec::new(),
             atlas: None,
+            ears: sound::Ears::default(),
         })
     }
 
@@ -614,6 +617,17 @@ impl SeamoonEngine {
                 self.sim.get_on(r, &c);
             }
         }
+    }
+
+    /// What there is to hear, as `web/sound/state.ts` reads it. A few times a second is enough.
+    pub fn listen(&mut self) -> Vec<f32> {
+        self.ears.listen(&self.sim, &self.renderer)
+    }
+
+    /// `[stride, landing speed]` of the walker, for every frame.
+    pub fn gait(&self) -> Vec<f32> {
+        let (w, h) = (&self.sim.walker, &self.sim.hull);
+        vec![w.stride as f32, w.vel_up as f32, w.grounded as u8 as f32, h.splash as f32]
     }
 
     /// Compact per-frame profile numbers for local-only profiler:
