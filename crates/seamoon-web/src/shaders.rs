@@ -5740,8 +5740,10 @@ void main() {
     float H = max(uSkyShow.w, 0.02), h0 = max(uCamPosAlt.w - uCity.y, 0.0);
     float t = isSky ? 12.0 : min(tSceneKm, 12.0);
     float k = dot(rd, camUp) / H;
-    float path = abs(k * t) < 1e-3 ? t : (1.0 - exp(-clamp(k * t, -30.0, 30.0))) / k;
-    float veil = 1.0 - exp(-uMist.w * exp(-h0 / H) * max(path, 0.0));
+    // No thicker below the ground we stand over than on it: valleys must not fill up
+    float t1 = k < 0.0 ? min(t, h0 / (-k * H)) : t;
+    float path = abs(k * t1) < 1e-3 ? t1 : (1.0 - exp(-clamp(k * t1, -30.0, 30.0))) / k;
+    float veil = 1.0 - exp(-uMist.w * (exp(-h0 / H) * max(path, 0.0) + t - t1));
     float toSun = pow(max(dot(rd, sunDir), 0.0), 8.0);
     col = mix(col, uMist.rgb * (sunInt * 0.045) * (0.75 + 0.9 * toSun), veil);
   }

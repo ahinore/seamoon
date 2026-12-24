@@ -1,23 +1,43 @@
 # SEAMOON
 
-**Seamless flight & driving from Earth's city streets to the Moon — one continuous true-scale procedural world, powered by Rust + WebAssembly + Raw WebGL2.**
+**Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play Live on GitHub Pages → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1172 KB to load)
 
-![Seamoon — Earth-to-Moon automatic voyage (2.5x fast-forward)](docs/seamoon-demo.gif)
+[![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
-*[▶ Watch full-speed 720p video (0:40)](docs/seamoon-demo.mp4)*
+**[▶ Watch the trailer (1:06, 1080p, with music)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** · [Automatic voyage to the Moon (0:40)](docs/seamoon-demo.mp4) · [日本語版 README](README.ja.md)
 
-[日本語版 README はこちら](README.ja.md)
+From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is one continuous world at real size, with no loading screens and no scene changes on the way. Towns, people, forests, seas and space stations are all made by the program as you go. There is not a single image or 3D model file in it.
 
-Seamoon is a real-scale procedural Earth–Moon flight and driving simulator built with **Rust + WebAssembly + Raw WebGL2 (GLSL ES 3.00)**. Drive a physics-simulated buggy through illuminated procedural cities, enter multi-story 3D buildings, cross arched river viaducts and inter-city expressways, take off through volumetric cumulus and cirrus clouds, look back at 2D aerial cities and space-visible golden night lights across Earth's dark hemisphere, cross 384,400 km of cislunar space, and glide smoothly onto sunlit lunar craters with Earth rising dead-center above the horizon — with zero loading screens, zero scene switches, and zero external texture or model downloads.
+| ![](docs/shot-city.jpg) | ![](docs/shot-night.jpg) | ![](docs/shot-desert.jpg) |
+|:---:|:---:|:---:|
+| Big cities full of residents | Neon after dark | Cities of other cultures |
+| ![](docs/shot-canyon.jpg) | ![](docs/shot-falls.jpg) | ![](docs/shot-reef.jpg) |
+| Great canyons | Falls, and the spaceship | Coral reefs |
+| ![](docs/shot-terminal.jpg) | ![](docs/shot-hall.jpg) | ![](docs/shot-moon.jpg) |
+| The orbital terminal | A harbour under glass | A Moon city and the Earth |
+
+### What you can do
+
+- **Walk** through towns, from metropolis to village, whose residents commute, shop and go home. Step into shops, offices and stations, and ride the buses and trains.
+- **Ride** five vehicles: car, aircraft, ship, submarine and spaceship. Call one and it comes to you; on the move it changes into another.
+- **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 40 sights, great canyons and falls among them.
+- **Go to space**: 52 stations and 26 cities on the Moon. Pick any place from the list and fly there without a break.
+
+### First steps
+
+1. [Open the page](https://ahinore.github.io/seamoon/). You start in the air above the Earth. Move with `W` `A` `S` `D`, and click to look around.
+2. Choose a town, a natural sight, a Moon city or a station under **行き先** (destinations, `J`) and you fly there.
+3. The buttons at the top (`1`–`7`) switch between flying, walking, car, aircraft, ship, submarine and spaceship.
+4. Everything else is in the **メニュー** (menu, `Tab`). The interface is in Japanese.
 
 ---
 
-## Highlights
+## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1172 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`1172 KB` gzipped / ~`3447.8 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1172 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **4 files (~`1172 KB` gzipped / ~`3448.0 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -51,7 +71,7 @@ Seamoon is a real-scale procedural Earth–Moon flight and driving simulator bui
   - **Buggy Mode**: Pacejka tire grip by surface (asphalt / grass / sand / snow), 5-speed automatic transmission, suspension pitch/roll, handbrake drifting (`Space`), turbo (`Shift`), and 3D collision for driving across arched river viaducts and entering buildings.
   - **Automatic Voyage**: 4-stage cinematic flight — coastal climb through clouds, full-globe showcase, sunlit Bézier cislunar transfer with pre-aligned horizon roll, and curved Apollo glideslope landing with half-lit Earth (or Moon) rising dead-center.
 - **High-Detail Lunar Surface.** Multi-scale orbital craters visible from Earth seamlessly blend into 5-octave Moon-anchored dusty regolith grit (`64 m` → `0.25 m`), rock flecks, and 3-octave 4096 m-periodic 3D Voronoi micro-craters (`256 m` / `32 m` / `6.4 m`) shaded with Hapke / Lommel–Seeliger lunar reflectance.
-- **Desktop & Mobile Touch Ready.** Free Flight (6-DOF in space, auto-leveling below `25 km`), Cruise aircraft mode (`C`), Buggy driving mode (`B`), an **altitude-adaptive wide-area 2D Surface Topographic & City Map** (`R:10 km` on the ground → `R:1,800 km` at `200 km` altitude) / Space Map (`M`), and a dual-thumb touch HUD for iPhone / Android.
+- **Desktop & Mobile Touch Ready.** Free Flight (6-DOF in space, auto-leveling below `25 km`), walking (`R`) and five vehicles (`1`–`7`), an **altitude-adaptive wide-area 2D Surface Topographic & City Map** (`R:10 km` on the ground → `R:1,800 km` at `200 km` altitude) / Space Map (`M`), and a dual-thumb touch HUD for iPhone / Android.
 
 ### Runtime Download Size
 
@@ -62,8 +82,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `index.html` (HTML + CSS) | `4.15 KB` | `14.88 KB` |
 | `assets/index-*.js` (UI, input & 2D map) | `19.69 KB` | `61.75 KB` |
 | `assets/worker-*.js` (background world building) | `5.69 KB` | `18.14 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1141.99 KB` | `3353.03 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1172 KB` (`1.14 MB`)** | **`~3447.8 KB` (`3.37 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1142.07 KB` | `3353.18 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1172 KB` (`1.14 MB`)** | **`~3448.0 KB` (`3.37 MB`)** |
 
 ---
 
@@ -184,6 +204,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-web/src/atmosphere.rs` | Hillaire 2020 Transmittance, Multi-Scattering & Sky-View LUT passes |
 | `crates/seamoon-web/src/shadows.rs` | 3-cascade body-anchored Cascaded Shadow Map renderer & `ShadowUBO` |
 | `crates/seamoon-web/src/gpu_tiles.rs` | Cube-sphere GPU tile VAO/VBO cache & eviction |
+| `docs/` | Trailer, and the pictures in this README |
 | `crates/seamoon-web/src/gpu_scatter.rs` | Multi-tier instanced forest/building/road/prop/hero batching & nearest-16 `CityLightUBO` collector |
 | `crates/seamoon-web/src/gpu_structures.rs` | GPU mesh management & drawing for stations and Moon cities |
 | `crates/seamoon-web/src/towns.rs` | Plan textures & resident simulations of nearby towns |

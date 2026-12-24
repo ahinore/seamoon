@@ -40,6 +40,9 @@ jobs:
       - name: Build Rust WASM + Vite bundle
         run: npm run build
 
+      - name: Add the trailer
+        run: cp docs/seamoon-promo.mp4 dist/
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
