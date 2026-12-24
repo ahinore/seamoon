@@ -19,7 +19,7 @@ use web_sys::{
 use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
 use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart};
 use crate::gpu_tiles::GpuTileLayer;
-use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_item_vs, shadow_terrain_vs};
+use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_item_vs, shadow_wild_vs, shadow_terrain_vs};
 
 pub const CASCADE_COUNT: usize = 3;
 pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
@@ -45,6 +45,8 @@ pub struct ShadowCascades {
     actor_prog: WebGlProgram,
     u_actor_vp: Option<WebGlUniformLocation>,
     item_prog: WebGlProgram,
+    wild_prog: WebGlProgram,
+    u_wild_vp: Option<WebGlUniformLocation>,
     u_item_vp: Option<WebGlUniformLocation>,
 
     saved_snap_body: [DVec3; CASCADE_COUNT],
@@ -124,6 +126,9 @@ impl ShadowCascades {
         bind_ubo_block(gl, &actor_prog, "FrameUBO", 0);
         let item_prog = link_program(gl, &shadow_item_vs(), &fs, "shadow_items")?;
         bind_ubo_block(gl, &item_prog, "FrameUBO", 0);
+        let wild_prog = link_program(gl, &shadow_wild_vs(), &fs, "shadow_wild")?;
+        bind_ubo_block(gl, &wild_prog, "FrameUBO", 0);
+        let u_wild_vp = gl.get_uniform_location(&wild_prog, "uLightVP");
         let u_item_vp = gl.get_uniform_location(&item_prog, "uLightVP");
 
         let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
@@ -154,6 +159,8 @@ impl ShadowCascades {
             actor_prog,
             u_actor_vp,
             item_prog,
+            wild_prog,
+            u_wild_vp,
             u_item_vp,
             saved_snap_body: [DVec3::ZERO; CASCADE_COUNT],
             saved_sun: [DVec3::Y; CASCADE_COUNT],
@@ -195,6 +202,7 @@ impl ShadowCascades {
         moon_gpu: &GpuTileLayer,
         scatter: &GpuScatterSystem,
         structures: &crate::gpu_structures::GpuStructures,
+        wild: &crate::gpu_wild::Wild,
         quality: u8,
     ) -> usize {
         self.frame += 1;
@@ -380,6 +388,13 @@ impl ShadowCascades {
                         gl.uniform_matrix4fv_with_f32_array(self.u_item_vp.as_ref(), false, &l_vp_draw.0);
                         draw_calls += scatter.items.draw_shadow(gl);
                     }
+                    if c == 0 && wild.flora.count + wild.beasts.count > 0 {
+                        gl.disable(GL::CULL_FACE);
+                        gl.use_program(Some(&self.wild_prog));
+                        gl.uniform_matrix4fv_with_f32_array(self.u_wild_vp.as_ref(), false, &l_vp_draw.0);
+                        draw_calls += wild.flora.draw(gl, true) + wild.beasts.draw(gl, true);
+                        gl.enable(GL::CULL_FACE);
+                    }
                     let near_trees = scatter.total_tree_count() > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;
                     if c <= 1 && (has_near_bldgs || (near_trees && (c == 0 || quality >= 1))) {
@@ -418,26 +433,9 @@ impl ShadowCascades {
                                 );
                                 draw_calls += 1;
                             }
-                            if scatter.conifers.inst_count > 0 {
-                                gl.bind_vertex_array(Some(&scatter.conifers.vao));
-                                gl.draw_elements_instanced_with_i32(
-                                    GL::TRIANGLES,
-                                    scatter.conifers.index_count,
-                                    GL::UNSIGNED_SHORT,
-                                    0,
-                                    scatter.conifers.inst_count,
-                                );
-                                draw_calls += 1;
-                            }
-                            if scatter.broadleafs.inst_count > 0 {
-                                gl.bind_vertex_array(Some(&scatter.broadleafs.vao));
-                                gl.draw_elements_instanced_with_i32(
-                                    GL::TRIANGLES,
-                                    scatter.broadleafs.index_count,
-                                    GL::UNSIGNED_SHORT,
-                                    0,
-                                    scatter.broadleafs.inst_count,
-                                );
+                            for t in scatter.trees.iter().filter(|t| t.inst_count > 0) {
+                                gl.bind_vertex_array(Some(&t.vao));
+                                gl.draw_elements_instanced_with_i32(GL::TRIANGLES, t.index_count, GL::UNSIGNED_SHORT, 0, t.inst_count);
                                 draw_calls += 1;
                             }
                             gl.enable(GL::CULL_FACE);

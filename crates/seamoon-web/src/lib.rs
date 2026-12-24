@@ -7,7 +7,9 @@ mod gpu_items;
 mod gpu_scatter;
 mod gpu_structures;
 mod gpu_tiles;
+mod gpu_wild;
 mod grass;
+mod nature;
 mod jobs;
 mod renderer;
 mod shaders;
@@ -23,8 +25,9 @@ use seamoon_core::moon::R_MOON;
 use seamoon_core::settlement::{discover_radar_towns, nearest_city, settlement_by_number, Atlas, CityHubInfo};
 use seamoon_core::scatter::sample_surface_map_rgba;
 use seamoon_core::hop::Goal;
+use seamoon_core::sights::{REALMS, SIGHTS};
 use seamoon_core::structures::{all_structures, StructureKind};
-use seamoon_core::terrain::R_EARTH;
+use seamoon_core::terrain::{terrain_height, R_EARTH};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, WebGl2RenderingContext as GL};
@@ -349,6 +352,27 @@ impl SeamoonEngine {
         list.flat_map(|(i, s)| [i as f64, s.region() as f64, s.population() as f64, s.center_abs(self.sim.moon_center).dist(self.sim.cam_abs) * 1e-3]).collect()
     }
 
+    /// Natural wonders: `[number, realm, distance_km]*`.
+    pub fn sights(&self) -> Vec<f64> {
+        SIGHTS.iter().enumerate().flat_map(|(i, s)| [i as f64, s.realm as f64, s.dir().scale(R_EARTH + terrain_height(s.dir().x, s.dir().y, s.dir().z, 0.0) + s.high).dist(self.sim.cam_abs) * 1e-3]).collect()
+    }
+
+    /// `name|kind|realm` of one of them.
+    pub fn sight_name(&self, i: usize) -> String {
+        SIGHTS.get(i).map_or(String::new(), |s| format!("{}|{}|{}", s.name, s.what, REALMS[s.realm]))
+    }
+
+    pub fn fly_to_sight(&mut self, i: usize) -> bool {
+        if i < SIGHTS.len() {
+            self.sim.travel(Goal::Sight(i));
+        }
+        i < SIGHTS.len()
+    }
+
+    pub fn weather(&self) -> u8 {
+        self.renderer.nature.wish as u8
+    }
+
     /// `name|type` of a place.
     pub fn place_name(&self, i: usize) -> String {
         all_structures().get(i).map_or(String::new(), |s| format!("{}|{}", s.label(), s.form.label()))
@@ -425,6 +449,17 @@ impl SeamoonEngine {
         self.sim.arrived
     }
 
+    /// Weather asked for: 0 as it comes, 1 clear, 2 rain, 3 snow, 4 sandstorm, 5 mist.
+    pub fn set_weather(&mut self, k: u8) {
+        use crate::nature::Wish::*;
+        self.renderer.nature.wish = [Auto, Clear, Rain, Snow, Sand, Mist][k.min(5) as usize];
+    }
+
+    /// Notes on the country around, for tests.
+    pub fn nature_label(&self) -> String {
+        format!("{}; {}", self.renderer.nature.label(), self.renderer.wild.around())
+    }
+
     pub fn stop_travel(&mut self) {
         if matches!(self.sim.mode, FlightMode::Hop | FlightMode::Voyage) {
             self.sim.set_mode(FlightMode::Free);
@@ -456,7 +491,8 @@ impl SeamoonEngine {
             let t = to.dot(rel) / d;
             t > 0.0 && t < d && to.sub(rel.scale(t / d)).len() < r
         });
-        let vis = z > 0.0 && x.abs() < 0.97 && y.abs() < 0.95 && !blocked;
+        let dived = !self.sim.on_moon && self.sim.altitude_m < -1.0;
+        let vis = z > 0.0 && !dived && x.abs() < 0.97 && y.abs() < 0.95 && !blocked;
         vec![x * 0.5 + 0.5, 0.5 - y * 0.5, d, vis as u8 as f64]
     }
 
@@ -475,7 +511,7 @@ impl SeamoonEngine {
                 dt_sec,
                 &self.input,
                 &|p, alt| if on_foot { renderer.query_earth_foothold(p, alt) } else { renderer.query_earth_surface(p, alt) },
-                &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br),
+                &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br).or_else(|| renderer.wild.push_out(p, rad)),
             );
         } else {
             self.sim.step(dt_sec, &self.input);

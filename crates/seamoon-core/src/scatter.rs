@@ -182,6 +182,12 @@ impl Kerb {
 /// as the terrain QuadTree refines across levels 12 -> 13 -> 14 -> 15 -> 16!
 pub const SCATTER_LEVEL: u8 = 13;
 
+/// Ground `m` metres from `d` along `v`.
+fn terrain_height_at(d: DVec3, v: DVec3, m: f64) -> f64 {
+    let q = d.add(v.scale(m / R_EARTH)).normalize();
+    terrain_height(q.x, q.y, q.z, FINE_M)
+}
+
 /// Generate forest-only 3D trees and 3D procedural city towers for a canonical `SCATTER_LEVEL` cell.
 /// Positions are stored relative to `cell_center` (double-precision subtraction -> zero float32 jitter!).
 pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
@@ -690,6 +696,9 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         0.26
                     };
                     let is_conifer = sp_rnd < conifer_prob;
+                    // Woods of other climates
+                    let foreign = crate::trees::forest_tree(td, th, crate::terrain::terrain_moisture(td.x, td.y, td.z), ti == 0, [sp_rnd, sz_rnd, t_rot]);
+                    let is_conifer = is_conifer && foreign.is_none();
 
                     // Multi-age canopy stratification: tall dominant giants + medium trees + understory saplings
                     let age_scale = if ti == 0 {
@@ -705,12 +714,16 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     } else {
                         trunk_h * (0.78 + 0.24 * sz_rnd)
                     };
+                    let (kind, trunk_h, crown_w) = match foreign {
+                        Some((k, height, width)) => (k, trunk_h * height, trunk_h * height * width * (0.88 + 0.24 * sz_rnd)),
+                        None => (if is_conifer { 1.0 } else { 0.0 }, trunk_h, crown_w),
+                    };
                     let twp = td.scale(R_EARTH + th - 0.35);
                     let trel = twp.sub(cell_center);
                     out.trees.extend_from_slice(&[
                         trel.x as f32, trel.y as f32, trel.z as f32,
                         crown_w as f32, trunk_h as f32, t_rot as f32,
-                        sz_rnd as f32, if is_conifer { 1.0 } else { 0.0 },
+                        sz_rnd as f32, kind,
                     ]);
                     out.tree_count += 1;
                     let tx_c = trel.dot(r_east);
@@ -726,6 +739,45 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             }
         }
     }
+    }
+
+    // Trees standing alone in open country, on beaches, around ponds and in the mud of warm coasts
+    let lone_n = if mobile { 13 } else { 20 };
+    for k in 0..lone_n * lone_n {
+        let (gx, gy) = (k % lone_n, k / lone_n);
+        let r = |n: i32| hash3a(gx as i32, gy as i32, n, seed_base + 5077);
+        let at = |g: usize, j: f64| (g as f64 + 0.1 + 0.8 * j) * scale / lone_n as f64;
+        let d = cube_to_sphere_dir(key.face, u0 + at(gx, r(0)), v0 + at(gy, r(1)));
+        let rel = d.scale(R_EARTH).sub(cell_center);
+        let (x, z) = (rel.dot(r_east), rel.dot(r_north));
+        let near = terrain_cache.sample(x, z);
+        if near.h < -12.0 || near.h > 2200.0 || near.forest > 0.16 || terrain_cache.town(d).1 < 1.08 {
+            continue;
+        }
+        let h = ground(d);
+        let east = terrain_height_at(d, r_east, 9.0);
+        let slope = (east - h).abs().max((terrain_height_at(d, r_north, 9.0) - h).abs()) / 9.0;
+        if h < -0.9 || slope > 0.5 {
+            continue;
+        }
+        let site = crate::biome::site(d, h, slope);
+        // Mangroves stand with their feet in the tide
+        let biome = if h < 2.6 && site.moist > 0.03 && slope < 0.1 && crate::biome::warmth(d.y, 0.0) > 0.70 { crate::biome::Biome::Mangrove } else { site.biome() };
+        if h < 0.6 && biome != crate::biome::Biome::Mangrove || site.river > 0.14 && biome != crate::biome::Biome::Marsh || site.canyon > 0.3 {
+            continue;
+        }
+        let Some((kind, tall, crown)) = crate::trees::lone_tree(biome, h, site.moist, [r(2), r(3), r(4)]) else { continue };
+        if has_roads && !road_net.is_clear_of_roads(x, z, 5.0, 4.2)
+            || !rail.is_clear_of_rails(x, z, 4.8, 4.5)
+            || lm_footprints.iter().any(|&(lx, lz, lr)| (x - lx).hypot(z - lz) < lr + 5.2)
+            || bldg_colliders.iter().any(|b| (x - b.x as f64).hypot(z - b.z as f64) < b.width as f64 * 0.74 + 4.8)
+        {
+            continue;
+        }
+        let p = d.scale(R_EARTH + h - 0.3).sub(cell_center);
+        out.trees.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, crown as f32, tall as f32, (r(5) * std::f64::consts::TAU) as f32, r(6) as f32, kind]);
+        out.tree_count += 1;
+        cyl_colliders.push(CylinderCollider { x: x as f32, z: z as f32, radius: (crown * 0.07).clamp(0.3, 2.4) as f32, base_h: (h - 1.5) as f32, top_h: (h + tall) as f32 });
     }
 
     if has_roads {
@@ -816,7 +868,7 @@ pub const TREE_VERTEX_STRIDE: usize = 9;
 
 /// Helper to emit a double-sided foliage card quad into a 9-float tree vertex buffer.
 #[allow(clippy::too_many_arguments)]
-fn push_foliage_card(
+pub(crate) fn push_foliage_card(
     v: &mut Vec<f32>,
     idx: &mut Vec<u16>,
     center: [f32; 3],
@@ -846,7 +898,7 @@ fn push_foliage_card(
 
 /// Helper to emit a tapered wooden trunk or limb segment between `p0` and `p1`.
 #[allow(clippy::too_many_arguments)]
-fn push_branch_seg(
+pub(crate) fn push_branch_seg(
     v: &mut Vec<f32>,
     idx: &mut Vec<u16>,
     p0: [f32; 3],

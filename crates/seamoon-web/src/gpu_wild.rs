@@ -1,0 +1,285 @@
+//! Wild plants, rocks and animals on the GPU: one mesh for all kinds, one instanced draw call per kind.
+
+use std::collections::HashMap;
+
+use seamoon_core::fauna::Fauna;
+use seamoon_core::flight::FlightSim;
+use seamoon_core::math::DVec3;
+use seamoon_core::terrain::R_EARTH;
+use seamoon_core::tiles::TileKey;
+use seamoon_core::wild::{cells_around, patch, reach, Land, Patch, LARGE, SMALL, WILD_STRIDE};
+use seamoon_core::wild_mesh::{beasts, flora, Flora, Shapes};
+use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
+
+use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
+use crate::gpu_scatter::{GpuScatterSystem, ViewCull};
+use crate::towns::Towns;
+
+/// What is closer casts shadows (m).
+const SHADOW_M: f32 = 70.0;
+
+pub struct WildLayer {
+    vao: WebGlVertexArrayObject,
+    _vbo: WebGlBuffer,
+    _ibo: WebGlBuffer,
+    inst: WebGlBuffer,
+    parts: Vec<(i32, i32)>,
+    /// First instance, number that cast shadows, number in all.
+    runs: Vec<[i32; 3]>,
+    all: Vec<f32>,
+    pub count: usize,
+}
+
+impl WildLayer {
+    fn new(gl: &GL, m: Shapes) -> Result<Self, String> {
+        let vao = gl.create_vertex_array().ok_or("wild vao")?;
+        let [vbo, ibo, inst] = [(); 3].map(|_| gl.create_buffer());
+        let (vbo, ibo, inst) = (vbo.ok_or("wild vbo")?, ibo.ok_or("wild ibo")?, inst.ok_or("wild instances")?);
+        gl.bind_vertex_array(Some(&vao));
+        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &m.verts, GL::STATIC_DRAW);
+        upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &m.indices, GL::STATIC_DRAW);
+        for (loc, n, at) in [(0, 3, 0), (1, 3, 12), (2, 4, 24)] {
+            gl.enable_vertex_attrib_array(loc);
+            gl.vertex_attrib_pointer_with_i32(loc, n, GL::FLOAT, false, 40, at);
+        }
+        for loc in 3..6 {
+            gl.enable_vertex_attrib_array(loc);
+            gl.vertex_attrib_divisor(loc, 1);
+        }
+        gl.bind_vertex_array(None);
+        Ok(Self { vao, _vbo: vbo, _ibo: ibo, inst, runs: vec![[0; 3]; m.parts.len()], parts: m.parts, all: Vec::new(), count: 0 })
+    }
+
+    /// `near` and `far` hold the instances of every kind.
+    fn upload<'a>(&mut self, gl: &GL, lists: impl Iterator<Item = (&'a [f32], &'a [f32])>) {
+        self.all.clear();
+        for ((near, far), run) in lists.zip(&mut self.runs) {
+            let first = self.all.len() / WILD_STRIDE;
+            self.all.extend_from_slice(near);
+            self.all.extend_from_slice(far);
+            *run = [first as i32, (near.len() / WILD_STRIDE) as i32, ((near.len() + far.len()) / WILD_STRIDE) as i32];
+        }
+        self.count = self.all.len() / WILD_STRIDE;
+        if self.count > 0 {
+            upload_f32_buffer(gl, GL::ARRAY_BUFFER, &self.inst, &self.all, GL::DYNAMIC_DRAW);
+        }
+    }
+
+    pub fn draw(&self, gl: &GL, shadow: bool) -> usize {
+        if self.count == 0 {
+            return 0;
+        }
+        gl.bind_vertex_array(Some(&self.vao));
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&self.inst));
+        let mut calls = 0;
+        for (run, (first, n)) in self.runs.iter().zip(&self.parts) {
+            let count = if shadow { run[1] } else { run[2] };
+            if count == 0 {
+                continue;
+            }
+            let at = run[0] * WILD_STRIDE as i32 * 4;
+            for k in 0..3 {
+                gl.vertex_attrib_pointer_with_i32(3 + k, 4, GL::FLOAT, false, WILD_STRIDE as i32 * 4, at + k as i32 * 16);
+            }
+            gl.draw_elements_instanced_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_SHORT, first * 2, count);
+            calls += 1;
+        }
+        calls
+    }
+}
+
+struct Ground<'a> {
+    towns: &'a Towns,
+    scatter: &'a GpuScatterSystem,
+}
+
+impl Land for Ground<'_> {
+    fn built(&self, d: DVec3) -> bool {
+        self.towns.built(d)
+    }
+    fn shaped(&self, d: DVec3, raw: f64) -> (f64, f64) {
+        self.scatter.ground_by_road(d, raw)
+    }
+}
+
+pub struct Wild {
+    patches: HashMap<TileKey, (Patch, u64)>,
+    pub flora: WildLayer,
+    pub beasts: WildLayer,
+    fauna: Fauna,
+    lists: Vec<[Vec<f32>; 2]>,
+    split: Vec<[Vec<f32>; 2]>,
+    seen: Option<(DVec3, DVec3, ViewCull)>,
+    dirty: bool,
+    /// Share of the usual distances: less on phones and under water.
+    pub reach: f32,
+    /// Above the waves nothing that stays below them can be seen.
+    dry: bool,
+    clock: f64,
+    frame: u32,
+    /// Nearest steaming vents and smokers: position, size, is it a smoker.
+    pub vents: Vec<(DVec3, f64, bool)>,
+}
+
+/// Whether something this tall is all under water.
+fn sunk(origin: DVec3, p: [f32; 3], size: f32) -> bool {
+    origin.add(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)).len() + (size as f64) < R_EARTH - 0.5
+}
+
+impl Wild {
+    pub fn new(gl: &GL) -> Result<Self, String> {
+        let (f, b) = (WildLayer::new(gl, flora())?, WildLayer::new(gl, beasts())?);
+        let empty = |n: usize| (0..n).map(|_| [Vec::new(), Vec::new()]).collect::<Vec<_>>();
+        Ok(Self { patches: HashMap::new(), lists: empty(f.parts.len()), split: empty(b.parts.len()), flora: f, beasts: b, fauna: Fauna::default(), seen: None, dirty: true, reach: 1.0, dry: false, clock: 0.0, frame: 0, vents: Vec::new() })
+    }
+
+    /// Plant what has come near and move the animals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(&mut self, gl: &GL, sim: &FlightSim, view: &ViewCull, towns: &Towns, scatter: &GpuScatterSystem, scale: f64, calm: bool) {
+        let land = Ground { towns, scatter };
+        self.frame = self.frame.wrapping_add(1);
+        let dt = (sim.sim_time - self.clock).clamp(0.0, 0.1);
+        self.clock = sim.sim_time;
+        if sim.on_moon || sim.altitude_m > 12_000.0 || sim.agl_m > 3_000.0 {
+            if !self.patches.is_empty() || self.beasts.count > 0 {
+                self.patches.clear();
+                self.flora.count = 0;
+                self.beasts.count = 0;
+                self.vents.clear();
+                self.fauna = Fauna::default();
+                self.seen = None;
+            }
+            return;
+        }
+        let up = sim.cam_abs.normalize();
+        // Over the open sea the floor is out of sight
+        let clear = sim.altitude_m < 0.0 || sim.agl_m - sim.altitude_m < 25.0;
+        let murk = if sim.altitude_m < -3.0 { 0.55 } else { 1.0 };
+        if (self.reach - (scale * murk) as f32).abs() > 1e-3 {
+            self.reach = (scale * murk) as f32;
+            self.dirty = true;
+        }
+        if self.dry != (sim.altitude_m > 1.5) {
+            self.dry = !self.dry;
+            self.dirty = true;
+        }
+        let small = if sim.agl_m < 130.0 && clear { 150.0 * scale * murk } else { 0.0 };
+        let mut want = cells_around(up, SMALL, small);
+        let few = want.len();
+        want.extend(cells_around(up, LARGE, 1_350.0 * scale * murk));
+        let before = self.patches.len();
+        self.patches.retain(|k, _| want.contains(k));
+        self.dirty |= before != self.patches.len();
+        // One a frame, so that nothing stutters; again when roads or houses have become known
+        if calm || self.frame % 3 == 0 {
+            let mark = |k: &TileKey| {
+                let mid = seamoon_core::tiles::cube_to_sphere_dir(k.face, -1.0 + (k.ix as f64 + 0.5) * 2.0 / (1u32 << k.level) as f64, -1.0 + (k.iy as f64 + 0.5) * 2.0 / (1u32 << k.level) as f64);
+                (scatter.ground_known(mid) as u64) << 32 | towns.revision as u64
+            };
+            // Closest first, tall ones in between
+            let order = (0..want.len()).map(|i| if i % 2 == 0 { few + i / 2 } else { i / 2 }).filter(|i| *i < want.len()).chain(0..want.len());
+            let next = order.map(|i| want[i]).find(|k| !self.patches.contains_key(k));
+            let next = next.or_else(|| want.iter().cycle().skip(self.frame as usize % want.len().max(1)).take(6.min(want.len())).find(|k| self.patches[k].1 != mark(k)).copied());
+            if let Some(k) = next {
+                self.patches.insert(k, (patch(k, &land), mark(&k)));
+                self.dirty = true;
+            }
+        }
+        self.gather(gl, sim, view);
+
+        self.fauna.step(sim.cam_abs, sim.origin, sim.agl_m, dt, self.frame, scale, &land);
+        if self.fauna.count > 0 || self.beasts.count > 0 {
+            let cam = sim.cam_abs.sub(sim.origin).to_f32();
+            for (list, [near, far]) in self.fauna.lists.iter().zip(&mut self.split) {
+                near.clear();
+                far.clear();
+                for i in list.chunks_exact(WILD_STRIDE) {
+                    let p = [i[0], i[1], i[2]];
+                    if self.dry && sunk(sim.origin, p, i[3]) {
+                        continue;
+                    }
+                    let d2 = (0..3).map(|k| (p[k] - cam[k]).powi(2)).sum::<f32>();
+                    if d2 < (SHADOW_M + i[3]).powi(2) {
+                        near.extend_from_slice(i);
+                    } else if view.visible(p, i[3] * 4.0 + 2.0, f32::MAX) {
+                        far.extend_from_slice(i);
+                    }
+                }
+            }
+            self.beasts.upload(gl, self.split.iter().map(|[a, b]| (a.as_slice(), b.as_slice())));
+        }
+    }
+
+    fn gather(&mut self, gl: &GL, sim: &FlightSim, view: &ViewCull) {
+        if let Some((cam, origin, v)) = &self.seen {
+            if !self.dirty && cam.dist(sim.cam_abs) < 1.5 && *origin == sim.origin && v.turned(view) < 0.04 {
+                return;
+            }
+        }
+        self.dirty = false;
+        self.seen = Some((sim.cam_abs, sim.origin, *view));
+        self.lists.iter_mut().flatten().for_each(Vec::clear);
+        self.vents.clear();
+        let cam = sim.cam_abs.sub(sim.origin).to_f32();
+        for (p, _) in self.patches.values() {
+            let rel = p.center.sub(sim.origin).to_f32();
+            let small = p.key.level == SMALL;
+            let r = if small { 75.0 } else { 520.0 };
+            let d = (0..3).map(|k| (rel[k] - cam[k]).powi(2)).sum::<f32>().sqrt();
+            if d > SHADOW_M + r && !view.visible(rel, r + 20.0, f32::MAX) {
+                continue;
+            }
+            let wet = self.dry && p.center.len() < R_EARTH + r as f64;
+            for (i, kind) in p.items.chunks_exact(WILD_STRIDE).zip(&p.kinds) {
+                let q = [i[0] + rel[0], i[1] + rel[1], i[2] + rel[2]];
+                let d2 = (0..3).map(|k| (q[k] - cam[k]).powi(2)).sum::<f32>();
+                let far = reach(*kind, i[3]) * self.reach;
+                if d2 > far * far {
+                    continue;
+                }
+                if wet && sunk(sim.origin, q, i[3]) {
+                    continue;
+                }
+                let near = d2 < (SHADOW_M + i[3]).powi(2);
+                if !near && !view.visible(q, i[3] * 1.6 + 3.0 + d2.sqrt() * 0.04, f32::MAX) {
+                    continue;
+                }
+                if matches!(kind, Flora::Steam | Flora::Smoker) && d2 < 400.0 * 400.0 {
+                    self.vents.push((p.center.add(DVec3::new(i[0] as f64, i[1] as f64, i[2] as f64)), i[3] as f64, *kind == Flora::Smoker));
+                }
+                let l = &mut self.lists[*kind as usize][!near as usize];
+                l.extend_from_slice(&q);
+                l.extend_from_slice(&i[3..]);
+            }
+        }
+        let eye = sim.cam_abs;
+        self.vents.sort_by(|a, b| a.0.dist(eye).total_cmp(&b.0.dist(eye)));
+        self.vents.truncate(6);
+        self.flora.upload(gl, self.lists.iter().map(|[a, b]| (a.as_slice(), b.as_slice())));
+    }
+
+    /// Push out of rocks and cacti: `(way, normal)` for a body of radius `r` whose feet are at `p`.
+    pub fn push_out(&self, p: DVec3, r: f64) -> Option<(DVec3, DVec3)> {
+        let up = p.normalize();
+        for (patch, _) in self.patches.values() {
+            if patch.solids.is_empty() || patch.center.dist(p) > 700.0 {
+                continue;
+            }
+            for (c, w) in &patch.solids {
+                let d = p.sub(patch.center.add(*c));
+                let y = d.dot(up);
+                let flat = d.sub(up.scale(y));
+                let (l, need) = (flat.len(), w + r);
+                if l < need && (-2.0..w * 1.6).contains(&y) {
+                    let n = if l > 1e-6 { flat.scale(1.0 / l) } else { seamoon_core::settlement::hub_frame(up).0 };
+                    return Some((n.scale(need - l), n));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn around(&self) -> String {
+        format!("{} plants, {} animals, {:?}", self.flora.count, self.fauna.count, self.fauna.residents())
+    }
+}

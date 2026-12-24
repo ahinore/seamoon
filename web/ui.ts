@@ -6,7 +6,7 @@ export const MODE = { fly: 0, plane: 1, buggy: 2, voyage: 3, walk: 4, hop: 5 } a
 const TIERS = ['村', '小都市', '中都市', '大都市'];
 /** Numbers per place in `places`. */
 const PLACE_ROW = 4;
-type World = 'earth' | 'moon' | 'space';
+type World = 'earth' | 'nature' | 'moon' | 'space';
 /** Around the Earth, on the way to the Moon, around the Moon. */
 const REGIONS: Record<number, string> = { 1: '地球の軌道', 2: '月への途中', 3: '月の軌道' };
 
@@ -201,6 +201,7 @@ export class Ui {
       ['行き先', [
         { label: '行き先を選ぶ', key: 'J', code: 'KeyJ', choices: [
           { label: '都市', run: () => { this.showWorld('earth'); this.show('towns'); } },
+          { label: '自然', run: () => { this.showWorld('nature'); this.show('towns'); } },
           { label: '月面', run: () => { this.showWorld('moon'); this.show('towns'); } },
           { label: '宇宙', run: () => { this.showWorld('space'); this.show('towns'); } },
         ] },
@@ -238,6 +239,9 @@ export class Ui {
           label, run: () => e.set_day_part(i),
         })) },
         { label: '雲', choices: onOff(() => e.clouds_enabled(), () => e.toggle_clouds()) },
+        { label: '天気', choices: ['おまかせ', '晴れ', '雨', '雪', '砂嵐', '霧'].map((label, i) => ({
+          label, on: () => e.weather() === i, run: () => e.set_weather(i),
+        })) },
         { label: '自動で水平に戻す', key: 'L', code: 'KeyL', cycle: () => e.toggle_auto_level(), choices: onOff(() => e.auto_level_enabled(), () => e.toggle_auto_level()) },
         { label: '画質', key: 'V', code: 'KeyV', cycle: () => h.setQuality((h.quality() + 1) % 3), choices: ['軽い', '標準', '高い'].map((label, i) => ({
           label, on: () => h.quality() === i, run: () => h.setQuality(i),
@@ -359,6 +363,20 @@ export class Ui {
       r.km = km;
       r.far.textContent = distance(km);
     }
+    const s = engine.sights();
+    for (let i = 0; i < s.length; i += 3) {
+      const [n, , km] = s.subarray(i, i + 3);
+      // Numbered after everything else
+      const id = 1e6 + n;
+      let r = this.places.get(id);
+      if (!r) {
+        const [name, kind, group] = engine.sight_name(n).split('|');
+        r = { ...this.makeRow(name, kind, () => engine.fly_to_sight(n)), world: 'nature', group, pop: 0, km };
+        this.places.set(id, r);
+      }
+      r.km = km;
+      r.far.textContent = distance(km);
+    }
     return this.places.values();
   }
 
@@ -411,7 +429,7 @@ export class Ui {
     const all: Row[] = this.world === 'earth' ? [...this.rows.values()] : [...this.places.values()].filter((p) => p.world === this.world);
     const show = all
       .filter((r) => (!this.group || r.group === this.group) && (!q || r.name.includes(q)))
-      .sort((a, b) => (this.byPeople ? b.pop - a.pop : a.km - b.km));
+      .sort((a, b) => (this.byPeople && this.world !== 'nature' ? b.pop - a.pop : a.km - b.km));
     const box = $('town-list');
     const want = show.map((r) => r.row);
     if (want.length !== box.children.length || want.some((r, i) => box.children[i] !== r)) {
@@ -421,6 +439,7 @@ export class Ui {
       box.scrollTop = top;
       if (held instanceof HTMLElement && box.contains(held)) held.focus({ preventScroll: true });
     }
+    $('town-order').hidden = this.world === 'nature';
     $('town-note').textContent = this.exploring && this.world === 'earth'
       ? `${show.length}か所 ・ 世界の都市を調べています…`
       : show.length ? `${show.length}か所` : '条件に合う場所がありません';

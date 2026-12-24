@@ -1,6 +1,8 @@
 //! Earth procedural terrain height, rivers, canyons, cities, forests & biome colors.
 //! Exact deterministic port of Seamoon's terrain.ts (6,371 km sphere).
 
+use crate::biome;
+use crate::math::DVec3;
 use crate::math::{clamp01, lerp3, smoothstep};
 use crate::noise::{grad_fbm3, grad_ridged3};
 
@@ -22,6 +24,9 @@ pub struct TerrainFeatures {
     pub canyon: f64,
     pub urban: f64,
     pub forest: f64,
+    /// As `biome::ground`.
+    pub ground: [f64; 4],
+    pub lake: Option<crate::biome::Lake>,
 }
 
 #[inline]
@@ -127,7 +132,26 @@ fn coastal_breakup(x: f64, y: f64, z: f64, c: f64, spacing: f64) -> f64 {
     breakup * band * 0.032
 }
 
+/// Height of the ground above the sea (m), or of the sea floor.
 pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
+    let d = DVec3::new(x, y, z);
+    let h = dry_height(d, spacing);
+    if h < 30.0 || spacing > 400.0 {
+        return h;
+    }
+    match biome::lake_at(d, |c| dry_height(c, 60.0), |c| terrain_moisture(c.x, c.y, c.z)) {
+        // Under the water the bed is drawn as the surface
+        Some((_, level, _, shore)) => h + (level - h) * shore * shore * (3.0 - 2.0 * shore),
+        None => h,
+    }
+}
+
+/// Without lakes.
+fn dry_height(d: DVec3, spacing: f64) -> f64 {
+    biome::raise(d, base_height(d.x, d.y, d.z, spacing), spacing)
+}
+
+fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     let c_raw = grad_fbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, R_EARTH / 1.4, spacing);
     let c = c_raw + coastal_breakup(x, y, z, c_raw, spacing);
     let land = smoothstep(0.05, 0.13, c);
@@ -204,6 +228,16 @@ pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
 
     if land > 0.16 && land_elev > 0.5 {
         let moist = terrain_moisture(x, y, z);
+        let (dunes, marsh, salt) = biome::regions(x, y, z, moist, mountain_mask * m + coastal_alpine);
+        let flat = marsh.max(salt) * smoothstep(0.55, 0.95, land);
+        if flat > 0.0 {
+            // Next to no relief, but for a hand's breadth between pool and tussock
+            let table = (75.0 + 520.0 * (d * 0.09 + 0.5) + 140.0) * land + 1.6 * u * marsh;
+            land_elev += (table - land_elev) * flat;
+        }
+        if dunes > 0.0 {
+            land_elev += biome::dune(x, y, z, spacing) * dunes * smoothstep(8.0, 40.0, land_elev);
+        }
         let rc = sample_river_and_canyon(x, y, z, land, land_elev, moist, spacing);
         // Allow coastal river mouths to dip smoothly down to -10 m below sea level so there is ZERO
         // cliff/sandbar wall where river meets ocean!
@@ -264,11 +298,15 @@ pub fn terrain_features(
     let lat_norm = lat_rad.abs() / (std::f64::consts::PI * 0.5);
     let temp = lat_norm.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moisture * 0.06;
     let snow_h = 3400.0 - temp * 3000.0;
+    let spot = DVec3::new(x, y, z);
+    let ground = biome::ground(spot, h, slope, moisture);
+    let lake = biome::lake_at(spot, |c| dry_height(c, 60.0), |c| terrain_moisture(c.x, c.y, c.z));
+    let still = lake.map_or(0.0, |l| l.2).max(if ground[1] > 0.3 { biome::pools(x, y, z) * smoothstep(0.3, 0.6, ground[1]) } else { 0.0 });
 
     let mut urban = 0.0;
     // Realistic urban siting: strictly INLAND above the sandy beach band (h >= 24m),
     // on buildable flat plains & gentle valley terraces (slope < 0.13), clear of riverbeds & canyons!
-    if h >= 24.0 && h < 920.0 && slope < 0.13 && lat_norm < 0.72 && rc.river < 0.10 && rc.canyon < 0.14 {
+    if h >= 24.0 && h < 920.0 && slope < 0.13 && lat_norm < 0.72 && rc.river.max(still) < 0.10 && rc.canyon < 0.14 && ground[2] < 0.1 {
         let hab_lat = 1.0 - smoothstep(0.56, 0.72, lat_norm);
         let hab_slope = 1.0 - smoothstep(0.045, 0.125, slope);
         let hab_elev = smoothstep(24.0, 40.0, h) * (1.0 - smoothstep(450.0, 920.0, h));
@@ -285,7 +323,7 @@ pub fn terrain_features(
     }
 
     let mut forest = 0.0;
-    if h >= 4.0 && h < snow_h * 0.72 && slope < 0.46 && rc.river < 0.25 && rc.canyon < 0.30 && urban < 0.24 {
+    if h >= 4.0 && h < snow_h * 0.72 && slope < 0.46 && rc.river.max(still) < 0.25 && rc.canyon < 0.30 && urban < 0.24 && ground[2] < 0.5 {
         let f_patch = grad_fbm3(x * 360.0, y * 360.0, z * 360.0, SEED + 777, 3, 0.0, 0.0);
         let f_glade = grad_fbm3(x * 1350.0, y * 1350.0, z * 1350.0, SEED + 787, 2, 0.0, 0.0);
         let woodland = smoothstep(-0.02, 0.22, f_patch * 0.72 + f_glade * 0.28);
@@ -298,11 +336,19 @@ pub fn terrain_features(
     }
 
     TerrainFeatures {
-        river: river_surface(rc.river, h, slope),
+        river: river_surface(rc.river, h, slope).max(still),
         canyon: rc.canyon,
         urban: clamp01(urban),
-        forest,
+        forest: forest * (1.0 - 0.75 * ground[1]),
+        ground,
+        lake: lake.map(|l| l.0),
     }
+}
+
+/// Height at which half of the ground is under snow.
+pub fn snow_line(y: f64, h: f64, moisture: f64) -> f64 {
+    let lat = y.clamp(-1.0, 1.0).asin().abs() / (std::f64::consts::PI * 0.5);
+    3400.0 - (lat.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moisture * 0.06) * 3000.0
 }
 
 pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) -> [f32; 3] {
@@ -310,24 +356,28 @@ pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) 
         let t = smoothstep(0.0, 3000.0, -h);
         return lerp3([0.12, 0.32, 0.42], [0.015, 0.06, 0.15], t);
     }
-    let lat_rad = y.clamp(-1.0, 1.0).asin();
-    let temp = (lat_rad.abs() / (std::f64::consts::PI * 0.5)).powf(1.35) * (3400.0 / 3000.0)
-        + (h / 6000.0) * 0.55
-        - moisture * 0.06;
-    let snow_h = 3400.0 - temp * 3000.0;
+    let snow_h = snow_line(y, h, moisture);
 
     let t_grass = smoothstep(-0.35, 0.0, moisture);
     let t_forest = smoothstep(0.0, 0.35, moisture);
+    let warm = biome::warmth(y, h);
     let mut col = lerp3([0.72, 0.62, 0.36], [0.50, 0.50, 0.28], t_grass);
-    col = lerp3(col, [0.16, 0.36, 0.14], t_forest);
+    // Red rock in the hot deserts, gold in the savanna, deep green in the rainforest
+    col = lerp3(col, [0.62, 0.36, 0.22], smoothstep(0.42, 0.60, warm) * smoothstep(-0.12, -0.24, moisture) * 0.8);
+    col = lerp3(col, [0.56, 0.46, 0.20], smoothstep(0.62, 0.74, warm) * t_grass * (1.0 - t_forest) * 0.7);
+    col = lerp3(col, lerp3([0.16, 0.36, 0.14], [0.08, 0.25, 0.07], smoothstep(0.66, 0.78, warm)), t_forest);
+    col = lerp3(col, [0.34, 0.31, 0.19], smoothstep(0.24, 0.12, warm) * 0.75);
     col = lerp3(col, [0.38, 0.43, 0.22], smoothstep(400.0, 1000.0, h));
     col = lerp3(col, [0.44, 0.46, 0.32], smoothstep(snow_h * 0.35, snow_h * 0.62, h));
 
     let rock_w = smoothstep(0.45, 0.65, slope).max(smoothstep(snow_h * 0.7, snow_h * 0.9, h));
     col = lerp3(col, [0.45, 0.42, 0.40], rock_w);
     col = lerp3(col, [0.93, 0.94, 0.96], smoothstep(snow_h - 250.0, snow_h + 250.0, h));
-    let _ = (x, z);
-    lerp3([0.76, 0.70, 0.50], col, smoothstep(2.0, 40.0, h))
+    let g = biome::ground(DVec3::new(x, y, z), h, slope, moisture);
+    col = lerp3(col, [0.80, 0.56, 0.32], g[0]);
+    col = lerp3(col, [0.23, 0.28, 0.13], g[1] * 0.8);
+    col = lerp3(lerp3([0.76, 0.70, 0.50], col, smoothstep(2.0, 40.0, h)), [0.89, 0.88, 0.85], g[3]);
+    lerp3(col, [0.10, 0.092, 0.09], g[2].min(1.0) * (1.0 - 0.8 * smoothstep(snow_h - 250.0, snow_h + 250.0, h)))
 }
 
 #[cfg(test)]

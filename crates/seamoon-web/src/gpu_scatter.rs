@@ -18,8 +18,9 @@ use seamoon_core::settlement::CityHubInfo;
 use seamoon_core::city_plan::dir_to_tangent;
 use seamoon_core::road_bed::FINE_M;
 use seamoon_core::road_net::{guardrail_push, SurfaceHit};
+use seamoon_core::trees::{shape_index, SHAPES};
 use seamoon_core::scatter::{
-    build_broadleaf_unit_mesh, build_conifer_unit_mesh,  build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
+    build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
     TREE_VERTEX_STRIDE,
 };
 use seamoon_core::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
@@ -583,8 +584,8 @@ impl CachedCell {
 }
 
 pub struct GpuScatterSystem {
-    pub conifers: BatchedInstMesh,
-    pub broadleafs: BatchedInstMesh,
+    /// One for every `trees::Shape`.
+    pub trees: Vec<BatchedInstMesh>,
     pub impostors: BatchedInstMesh,
     /// The first this many impostors are close enough to cast shadows.
     pub impostor_shadow_count: i32,
@@ -636,8 +637,6 @@ use seamoon_core::cabin::{Carrier, SITTING};
 
 impl GpuScatterSystem {
     pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
-        let (cv, ci) = build_conifer_unit_mesh();
-        let (lv, li) = build_broadleaf_unit_mesh();
         let (iv, ii) = build_tree_impostor_mesh();
         let voxel_meshes = build_all_voxel_archetypes();
         let mut buildings = Vec::with_capacity(NUM_VOXEL_ARCHETYPES);
@@ -657,8 +656,7 @@ impl GpuScatterSystem {
             actors.push(BatchedActorMesh::new(gl, av, ai, 384)?);
         }
         Ok(Self {
-            conifers: BatchedInstMesh::new(gl, &cv, &ci, true, 2400)?,
-            broadleafs: BatchedInstMesh::new(gl, &lv, &li, true, 2400)?,
+            trees: (0..SHAPES).map(|i| { let (v, ix) = seamoon_core::trees::mesh(i); BatchedInstMesh::new(gl, &v, &ix, true, 1200) }).collect::<Result<_, _>>()?,
             impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
             impostor_shadow_count: 0,
             tree_reach: 1.0,
@@ -738,8 +736,7 @@ impl GpuScatterSystem {
     }
 
     pub fn clear_frame(&mut self) {
-        self.conifers.begin_frame();
-        self.broadleafs.begin_frame();
+        self.trees.iter_mut().for_each(|t| t.begin_frame());
         self.impostors.begin_frame();
         self.hero_buildings.active.clear();
         for b in &mut self.buildings {
@@ -752,8 +749,12 @@ impl GpuScatterSystem {
         self.has_packed = false;
     }
 
+    pub fn near_tree_count(&self) -> i32 {
+        self.trees.iter().map(|t| t.inst_count).sum()
+    }
+
     pub fn total_tree_count(&self) -> i32 {
-        self.conifers.inst_count + self.broadleafs.inst_count + self.impostors.inst_count
+        self.near_tree_count() + self.impostors.inst_count
     }
 
     pub fn near_building_count(&self) -> i32 {
@@ -1488,8 +1489,7 @@ impl GpuScatterSystem {
 
         if need_repack {
             self.hero_pending = false;
-            self.conifers.begin_frame();
-            self.broadleafs.begin_frame();
+            self.trees.iter_mut().for_each(|t| t.begin_frame());
             self.impostors.begin_frame();
             self.hero_buildings.active.clear();
             self.hero_buildings.queue.clear();
@@ -1613,11 +1613,7 @@ impl GpuScatterSystem {
                             // As in `tree_vs`
                             let lod2 = d2 * ((12.0 / src[b + 4]).clamp(1.0, 1.7) as f64).powi(2);
                             if !cell_far_only && lod2 <= near_max2 {
-                                if src[b + 7] > 0.5 {
-                                    self.conifers.push_one(src, b, rel, max_near_each);
-                                } else {
-                                    self.broadleafs.push_one(src, b, rel, max_near_each);
-                                }
+                                self.trees[shape_index(src[b + 7])].push_one(src, b, rel, max_near_each);
                             }
                             if cell_far_only || lod2 >= far_min2 {
                                 let tier = (src[b + 6] * 17.31 + 0.13).fract();
@@ -1707,8 +1703,7 @@ impl GpuScatterSystem {
                 self.tree_reach = (self.tree_reach * 1.05).min(1.0);
             }
 
-            self.conifers.upload(gl);
-            self.broadleafs.upload(gl);
+            self.trees.iter_mut().for_each(|t| t.upload(gl));
             self.impostors.upload(gl);
             for b in &self.buildings {
                 b.upload(gl);

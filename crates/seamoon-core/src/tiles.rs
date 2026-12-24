@@ -71,7 +71,8 @@ pub fn sphere_dir_to_tile_key(dir: DVec3, level: u8) -> TileKey {
 /// - loc 5: aMorphPos (vec4)  offset 17 (parentPos - childPos, parentElev - childElev for seamless zero-pop LOD morph!)
 /// - loc 6: aMorphNorm (vec3) offset 21 (parentNorm - childNorm)
 /// - loc 7: aMorphCol (vec3)  offset 24 (parentCol - childCol)
-pub const TERRAIN_STRIDE_FLOATS: usize = 27;
+/// - loc 8: aGround (vec4)   offset 27 (`biome::ground` on land, `biome::seabed` under water)
+pub const TERRAIN_STRIDE_FLOATS: usize = 31;
 
 /// Sea interleaved vertex stride:
 /// - loc 0: aPos (vec3)     offset 0
@@ -329,10 +330,10 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 dr.max(dl).max(du).max(dd) / spacing
             };
 
-            let (col, moist, ft) = match kind {
+            let (col, moist, ft, cover) = match kind {
                 BodyKind::Moon => {
                     // Store exact Moon-centered unit direction in aFeature.xyz for seamless orbital-to-surface crater shading!
-                    (moon_color(d.x, d.y, d.z, h, slope), 0.0, [d.x as f32, d.y as f32, d.z as f32, 1.0])
+                    (moon_color(d.x, d.y, d.z, h, slope), 0.0, [d.x as f32, d.y as f32, d.z as f32, 1.0], [0.0f32; 4])
                 }
                 _ => {
                     let m = terrain_moisture(d.x, d.y, d.z);
@@ -341,9 +342,11 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                     // while keeping unified 2D planetary city map (`aFeature.z`) continuous across ALL levels L0..L16
                     // for high-altitude aerial city visibility & NASA Black-Marble orbital night lights!
                     let feat_w = (1.0 - crate::math::smoothstep(1400.0, 4200.0, spacing)) as f32;
+                    let mut cover = [0.0f32; 4];
                     let f = if !skirt && h > 0.5 {
                         if feat_w > 0.005 {
                             let tf = terrain_features(d.x, d.y, d.z, h, slope, m);
+                            cover = tf.ground.map(|v| v as f32 * feat_w);
                             [
                                 tf.river as f32 * feat_w,
                                 tf.canyon as f32 * feat_w,
@@ -354,11 +357,12 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                             [0.0f32, 0.0, urbanity.at(d, h, slope, m) as f32, 0.0]
                         }
                     } else if !skirt && feat_w > 0.005 {
+                        cover = crate::biome::seabed(d, h).map(|v| v as f32 * feat_w);
                         [river_mouth(d.x, d.y, d.z, h) as f32 * feat_w, 0.0, 0.0, 0.0]
                     } else {
                         [0.0f32; 4]
                     };
-                    (c, m, f)
+                    (c, m, f, cover)
                 }
             };
 
@@ -461,6 +465,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             vertices.push(m_col[0]);
             vertices.push(m_col[1]);
             vertices.push(m_col[2]);
+            vertices.extend_from_slice(&cover);
         }
     }
 
@@ -597,8 +602,8 @@ pub fn build_moon_fallback_mesh(res_per_face: usize, inset: f64) -> (Vec<f32>, V
                 vertices.push(d.y as f32);
                 vertices.push(d.z as f32);
                 vertices.push(1.0);
-                // Zero morph deltas on global fallback sphere (4 + 3 + 3 = 10 floats)
-                vertices.extend_from_slice(&[0.0f32; 10]);
+                // Zero morph deltas on global fallback sphere (4 + 3 + 3 floats), and no ground cover
+                vertices.extend_from_slice(&[0.0f32; 14]);
             }
         }
         for j in 0..res {

@@ -505,7 +505,8 @@ impl FlightSim {
         let lat = lat_deg.to_radians();
         let lon = lon_deg.to_radians();
         let up = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin()).normalize();
-        let ground_h = terrain_height(up.x, up.y, up.z, 0.0).max(0.0);
+        // A height below zero is a dive
+        let ground_h = terrain_height(up.x, up.y, up.z, 0.0).max(if alt_m < 0.0 { -12_000.0 } else { 0.0 });
         let r = R_EARTH + (ground_h + 2.0).max(alt_m);
         self.cam_abs = up.scale(r);
         self.origin = self.cam_abs;
@@ -608,7 +609,7 @@ impl FlightSim {
     pub fn expected_structure(&self) -> Option<usize> {
         match self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop)?.goal {
             Goal::Site(i) => Some(i),
-            Goal::Town(_) => None,
+            Goal::Town(_) | Goal::Sight(_) => None,
         }
     }
 

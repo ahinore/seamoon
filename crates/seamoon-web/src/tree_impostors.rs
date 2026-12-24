@@ -1,6 +1,6 @@
-//! Photographs the two 3D tree meshes at start-up, so that far trees (one quad each) look like the near ones.
+//! Photographs the 3D tree meshes at start-up, so that far trees (one quad each) look like the near ones.
 //!
-//! Atlas: 8 columns (4 sides of the broadleaf, 4 of the conifer) x 4 rows (camera elevation 0, 25, 50, 80 degrees).
+//! Atlas: 4 columns for each `trees::Shape` (its 4 sides) x 4 rows (camera elevation 0, 25, 50, 80 degrees).
 //! Texture 0 holds leaf variation, bough occlusion, leaf/bark and coverage; texture 1 the normal in the frame of the
 //! card (right, up, towards the camera) and the height within the tree. Both are premultiplied by coverage: empty
 //! texels are zero, so averaging them in mipmaps stays correct after dividing by it.
@@ -15,8 +15,8 @@ const TILE: i32 = 128;
 /// `tree_vs` picks and blends the rows by the same angles.
 const ELEVATIONS_DEG: [f32; 4] = [0.0, 25.0, 50.0, 80.0];
 
-pub fn photograph_trees(gl: &GL, broadleaf: &BatchedInstMesh, conifer: &BatchedInstMesh) -> Result<[WebGlTexture; 2], String> {
-    let (w, h) = (TILE * 8, TILE * ELEVATIONS_DEG.len() as i32);
+pub fn photograph_trees(gl: &GL, trees: &[BatchedInstMesh]) -> Result<[WebGlTexture; 2], String> {
+    let (w, h) = (TILE * 4 * trees.len() as i32, TILE * ELEVATIONS_DEG.len() as i32);
     let prog = link_program(gl, &tree_bake_vs(), &tree_bake_fs(), "tree_photo")?;
     let u_bake = gl.get_uniform_location(&prog, "uBake");
     let fbo = gl.create_framebuffer().ok_or("tree photo fbo failed")?;
@@ -56,7 +56,7 @@ pub fn photograph_trees(gl: &GL, broadleaf: &BatchedInstMesh, conifer: &BatchedI
     gl.clear_color(0.0, 0.0, 0.0, 0.0);
     gl.clear(GL::COLOR_BUFFER_BIT | GL::DEPTH_BUFFER_BIT);
     gl.use_program(Some(&prog));
-    for (kind, mesh) in [broadleaf, conifer].into_iter().enumerate() {
+    for (kind, mesh) in trees.iter().enumerate() {
         gl.bind_vertex_array(Some(&mesh.vao));
         for side in 0..4 {
             for (row, elev) in ELEVATIONS_DEG.iter().enumerate() {

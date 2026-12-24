@@ -140,6 +140,8 @@ async function boot() {
     const se = Number(params.get('sunElev'));
     if (Number.isFinite(se)) engine.set_sun_elev(se);
   }
+  if (params.has('dbg')) (window as unknown as { sm: unknown }).sm = engine;
+  if (params.has('wx')) engine.set_weather(nth('wx'));
   if (params.get('mode') === 'cruise') engine.toggle_cruise();
   else if (params.get('mode') === 'buggy') engine.toggle_buggy();
   else if (params.get('mode') === 'walk') engine.toggle_walk();

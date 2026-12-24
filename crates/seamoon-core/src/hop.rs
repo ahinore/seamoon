@@ -5,6 +5,7 @@
 use crate::math::{smoothstep, DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::settlement::CityHubInfo;
+use crate::sights::SIGHTS;
 use crate::structures::{all_structures, StructureKind};
 use crate::terrain::{terrain_height, R_EARTH};
 
@@ -13,6 +14,8 @@ pub enum Goal {
     Town(CityHubInfo),
     /// Number in [`all_structures`].
     Site(usize),
+    /// Number in [`SIGHTS`].
+    Sight(usize),
 }
 
 impl Goal {
@@ -20,6 +23,7 @@ impl Goal {
         match self {
             Goal::Town(h) => h.name(),
             Goal::Site(i) => all_structures()[*i].label(),
+            Goal::Sight(i) => SIGHTS[*i].name.into(),
         }
     }
 }
@@ -224,6 +228,8 @@ pub struct Hop {
     quat: DQuat,
     /// Between which times the eyes turn to the goal.
     turn: (f64, f64),
+    /// How deep to go down into the sea at the end (m), and for how long.
+    dive: (f64, f64),
     /// Direction of the sun at the start and at the end. Without it the hour of the day comes along.
     sun: Option<(DVec3, DVec3)>,
     t: f64,
@@ -275,6 +281,13 @@ fn arrival(goal: &Goal, from: DVec3) -> (DVec3, DVec3, DVec3) {
             let (base, g1) = (ground(false, c), ground(false, to));
             let h1 = (base - g1 + (80.0 + hub.radius * 0.22).clamp(110.0, 260.0)).max(120.0);
             (to.scale(R_EARTH + g1 + h1), c.scale(R_EARTH + base + (30.0 + hub.radius * 0.1).min(110.0)), to)
+        }
+        Goal::Sight(i) => {
+            // Under water things begin just above the waves
+            let (s, d) = (&SIGHTS[*i], SIGHTS[*i].dir());
+            let raw = terrain_height(d.x, d.y, d.z, 0.0);
+            let place = d.scale(R_EARTH + raw.max(0.0) + if raw < 0.0 { 5.0 } else { s.high });
+            (place, place.add(s.view().scale(200.0)), d)
         }
         Goal::Site(i) => {
             let s = &all_structures()[*i];
@@ -362,8 +375,8 @@ impl Hop {
         let ahead = aim.sub(place);
         let level = ahead.sub(up.scale(ahead.dot(up))).normalize();
         let sun = match goal {
-            Goal::Town(_) if same && here.len() < R_EARTH + LOCAL_HOUR_M => None,
-            Goal::Town(_) => {
+            Goal::Town(_) | Goal::Sight(_) if same && here.len() < R_EARTH + LOCAL_HOUR_M => None,
+            Goal::Town(_) | Goal::Sight(_) => {
                 let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
                 let (el, az) = (s.sun_elev.to_radians(), s.sun_bearing.to_radians());
                 Some(up.scale(el.sin()).add(up.cross(east).scale(az.cos()).add(east.scale(az.sin())).scale(el.cos())))
@@ -385,7 +398,14 @@ impl Hop {
             Way::Arc(a) => Some(l.t0 + (a.top + 0.06).clamp(0.2, 0.7) * (l.t1 - l.t0)),
             _ => None,
         }).unwrap_or(duration);
-        Hop { ready: true, hold, rate: 1.0, waited: 0.0, goal, legs, end: (place, aim, up), quat: s.quat, turn, sun: sun.map(|e| (s.sun, e.normalize())), t: 0.0, duration }
+        let dive = match goal {
+            Goal::Sight(i) => {
+                let deep = -terrain_height(up.x, up.y, up.z, 0.0) - SIGHTS[i].high;
+                if deep > 0.0 { (deep + 5.0, 3.0 + 1.1 * (1.0 + deep / 8.0).ln()) } else { (0.0, 0.0) }
+            }
+            _ => (0.0, 0.0),
+        };
+        Hop { dive, ready: true, hold, rate: 1.0, waited: 0.0, goal, legs, end: (place, aim, up), quat: s.quat, turn, sun: sun.map(|e| (s.sun, e.normalize())), t: 0.0, duration }
     }
 
     /// Sun direction for this moment, unless the hour of the day comes along.
@@ -435,19 +455,23 @@ impl Hop {
         }
         let to_moon = matches!(self.goal, Goal::Site(i) if all_structures()[i].on_moon);
         let (place, aim, goal_up) = self.end;
+        let total = self.duration + self.dive.1;
+        if self.t > self.duration && self.dive.1 > 0.0 {
+            pos = pos.sub(goal_up.scale(self.dive.0 * smoothstep(self.duration, total, self.t)));
+        }
         let level = aim.sub(place);
         let level = level.sub(goal_up.scale(level.dot(goal_up))).normalize();
         // Upright at the end, and well defined when looking straight down from above
         let hint = goal_up.add(level);
         let first = self.legs[0].t1;
         let q = self.quat.slerp(look(ahead, up), smoothstep(0.02 * first, 0.34 * first, t));
-        let q = q.slerp(look(aim.add(centre(to_moon)).sub(pos), hint), smoothstep(self.turn.0, self.turn.1, t));
+        let q = q.slerp(look(aim.add(centre(to_moon)).sub(if self.dive.1 > 0.0 { place } else { pos }), hint), smoothstep(self.turn.0, self.turn.1, t));
         // Without a jerk
         let ang = 2.0 * (cur.x * q.x + cur.y * q.y + cur.z * q.z + cur.w * q.w).abs().min(1.0).acos();
         let step = (ang * (1.0 - (-dt * 9.0).exp())).min(1.8 * dt);
         let q = if ang > 1e-7 { cur.slerp(q, step / ang) } else { q };
         // The eyes come to rest a moment after the feet
-        (pos, q, self.t >= self.duration && (ang < 0.006 || self.t > self.duration + 1.0))
+        (pos, q, self.t >= total && (ang < 0.006 || self.t > total + 1.0))
     }
 
     /// What there will be to see, unless that is a station in space.
@@ -456,6 +480,7 @@ impl Hop {
             Goal::Town(h) => (false, Some(h)),
             Goal::Site(i) if all_structures()[i].kind == StructureKind::MoonCity => (true, None),
             Goal::Site(_) => return None,
+            Goal::Sight(_) => (false, None),
         };
         let (place, aim, up) = self.end;
         let fwd = aim.sub(place).normalize();
@@ -465,11 +490,11 @@ impl Hop {
 
     pub fn label(&self) -> String {
         if !self.ready && self.rate < 0.5 {
-            return format!("{}の街並みを準備中", self.goal.name());
+            return format!("{}を準備中", self.goal.name());
         }
         let u = self.t / self.duration;
         let space = matches!(self.goal, Goal::Site(_));
-        let what = if u < 0.35 { "上昇中" } else if u < 0.62 { "飛行中" } else if space { "接近中" } else { "降下中" };
+        let what = if u >= 1.0 && self.dive.1 > 0.0 { "潜水中" } else if u < 0.35 { "上昇中" } else if u < 0.62 { "飛行中" } else if space { "接近中" } else { "降下中" };
         format!("{}へ{what}", self.goal.name())
     }
 }
