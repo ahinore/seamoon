@@ -81,9 +81,9 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
 | `index.html`（HTML + CSS） | `4.15 KB` | `14.88 KB` |
-| `assets/index-*.js`（UI・入力・2Dマップ） | `31.65 KB` | `91.32 KB` |
+| `assets/index-*.js`（UI・入力・2Dマップ） | `31.69 KB` | `91.39 KB` |
 | `assets/worker-*.js`（バックグラウンド生成） | `5.69 KB` | `18.14 KB` |
-| `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.39 KB` | `23.79 KB` |
+| `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
 | `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1155.02 KB` | `3391.43 KB` |
 | **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1206 KB`（`1.18 MB`）** | **約 `3539.6 KB`（`3.46 MB`）** |
 

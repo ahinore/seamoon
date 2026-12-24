@@ -137,36 +137,36 @@ export class Ambience {
     const flying = s.mode === M.fly || s.mode === M.hop || s.mode === M.voyage;
     const rush = s.mode === M.walk ? smooth(8, 50, -this.fall) : s.mode === M.space ? 0.5 * smooth(20, 400, s.speed) : flying ? 0.75 * smooth(10, 500, s.speed) : smooth(12, 140, s.speed);
     const lee = 1 - 0.55 * (s.tier >= 0 ? smooth(-0.1, 0.4, s.depth) * low : 0);
-    const breeze = lee * land * (0.10 + 0.13 * bare + 0.16 * smooth(60, 1500, s.agl) + 0.25 * Math.max(s.snow * 0.5, s.rain * 0.25)) + (s.sand > 0.05 ? 0.35 * s.sand : 0);
-    this.loop('wind', air > 0.004 ? breeze + 0.42 * rush : 0, { rate: 0.85 + 0.55 * rush + 0.15 * bare, cut: 900 + 5000 * rush + 1500 * bare });
-    this.loop('hissing', land * (0.20 * s.sand * low + 0.22 * rush * rush), { cut: 7000, rate: 1.1 }, false, 'leaves');
+    const breeze = lee * land * (0.045 + 0.06 * bare + 0.07 * smooth(60, 1500, s.agl) + 0.16 * Math.max(s.snow * 0.5, s.rain * 0.25)) + (s.sand > 0.05 ? 0.20 * s.sand : 0);
+    this.loop('wind', air > 0.004 ? breeze + 0.22 * rush : 0, { rate: 0.85 + 0.45 * rush + 0.15 * bare, cut: 800 + 2400 * rush + 500 * bare });
+    this.loop('hissing', land * (0.09 * s.sand * low + 0.05 * rush * rush), { cut: 3800 }, false, 'leaves');
     const leafy = is(B.Woods, B.Autumn, B.Bamboo, B.Rainforest, B.Blossom, B.Taiga, B.Mangrove) ? 1 : is(B.Meadow, B.LakeShore, B.Marsh, B.Savanna) ? 0.5 : 0.08;
-    this.loop('leaves', land * low * 0.085 * leafy * wild, { cut: is(B.Bamboo) ? 9000 : 6000 });
+    this.loop('leaves', land * low * 0.032 * leafy * wild, { cut: is(B.Bamboo) ? 5200 : 3600 });
     const below = 1 - smooth(1500, 3000, s.agl);
-    this.loop('rain', land * below * s.rain * (under || cabin ? 0.12 : 0.34));
-    this.loop('roof', land * below * s.rain * (under || cabin ? 0.22 : 0), { cut: cabin ? 2500 : 1200 }, true);
-    if (s.flash > 0.35 && w.flash <= 0.35 && this.sometimesOnce('thunder', 3)) m.hit(pick(['thunder0', 'thunder1']), { gain: 0.35 + 0.35 * Math.random(), at: t + 0.5 + 2.5 * Math.random(), rate: 0.85 + 0.25 * Math.random(), pan: Math.random() - 0.5, send: 0.2 });
+    this.loop('rain', land * below * s.rain * (under || cabin ? 0.06 : 0.17), { cut: 5500 });
+    this.loop('roof', land * below * s.rain * (under || cabin ? 0.12 : 0), { cut: cabin ? 2500 : 1200 }, true);
+    if (s.flash > 0.35 && w.flash <= 0.35 && this.sometimesOnce('thunder', 3)) m.hit(pick(['thunder0', 'thunder1']), { gain: 0.16 + 0.16 * Math.random(), at: t + 0.5 + 2.5 * Math.random(), rate: 0.85 + 0.25 * Math.random(), pan: Math.random() - 0.5, send: 0.2 });
 
     // Water
     const lowSea = 1 - smooth(60, 500, s.agl);
-    this.loop('surf', land * lowSea * 0.42 * (s.shore < 1e8 ? 1 / (1 + (s.shore / 55) ** 1.4) : 0), { pan: s.shorePan * smooth(10, 120, s.shore) * 0.6, cut: 9000 / (1 + s.shore / 120) });
-    this.loop('lapping', land * lowSea * (s.sea > 0.8 && s.shore > 100 ? 0.10 : 0), { rate: 0.6, cut: 1600 }, false, 'wash');
-    this.loop('stream', land * low * 0.22 * smooth(0.15, 0.8, s.river) * wild);
-    this.loop('falls', land * 0.75 / (1 + (s.falls / 260) ** 1.5), { pan: s.fallsPan * smooth(60, 500, s.falls) * 0.7, cut: 700 + 9000 / (1 + s.falls / 350) });
-    this.loop('volcano', land * 0.45 / (1 + (s.volcano / 1400) ** 2), { rate: 0.42, cut: 260 }, false, 'falls');
-    this.loop('deep', wet ? 0.30 : 0, { rate: 1 - 0.25 * smooth(-100, -1500, s.alt), cut: 2400 - 1700 * smooth(-10, -400, s.alt) }, true);
+    this.loop('surf', land * lowSea * 0.24 * (s.shore < 1e8 ? 1 / (1 + (s.shore / 55) ** 1.4) : 0), { pan: s.shorePan * smooth(10, 120, s.shore) * 0.6, cut: 5000 / (1 + s.shore / 120) });
+    this.loop('lapping', land * lowSea * (s.sea > 0.8 && s.shore > 100 ? 0.05 : 0), { rate: 0.6, cut: 1200 }, false, 'wash');
+    this.loop('stream', land * low * 0.085 * smooth(0.15, 0.8, s.river) * wild * smooth(1000, 2200, s.falls), { cut: 3000 });
+    this.loop('falls', land * 0.30 / (1 + (s.falls / 480) ** 1.5), { pan: s.fallsPan * smooth(60, 500, s.falls) * 0.7, cut: 450 + 3200 / (1 + s.falls / 350) });
+    this.loop('volcano', land * 0.28 / (1 + (s.volcano / 1400) ** 2), { rate: 0.42, cut: 260 }, false, 'falls');
+    this.loop('deep', wet ? 0.17 : 0, { rate: 1 - 0.25 * smooth(-100, -1500, s.alt), cut: 2400 - 1700 * smooth(-10, -400, s.alt) }, true);
 
     // Living things
     if (land && low > 0.1) {
       const birds = BIRDS[s.biome];
-      if (birds && day * dry > 0.4 && this.sometimes('bird', birds[1])) this.far(pick(birds[0]), 0.10 * low * wild, 20 + 60 * Math.random(), 60, Math.random() * 1.6 - 0.8, { rate: 0.92 + 0.16 * Math.random(), send: 0.35 });
+      if (birds && s.falls > 1800 && day * dry > 0.4 && this.sometimes('bird', birds[1])) this.far(pick(birds[0]), 0.065 * low * wild, 20 + 60 * Math.random(), 60, Math.random() * 1.6 - 0.8, { rate: 0.92 + 0.16 * Math.random(), send: 0.35 });
       if (is(B.Woods, B.Taiga, B.Autumn, B.Bamboo, B.Blossom) && night > 0.6 && this.sometimes('owl', 17)) this.far('owl', 0.16 * low * wild, 60, 60, Math.random() - 0.5, { send: 0.6 });
       if (s.shore < 260 && day > 0.5 && !is(B.Dunes, B.IceCap) && this.sometimes('gull', 8)) this.far(pick(['gull0', 'gull1', 'gull2']), 0.13 * low, 40 + s.shore * 0.5, 60, Math.random() * 1.4 - 0.7, { rate: 0.9 + 0.2 * Math.random() });
     }
     const warm = is(B.Woods, B.Meadow, B.Rainforest, B.Bamboo, B.Marsh, B.LakeShore, B.Savanna, B.Oasis, B.Mangrove, B.Blossom, B.Autumn, B.Beach);
-    this.loop('crickets', land * low * low * night * dry * (warm ? 0.040 : 0) * (0.35 + 0.65 * wild));
-    this.loop('cicada', land * low * low * day * dry * (is(B.Rainforest) ? 0.030 : is(B.Savanna, B.Bamboo) ? 0.014 : 0) * wild);
-    this.loop('frogs', land * low * low * night * (is(B.Marsh, B.LakeShore, B.Rainforest, B.Mangrove) ? 0.075 : 0) * wild);
+    this.loop('crickets', land * low * low * night * dry * (warm ? 0.026 : 0) * (0.35 + 0.65 * wild));
+    this.loop('cicada', land * low * low * day * dry * (is(B.Rainforest) ? 0.016 : is(B.Savanna, B.Bamboo) ? 0.008 : 0) * wild);
+    this.loop('frogs', land * low * low * night * (is(B.Marsh, B.LakeShore, B.Rainforest, B.Mangrove) ? 0.05 : 0) * wild);
     for (const b of s.beasts) {
       const v = VOICES[b.kind], sea = b.kind >= SWIMMER;
       if (!v || b.d > (sea ? 900 : 420) || (sea && !wet && b.kind !== SWIMMER) || (b.kind === 15 && night < 0.5)) continue;
@@ -175,7 +175,7 @@ export class Ambience {
 
     // Towns
     const inTown = land * (s.tier >= 0 ? smooth(-0.1, 0.35, s.depth) : 0), awake = 0.35 + 0.65 * smooth(5, 8, s.hour) * (1 - 0.7 * smooth(22, 24, s.hour));
-    this.loop('city', inTown * [0.02, 0.07, 0.13, 0.19][clamp(s.tier, 0, 3)] * awake * (1 - smooth(150, 1400, s.agl)));
+    this.loop('city', inTown * [0.01, 0.035, 0.065, 0.09][clamp(s.tier, 0, 3)] * awake * (1 - smooth(150, 1400, s.agl)));
     const chat = s.room >= 0 ? clamp(s.roomFolk / 10) * ([F.Restaurant, F.Market, F.Cafe, F.Bar, F.Arcade].includes(s.room) ? 0.13 : 0.05) : 0;
     this.loop('street', land * clamp(s.folk / 24) * 0.12 * (1 - smooth(10, 45, s.agl)), {}, false, 'crowd');
     this.loop('room', chat + (s.riding >= 2 ? 0.035 : 0), { cut: 2200 }, true, 'crowd', 0.05);
@@ -212,8 +212,8 @@ export class Ambience {
       }
       const dt = t - v.seen, near = dt > 0.02 ? clamp((v.d - c.d) / dt, -40, 40) : 0, big = c.kind === 1 || c.kind === 2;
       [v.d, v.seen] = [c.d, t];
-      const g = 0.30 * smooth(0.4, 13, c.v) * (big ? 1.4 : 1) * (5 / (5 + c.d));
-      v.loop.set(g, { rate: (big ? 0.62 : 0.8) * (0.8 + c.v * 0.022) * (1 + near / 340), pan: c.pan, cut: 700 + c.v * 260 });
+      const g = 0.19 * smooth(0.4, 13, c.v) * (big ? 1.4 : 1) * (5 / (5 + c.d));
+      v.loop.set(g, { rate: (big ? 0.62 : 0.8) * (0.8 + c.v * 0.022) * (1 + near / 340), pan: c.pan, cut: 600 + c.v * 150 });
     }
     for (const [id, v] of this.cars) {
       if (v.seen === t) continue;
@@ -221,8 +221,8 @@ export class Ambience {
       if (t - v.seen > 2.5) { v.loop.stop(); this.cars.delete(id); }
     }
     const tr = land ? s.trains[0] : undefined, aboard = s.riding === 3, was = this.was?.trains.find((x) => x.id === tr?.id);
-    this.loop('train', tr && !aboard ? 0.6 * smooth(0.5, 16, tr.v) * (13 / (13 + tr.d)) : 0, { rate: 0.7 + (tr?.v ?? 0) * 0.02, pan: tr?.pan, cut: 5000 / (1 + (tr?.d ?? 0) / 120) }, false, 'rails');
-    this.loop('carriage', aboard && tr ? 0.05 + 0.20 * smooth(0.5, 18, tr.v) : 0, { rate: 0.6 + (tr?.v ?? 0) * 0.018, cut: 700 }, true, 'rails');
+    this.loop('train', tr && !aboard ? 0.38 * smooth(0.5, 16, tr.v) * (13 / (13 + tr.d)) : 0, { rate: 0.7 + (tr?.v ?? 0) * 0.02, pan: tr?.pan, cut: 5000 / (1 + (tr?.d ?? 0) / 120) }, false, 'rails');
+    this.loop('carriage', aboard && tr ? 0.035 + 0.12 * smooth(0.5, 18, tr.v) : 0, { rate: 0.6 + (tr?.v ?? 0) * 0.018, cut: 700 }, true, 'rails');
     if (tr && was && tr.doors > 0.02 && was.doors <= 0.02 && tr.d < 45) {
       this.far('chime', 0.12, tr.d, 15, tr.pan, aboard ? { to: m.inside } : {});
       this.far('slide', 0.2, tr.d, 8, tr.pan, { at: t + 0.25, ...(aboard ? { to: m.inside } : {}) });
@@ -239,18 +239,18 @@ export class Ambience {
     }, true);
     this.loop('turbo', car * (s.boost ? 0.022 : 0), { rate: clamp(s.rpm / 5200, 0.5, 1.5), cut: hull(5000) }, true, 'whine');
     const roll = car * s.grounded + riding + on(M.plane) * s.grounded, v = riding ? s.walk : s.speed;
-    this.loop('road', roll * 0.22 * smooth(1, 38, v) * (s.moon ? 0.4 : 1), { rate: (s.paved || riding ? 0.75 : 0.45) + v * 0.011, cut: hull(s.paved || riding ? 1800 + v * 60 : 1100) }, true, 'tyres');
+    this.loop('road', roll * 0.11 * smooth(1, 38, v) * (s.moon ? 0.4 : 1), { rate: (s.paved || riding ? 0.75 : 0.45) + v * 0.011, cut: hull(s.paved || riding ? 1200 + v * 30 : 800) }, true, 'tyres');
     this.loop('screech', car * s.grounded * s.paved * 0.20 * smooth(0.42, 0.95, s.slip) * smooth(3, 10, s.speed) * (s.moon ? 0 : 1), { rate: 0.9 + 0.25 * s.slip, ease: 0.07 }, true);
     if (car && Math.abs(s.jolt) > 1.1 && this.sometimesOnce('jolt', 0.3)) m.hit('thud', { gain: clamp(Math.abs(s.jolt) * 0.05, 0.05, 0.25), rate: 0.8 + 0.3 * Math.random(), to: m.inside });
 
     const plane = on(M.plane);
-    this.loop('jet', plane * (0.09 + 0.20 * th), { rate: 0.75 + 0.4 * th, cut: hull(500 + 2600 * th) }, true);
+    this.loop('jet', plane * (0.06 + 0.12 * th), { rate: 0.75 + 0.4 * th, cut: hull(450 + 1300 * th) }, true);
     this.loop('spool', plane * 0.018 * (0.5 + th), { rate: 0.6 + 0.55 * th, cut: 4000 }, true, 'whine');
     const ship = on(M.ship), sub = on(M.sub), space = on(M.space);
-    this.loop('burner', plane * (s.boost ? 0.26 : 0) + space * (0.03 + 0.12 * th + (s.boost ? 0.16 : 0)) * (s.grounded ? 0.3 : 1), { rate: plane ? 0.6 : 0.5 + 0.2 * th, cut: hull(plane ? 1500 : 380 + 900 * th) }, true, 'jet');
+    this.loop('burner', plane * (s.boost ? 0.15 : 0) + space * (0.02 + 0.07 * th + (s.boost ? 0.09 : 0)) * (s.grounded ? 0.3 : 1), { rate: plane ? 0.6 : 0.5 + 0.2 * th, cut: hull(plane ? 1500 : 380 + 900 * th) }, true, 'jet');
     if (plane && s.stall && this.sometimesOnce('stall', 0.7)) m.hit('open', { gain: 0.12, rate: 0.8, to: m.inside });
     this.loop('diesel', ship * (0.12 + 0.16 * th), { rate: 0.7 + 0.85 * th + (s.boost ? 0.2 : 0), cut: 420 + 900 * th }, true);
-    this.loop('wake', ship * (0.05 + 0.26 * smooth(0.5, 14, s.speed)) * s.afloat + sub * (wet ? 0 : 0.12), { rate: 0.75 + 0.02 * Math.min(s.speed, 25), cut: 2000 + 260 * Math.min(s.speed, 25) }, true, 'wash');
+    this.loop('wake', ship * (0.03 + 0.14 * smooth(0.5, 14, s.speed)) * s.afloat + sub * (wet ? 0 : 0.07), { rate: 0.75 + 0.02 * Math.min(s.speed, 25), cut: 1400 + 110 * Math.min(s.speed, 25) }, true, 'wash');
     this.loop('motor', sub * (0.10 + 0.10 * th), { rate: 0.8 + 0.4 * th + (s.boost ? 0.15 : 0), cut: 900 }, true);
     if (sub && wet && s.alt < -5 && this.sometimesOnce('sonar', 15)) m.hit('sonar', { gain: 0.075, to: m.inside, send: 0.5 });
     // A quiet chord that rises with the thrust

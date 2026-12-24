@@ -81,9 +81,9 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.15 KB` | `14.88 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `31.65 KB` | `91.32 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `31.69 KB` | `91.39 KB` |
 | `assets/worker-*.js` (background world building) | `5.69 KB` | `18.14 KB` |
-| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.39 KB` | `23.79 KB` |
+| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
 | `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1155.02 KB` | `3391.43 KB` |
 | **Total (zero external textures/models/CDNs)** | **`~1206 KB` (`1.18 MB`)** | **`~3539.6 KB` (`3.46 MB`)** |
 

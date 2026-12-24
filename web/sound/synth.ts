@@ -123,7 +123,7 @@ function song(rate: number, notes: number[][]): Float32Array {
     for (let i = 0; i < n; i++) {
       const t = i / n;
       p += (TAU * mix(f0, f1, t) * (1 + dep * Math.sin((TAU * tr * i) / rate))) / rate;
-      out[o + i] += a * Math.sin(Math.PI * Math.min(1, t * 1.02)) ** 0.7 * (Math.sin(p) + 0.12 * Math.sin(2 * p));
+      out[o + i] += a * Math.sin(Math.PI * t) ** 1.6 * (Math.sin(p) + 0.12 * Math.sin(2 * p));
     }
   }
   return out;
@@ -151,21 +151,19 @@ function step(rate: number, kind: string, r: Dice): Float32Array {
     case 'stone': { const o = grains(rate, 0.22, 16, [1500, 5200], 1.4, 0.003, r, two); thump(rate, o, 330 * v, 1.9, 0.012, r); for (let i = Math.floor(rate * 0.075), j = 0; i < o.length; i++, j++) o[i] += (r() * 2 - 1) * 0.11 * Math.exp(-j / (rate * 0.006)); return o; }
     case 'floor': { const o = strikes(rate, 0.26, [[182 * v, 0.6, 0.12], [410 * v, 0.35, 0.09], [980 * v, 0.14, 0.05]], 0.001, r); thump(rate, o, 700, 0.55, 0.007, r); return o; }
     case 'metal': { const o = strikes(rate, 0.5, [[142 * v, 0.7, 0.16], [517 * v, 0.20, 0.32], [1130 * v, 0.10, 0.28], [2210 * v, 0.05, 0.2]], 0.001, r); thump(rate, o, 600, 0.5, 0.007, r); return o; }
-    case 'wade': { const o = grains(rate, 0.6, 60, [500, 3200], 1.6, 0.01, r, bow(0.2, 0.3)); addRound(o, drops(rate, 0.5, 14, [350, 1300], r), 0, 0.6); return o; }
+    case 'wade': { const o = grains(rate, 0.6, 60, [500, 3200], 1.6, 0.01, r, bow(0.2, 0.3)); addRound(o, gurgle(rate, Math.floor(rate * 0.5), [300, 1200], 3, 12, r).map((x, i, a) => x * Math.sin((Math.PI * i) / a.length)), 0, 0.8); return o; }
     default: { const o = new Float32Array(Math.floor(rate * 0.25)); thump(rate, o, 95 * v, 2, 0.035, r); return o; }
   }
 }
 
-/** Bubbles and drops: short tones that rise as they shrink. */
-function drops(rate: number, sec: number, count: number, f: [number, number], r: Dice, rise = 0.6): Float32Array {
-  const out = new Float32Array(Math.floor(rate * sec));
-  for (let k = 0; k < count; k++) {
-    const h = f[0] * (f[1] / f[0]) ** r(), len = (0.012 + 14 / h) * (0.6 + r()), n = Math.floor(len * rate * 4), at = Math.floor(r() * out.length), a = (0.25 + r() ** 2) * (f[0] / h) ** 0.35;
-    let p = 0;
-    for (let i = 0; i < n; i++) {
-      p += (TAU * h * (1 + (rise * i) / n)) / rate;
-      out[(at + i) % out.length] += Math.sin(p) * a * Math.exp(-i / (len * rate)) * Math.min(1, i / (rate * 0.0012));
-    }
+/** Running water: bands of noise that swell and fade each on their own. No band is narrow enough to be heard as a note. */
+function gurgle(rate: number, n: number, f: [number, number], bands: number, speed: number, r: Dice): Float32Array {
+  const out = new Float32Array(n);
+  for (let b = 0; b < bands; b++) {
+    const s = noiseRing(n, r), mid = f[0] * (f[1] / f[0]) ** ((b + 0.5) / bands), knots = Math.round((n / rate) * speed * (0.7 + 0.6 * r()));
+    const loud = wander(n, knots, r), shift = wander(n, knots, r), level = (f[0] / mid) ** 0.6;
+    const part = ring(n, () => { const v = new Svf(rate); return (i) => v.run(s[i], mid * (0.8 + 0.4 * shift(i)), 1.3).band * (0.25 + loud(i) ** 2) * level; });
+    for (let i = 0; i < n; i++) out[i] += part[i];
   }
   return out;
 }
@@ -234,7 +232,7 @@ export function recipes(R: number): [string, () => { rate?: number; ch: Float32A
   // ---- Weather and water
   const rainOf = (f: [number, number], many: number, soft: number, hiss: number) => (n: number, r: Dice) => {
     const s = noiseRing(n, r), o = ring(n, () => { const v = new Svf(R), h = highpass(R, f[0]); return (i) => h(v.run(s[i], hiss, 0.6).lo) * soft; });
-    return plus(o, drops(R, n / R, Math.floor((many * n) / R), f, r, 0.15), 1);
+    return plus(o, grains(R, n / R, Math.floor((many * n) / R), f, 0.8, 0.0016, r, () => 0.5), 1);
   };
   loop('rain', 7, rainOf([1700, 7000], 260, 0.16, 5200));
   loop('roof', 7, rainOf([260, 1500], 90, 0.10, 1300));
@@ -257,19 +255,18 @@ export function recipes(R: number): [string, () => { rate?: number; ch: Float32A
     return plus(out, ring(n, () => { const l = lowpass(R, 300); return (i) => l(s[i]); }), 0.22);
   });
   loop('stream', 7, (n, r) => {
-    const s = noiseRing(n, r), o = drops(R, n / R, Math.floor((230 * n) / R), [320, 2300], r, 0.35);
-    return plus(o, ring(n, () => { const v = new Svf(R); return (i) => v.run(s[i], 1100, 0.6).band; }), 0.10);
+    return gurgle(R, n, [260, 1500], 6, 7, r);
   });
   loop('falls', 7, (n, r) => {
     const s = noiseRing(n, r, 'pink'), a = wander(n, 60, r);
-    return ring(n, () => { const v = new Svf(R), l = lowpass(R, 95), h = highpass(R, 2600); return (i) => v.run(s[i], 850, 0.5).lo * 0.8 + l(s[(i + 77) % n]) * 2.6 + h(s[i]) * 0.22 * (0.6 + 0.4 * a(i)); });
+    return ring(n, () => { const v = new Svf(R), l = lowpass(R, 95), h = highpass(R, 2600); return (i) => v.run(s[i], 560 + 160 * a(i), 0.5).lo * 0.8 + l(s[(i + 77) % n]) * 2.6 + h(s[i]) * 0.05 * (0.6 + 0.4 * a(i)); });
   });
   loop('deep', 13, (n, r) => {
     const s = noiseRing(n, r, 'pink'), a = wander(n, 6, r), f = wander(n, 5, r);
     const o = ring(n, () => { const v = new Svf(L), l = lowpass(L, 70); return (i) => v.run(s[i], 110 + 150 * f(i), 2.2).lo * (0.5 + 0.5 * a(i)) + l(s[(i + 313) % n]) * 1.6; });
-    return plus(o, drops(L, n / L, 34, [240, 850], r, 0.8), 0.045);
+    return o;
   }, { rate: L });
-  shot('splash', (r) => { const n = Math.floor(R * 1.8), o = new Float32Array(n), v = new Svf(R); for (let i = 0; i < n; i++) { const t = i / R; o[i] = v.run(r() * 2 - 1, 400 + 3600 * Math.exp(-t * 3.4), 0.6).lo * smooth(0, 0.02, t) * (Math.exp(-t * 6) + 0.25 * Math.exp(-t * 2.2)); } addRound(o, drops(R, 1.2, 60, [300, 1500], r), Math.floor(R * 0.2), 0.16); return o; });
+  shot('splash', (r) => { const n = Math.floor(R * 1.8), o = new Float32Array(n), v = new Svf(R); for (let i = 0; i < n; i++) { const t = i / R; o[i] = v.run(r() * 2 - 1, 400 + 3600 * Math.exp(-t * 3.4), 0.6).lo * smooth(0, 0.02, t) * (Math.exp(-t * 6) + 0.25 * Math.exp(-t * 2.2)); } addRound(o, gurgle(R, Math.floor(R * 1.2), [300, 1400], 4, 12, r).map((x, i, a) => x * Math.sin((Math.PI * i) / a.length)), Math.floor(R * 0.2), 0.12); return o; });
 
   // ---- Towns
   loop('city', 15, (n, r) => {
@@ -316,7 +313,7 @@ export function recipes(R: number): [string, () => { rate?: number; ch: Float32A
   loop('diesel', 2, (n, r) => { const s = noiseRing(n, r, 'pink'), o = new Float32Array(n); for (let k = 0; k < 14; k++) addRound(o, strikes(L, 0.3, [[47, 1, 0.22], [94, 0.6, 0.16], [141 + 9 * r(), 0.3, 0.1], [370, 0.07, 0.06]], 0.006, r), Math.floor((k * n) / 14), 0.8 + 0.3 * r()); return plus(o, ring(n, () => { const l = lowpass(L, 180); return (i) => l(s[i]); }), 0.5); }, { rate: L, mono: true });
   loop('motor', 4, (n, r) => { const s = noiseRing(n, r, 'pink'); return ring(n, () => { const l = lowpass(L, 160); return (i) => { const t = i / L; return 0.6 * Math.sin(TAU * 55 * t) + 0.5 * Math.sin(TAU * 110 * t + 0.5 * Math.sin(TAU * 0.5 * t)) + 0.2 * Math.sin(TAU * 165 * t) + 0.10 * Math.sin(TAU * 440 * t) * (0.6 + 0.4 * Math.sin(TAU * 1.25 * t)) + l(s[i]) * 0.9; }; }); }, { rate: L, mono: true });
   list.push(['drive', () => ({ ch: toRms(ensemble(R, 1 << 16, 55, 16, (k, f) => [1, 0.8, 0.5, 0.42, 0.2, 0.22, 0.08, 0.2, 0.05, 0.08, 0, 0.09, 0, 0, 0, 0.07][k - 1] / (1 + (f / 900) ** 2) || 0, dice(55))) })]);
-  loop('wash', 6, (n, r) => { const s = noiseRing(n, r), a = wander(n, 12, r); return plus(ring(n, () => { const v = new Svf(R); return (i) => v.run(s[i], 700 + 900 * a(i), 0.6).lo * (0.5 + 0.5 * a(i)); }), drops(R, n / R, 200, [350, 1700], r, 0.5), 0.12); });
+  loop('wash', 6, (n, r) => { const s = noiseRing(n, r), a = wander(n, 12, r); return plus(ring(n, () => { const v = new Svf(R); return (i) => v.run(s[i], 500 + 700 * a(i), 0.6).lo * (0.5 + 0.5 * a(i)); }), gurgle(R, n, [250, 1100], 4, 5, r), 0.6); });
   loop('screech', 3, (n, r) => { const a = wander(n, 60, r), b = wander(n, 47, r), s = noiseRing(n, r); return ring(n, () => { const v = new Svf(R), w = new Svf(R), u = new Svf(R); return (i) => v.run(s[i], 860 + 90 * a(i), 26).band * (0.4 + a(i)) + 0.7 * w.run(s[i], 1240 + 120 * b(i), 30).band * b(i) + 0.35 * u.run(s[i], 600, 0.8).band; }); }, { mono: true });
   shot('servo', (r) => { const n = Math.floor(R * 1.5), o = new Float32Array(n), v = new Svf(R); let p = 0; for (let i = 0; i < n; i++) { const t = i / n, f = line([0, 90], [0.35, 330], [0.6, 260], [1, 520])(t); p += (TAU * f) / R; o[i] = (0.30 * Math.sin(p + 1.4 * Math.sin(p * 2.01)) + v.run(r() * 2 - 1, f * 5, 2.5).band * 0.55) * Math.sin(Math.PI * t) ** 0.6; } for (const [at, k] of [[0.02, 0.8], [0.55, 0.5], [0.9, 1]]) addRound(o, strikes(R, 0.35, [[74, 0.9, 0.16], [231, 0.4, 0.14], [890, 0.09, 0.1]], 0.001, r), Math.floor(at * n * 0.98), k); return o.map((x, i) => x * Math.min(1, (n - i) / (R * 0.12))); });
   shot('sonar', (r) => { const o = strikes(R, 4.5, [[1046, 0.7, 3.2], [1049, 0.3, 3.8], [2093, 0.05, 1]], 0.012, r); addRound(o, strikes(R, 3, [[1040, 0.2, 2.6]], 0.06, r).subarray(0, Math.floor(R * 2.9)), Math.floor(R * 1.3), 1); return o; });
@@ -324,7 +321,7 @@ export function recipes(R: number): [string, () => { rate?: number; ch: Float32A
 
   // ---- Living things. Whistles first
   shot('bird_a', (r) => { const f = 3300 + 700 * r(), n = 3 + Math.floor(r() * 3); return song(R, seq(n * 2, (i) => [i * 0.17, 0.11, i % 2 ? f * 0.76 : f * 1.04, i % 2 ? f * 0.74 : f, i % 2 ? 0.8 : 1])); }, 2, 0.6);
-  shot('bird_b', (r) => { const f = 4200 + 900 * r(); return song(R, seq(4 + Math.floor(r() * 5), (i) => [i * (0.10 + 0.05 * r()), 0.05 + 0.04 * r(), f * (0.8 + 0.5 * r()), f * (0.7 + 0.5 * r()), 0.5 + 0.5 * r()])); }, 3, 0.6);
+  shot('bird_b', (r) => { const f = 4200 + 900 * r(); return song(R, seq(4 + Math.floor(r() * 5), (i) => [i * 0.15 + 0.03 * r(), 0.10 + 0.05 * r(), f * (0.95 + 0.2 * r()), f * (0.8 + 0.2 * r()), 0.4 + 0.5 * r(), 28, 0.03])); }, 3, 0.6);
   shot('bird_c', (r) => { const f = 2300 + 300 * r(); return song(R, [[0, 0.28, f, f * 1.02, 0.8], [0.34, 0.16, f * 1.34, f * 1.2, 1], [0.54, 0.34, f * 1.05, f * 0.88, 0.8, 22, 0.05], [0.98, 0.09, f * 1.7, f * 1.5, 0.6], [1.10, 0.09, f * 1.6, f * 1.9, 0.6]]); }, 2, 0.6);
   // The bush warbler among bamboo and blossom
   shot('warbler', () => song(R, [[0, 0.95, 1510, 1530, 0.75], [1.04, 0.09, 1900, 3300, 1], [1.15, 0.13, 3500, 2100, 1], [1.30, 0.20, 2500, 1800, 0.8]]), 1, 0.6);

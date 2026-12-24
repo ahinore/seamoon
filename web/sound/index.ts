@@ -86,7 +86,7 @@ export class Sound {
   }
 
   private apply() {
-    this.mixer?.levels(STEPS[this.effects], STEPS[this.tunes]);
+    this.mixer?.levels(STEPS[this.effects], STEPS[this.tunes] * 0.8);
     try {
       localStorage.setItem(KEY, JSON.stringify([this.effects, this.tunes, this.muted ? 1 : 0]));
     } catch { /* only for this visit then */ }
