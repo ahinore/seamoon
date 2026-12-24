@@ -32,6 +32,7 @@ const F_HAIR: u32 = 1;
 const F_LEGS: u32 = 2;
 const F_HAT: u32 = 3;
 const F_BAG: u32 = 4;
+const F_SUIT: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Look {
@@ -133,6 +134,9 @@ pub fn work_clothes(l: Look, at_sea: bool) -> Look {
 /// Added to `Look::code` of somebody in a lit room.
 pub const INDOORS: f32 = 2097152.0;
 
+/// Added to `Look::code` of somebody out in the vacuum: a helmet and a suit over everything.
+pub const SUIT: f32 = 4194304.0;
+
 /// The player on foot: a red jacket, jeans, a cap and a rucksack.
 pub fn player_look() -> Look {
     let s = Style { skin: 1, hair_colour: 1, hair: 0, bottom: 2, legs: 0, hat: 1, bag: 1, short_sleeves: false, build: 1 };
@@ -195,6 +199,15 @@ pub fn build_person() -> (Vec<f32>, Vec<u16>) {
     add((0.335, 0.355), (0.96, 1.40), (-0.02, 0.02), 0.8, bag(0b0100), ACCENT, TRUNK);
     add((0.235, 0.305), (0.44, 0.72), (-0.20, 0.20), 0.5, bag(0b1000), ACCENT, ARM_R);
     add((0.255, 0.285), (0.72, 0.77), (-0.05, 0.05), 0.4, bag(0b1000), ACCENT, ARM_R);
+    // Space suit: helmet with a visor, life support on the back, its hoses and controls
+    let suit = when(F_SUIT, 0b10);
+    add((-0.205, 0.205), (1.47, 1.80), (-0.215, 0.195), 1.0, suit, TOP, TRUNK);
+    add((-0.165, 0.165), (1.80, 1.86), (-0.175, 0.155), 0.96, suit, TOP, TRUNK);
+    add((-0.160, 0.160), (1.51, 1.77), (0.195, 0.222), 1.0, suit, EYE, TRUNK);
+    add((-0.175, 0.175), (1.40, 1.48), (-0.18, 0.17), 0.8, suit, ACCENT, TRUNK);
+    add((-0.200, 0.200), (0.90, 1.44), (-0.33, -0.12), 0.93, suit, TOP, TRUNK);
+    add((-0.120, 0.120), (1.02, 1.30), (-0.355, -0.33), 0.9, suit, ACCENT, TRUNK);
+    add((-0.110, 0.110), (1.12, 1.28), (0.125, 0.175), 0.85, suit, ACCENT, TRUNK);
     b.finish()
 }
 

@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1206 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1328 KB to load)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -23,7 +23,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 - **Walk** through towns, from metropolis to village, whose residents commute, shop and go home. Step into shops, offices and stations, and ride the buses and trains.
 - **Ride** five vehicles: car, aircraft, ship, submarine and spaceship. Call one and it comes to you; on the move it changes into another.
 - **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 40 sights, great canyons and falls among them.
-- **Go to space**: 52 stations and 26 cities on the Moon. Pick any place from the list and fly there without a break.
+- **Go to space**: 52 stations, 26 cities on the Moon, an asteroid belt and comets. Pick any place from the list and fly there without a break, or board a passenger ship at a spaceport on Earth.
 
 ### First steps
 
@@ -37,7 +37,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1206 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1206 KB` gzipped / ~`3539.6 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1328 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1328 KB` gzipped / ~`3903.2 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -62,6 +62,8 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **Great canyons and falls (`wonders.rs`)**: Stepped canyons about 40 km long, and horseshoe falls 1 km wide and 95 m high, with a broad river above and a gorge below.
 - **Living Shorelines.** Offshore swell steepens in the shallows and breaks, with foam and swash wetting the beach.
 - **Landable Space Stations & Moon Cities (`sky_harbour.rs` / `structures.rs` / `moon_city.rs`).** 52 procedural stations circle Earth, the Moon and the space between as harbours of a sea of stars: a runway between canals, moored boats and town houses under a glass roof. They come in twelve forms, among them a jellyfish, a nautilus, a lighthouse with its anchor, a junk under sail, a coral, a floating island, a water lily, a water wheel and a crescent moon. Follow the buoys in to land and take off again. The Moon has 26 cities of five kinds: crater, dome, shaft and mining cities and spaceports.
+- **People and Passenger Ships in Space (`habitat.rs` / `space_life.rs` / `spaceport.rs`).** Moon cities and stations have shops, canteens, clinics, gyms and homes to walk into, and people who stroll, work, rest on benches and go in and out. Where there is no air they wear space suits. Sixteen spaceports stand on the coasts of Earth, and passenger ships come and go to a timetable between Earth, the Moon and the stations. Press `O` at the foot of a ramp to go along, and walk off at the port of arrival.
+- **Asteroid Belt, Comets & Shooting Stars (`bodies.rs` / `gpu_space.rs`).** A belt of asteroids circles outside the orbit of the Moon; inside it countless rocks slowly turn. Five asteroids with names and three comets with tails can be visited from the list. The comets also show in the night sky of Earth, along with a shooting star now and then. The real belt lies beyond Mars; here it is close enough to reach.
 - **Rich Procedural Nature, Atmosphere, Clouds & Oceans.** Hillaire 2020 multi-scattering atmosphere LUTs, 3-lobe Henyey–Greenstein + Monte-Carlo multi-scattering volumetric cumulus & high-altitude wind-streaked cirrus clouds, animated ocean waves with Beer–Lambert underwater optics, 2-tier multi-species branching forests (Conifers & Broadleafs + distant quads textured at start-up with photographs of the same 3D trees, up to `19 km`) with PROSPECT backlit foliage transmission, and single-draw-call 3D wind-animated grass meadows.
 - **Five vehicles that change into each other (`craft.rs` / `hull.rs`).** Car, aircraft, ship, submarine and spaceship, each with controls of its own; change from one into another on the move.
   - **Call and board**: Choose a vehicle on foot and it comes to you; you walk up and climb in by its door, ladder or ramp. Left behind, it stays where it is: walk up and press `O` to get back in.
@@ -81,11 +83,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.15 KB` | `14.88 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `31.69 KB` | `91.39 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `31.73 KB` | `91.44 KB` |
 | `assets/worker-*.js` (background world building) | `5.69 KB` | `18.14 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1155.02 KB` | `3391.43 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1206 KB` (`1.18 MB`)** | **`~3539.6 KB` (`3.46 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1277.19 KB` | `3754.97 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1328 KB` (`1.30 MB`)** | **`~3903.2 KB` (`3.81 MB`)** |
 
 ---
 
@@ -100,11 +102,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `E` / `Q` | Ascend / descend along local up (Flight, Spaceship) / surface and dive (Submarine) |
 | `Space` | Ascend (Flight) / **Handbrake drift** (Buggy) / jump (Walk: clears ledges of about 1.6 m) / stop (Ship, Submarine, Spaceship) |
 | `1`–`7` | The buttons at the top: fly, walk, car, aircraft, ship, submarine, spaceship. On foot this calls the vehicle; inside one it changes shape |
-| `O` | On foot: get back into your own vehicle, or board, sit down in, or leave a car, bus, truck or train. In front of a lift: choose a floor |
+| `O` | On foot: get back into your own vehicle, or board, sit down in, or leave a car, bus, truck or train. In front of a lift: choose a floor. At the foot of a ramp: board the passenger ship |
 | `Z` / `X` | Roll left / right (6-DOF space camera) |
 | `Shift` / Mouse wheel | Boost / Turbo (Buggy) / adjust speed multiplier |
 | `Tab` | Open / close the **menu** (everything below is also a button there) |
-| `J` | Open the **list of destinations** (towns on Earth, nature, Moon cities, space stations); pick one to fly there without a break (7–15 seconds between towns, up to about 35 between worlds) |
+| `J` | Open the **list of destinations** (towns on Earth, nature, Moon cities, space stations, spaceports on Earth, asteroids, comets); pick one to fly there without a break (7–15 seconds between towns, up to about 35 between worlds) |
 | `R` | Toggle **Walk** mode (a vehicle stops and you get out) |
 | `F` / `G` | Switch view (from behind / own eyes) / transform into the matching vehicle (car and aircraft, ship and submarine, and so on) |
 | Mouse wheel / `,` / `.` in the view from behind | Change the camera distance (also in the menu; tall screens start a little farther away) |
@@ -196,6 +198,10 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/jobs.rs` + `web/worker.ts` | Terrain tiles & city cells built on Web Workers (falls back to the main thread; `?workers=0` forces that) |
 | `crates/seamoon-core/src/structures.rs` | Placement, geometry & collision for space stations and the orbital terminal |
 | `crates/seamoon-core/src/moon_city.rs` | Placement & geometry of the five kinds of Moon city |
+| `crates/seamoon-core/src/spaceport.rs` | Spaceports on Earth: departure hall, berths, rocket, hangars |
+| `crates/seamoon-core/src/habitat.rs` | Shops, homes, benches and ways inside Moon cities, stations and spaceports |
+| `crates/seamoon-core/src/space_life.rs` | The people who live there, and the timetable and boarding of the passenger ships |
+| `crates/seamoon-core/src/bodies.rs` | Asteroid belt, asteroids, comets, shooting stars |
 | `crates/seamoon-core/src/hero_building.rs` | Full-height enterable 3D Hero Buildings, interiors, glass & slope-grounded entrance ramps/stairs |
 | `crates/seamoon-core/src/furniture.rs` | Shapes and placement of about 40 kinds of street furniture (streets, gardens, parks, roofs, vacant ground) + 3D night light emitters |
 | `crates/seamoon-core/src/street_props.rs` | Lettered signs along the streets |
@@ -210,6 +216,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `docs/` | Trailer, and the pictures in this README |
 | `crates/seamoon-web/src/gpu_scatter.rs` | Multi-tier instanced forest/building/road/prop/hero batching & nearest-16 `CityLightUBO` collector |
 | `crates/seamoon-web/src/gpu_structures.rs` | GPU mesh management & drawing for stations and Moon cities |
+| `crates/seamoon-web/src/gpu_space.rs` | Drawing of asteroids, comet tails, planets and shooting stars |
 | `crates/seamoon-web/src/towns.rs` | Plan textures & resident simulations of nearby towns |
 | `crates/seamoon-web/src/grass.rs` | Single-draw-call 3D wind-animated instanced grass ring |
 | `crates/seamoon-web/src/renderer.rs` | Raw WebGL2 `FrameUBO`/`ShadowUBO`/`CityLightUBO` HDR renderer, adaptive governor, Bloom, TAA & RCAS pipeline |

@@ -210,11 +210,12 @@ pub struct WebGlRenderer {
     pub wild: crate::gpu_wild::Wild,
     pub nature: crate::nature::Nature,
     falls: crate::falls::Falls,
+    space: crate::gpu_space::GpuSpace,
     u_wake: [Option<WebGlUniformLocation>; 2],
     u_mist: Option<WebGlUniformLocation>,
     u_sky_show: Option<WebGlUniformLocation>,
     u_item_fade: Option<WebGlUniformLocation>,
-    structures: crate::gpu_structures::GpuStructures,
+    pub structures: crate::gpu_structures::GpuStructures,
     actor_prog: WebGlProgram,
     dust_prog: WebGlProgram,
     grass_prog: WebGlProgram,
@@ -348,6 +349,10 @@ impl WebGlRenderer {
         let wild_prog = link_program(&gl, &crate::shaders::wild_vs(), &crate::shaders::wild_fs(), "wild")?;
         let nature = crate::nature::Nature::new(&gl)?;
         let falls = crate::falls::Falls::new(&gl)?;
+        let space = crate::gpu_space::GpuSpace::new(&gl, mobile)?;
+        for p in space.programs() {
+            bind_ubo_block(&gl, p, "FrameUBO", 0);
+        }
         let wild = crate::gpu_wild::Wild::new(&gl)?;
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
@@ -387,7 +392,7 @@ impl WebGlRenderer {
         set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&structure_prog, &[("uShadowMap", 6), ("uSignAtlas", 9)]);
-        let structures = crate::gpu_structures::GpuStructures::new(&gl, structure_prog);
+        let structures = crate::gpu_structures::GpuStructures::new(&gl, structure_prog, mobile);
         set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uTreeSurf", 11), ("uTreeNorm", 12)]);
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&hero_bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
@@ -584,6 +589,7 @@ impl WebGlRenderer {
             wild,
             nature,
             falls,
+            space,
             u_wake,
             u_mist,
             u_sky_show,
@@ -916,12 +922,13 @@ impl WebGlRenderer {
         };
         // Update 1-draw-call 3D wind-animated grass ring + live voxel traffic/trains/pedestrians & tire dust!
         self.structures.update(gl, sim);
+        self.structures.live(gl, sim);
         self.towns.update(gl, sim, earth_alt_km as f64, &mut self.jobs)?;
         self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality, &self.towns, &self.scatter);
         let crafts = sim.crafts_shown(&|p, alt| {
             if sim.on_moon { FlightSim::default_surface_hit(p, true, sim.moon_center) } else { self.scatter.query_earth_surface(p, alt) }
         });
-        self.scatter.prepare_actors(gl, sim, earth_alt_km, &mut self.towns.lives, &crafts);
+        self.scatter.prepare_actors(gl, sim, earth_alt_km, &mut self.towns.lives, &crafts, &self.structures.life);
 
         self.dust.update(gl, sim);
         let scatter_ms = (js_sys::Date::now() - t_sc0) as f32;
@@ -1113,7 +1120,7 @@ impl WebGlRenderer {
         gl.use_program(Some(&self.sky_prog));
         gl.bind_vertex_array(Some(&self.empty_vao));
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
-        draw_calls += 1;
+        draw_calls += 1 + self.space.draw_sky(gl, sim);
 
         gl.enable(GL::DEPTH_TEST);
         gl.depth_mask(true);
@@ -1347,6 +1354,7 @@ impl WebGlRenderer {
 
         // 4e'. Space stations & lunar cities, ahead of the regolith they hide
         draw_calls += self.structures.draw(gl, sim);
+        draw_calls += self.space.draw_rocks(gl, sim, &view, h as f64 / (2.0 * (fov_y * 0.5).tan()))?;
 
         // 4f. Moon (high-detail tiles near Moon + global fallback sphere)
         gl.use_program(Some(&self.moon_prog));

@@ -30,7 +30,7 @@ pub const ACTOR_VERTEX_STRIDE: usize = 10;
 /// - `[12..16]`: `tint.rgb` (paint color) + `unused`
 pub const ACTOR_INSTANCE_STRIDE: usize = 16;
 
-pub const NUM_ACTOR_KINDS: usize = 17;
+pub const NUM_ACTOR_KINDS: usize = 18;
 
 #[repr(usize)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,6 +52,8 @@ pub enum ActorKind {
     PlayerShip = 14,
     PlayerSub = 15,
     PlayerSpaceship = 16,
+    /// Passenger ship between the stations, the Moon and the spaceports.
+    Liner = 17,
 }
 
 pub(crate) struct VoxelActorBuilder {
@@ -519,6 +521,7 @@ pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
         crate::craft_mesh::build_ship(),
         crate::craft_mesh::build_sub(),
         crate::craft_mesh::build_spaceship(),
+        crate::craft_mesh::build_liner(),
     ]
 }
 

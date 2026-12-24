@@ -10,6 +10,7 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::interior::Facility;
+use crate::habitat::{trade, Plot, Pose, SHELL_H};
 use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
 use crate::noise::fbm3;
@@ -229,7 +230,8 @@ impl Structure {
         let white = [0.78, 0.78, 0.74];
         let mut lights = Vec::new();
         let mut berths: Vec<(f64, f64, f64)> = Vec::new();
-        let mut houses: Vec<(f64, f64, f64)> = Vec::new();
+        let mut houses: Vec<(f64, f64, f64, f64, Facility, f64, Rgb)> = Vec::new();
+        let mut benches: Vec<(f64, f64)> = Vec::new();
         {
             let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
             // Planks, runway, and a canal on either side of it
@@ -298,7 +300,7 @@ impl Structure {
                 while z < l - 14.0 {
                     let key = 200 + i * 2 + (s > 0.0) as i32;
                     let q = |j: i32| r.at(key, j);
-                    let hz = 4.2 + 2.6 * q(0);
+                    let hz = 4.5 + 2.4 * q(0);
                     let zc = z + hz;
                     z += 2.0 * hz + 0.4;
                     i += 1;
@@ -307,46 +309,33 @@ impl Structure {
                         for t in [-0.5, 0.5] {
                             tree(&mut b, s * (56.0 + 1.4 * q(3)), 0.8, zc + t * hz, 0.9 + 0.5 * q(4), q(5) < 0.4);
                         }
-                        b.add_box(s * 50.6 - 0.4, s * 50.6 + 0.4, 0.0, 0.6, zc - 2.0, zc + 2.0, WOOD, mat::PAINT);
+                        benches.push((s, zc));
                         continue;
                     }
                     let storeys = 2 + (q(6) * 2.4) as i32;
                     let h = 3.4 * storeys as f64;
                     let wall = FRONTS[(q(7) * 7.0) as usize % 7];
                     let tiles = [VERMILION, SLATE, COPPER, [0.44, 0.22, 0.14]][(q(8) * 4.0) as usize % 4];
-                    cottage(&mut b, s * (HOUSE_X + 5.0), 0.0, zc, 5.0, hz, h, q(9) < 0.5, wall, tiles, mat::INTERIOR);
-                    houses.push((s * (HOUSE_X + 5.0), zc, hz));
+                    cottage(&mut b, s * (HOUSE_X + 5.0), SHELL_H, zc, 5.0, hz, h - SHELL_H, q(9) < 0.5, wall, tiles, mat::INTERIOR);
+                    houses.push((s, zc, hz, h, trade(q(11)), q(12), wall));
                     let x = s * (HOUSE_X - 0.08);
                     let mut pane = |z0: f64, z1: f64, y0: f64, y1: f64, c: Rgb, m: f32| {
                         let v = [b.pt(x, y0, z0), b.pt(x, y0, z1), b.pt(x, y1, z1), b.pt(x, y1, z0)];
                         b.push_quad(v[0], v[1], v[2], v[3], out, c, m);
                     };
-                    let door = zc + (q(10) - 0.5) * hz;
-                    pane(door - 0.7, door + 0.7, 0.0, 2.3, trim, mat::PAINT);
-                    for f in 0..storeys {
+                    for f in 1..storeys {
                         for t in [-0.66, 0.0, 0.66] {
                             let c = zc + t * hz;
-                            if f == 0 && (c - door).abs() < 1.7 {
-                                continue;
-                            }
                             let on = r.at(260 + i * 4 + f, (t * 3.0) as i32 + 3 * s as i32) < 0.7;
-                            let y = 3.4 * f as f64 + if f == 0 { 0.7 } else { 1.0 };
+                            let y = 3.4 * f as f64 + 1.0;
                             pane(c - 0.75, c + 0.75, y, y + 1.6, if on { [1.0, 0.72, 0.42] } else { [0.05, 0.08, 0.10] }, if on { mat::GLOW } else { mat::PAINT });
                         }
                     }
-                    // Name of the shop in the tongue of the station
-                    const SHOPS: [Facility; 8] = [
-                        Facility::Restaurant, Facility::Bar, Facility::Cafe, Facility::Hotel, Facility::Market, Facility::Books, Facility::Clinic, Facility::Boutique,
-                    ];
-                    let sign = Sign::new(SHOPS[(q(11) * 8.0) as usize % 8], Place::Fascia, tongue, false, [q(12), q(13), q(14)]);
-                    let tall = (1.7 * hz / sign.chars()).min(0.95);
-                    let (id, look) = sign.code(true);
-                    b.add_panel(s * (HOUSE_X - 0.14), zc, 2.42, 2.42 + tall, out, tall * sign.chars() * 0.5, id, look);
                 }
             }
             for i in 0..(l / 20.0) as i32 {
                 let z = -l + 40.0 * i as f64 + 20.0;
-                berths.extend([-1.0, 1.0].map(|s| (s * 36.0, z, r.at(500 + i, s as i32))));
+                berths.extend([-1.0, 1.0].map(|s| (s * 35.0, z, r.at(500 + i, s as i32))));
             }
 
             // Gates at both ends, and what leads there
@@ -457,17 +446,110 @@ impl Structure {
             let (p, q) = (arch(k as f64 / 12.0), arch((k + 1) as f64 / 12.0));
             g.add_solid((p.0 + q.0) * 0.5, 0.0, (q.0 - p.0).abs() * 0.5, l, 0.0, p.1.min(q.1), p.1.max(q.1) + 4.0);
         }
-        for (x, z, hz) in houses {
-            g.add_solid(x, z, 5.0, hz, 0.0, 0.0, 9.0);
+        for (s, z, hz, h, what, seed, wall) in houses {
+            Plot::new(self, g, [s * (HOUSE_X + 5.0), 0.0, z], s * PI * 0.5).house(hz, 5.0, what, seed as f32, wall, mat::INTERIOR, tongue, false);
+            g.add_solid(s * (HOUSE_X + 5.0), z, 5.0, hz, 0.0, SHELL_H, h);
         }
+        for (s, z) in benches {
+            Plot::new(self, g, [s * 50.7, 0.0, z], s * PI * 0.5).bench(0.0, 0.0, 4, 1.0, false);
+        }
+        self.promenade(g, l, terminal);
         for (i, &(x, z, q)) in berths.iter().enumerate() {
             if q < 0.55 {
                 let (hull, trim) = PAINTS[(r.at(703, i as i32) * 6.0) as usize % 6];
                 let yaw = if x > 0.0 { TAU * 0.25 } else { -TAU * 0.25 } + (r.at(700, i as i32) - 0.5) * 0.3;
-                let k = 0.8 + 0.35 * r.at(701, i as i32);
+                let k = 0.78 + 0.22 * r.at(701, i as i32);
                 let mut b = self.at(g, &mut lights, DVec3::new(x, 0.0, z), yaw);
                 moored_boat(&mut b, k, hull, trim, r.at(702, i as i32));
                 g.add_solid(x, z, 3.0 * k, 9.0 * k, yaw, 0.0, 5.5 * k);
+            } else if x.abs() < 60.0 {
+                // Where no boat lies there is a market, or a place to sit and look at those that come in
+                let s = x.signum();
+                for (k, dz) in [-6.0, 0.0, 6.0].into_iter().enumerate() {
+                    let n = |j: i32| r.at(710 + j, (i * 4 + k) as i32);
+                    if q > 0.76 {
+                        let mut lot = Plot::new(self, g, [s * 38.0, 0.0, z + dz], -s * PI * 0.5);
+                        lot.stall([VERMILION, MUSTARD, COPPER, INDIGO][(n(0) * 4.0) as usize % 4], [[0.7, 0.4, 0.2], [0.3, 0.6, 0.3], [0.7, 0.65, 0.5]][(n(1) * 3.0) as usize % 3]);
+                    } else {
+                        Plot::new(self, g, [s * 30.0, 0.0, z + dz], s * PI * 0.5).bench(0.0, 0.0, 4, 1.0, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ways along the houses and across the runway, and the piers of the passenger ships at both ends.
+    fn promenade(&self, g: &mut StructureGeo, l: f64, terminal: bool) {
+        let n = ((2.0 * l + 60.0) / 10.0) as i32;
+        for s in [-1.0, 1.0] {
+            let way: Vec<P> = (0..=n).map(|i| [s * 48.0, 0.0, -l - 30.0 + (2.0 * l + 60.0) * i as f64 / n as f64]).collect();
+            g.venue.street(&way, false);
+        }
+        for i in 1..(l / 20.0) as i32 {
+            let z = -l + 40.0 * i as f64;
+            let ends = [-1.0, 1.0].map(|s| g.venue.join([s * 48.0, 0.0, z], 2.0).unwrap());
+            let mid: Vec<u32> = [-36.0, -25.5, 0.0, 25.5, 36.0].iter().map(|&x| g.venue.node([x, 0.0, z], false)).collect();
+            g.venue.link(ends[0], mid[0]);
+            g.venue.link(mid[4], ends[1]);
+            mid.windows(2).for_each(|w| g.venue.link(w[0], w[1]));
+            let mut lot = Plot::new(self, g, [0.0, 0.0, z], 0.0);
+            for k in 0..8 {
+                let x = -14.0 + 4.0 * k as f64;
+                lot.part((x - 0.9, x + 0.9), (0.05, 0.075), (-1.8, 1.8), [0.80, 0.80, 0.76], mat::INTERIOR);
+            }
+            for s in [-1.0f64, 1.0] {
+                let x = |a: f64, b: f64| if s < 0.0 { (-b, -a) } else { (a, b) };
+                lot.part(x(18.2, 23.0), (0.0, 0.10), (-2.0, 2.0), WOOD, mat::INTERIOR);
+                for z in [-2.0, 2.0] {
+                    lot.part(x(18.2, 23.0), (0.9, 1.0), (z - 0.06, z + 0.06), WOOD, mat::PAINT);
+                    lot.solid(x(18.2, 23.0), (0.0, 1.0), (z - 0.08, z + 0.08));
+                    for u in [18.3, 20.6, 22.9] {
+                        lot.part(x(u - 0.05, u + 0.05), (0.0, 0.95), (z - 0.05, z + 0.05), WOOD, mat::PAINT);
+                    }
+                }
+                // Somebody always looks at the water, or has met a friend
+                lot.perch(s * 24.6, 3.2, (-s, 0.0), Pose::Stand, false);
+                lot.perch(s * 40.0, 3.0, (0.2, 1.0), Pose::Stand, false);
+                lot.perch(s * 40.2, 4.1, (-0.2, -1.0), Pose::Stand, false);
+            }
+        }
+        for s in [-1.0f64, 1.0] {
+            let yaw = if s > 0.0 { 0.0 } else { PI };
+            for x in [-1.0f64, 1.0] {
+                // Shelter with benches, facing the ships
+                let mut lot = Plot::new(self, g, [x * 35.0, 0.0, s * (l + 13.0)], yaw);
+                for z in [0.0, 3.0] {
+                    lot.bench(-3.6, z, 8, 1.0, true);
+                    lot.bench(3.6, z, 8, 1.0, true);
+                }
+                for (u, v) in [(-7.6, -1.4), (7.6, -1.4), (-7.6, 4.6), (7.6, 4.6)] {
+                    lot.wall((u - 0.12, u + 0.12), (0.0, 3.4), (v - 0.12, v + 0.12), SLATE, mat::PAINT);
+                }
+                for k in 0..8 {
+                    let u = -8.0 + 2.0 * k as f64;
+                    lot.part((u, u + 2.0), (3.4, 3.55), (-2.0, 5.2), if k % 2 == 0 { VERMILION } else { CREAM }, mat::PAINT);
+                }
+                lot.part((-7.4, 7.4), (3.25, 3.35), (1.4, 1.6), WARM, mat::GLOW);
+                lot.part((-3.4, 3.4), (2.3, 3.2), (-1.5, -1.35), [0.03, 0.04, 0.06], mat::PAINT);
+                for k in 0..2 {
+                    let y = 2.85 - 0.35 * k as f64;
+                    lot.part((-3.1, -1.9), (y, y + 0.17), (-1.35, -1.32), [1.0, 0.75, 0.25], mat::GLOW);
+                    lot.part((-1.5, 1.4), (y, y + 0.17), (-1.35, -1.32), [0.95, 0.95, 0.90], mat::GLOW);
+                    lot.part((2.0, 3.0), (y, y + 0.17), (-1.35, -1.32), [0.30, 1.0, 0.45], mat::GLOW);
+                }
+                // A ticket desk on the way there
+                let u = x * s * 10.6;
+                lot.wall((u - 0.7, u + 0.7), (0.0, 1.1), (-0.4, 0.4), WOOD, mat::PAINT);
+                lot.perch(u, -1.0, (0.0, 1.0), Pose::Serve, false);
+                Plot::new(self, g, [0.0, 0.0, s * (l + 42.0)], yaw).berth(x * 38.0, 0.0);
+                if terminal {
+                    let k = g.venue.join([x * 48.0, 0.0, s * (l + 24.0)], 2.0).unwrap();
+                    let ids = g.venue.street(&[[x * 50.0, 0.0, s * (l + 24.0)], [x * 66.0, 0.0, s * (l + 24.0)], [x * 66.0, 0.0, s * (l + 90.0)], [x * 66.0, 0.0, s * (l + 160.0)]], false);
+                    g.venue.link(k, ids[0]);
+                    for k in 0..2 {
+                        Plot::new(self, g, [x * 88.0, 0.0, s * (l + 84.0 + 70.0 * k as f64)], yaw).berth(0.0, 0.0);
+                    }
+                }
             }
         }
     }

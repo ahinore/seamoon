@@ -948,7 +948,7 @@ impl GpuScatterSystem {
 
     /// Update live moving voxel traffic (cars, buses, cargo trucks, articulated 4-car trains, walking pedestrians)
     /// AND the 3rd-person Voxel Player Buggy / Voxel Player Airplane every frame (<0.25 ms CPU)!
-    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives, crafts: &[Shown]) {
+    pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives, crafts: &[Shown], space: &seamoon_core::space_life::SpaceLife) {
         for b in &mut self.actor_scratch {
             b.clear();
         }
@@ -1050,7 +1050,11 @@ impl GpuScatterSystem {
             }
         }
         self.player_ped = None;
-        let roofed = lives.indoors(sim.walker.pos_abs);
+        space.emit(sim.cam_abs, sim.cam_fwd(), sim.origin, sim.moon_center, &mut self.actor_scratch);
+        let feet = sim.walker.pos_abs;
+        let roofed = !sim.on_moon && lives.indoors(feet) || space.indoors(feet, sim.moon_center);
+        let suit = sim.on_moon && space.vacuum(feet, sim.moon_center);
+        let wear = if suit { seamoon_core::person::SUIT } else if roofed { seamoon_core::person::INDOORS } else { 0.0 };
         let seat = sim.ride.is_some_and(|r| r.seat.is_some()) || sim.boarding().is_some_and(|b| b.sitting);
         let in_car = sim.ride.is_some_and(|r| !seamoon_core::cabin::cabin(r.kind).unwrap().roomy);
         if sim.third_person && sim.mode == FlightMode::Walk && sim.walker.cam_dist > 0.7 && !in_car {
@@ -1060,7 +1064,7 @@ impl GpuScatterSystem {
             let up = sim.local_up();
             let sink = if seat { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else { 0.0 };
             push_actor_instance_full(
-                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + if roofed { seamoon_core::person::INDOORS } else { 0.0 }, l.top, if seat { 2.0 } else { -2.0 - w.swing as f32 },
+                buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + wear, l.top, if seat { 2.0 } else { -2.0 - w.swing as f32 },
             );
         }
         let walker = (sim.mode == FlightMode::Walk && sim.ride.is_none()).then(|| sim.walker.pos_abs.sub(sim.origin).to_f32());

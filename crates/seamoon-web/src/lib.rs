@@ -6,6 +6,7 @@ mod falls;
 mod gl_utils;
 mod gpu_items;
 mod gpu_scatter;
+mod gpu_space;
 mod gpu_structures;
 mod gpu_tiles;
 mod gpu_wild;
@@ -19,6 +20,7 @@ mod sound;
 mod towns;
 mod tree_impostors;
 
+use seamoon_core::bodies::bodies;
 use seamoon_core::cabin::{Carrier, Ride};
 use seamoon_core::living_city::ActorKind;
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
@@ -308,25 +310,32 @@ impl SeamoonEngine {
         let here = self.last_structure;
         let next = (1..=list.len())
             .map(|k| (here + k) % list.len())
-            .find(|&i| (list[i].kind == StructureKind::MoonCity) == moon_city)
+            .find(|&i| !list[i].afloat() == moon_city && list[i].region() != 4)
             .unwrap_or(0);
         self.fly_to_place(next);
     }
 
     /// Rise and fly to a city on the Moon or a station, by its number.
     pub fn fly_to_place(&mut self, i: usize) -> bool {
-        if i >= all_structures().len() {
-            return false;
+        let n = all_structures().len();
+        if i >= n {
+            let body = i - n < bodies().len();
+            if body {
+                self.sim.travel(Goal::Body(i - n));
+            }
+            return body;
         }
         self.last_structure = i;
         self.sim.travel(Goal::Site(i));
         true
     }
 
-    /// Cities on the Moon and stations: `[number, region, population, distance_km]*`, region 0 being the Moon itself.
+    /// Cities on the Moon, stations, and after them the asteroids and comets: `[number, region, population, distance_km]*`,
+    /// region 0 being the Moon itself, 5 the belt and 6 the comets.
     pub fn places(&self) -> Vec<f64> {
         let list = all_structures().iter().enumerate();
-        list.flat_map(|(i, s)| [i as f64, s.region() as f64, s.population() as f64, s.center_abs(self.sim.moon_center).dist(self.sim.cam_abs) * 1e-3]).collect()
+        let small = bodies().iter().enumerate().map(|(i, b)| [(all_structures().len() + i) as f64, 5.0 + b.is_comet() as u8 as f64, 0.0, b.pos.dist(self.sim.cam_abs) * 1e-3]);
+        list.flat_map(|(i, s)| [i as f64, s.region() as f64, s.population() as f64, s.center_abs(self.sim.moon_center).dist(self.sim.cam_abs) * 1e-3]).chain(small.flatten()).collect()
     }
 
     /// Natural wonders: `[number, realm, distance_km]*`.
@@ -352,13 +361,14 @@ impl SeamoonEngine {
 
     /// `name|type` of a place.
     pub fn place_name(&self, i: usize) -> String {
-        all_structures().get(i).map_or(String::new(), |s| format!("{}|{}", s.label(), s.form.label()))
+        let small = || i.checked_sub(all_structures().len()).and_then(|k| bodies().get(k)).map_or(String::new(), |b| format!("{}|{}", b.name, b.what));
+        all_structures().get(i).map_or_else(small, |s| format!("{}|{}", s.label(), s.form.label()))
     }
 
     /// Jump to the `n`-th station or city.
     pub fn goto_nth_structure(&mut self, n: usize, moon_city: bool) -> String {
         let ids: Vec<usize> = (0..all_structures().len())
-            .filter(|&i| (all_structures()[i].kind == StructureKind::MoonCity) == moon_city)
+            .filter(|&i| !all_structures()[i].afloat() == moon_city && all_structures()[i].region() != 4)
             .collect();
         self.goto_structure(ids[n % ids.len()])
     }
@@ -490,6 +500,15 @@ impl SeamoonEngine {
                 &|p, alt| if on_foot { renderer.query_earth_foothold(p, alt) } else { renderer.query_earth_surface(p, alt) },
                 &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br).or_else(|| renderer.wild.push_out(p, rad)),
             );
+        } else if self.sim.mode == FlightMode::Walk {
+            let mc = self.sim.moon_center;
+            let life = &self.renderer.structures.life;
+            self.sim.step_with_surface(
+                dt_sec,
+                &self.input,
+                &|p, _| FlightSim::default_surface_hit(p, true, mc),
+                &|p, _, rad, _| if (0.2..0.6).contains(&rad) { life.push_out(p, mc, rad) } else { None },
+            );
         } else {
             self.sim.step(dt_sec, &self.input);
         }
@@ -557,7 +576,17 @@ impl SeamoonEngine {
         if let Some(k) = self.sim.craft_near() {
             return format!("{}に乗る", k.name());
         }
-        if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+        if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk {
+            return String::new();
+        }
+        let life = &self.renderer.structures.life;
+        if let Some((site, b)) = life.ramp_near(self.sim.walker.pos_abs, self.sim.moon_center) {
+            return format!("{}行きの船に乗る", all_structures()[seamoon_core::space_life::destination(site, b)].label());
+        }
+        if self.sim.ride.is_none() && life.lift_near(self.sim.walker.pos_abs, self.sim.moon_center).is_some() {
+            return "エレベーターに乗る".into();
+        }
+        if self.sim.on_moon {
             return String::new();
         }
         if let Some(r) = &self.sim.ride {
@@ -579,13 +608,23 @@ impl SeamoonEngine {
 
     /// The floors the lift in front of the player goes to, one per line, that of the player marked with `*`.
     pub fn lift_floors(&self) -> String {
-        if self.sim.mode != FlightMode::Walk || self.sim.on_moon || self.sim.ride.is_some() || self.sim.craft_near().is_some() || self.boarding() {
+        if self.sim.mode != FlightMode::Walk || self.sim.ride.is_some() || self.sim.craft_near().is_some() || self.boarding() {
+            return String::new();
+        }
+        if let Some(f) = self.renderer.structures.life.lift_floors(self.sim.walker.pos_abs, self.sim.moon_center) {
+            return f.join("\n");
+        }
+        if self.sim.on_moon {
             return String::new();
         }
         self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).map_or(String::new(), |l| l.floors.join("\n"))
     }
 
     pub fn lift_to(&mut self, floor: usize) {
+        let (on_moon, mc) = (self.sim.on_moon, self.sim.moon_center);
+        if let Some((p, look)) = self.renderer.structures.life.lift_exit(self.sim.walker.pos_abs, mc, floor) {
+            return self.sim.appear_at(p, look, &|p, _| FlightSim::default_surface_hit(p, on_moon, mc));
+        }
         let Some((p, look)) = self.renderer.towns.lives.lift_near(self.sim.walker.pos_abs).and_then(|l| self.renderer.towns.lives.lift_exit(&l, floor)) else { return };
         let renderer = &self.renderer;
         self.sim.appear_at(p, look, &|p, alt| renderer.query_earth_foothold(p, alt));
@@ -595,7 +634,15 @@ impl SeamoonEngine {
         if let Some(k) = self.sim.craft_near() {
             return self.sim.board(k);
         }
-        if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk || self.sim.on_moon {
+        if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk {
+            return;
+        }
+        if let Some((site, b)) = self.renderer.structures.life.ramp_near(self.sim.walker.pos_abs, self.sim.moon_center) {
+            let goal = seamoon_core::space_life::destination(site, b);
+            self.last_structure = goal;
+            return self.sim.board_liner(goal, b);
+        }
+        if self.sim.on_moon {
             return;
         }
         if let Some(r) = self.sim.ride {

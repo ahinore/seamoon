@@ -27,6 +27,8 @@ pub enum SeaKind {
     Resort,
     /// Aquarium, big wheel and promenade.
     Park,
+    /// Ships to the stations and the Moon. What stands on it is a structure of its own (`spaceport`).
+    Space,
 }
 
 impl SeaKind {
@@ -37,6 +39,7 @@ impl SeaKind {
             SeaKind::Petro => (118.0, 136.0),
             SeaKind::Resort => (92.0, 74.0),
             SeaKind::Park => (92.0, 92.0),
+            SeaKind::Space => (112.0, 156.0),
         }
     }
 
@@ -58,13 +61,14 @@ impl SeaKind {
             SeaKind::Petro => &[(-15.0, 18.0, 12.0, 44.0), (-108.0, -48.0, 67.5, 71.5), (-44.0, 44.0, 76.0, 80.0)],
             SeaKind::Resort => &[(-84.0, 84.0, 51.0, 52.5), (-84.0, 84.0, 57.0, 58.5), (-88.0, 88.0, 62.5, 66.0), (-30.0, 30.0, 28.5, 32.0), (-86.0, 86.0, 38.0, 39.5), (-1.7, 1.7, 45.0, 130.0)],
             SeaKind::Park => &[(-86.0, 86.0, 83.0, 87.5), (-14.0, 14.0, 12.0, 52.0), (-40.0, 20.0, 72.5, 78.0), (82.0, 88.0, 92.0, 150.0)],
+            SeaKind::Space => &[(-60.0, 60.0, 34.0, 36.0)],
         }
     }
 
     /// Decks over open water: `(r, f, half width, half depth)`.
     pub fn piers(self) -> &'static [(f64, f64, f64, f64)] {
         match self {
-            SeaKind::Port => &[],
+            SeaKind::Port | SeaKind::Space => &[],
             SeaKind::Petro => &[(-7.0, 162.0, 3.0, 26.0), (-7.0, 186.0, 27.0, 4.0)],
             SeaKind::Resort => &[(0.0, 87.5, 2.6, 44.5), (0.0, 143.0, 13.0, 11.0)],
             SeaKind::Park => &[(86.0, 123.0, 4.5, 31.0)],
@@ -79,6 +83,7 @@ impl SeaKind {
             SeaKind::Petro => 12,
             SeaKind::Resort => 52,
             SeaKind::Park => 60,
+            SeaKind::Space => 0,
         }
     }
 
@@ -165,16 +170,29 @@ pub fn sites_of(hub: &CityHubInfo) -> Vec<SeaSite> {
     cached!(2048, (u8, i32, i32), hub.id, Vec<SeaSite>, survey(hub))
 }
 
+/// Settlements with a spaceport. Few enough to be found on the map, and all by the sea.
+pub const SPACEPORTS: &[(u8, i32, i32)] = &[
+    (5, 1620, 2043), (3, 1916, 1068), (4, 1660, 115), (5, 1836, 1205), (0, 1771, 1188), (2, 1964, 1027), (2, 1749, 1629), (5, 1588, 323),
+    (3, 100, 1357), (4, 1292, 1508), (4, 1668, 1636), (4, 467, 1685), (2, 43, 1140), (4, 292, 1907), (1, 1699, 1621), (5, 20, 692),
+];
+
 fn survey(hub: &CityHubInfo) -> Vec<SeaSite> {
+    survey_for(hub, SPACEPORTS.contains(&hub.id))
+}
+
+fn survey_for(hub: &CityHubInfo, spaceport: bool) -> Vec<SeaSite> {
     let seed = hub.seed();
     let rnd = |k: i32| hash3a(k, 17, 61, seed);
     use SeaKind::*;
     let (first, second) = (if rnd(1) < 0.5 { Port } else { Petro }, if rnd(2) < 0.5 { Resort } else { Park });
-    let wanted: Vec<SeaKind> = match hub.tier {
+    let mut wanted: Vec<SeaKind> = match hub.tier {
         SettlementTier::Village => if rnd(0) < 0.5 { vec![Resort] } else { vec![] },
         SettlementTier::Town => vec![if rnd(0) < 0.66 { second } else { first }],
         _ => vec![first, second],
     };
+    if spaceport {
+        wanted.push(Space);
+    }
     if wanted.is_empty() {
         return Vec::new();
     }
@@ -397,6 +415,7 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, site: &SeaSite, foot: f64, rough: bool
         SeaKind::Petro => [0.42, 0.42, 0.40],
         SeaKind::Resort => [0.72, 0.66, 0.56],
         SeaKind::Park => [0.60, 0.56, 0.50],
+        SeaKind::Space => [0.44, 0.45, 0.46],
     };
     y.part((-hw, hw), (foot - 1.0, -0.12), (-0.5, level), [0.47, 0.48, 0.47], 0.0);
     // The paving is laid in strips, so that the light of the lamps has corners to fall on
@@ -423,6 +442,7 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, site: &SeaSite, foot: f64, rough: bool
         SeaKind::Petro => petro(&mut y, depth, seed, &rnd),
         SeaKind::Resort => resort(&mut y, hw, level, depth, foot, &rnd),
         SeaKind::Park => park(&mut y, hw, depth, foot, &rnd),
+        SeaKind::Space => space(&mut y, &rnd),
     }
     y.solid
 }
@@ -438,6 +458,28 @@ fn gate(y: &mut Yard<'_, '_>) {
     y.part((-14.0, 14.0), (6.4, 7.4), (4.6, 10.0), PAINT[1], 0.0);
     y.part((-8.0, 8.0), (6.5, 7.2), (4.4, 4.6), [0.90, 0.96, 1.0], 1.0);
     y.b.push_light(0.0, 6.0, 7.0, 1.0);
+}
+
+/// Forecourt of a spaceport: cars, coaches and palms. The rest is up to `spaceport`.
+fn space(y: &mut Yard<'_, '_>, rnd: &dyn Fn(i32) -> f64) {
+    gate(y);
+    for s in [-1.0, 1.0] {
+        for row in 0..2 {
+            for i in 0..14 {
+                let (r, f) = (s * (24.0 + 3.0 * i as f64), 9.0 + 15.0 * row as f64);
+                y.part((r - 1.55, r - 1.45), (0.0, 0.02), (f - 2.6, f + 2.6), WHITE, 0.0);
+                if rnd(i + 20 * row + if s > 0.0 { 100 } else { 60 }) < 0.7 {
+                    y.car(r, f, PAINT[(rnd(i + 20 * row + 200) * 6.0) as usize % 6]);
+                }
+            }
+        }
+        for i in 0..3 {
+            y.lorry(s * (76.0 + 6.0 * i as f64), 17.0, if i % 2 == 0 { WHITE } else { PAINT[1] }, false);
+        }
+        for i in 0..5 {
+            y.lamp(s * (20.0 + 18.0 * i as f64), 17.0);
+        }
+    }
 }
 
 fn port(y: &mut Yard<'_, '_>, depth: f64, seed: f64, rnd: &dyn Fn(i32) -> f64) {
@@ -789,11 +831,13 @@ mod tests {
     #[test]
     fn every_quay_is_connected() {
         let (mut quays, mut roads, mut rails, mut dropped) = (0, 0, 0, 0);
-        let mut kinds = [0; 4];
+        let mut kinds = [0; 5];
         let t0 = std::time::Instant::now();
-        for hub in coastal(34) {
+        for hub in coastal(34).into_iter().chain(crate::spaceport::ports().iter().map(|p| p.0)) {
             let p = plan_of(&hub);
             dropped += sites_of(&hub).len() - p.sites.len();
+            let space = |l: &[SeaSite]| l.iter().any(|s| s.kind == SeaKind::Space);
+            assert!(space(&p.sites) || !space(&sites_of(&hub)), "{}: no road to its spaceport", hub.name());
             for s in &p.sites {
                 quays += 1;
                 kinds[s.kind as usize] += 1;
@@ -829,7 +873,7 @@ mod tests {
     /// People stay on the deck, the beach and the piers, and out of the solid things there.
     #[test]
     fn visitors_have_room() {
-        for kind in [SeaKind::Port, SeaKind::Petro, SeaKind::Resort, SeaKind::Park] {
+        for kind in [SeaKind::Port, SeaKind::Petro, SeaKind::Resort, SeaKind::Park, SeaKind::Space] {
             for seed in [0.13, 0.47, 0.81] {
                 let site = SeaSite { kind, x: 0.0, z: 0.0, out: (0.6, 0.8), seed };
                 let (mut v, mut i, mut l) = (Vec::new(), Vec::new(), Vec::new());

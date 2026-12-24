@@ -2,11 +2,12 @@
 //! legs that melt into each other: arcs over the Earth or the Moon, on which the height changes by the same factor
 //! every moment, and straight lines out of and into the bay of a station.
 
+use crate::bodies::bodies;
 use crate::math::{smoothstep, DQuat, DVec3};
 use crate::moon::{moon_height, R_MOON};
 use crate::settlement::CityHubInfo;
 use crate::sights::SIGHTS;
-use crate::structures::{all_structures, StructureKind};
+use crate::structures::all_structures;
 use crate::terrain::{terrain_height, R_EARTH};
 
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +17,8 @@ pub enum Goal {
     Site(usize),
     /// Number in [`SIGHTS`].
     Sight(usize),
+    /// Number in [`bodies`].
+    Body(usize),
 }
 
 impl Goal {
@@ -24,6 +27,7 @@ impl Goal {
             Goal::Town(h) => h.name(),
             Goal::Site(i) => all_structures()[*i].label(),
             Goal::Sight(i) => SIGHTS[*i].name.into(),
+            Goal::Body(i) => bodies()[*i].name.into(),
         }
     }
 }
@@ -184,7 +188,10 @@ impl Arc {
 /// Straight from a point beside a station out into space, or the other way.
 #[derive(Clone, Copy, Debug)]
 struct Line {
-    site: usize,
+    /// Middle of the station, relative to the body it belongs to, and which way is up there.
+    centre: DVec3,
+    up: DVec3,
+    moon: bool,
     /// Point near the station, relative to its centre.
     near: DVec3,
     dir: DVec3,
@@ -294,10 +301,11 @@ fn arrival(goal: &Goal, from: DVec3) -> (DVec3, DVec3, DVec3) {
             let place = d.scale(R_EARTH + raw.max(0.0) + if raw < 0.0 { 5.0 } else { s.high });
             (place, place.add(s.view().scale(200.0)), d)
         }
+        Goal::Body(i) => bodies()[*i].approach(),
         Goal::Site(i) => {
             let s = &all_structures()[*i];
             let (p, look) = s.approach();
-            if s.kind != StructureKind::MoonCity && from.sub(s.up).dot(s.fwd) > 0.0 {
+            if s.afloat() && from.sub(s.up).dot(s.fwd) > 0.0 {
                 // The bay is open at both ends
                 let p = p.add(s.fwd.scale(2.0 * (s.radius + 350.0)));
                 return (p, p.sub(look.scale(s.center.dist(p))), s.up);
@@ -321,7 +329,7 @@ impl Hop {
         let mut ways = Vec::new();
         // Out of a station
         let mut a = here;
-        let beside = list.iter().position(|q| q.kind != StructureKind::MoonCity && q.on_moon == on_moon && q.center.dist(here) < q.radius + 400.0);
+        let beside = list.iter().position(|q| q.afloat() && q.on_moon == on_moon && q.center.dist(here) < q.radius + 400.0);
         if let Some(site) = beside {
             let q = &list[site];
             let near = here.sub(q.center);
@@ -334,20 +342,24 @@ impl Hop {
             } else {
                 near.sub(if inside { DVec3::ZERO } else { q.fwd.scale(along * 0.5) }).normalize()
             };
-            let line = Line { site, near, dir, far: run(q.center, on_moon), inbound: false };
+            let line = Line { centre: q.center, up: q.up, moon: q.on_moon, near, dir, far: run(q.center, on_moon), inbound: false };
             a = q.center.add(line.end());
             ways.push(Way::Line(line));
         }
         // Into a station, or down to a town
         let (place, aim, up) = arrival(&goal, if same { here.normalize() } else { centre(on_moon).sub(centre(to_moon)).normalize() });
         let last = match goal {
-            Goal::Site(site) if list[site].kind != StructureKind::MoonCity => {
+            Goal::Site(site) if list[site].afloat() => {
                 let q = &list[site];
-                Some(Line { site, near: place.sub(q.center), dir: place.sub(aim).normalize(), far: run(q.center, to_moon), inbound: true })
+                Some(Line { centre: q.center, up: q.up, moon: q.on_moon, near: place.sub(q.center), dir: place.sub(aim).normalize(), far: run(q.center, to_moon), inbound: true })
+            }
+            Goal::Body(i) => {
+                let c = bodies()[i].pos;
+                Some(Line { centre: c, up, moon: false, near: place.sub(c), dir: place.sub(aim).normalize(), far: 4.0e6, inbound: true })
             }
             _ => None,
         };
-        let b = last.map_or(place, |l| list[l.site].center.add(l.end()));
+        let b = last.map_or(place, |l| l.centre.add(l.end()));
         if same {
             ways.push(Way::Arc(Arc::new(on_moon, a, b, false)));
         } else {
@@ -380,17 +392,23 @@ impl Hop {
         let ahead = aim.sub(place);
         let level = ahead.sub(up.scale(ahead.dot(up))).normalize();
         let sun = match goal {
+            Goal::Site(i) if same && !on_moon && !list[i].afloat() && here.len() < R_EARTH + LOCAL_HOUR_M => None,
             Goal::Town(_) | Goal::Sight(_) if same && here.len() < R_EARTH + LOCAL_HOUR_M => None,
             Goal::Town(_) | Goal::Sight(_) => {
                 let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
                 let (el, az) = (s.sun_elev.to_radians(), s.sun_bearing.to_radians());
                 Some(up.scale(el.sin()).add(up.cross(east).scale(az.cos()).add(east.scale(az.sin())).scale(el.cos())))
             }
+            // Half lit, and the tail of a comet across the view
+            Goal::Body(i) => {
+                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+                Some(level.scale(-0.45).add(level.cross(up).scale(0.86 * side)).add(up.scale(0.30)))
+            }
             // Low light from the side for a town on the Moon, from behind for a station
             Goal::Site(i) => {
                 let q = &list[i];
                 let side = if q.seed % 2 == 0 { 1.0 } else { -1.0 };
-                let (high, back, across) = if q.kind == StructureKind::MoonCity {
+                let (high, back, across) = if !q.afloat() {
                     ((8.0 + 5.0 * (q.seed % 6) as f64).to_radians().tan(), -0.35, 0.94 * side)
                 } else {
                     (0.55, -0.62, 0.56 * side)
@@ -455,8 +473,7 @@ impl Hop {
                     (rel.add(centre(a.moon)), f, n)
                 }
                 Way::Line(k) => {
-                    let s = &all_structures()[k.site];
-                    (s.center_abs(moon).add(k.at(u)), if k.inbound { k.dir.neg() } else { k.dir }, s.up)
+                    (k.centre.add(centre(k.moon)).add(k.at(u)), if k.inbound { k.dir.neg() } else { k.dir }, k.up)
                 }
             };
             (pos, ahead, up) = (pos.scale(1.0 - w).add(p.scale(w)), ahead.scale(1.0 - w).add(f.scale(w)), up.scale(1.0 - w).add(n.scale(w)));
@@ -486,8 +503,8 @@ impl Hop {
     pub fn outlook(&self) -> Option<Outlook> {
         let (moon, town) = match self.goal {
             Goal::Town(h) => (false, Some(h)),
-            Goal::Site(i) if all_structures()[i].kind == StructureKind::MoonCity => (true, None),
-            Goal::Site(_) => return None,
+            Goal::Site(i) if !all_structures()[i].afloat() => (all_structures()[i].on_moon, None),
+            Goal::Site(_) | Goal::Body(_) => return None,
             Goal::Sight(_) => (false, None),
         };
         let (place, aim, up) = self.end;
@@ -501,7 +518,7 @@ impl Hop {
             return format!("{}を準備中", self.goal.name());
         }
         let u = self.t / self.duration;
-        let space = matches!(self.goal, Goal::Site(_));
+        let space = matches!(self.goal, Goal::Site(_) | Goal::Body(_));
         let what = if u >= 1.0 && self.dive.1 > 0.0 { "潜水中" } else if u < 0.35 { "上昇中" } else if u < 0.62 { "飛行中" } else if space { "接近中" } else { "降下中" };
         format!("{}へ{what}", self.goal.name())
     }
@@ -599,6 +616,27 @@ mod tests {
         n as f64 / 60.0
     }
 
+    /// Out to the asteroids and comets, from one to another, and back.
+    #[test]
+    fn flies_to_the_small_bodies() {
+        let mut sim = FlightSim::new();
+        sim.teleport_earth(30.0, 20.0, 400.0, 90.0, -8.0);
+        for i in [0, 3, 6, 5, 1, 7] {
+            sim.travel(Goal::Body(i));
+            let took = ride(&mut sim, bodies()[i].name);
+            let d = sim.cam_abs.dist(bodies()[i].pos) / bodies()[i].radius;
+            println!("BODY {}: {took:.1} s, {d:.1} radii away", bodies()[i].name);
+            assert!((3.0..8.0).contains(&d));
+        }
+        let city = all_structures().iter().position(|s| s.on_moon).unwrap();
+        sim.travel(Goal::Site(city));
+        ride(&mut sim, "to the Moon");
+        sim.travel(Goal::Body(2));
+        ride(&mut sim, "from the Moon");
+        sim.travel(Goal::Town(city_near(30.7, -109.9)));
+        ride(&mut sim, "home");
+    }
+
     /// Ground, orbit, the way to the Moon, its orbit and its ground: from each to each.
     #[test]
     fn flies_smoothly_between_the_worlds() {
@@ -621,7 +659,7 @@ mod tests {
                 let (p, look) = list[i].approach();
                 let mut there = p.sub(list[i].center);
                 let mut look = look;
-                if list[i].kind != StructureKind::MoonCity && sim.cam_fwd().dot(look) < 0.0 {
+                if list[i].afloat() && sim.cam_fwd().dot(look) < 0.0 {
                     there = there.sub(list[i].fwd.scale(2.0 * there.dot(list[i].fwd)));
                     look = look.neg();
                 }
@@ -632,7 +670,7 @@ mod tests {
                 assert_eq!(sim.on_moon, list[i].on_moon);
                 // Every now and then home again, also from inside a bay
                 if j % 4 == 1 {
-                    if list[i].kind != StructureKind::MoonCity {
+                    if list[i].afloat() {
                         sim.cam_abs = list[i].center_abs(sim.moon_center).add(list[i].up.scale(5.0));
                     }
                     let h = towns[k % 2];

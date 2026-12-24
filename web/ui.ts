@@ -9,7 +9,7 @@ const TIERS = ['村', '小都市', '中都市', '大都市'];
 const PLACE_ROW = 4;
 type World = 'earth' | 'nature' | 'moon' | 'space';
 /** Around the Earth, on the way to the Moon, around the Moon. */
-const REGIONS: Record<number, string> = { 1: '地球の軌道', 2: '月への途中', 3: '月の軌道' };
+const REGIONS: Record<number, string> = { 1: '地球の軌道', 2: '月への途中', 3: '月の軌道', 4: '地球の宇宙港', 5: '小惑星帯', 6: '彗星' };
 
 interface Row { row: HTMLButtonElement; far: HTMLElement; name: string; group: string; pop: number; km: number }
 /** Numbers per town in `atlas_towns`. */
@@ -383,7 +383,7 @@ export class Ui {
       if (!r) {
         const [name, kind] = engine.place_name(id).split('|');
         const world: World = region === 0 ? 'moon' : 'space';
-        r = { ...this.makeRow(name, `${kind} ・ 人口${people(pop)}`, () => engine.fly_to_place(id)), world, group: REGIONS[region] ?? kind, pop, km };
+        r = { ...this.makeRow(name, pop ? `${kind} ・ 人口${people(pop)}` : kind, () => engine.fly_to_place(id)), world, group: REGIONS[region] ?? kind, pop, km };
         this.places.set(id, r);
       }
       r.km = km;

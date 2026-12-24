@@ -139,6 +139,30 @@ const GAME: f32 = 30.0;
 const LANE: f64 = 0.85;
 const MAX_BRICKS: usize = 560;
 
+/// Colour and material of a brick in the shader of the space stations, which knows less of them.
+pub fn paint(m: f32, n: usize) -> ([f32; 3], f32) {
+    use crate::structures::mat;
+    let pick = |l: &[[f32; 3]]| l[n * 7 % l.len()];
+    const CLOTH: [[f32; 3]; 5] = [[0.20, 0.32, 0.46], [0.46, 0.18, 0.16], [0.24, 0.38, 0.26], [0.52, 0.42, 0.28], [0.30, 0.28, 0.34]];
+    match m as i32 {
+        7 => ([0.78, 0.75, 0.69], mat::ROOM),
+        8 => ([0.70, 0.69, 0.66], mat::ROOM),
+        9 | 29 => ([0.42, 0.28, 0.17], mat::ROOM),
+        11 | 26 | 20 => (pick(&CLOTH), mat::ROOM),
+        12 | 15 | 16 | 24 => ([0.6, 0.6, 0.6], mat::GOODS),
+        13 | 30 => ([0.22, 0.62, 0.95], mat::GLOW),
+        14 | 17 => ([0.86, 0.85, 0.82], mat::ROOM),
+        18 => ([0.88, 0.66, 0.10], mat::ROOM),
+        19 => ([0.55, 0.40, 0.25], mat::ROOM),
+        21 => ([0.05, 0.05, 0.06], mat::ROOM),
+        22 => ([0.08, 0.32, 0.11], mat::ROOM),
+        25 => (pick(&[[0.70, 0.30, 0.18], [0.16, 0.36, 0.62], [0.80, 0.64, 0.24], [0.18, 0.46, 0.40]]), mat::ROOM),
+        27 => ([0.60, 0.68, 0.72], mat::ROOM),
+        28 | 31 => ([1.0, 0.82, 0.58], mat::GLOW),
+        _ => ([0.50, 0.52, 0.55], mat::ROOM),
+    }
+}
+
 fn roll(seed: f32, k: usize, salt: f64) -> f64 {
     ((seed as f64 * 71.31 + k as f64 * 7.137 + salt).sin() * 4375.85).rem_euclid(1.0)
 }
@@ -1336,7 +1360,11 @@ fn crosses(b: &Block, p: [f64; 3], q: [f64; 3], pad: f64) -> bool {
 
 impl Interior {
     pub fn plan(spec: &EnterableSpec, height: f64, zone: u8, arch: u8, seed: f32) -> Interior {
-        let what = facility(zone, arch, seed);
+        Self::fitted(facility(zone, arch, seed), Tower::of(spec, height, zone, arch), spec, seed)
+    }
+
+    /// The ground floor and its gallery, for a trade chosen elsewhere.
+    pub fn fitted(what: Facility, tower: Option<Tower>, spec: &EnterableSpec, seed: f32) -> Interior {
         let y0 = spec.floor_y;
         let y1 = spec.mezz_y + 0.28;
         let (x0, x1) = (-spec.half_w + spec.wall_t + 0.04, spec.half_w - spec.wall_t - 0.04);
@@ -1370,7 +1398,6 @@ impl Interior {
             p.keep.push(block(0.0, spec.stair_z1 - 1.1, x1, spec.stair_z1, y1, y1 + 2.0));
             p.area[1] = Some(block(x0, wz + 0.1, x1, -0.14, y1, y1 + 2.4));
         }
-        let tower = Tower::of(spec, height, zone, arch);
         if let Some(t) = &tower {
             // The stairs that go on from the gallery
             p.keep.push(block(t.x0 - 0.12, t.back - 0.1, t.x1 + 0.12, t.front, y1, y1 + 3.0));

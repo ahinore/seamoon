@@ -348,7 +348,7 @@ impl FlightSim {
     }
 
     /// Blend the camera from where it is now into the way it is going to follow.
-    fn ease_camera(&mut self, over: f64) {
+    pub(crate) fn ease_camera(&mut self, over: f64) {
         self.ease = Some(Ease { rel: self.cam_abs.sub(self.player_pos()), quat: self.quat, t: 0.0, over });
     }
 

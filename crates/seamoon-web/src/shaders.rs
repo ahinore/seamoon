@@ -3633,6 +3633,10 @@ bool personPart(float shown, float code) {
   if (shown < 0.5) return true;
   int s = int(shown + 0.5);
   int f = s >> 5;
+  // In a space suit there are trousers, and nothing on the head but the helmet
+  bool suit = personBits(code, 22, 1) == 1;
+  if (f == 5) return suit;
+  if (suit) return f == 2 && (s & 1) == 1;
   int v = f == 1 ? personBits(code, 6, 7) : f == 2 ? personBits(code, 12, 3) : f == 3 ? personBits(code, 14, 3) : personBits(code, 16, 3);
   return ((s >> v) & 1) == 1;
 }
@@ -3704,6 +3708,7 @@ vec3 personColour(vec3 enc, float code, vec3 top) {
     : m == 4 ? vec3(0.09, 0.075, 0.07)
     : m == 5 ? EXTRA[(personBits(code, 9, 7) * 3 + personBits(code, 3, 7) + personBits(code, 0, 7)) & 7]
     : vec3(0.03);
+  if (personBits(code, 22, 1) == 1) c = m == 6 ? vec3(0.10, 0.075, 0.03) : m == 5 ? mix(EXTRA[personBits(code, 9, 7)], vec3(0.95, 0.42, 0.08), 0.5) : m == 4 ? vec3(0.30, 0.31, 0.34) : vec3(0.80, 0.81, 0.83);
   return c * enc.r;
 }
 "#;
@@ -3721,7 +3726,7 @@ void nod(inout vec3 p, inout vec3 n, vec2 hinge, float a) {
 // `pack` holds how far the door is open (0..100) + 128 times the legs (0..100), and turns of the propeller behind the
 // point; for the car the door comes on top of its wheels
 void craftPart(inout vec3 p, inout vec3 n, float flag, float pack) {
-  float door = mod(floor(pack), 128.0) * 0.01, legs = floor(pack / 128.0) * 0.01;
+  float door = mod(floor(pack), 128.0) * 0.01, legs = min(floor(pack / 128.0) * 0.01, 1.0);
   if (flag > -13.5) {
     float a = fract(pack) * 6.2831853, c = cos(a), s = sin(a);
     p.xy = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
@@ -3850,7 +3855,7 @@ void main() {
   }
 
   // Smooth GPU-animated 3D Buggy <-> Airplane mechanical transformation (`iUpPad.w`)!
-  float morph = flag < -19.5 ? 0.0 : iUpPad.w;
+  float morph = flag < -19.5 || iUpPad.w < -7.5 ? 0.0 : iUpPad.w;
   float morphGlow = 0.0;
   if (morph > 9.5) {
     morphGlow = craftFold(lp, ln, morph);
@@ -3933,6 +3938,8 @@ void main() {
   vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
   // In a lit room, brighter from above
   if (person && personBits(iUpPad.w, 21, 1) == 1) vAmbSky = vAmbSky * 0.45 + vec3(0.36, 0.315, 0.255) * (0.80 + 0.30 * dot(wNorm, up0));
+  // A ship under the lamps of its berth
+  if (!person && iUpPad.w < -7.5) vAmbSky += vec3(0.30, 0.31, 0.34) * (0.72 + 0.28 * dot(wNorm, up0));
   gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
 "#
@@ -4258,6 +4265,170 @@ void main() {
 }
 
 /// The sheet of a waterfall; `aFlow` = metres across, seconds fallen, share of the pool.
+/// Bodies of rock and ice in space (`gpu_space`).
+pub fn rock_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec3 aNormal;\nlayout(location = 2) in vec4 iPos;\nlayout(location = 3) in vec4 iTurn;\nlayout(location = 4) in vec4 iCol;\n\
+         {FRAME_UBO_GLSL}\nout vec3 vWorld;\nout vec3 vNormal;\nout vec3 vObj;\nflat out vec4 vCol;\n{}",
+        r#"
+vec3 turned(vec3 p) {
+  float c = cos(iTurn.w), s = sin(iTurn.w);
+  return p * c + cross(iTurn.xyz, p) * s + iTurn.xyz * dot(iTurn.xyz, p) * (1.0 - c);
+}
+void main() {
+  vWorld = iPos.xyz + turned(aPos) * iPos.w;
+  vNormal = turned(aNormal);
+  vObj = aPos * iPos.w;
+  vCol = iCol;
+  gl_Position = uViewProj * vec4(vWorld, 1.0);
+}
+"#
+    )
+}
+
+pub fn rock_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\nin vec3 vWorld;\nin vec3 vNormal;\nin vec3 vObj;\nflat in vec4 vCol;\nout vec4 fragColor;\n{}",
+        r#"
+float h31(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+float vn(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h31(i), h31(i + vec3(1, 0, 0)), f.x), mix(h31(i + vec3(0, 1, 0)), h31(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(h31(i + vec3(0, 0, 1)), h31(i + vec3(1, 0, 1)), f.x), mix(h31(i + vec3(0, 1, 1)), h31(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+void main() {
+  vec3 N = normalize(vNormal);
+  float px = max(length(fwidth(vObj)), 1e-3);
+  // Hills, boulders and gravel, each while it is larger than a pixel
+  float height = 0.0, tone = 0.0, size = 520.0;
+  for (int i = 0; i < 6; i++) {
+    float w = 1.0 - smoothstep(0.12, 0.5, px / size);
+    if (w > 0.0) {
+      float n = vn(vObj / size + float(i) * 17.3) - 0.5;
+      height += n * size * 0.16 * w;
+      tone += n * w * (i < 2 ? 0.7 : 0.45);
+    }
+    size *= 0.30;
+  }
+  vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
+  vec3 r1 = cross(dy, N), r2 = cross(N, dx);
+  float det = dot(dx, r1);
+  vec3 g = sign(det) * (dFdx(height) * r1 + dFdy(height) * r2);
+  vec3 n = normalize(abs(det) * N - g + N * 1e-9);
+  vec3 L = uSunDirInt.xyz, V = normalize(uCamPosAlt.xyz - vWorld);
+  vec3 albedo = vCol.rgb * (1.0 + 0.9 * tone);
+  float gloss = max(vCol.a, 0.0);
+  if (vCol.a < 0.0) {
+    // A comet: bare ice where the dark crust is broken
+    float ice = smoothstep(0.60, 0.85, vn(vObj / 260.0 + 5.0) * 0.55 + vn(vObj / 1900.0 + 9.0) * 0.55 + 0.5 * tone);
+    albedo = mix(albedo, vec3(0.62, 0.70, 0.76), ice * 0.5);
+    gloss = ice * 0.4;
+  }
+  float ndl = max(dot(n, L), 0.0) * smoothstep(-0.05, 0.12, dot(N, L));
+  float spec = pow(max(dot(n, normalize(L + V)), 0.0), 36.0) * gloss * ndl * 1.6;
+  vec3 fill = vec3(0.016, 0.018, 0.024) + vec3(0.012, 0.016, 0.026) * pow(1.0 - max(dot(N, V), 0.0), 3.0);
+  fragColor = vec4(max(albedo * (ndl * 1.9 + fill * 2.0) + spec * vCol.rgb, vec3(0.0)), 1.0);
+}
+"#
+    )
+}
+
+/// Tails, jets, comas, planets and shooting stars: a strip of 40 pieces each, without a buffer of its own.
+pub fn plume_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec4 iHead;\nlayout(location = 1) in vec4 iDir;\nlayout(location = 2) in vec4 iBend;\nlayout(location = 3) in vec4 iCol;\n\
+         {FRAME_UBO_GLSL}\nout vec2 vAt;\nout float vWide;\nout float vFace;\nflat out vec4 vCol;\nflat out float vSharp;\nflat out float vSeed;\n{}",
+        r#"
+void main() {
+  float t = float(gl_VertexID / 2) / 40.0, v = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
+  vec3 p;
+  if (iCol.a > 1.5 && iCol.a < 2.5) {
+    float x = 2.0 * t - 1.0;
+    p = iHead.xyz + (uCamRightAspect.xyz * x + uCamUpPad.xyz * v) * iBend.w;
+    vAt = vec2(x, v);
+    vWide = 1.0;
+    vFace = 1.0;
+  } else {
+    // Finer towards the head
+    float s = iCol.a > 2.5 ? t : t * t * t;
+    p = iHead.xyz + iDir.xyz * iHead.w * s + iBend.xyz * s * s;
+    vec3 along = iDir.xyz * iHead.w + 2.0 * iBend.xyz * s, to = p - uCamPosAlt.xyz;
+    vec3 side = cross(normalize(along), normalize(to));
+    // Seen along its length a ribbon has no face to show
+    vFace = iCol.a > 2.5 ? 1.0 : smoothstep(0.04, 0.45, length(side));
+    side = length(side) > 1e-4 ? normalize(side) : uCamRightAspect.xyz;
+    float w = max(mix(iDir.w, iBend.w, pow(s, 0.65)), length(to) * uCamFwdFov.w / uProjParams.w * 1.6);
+    p += side * v * w;
+    // The pieces widen: divided out again for each pixel, or their two triangles would not agree
+    vAt = vec2(s, v * w);
+    vWide = w;
+  }
+  vCol = iCol;
+  vSharp = iDir.w;
+  vSeed = float(gl_InstanceID);
+  gl_Position = uViewProj * vec4(p, 1.0);
+  gl_Position.z = gl_Position.w * 0.5;
+}
+"#
+    )
+}
+
+pub fn plume_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\nuniform float uShow;\nin vec2 vAt;\nin float vWide;\nin float vFace;\nflat in vec4 vCol;\nflat in float vSharp;\nflat in float vSeed;\nout vec4 fragColor;\n{}",
+        r#"
+float h1(float n) { return fract(sin(n * 127.1) * 43758.5453); }
+float n1(float x) { float i = floor(x), f = fract(x); return mix(h1(i), h1(i + 1.0), f * f * (3.0 - 2.0 * f)); }
+void main() {
+  float glow;
+  if (vCol.a > 1.5 && vCol.a < 2.5) {
+    glow = pow(max(1.0 - length(vAt), 0.0), vSharp);
+  } else {
+    float s = clamp(vAt.x, 0.0, 1.0), v = clamp(vAt.y / vWide, -1.0, 1.0);
+    glow = exp(-v * v * 4.0) * (1.0 - v * v);
+    if (vCol.a > 2.5) glow *= pow(1.0 - s, 2.0);
+    else {
+      glow *= pow(1.0 - s, 1.7) * mix(1.5, 0.45, pow(s, 0.35));
+      float q = pow(s, 0.333);
+      float rays = n1(v * 5.0 + vSeed * 7.0) * 0.55 + n1(v * 13.0 + vSeed * 3.0 + q * 3.0) * 0.45;
+      float knots = n1(q * 16.0 - uPlanetUpTime.w * 0.10 + v * 1.5 + vSeed * 5.0);
+      glow *= vCol.a > 0.5 ? 0.25 + 1.3 * rays * rays + 0.35 * knots * rays : 0.75 + 0.35 * rays;
+    }
+  }
+  fragColor = vec4(vCol.rgb * glow * uShow * vFace, 1.0);
+}
+"#
+    )
+}
+
+/// Asteroids too far off to be more than a point.
+pub fn speck_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec4 aPos;\nuniform vec3 uOff;\nuniform float uShow;\nout vec3 vCol;\n{FRAME_UBO_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 p = aPos.xyz + uOff;
+  float d = distance(p, uCamPosAlt.xyz);
+  float b = aPos.w * clamp(1.9e8 / d, 0.14, 1.6) * smoothstep(4.0e4, 6.0e5, d) * uShow;
+  float w = fract(aPos.w * 37.0);
+  vCol = mix(vec3(1.0, 0.84, 0.66), vec3(0.80, 0.88, 1.0), w) * b;
+  gl_Position = uViewProj * vec4(p, 1.0);
+  gl_Position.z = gl_Position.w * 0.5;
+  gl_PointSize = (1.7 + 1.1 * min(b, 1.0)) * max(uProjParams.w / 1000.0, 0.8);
+}
+"#
+    )
+}
+
+pub fn speck_fs() -> String {
+    "#version 300 es\nprecision highp float;\nin vec3 vCol;\nout vec4 fragColor;\nvoid main() {\n  float r = length(gl_PointCoord - 0.5) * 2.0;\n  fragColor = vec4(vCol * smoothstep(1.0, 0.2, r), 1.0);\n}\n".into()
+}
+
 pub fn falls_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec3 aOut;\nlayout(location = 2) in vec3 aFlow;\n\
@@ -4990,7 +5161,7 @@ pub fn structure_fs() -> String {
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform sampler2D uSignAtlas;\nuniform mat3 uAxes;\n\
          uniform vec4 uStruct;\n\
-         uniform vec4 uNeon;\n\
+         uniform vec4 uNeon;\nuniform vec4 uAir;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalN;\nin vec3 vCol;\nflat in float vMat;\n\
          out vec4 fragColor;\n{SIGN_GLSL}\n{}",
         r#"
@@ -5051,12 +5222,34 @@ void main() {
   float ndl = max(dot(N, sunDir), 0.0);
   float sun = ndl * uStruct.z;
   if (city && sun > 0.0) sun *= sampleSunShadow(vWorld, N, sunDir);
-  float shine = uNeon.w * (0.5 - 0.5 * n.y) + 0.004;
+  // uAir: light of the sky over a spaceport on the Earth
+  vec3 shine = vec3(uNeon.w * (0.5 - 0.5 * n.y) + 0.004) + uAir.rgb * (0.62 + 0.38 * n.y);
+  // Floodlights of the port after dark
+  shine += uAir.w * night * vec3(0.30, 0.27, 0.22) * (0.70 + 0.30 * n.y) * smoothstep(210.0, 60.0, length(p.xz));
   vec3 albedo = vCol;
   vec3 glow = vec3(0.0);
   float gloss = 0.15;
   vec2 uv = (abs(n.y) > 0.7) ? p.xz : ((abs(n.x) > abs(n.z)) ? p.zy : p.xy);
 
+  if (m >= 12 && m <= 14) {
+    // In a lit room: warm lamps under the ceiling, corners a little darker
+    if (m == 13) {
+      vec2 q = uv / vec2(0.17, 0.24);
+      float fine = 1.0 - smoothstep(0.4, 1.4, fwidth(q.x) + fwidth(q.y));
+      float r = h21(floor(q) + 3.0);
+      vec3 hue = 0.42 + 0.36 * cos(6.2831853 * (r + vec3(0.0, 0.36, 0.68)));
+      vec2 f = abs(fract(q) - 0.5);
+      albedo = mix(vec3(0.40, 0.36, 0.31), hue * (1.0 - 0.6 * smoothstep(0.40, 0.47, max(f.x, f.y))), fine);
+    } else if (m == 14 && n.y > 0.7) {
+      bool plank = vCol.r > vCol.b * 1.6;
+      vec2 q = plank ? vec2(p.x / 0.16, p.z / 1.9 + 0.37 * floor(p.x / 0.16)) : p.xz / 0.9;
+      float fine = 1.0 - smoothstep(0.3, 1.2, fwidth(q.x) + fwidth(q.y));
+      albedo *= mix(1.0, (0.84 + 0.30 * h21(floor(q))) * (1.0 - 0.4 * max(gridLine(q.x, 0.02), gridLine(q.y, 0.008))), fine);
+    }
+    vec3 lamp = vec3(0.86, 0.77, 0.64) * (0.66 + 0.26 * n.y + 0.08 * abs(n.x));
+    fragColor = vec4(albedo * (lamp + shine * 0.3 + sun * 0.25), 1.0);
+    return;
+  }
   if (m == 1) {
     // Bay interior: closed to the sun, lit by its own strips
     vec3 lit;
@@ -5075,7 +5268,7 @@ void main() {
     albedo *= (0.82 + 0.30 * mix(0.5, h21(floor(slab)), 1.0 - smoothstep(0.4, 1.6, fwidth(slab.x) + fwidth(slab.y)))) * (1.0 - 0.55 * seam);
     float ceil = clamp(0.35 + 0.65 * n.y, 0.12, 1.0) * mix(1.0, 0.75, abs(p.x) / BAY_W);
     lit = vec3(0.80, 0.72, 0.60) * ceil + uNeon.rgb * 0.16 * (1.0 - 0.6 * n.y);
-    lit = mix(lit, uNeon.rgb * 0.05 + vec3(0.02), open * (city ? 0.0 : 1.0));
+    lit = mix(lit, uNeon.rgb * 0.05 + vec3(0.02) + vec3(0.36, 0.32, 0.27) * smoothstep(uStruct.y + 260.0, uStruct.y + 80.0, abs(p.z)) * max(n.y * 0.6 + 0.4, 0.2), open * (city ? 0.0 : 1.0));
     if (city) lit = vec3(0.45, 0.55, 0.45);
     float outSun = city ? 0.6 : smoothstep(uStruct.y - 30.0, uStruct.y + 2.0, abs(p.z));
     vec3 c = albedo * (lit * (inside || city ? 1.0 : 0.6) + sun * outSun * 1.44 + shine);
@@ -5171,7 +5364,7 @@ void main() {
   }
   if (m == 11) {
     // Paint, wood and cloth; under the roof the lanterns light it
-    float inside = step(abs(p.z), uStruct.y + 4.0) * step(abs(p.x), BAY_W + 4.0) * step(-1.0, p.y) * step(p.y, 86.0);
+    float inside = (1.0 - uAir.w) * step(abs(p.z), uStruct.y + 4.0) * step(abs(p.x), BAY_W + 4.0) * step(-1.0, p.y) * step(p.y, 86.0);
     vec3 fill = vec3(0.034, 0.038, 0.050) + uNeon.rgb * 0.03 + inside * (vec3(0.50, 0.44, 0.36) + uNeon.rgb * 0.12) * (0.75 + 0.25 * n.y);
     vec3 H = normalize(sunDir + V);
     fragColor = vec4(albedo * (sun * mix(1.44, 0.8, inside) + shine + fill) + vec3(0.06) * pow(max(dot(N, H), 0.0), 40.0) * sun, 1.0);
@@ -6228,7 +6421,7 @@ void main() {
     lp = vec3(wx, wy, wz) + rel;
   }
 
-  float morph = flag < -19.5 ? 0.0 : iUpPad.w;
+  float morph = flag < -19.5 || iUpPad.w < -7.5 ? 0.0 : iUpPad.w;
   if (morph > 9.5) {
     craftFold(lp, vec3(0.0), morph);
   } else if (morph > 0.001) {

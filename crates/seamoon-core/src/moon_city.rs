@@ -4,6 +4,7 @@
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
+use crate::habitat::{trade, Plot, Pose, SHELL_H};
 use crate::landmarks::LmBuilder;
 use crate::math::{smoothstep, DVec3};
 use crate::moon::{moon_height_natural, R_MOON};
@@ -177,8 +178,19 @@ fn vault(b: &mut LmBuilder<'_>, r: f64, z0: f64, z1: f64, col: [f32; 3], m: f32,
     }
 }
 
+/// Places on a circle, at most `step` apart; the first comes again at the end.
+fn circle(x: f64, z: f64, r: f64, step: f64, y: impl Fn(f64, f64) -> f64) -> Vec<[f64; 3]> {
+    let n = (TAU * r / step).ceil().max(8.0) as i32;
+    (0..=n).map(|i| { let a = (i % n) as f64 * TAU / n as f64; let (x, z) = (x + r * a.sin(), z + r * a.cos()); [x, y(x, z), z] }).collect()
+}
+
+/// Level of the ground outside the domes.
+fn plain_y(x: f64, z: f64) -> f64 {
+    drop(x, z) + 0.4
+}
+
 /// Rocket on its pad, 60 to 90 m tall.
-fn rocket(b: &mut LmBuilder<'_>, k: f64, col: [f32; 3], glow: [f32; 3]) {
+pub(crate) fn rocket(b: &mut LmBuilder<'_>, k: f64, col: [f32; 3], glow: [f32; 3]) {
     for i in 0..3 {
         let a = i as f64 * TAU / 3.0;
         b.add_strut([9.0 * k * a.cos(), 0.0, 9.0 * k * a.sin()], [3.0 * k * a.cos(), 11.0 * k, 3.0 * k * a.sin()], 0.5, DARK, mat::HULL);
@@ -215,7 +227,7 @@ impl Structure {
         let hole = if self.form == Form::Shaft { SHAFT * self.flat } else { -1.0 };
         for (ix, iz) in (-m..=m).flat_map(|x| (-m..=m).map(move |z| (x, z))) {
             let (x, z) = (ix as f64 * slab, iz as f64 * slab);
-            if x.hypot(z) < self.flat + slab && x.hypot(z) > hole + slab * 0.75 {
+            if x.hypot(z) < self.flat + slab && (hole < 0.0 || x.hypot(z) > hole + slab * 0.75) {
                 let y = drop(x, z) + 0.4;
                 g.add_solid(x, z, slab * 0.5, slab * 0.5, 0.0, y - 30.0, y);
             }
@@ -302,6 +314,26 @@ impl Structure {
         }
     }
 
+    /// A building with a shop or a home on its ground floor, the door on the side of local `+z`; as long as there are not too
+    /// many of them.
+    #[allow(clippy::too_many_arguments)]
+    fn town_house(&self, g: &mut StructureGeo, x: f64, y: f64, z: f64, yaw: f64, hx: f64, hz: f64, hgt: f64, s: &dyn Fn(i32) -> f64, col: [f64; 3], airlock: bool) {
+        if g.venue.houses.len() >= 230 || hx < 4.5 || hz < 4.5 {
+            return self.high_rise(g, x, y, z, yaw, hx, hz, hgt, s, col);
+        }
+        let wall = col.map(|v| (v * (0.62 + 0.38 * s(5))) as f32);
+        Plot::new(self, g, [x, y, z], yaw).house(hx, hz, trade(s(13)), s(14) as f32, wall, mat::HULL, (self.seed % 8) as u8, airlock);
+        if hgt > 8.0 {
+            self.high_rise(g, x, y + SHELL_H + 0.98, z, yaw, hx, hz, hgt - SHELL_H - 1.0, s, col);
+        }
+    }
+
+    /// Departure hall at `(0, z)` with ships on both sides.
+    fn harbour(&self, g: &mut StructureGeo, z: f64) {
+        Plot::new(self, g, [0.0, plain_y(0.0, z), z], 0.0).hall((self.seed % 8) as u8, true);
+        g.air.push([0.0, z, 17.0]);
+    }
+
     fn garden(&self, b: &mut LmBuilder<'_>, rad: f64, n: i32, q: &dyn Fn(i32) -> f64) {
         b.add_frustum(0.0, 0.0, 0.0, 1.2, rad, rad, 16, [0.05, 0.16, 0.05], mat::INTERIOR, true);
         for t in 0..n {
@@ -374,6 +406,34 @@ impl Structure {
             }
         }
 
+        self.harbour(g, 205.0);
+        g.venue.street(&circle(0.0, 0.0, 232.0, 20.0, plain_y), true);
+        for s in [-1.0, 1.0] {
+            let p = |x: f64, z: f64| [s * x, plain_y(x, z), z];
+            g.venue.street(&[p(0.0, 189.0), p(30.0, 185.0), p(80.0, 180.0)], true);
+            let e = g.venue.join(p(108.0, 205.0), 9.0).unwrap();
+            let a = g.venue.join(p(80.0, 180.0), 2.0).unwrap();
+            g.venue.link(a, e);
+        }
+        for k in 0..3 {
+            let at = CITY_HUB_R + k as f64 * CITY_BAND;
+            for rho in if k == 0 { vec![at + 20.0] } else { vec![at + 2.0, at + 20.0] } {
+                g.venue.street(&circle(0.0, 0.0, rho, 24.0, plain_y), true);
+            }
+        }
+        // Along one side of the avenues; the first of them is the runway
+        for i in 1..12 {
+            let a = i as f64 * TAU / 12.0;
+            let mut last = None;
+            for rho in [232.0, CITY_HUB_R + 20.0, CITY_HUB_R + CITY_BAND + 2.0, CITY_HUB_R + CITY_BAND + 20.0, CITY_HUB_R + 2.0 * CITY_BAND + 2.0, CITY_HUB_R + 2.0 * CITY_BAND + 20.0] {
+                let (x, z) = (rho * a.sin() + 9.0 * a.cos(), rho * a.cos() - 9.0 * a.sin());
+                let here = g.venue.join([x, plain_y(x, z), z], 4.0);
+                if let (Some(p), Some(q)) = (last, here) {
+                    g.venue.link(p, q);
+                }
+                last = here;
+            }
+        }
         for k in 0..bands {
             let rin = CITY_HUB_R + k as f64 * CITY_BAND + CITY_ROAD;
             let depth = CITY_BAND - CITY_ROAD;
@@ -436,7 +496,13 @@ impl Structure {
                         if s(4) > 0.965 {
                             hgt = hgt * 1.5 + 60.0;
                         }
-                        self.high_rise(g, x, drop(x, z), z, -a, hx, hz, hgt, &s, palette[(s(6) * 3.0) as usize % 3]);
+                        let col = palette[(s(6) * 3.0) as usize % 3];
+                        if k < 2 && s(12) < 0.62 {
+                            // Doors towards the ring roads
+                            self.town_house(g, x, plain_y(x, z), z, if row == 0 { TAU * 0.5 - a } else { -a }, hx, hz, hgt, &s, col, true);
+                        } else {
+                            self.high_rise(g, x, drop(x, z), z, -a, hx, hz, hgt, &s, col);
+                        }
                     }
                 }
             }
@@ -569,6 +635,14 @@ impl Structure {
             ring(&mut b, 0.0, rad, 0.25, 32, if green { [0.06, 0.15, 0.06] } else { [0.24, 0.24, 0.23] }, mat::INTERIOR);
             self.dome(&mut b, 0.0, 0.0, rad, flat, N, true);
         }
+        // Its floor, in strips
+        let strips = (rad / 9.0).ceil() as i32;
+        for i in 0..strips {
+            let w = rad / strips as f64;
+            let c = -rad + w * (2 * i + 1) as f64;
+            g.add_solid(x, z + c, (rad * rad - (c.abs() - w).max(0.0).powi(2)).sqrt() - 1.0, w, 0.0, y - 2.0, y + 0.25);
+        }
+        g.air.push([x, z, rad - 1.0]);
         // Foot of the dome in short straight walls, and the glass above it
         let n = (TAU * rad / 9.0).round() as i32;
         for i in 0..n {
@@ -619,10 +693,47 @@ impl Structure {
                 }
                 let (hx, hz) = (9.0 + 5.0 * s(1), 8.0 + 4.0 * s(2));
                 let hgt = (8.0 + 0.75 * height(rho + hz) * s(3).powf(1.4)).min(height(rho + hz) * 0.86 - 4.0);
-                self.high_rise(g, px, y, pz, -a, hx, hz, hgt, &s, [[0.66, 0.60, 0.52], [0.52, 0.56, 0.62], [0.70, 0.70, 0.68]][(s(6) * 3.0) as usize % 3]);
+                self.town_house(g, px, y + 0.25, pz, -a, hx, hz, hgt, &s, [[0.66, 0.60, 0.52], [0.52, 0.56, 0.62], [0.70, 0.70, 0.68]][(s(6) * 3.0) as usize % 3], false);
             }
             rho += 40.0;
             k += 1;
+        }
+        // Streets: around the square, behind every ring of houses, and out through the gates
+        let floor = |_: f64, _: f64| y + 0.25;
+        let mut rings = vec![square + 0.5];
+        rings.extend((0..k).map(|k| square + 36.0 + 40.0 * k as f64).filter(|q| *q < rad - 3.0));
+        for &q in &rings {
+            g.venue.street(&circle(x, z, q, 12.0, floor), false);
+        }
+        for a in gates {
+            let ids: Vec<u32> = rings.iter().filter_map(|q| g.venue.join([x + q * a.sin(), y + 0.25, z + q * a.cos()], 3.0)).collect();
+            ids.windows(2).for_each(|w| g.venue.link(w[0], w[1]));
+            let out = g.venue.node([x + rad * a.sin(), y + 0.25, z + rad * a.cos()], false);
+            g.venue.link(ids[ids.len() - 1], out);
+        }
+        // Benches and stalls on the square, more benches along the streets
+        let n = (square / 3.2) as i32;
+        for i in 0..n {
+            let a = (i as f64 + 0.5) * TAU / n as f64;
+            let q = square * 0.78;
+            let mut lot = Plot::new(self, g, [x + q * a.sin(), y + 0.25, z + q * a.cos()], -a);
+            if i % 3 == 1 && square > 20.0 {
+                lot.stall([[0.70, 0.15, 0.07], [0.15, 0.42, 0.36], [0.74, 0.50, 0.13]][i as usize / 3 % 3], [0.5, 0.5, 0.5]);
+            } else {
+                lot.bench(0.0, 0.0, 4, if i % 2 == 0 { 1.0 } else { -1.0 }, false);
+            }
+        }
+        for (k, q) in rings.iter().enumerate().skip(1) {
+            for i in 0..(q / 14.0) as i32 {
+                let a = (i as f64 + r.at(70 + k as i32, i)) * TAU / (q / 14.0).floor();
+                let mut lot = Plot::new(self, g, [x + (q + 2.6) * a.sin(), y + 0.25, z + (q + 2.6) * a.cos()], -a);
+                if i % 3 == 0 {
+                    lot.perch(-0.5, 0.0, (1.0, 0.1), Pose::Stand, false);
+                    lot.perch(0.6, 0.1, (-1.0, 0.0), Pose::Stand, false);
+                } else {
+                    lot.bench(0.0, 0.0, 3, -1.0, false);
+                }
+            }
         }
         let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), 0.0);
         b.add_frustum(0.0, 0.0, 0.2, 1.2, square * 0.55, square * 0.5, 20, PALE, mat::INTERIOR, false);
@@ -660,10 +771,41 @@ impl Structure {
                 vault(&mut b, 9.0, at(k) + 1.0, at(k + 1) - 1.0, if k % 2 == 0 { PALE } else { [0.5, 0.52, 0.56] }, mat::HULL, true);
                 vault(&mut b, 9.5, at(k) - 1.0, at(k) + 1.0, self.neon, mat::GLOW, true);
             }
+            let way: Vec<[f64; 3]> = (0..=bays).map(|k| {
+                let d = z0 + (z1 - z0) * k as f64 / bays as f64;
+                g.air.push([d * a.sin(), d * a.cos(), 9.0]);
+                [d * a.sin(), plain_y(d * a.sin(), d * a.cos()), d * a.cos()]
+            }).collect();
+            let ids = g.venue.street(&way[1..way.len() - 1], false);
+            for (id, p) in [(ids[0], way[0]), (ids[ids.len() - 1], way[way.len() - 1])] {
+                // The gates have nodes already, a little above the ground outside
+                if let Some(k) = g.venue.join(p, 2.0) {
+                    g.venue.link(id, k);
+                }
+            }
             for s in [-1.0, 1.0] {
                 let (c, sn) = (a.cos(), a.sin());
                 let m = (z0 + z1) * 0.5;
                 g.add_solid(m * sn + s * 8.6 * c, m * c - s * 8.6 * sn, 0.8, (z1 - z0) * 0.5, -a, y - 1.0, y + 7.0);
+            }
+        }
+        // From the gate in front to the departure hall
+        {
+            let zh = main + 62.0;
+            let y = plain_y(0.0, main + 20.0);
+            let mut b = self.at(g, &mut lights, DVec3::new(0.0, y, 0.0), 0.0);
+            for k in 0..3 {
+                let z0 = main - 1.0 + 16.5 * k as f64;
+                vault(&mut b, 9.0, z0 + 0.5, z0 + 16.0, if k % 2 == 0 { PALE } else { [0.5, 0.52, 0.56] }, mat::HULL, true);
+                vault(&mut b, 9.5, z0 - 0.5, z0 + 0.5, self.neon, mat::GLOW, true);
+            }
+            for s in [-1.0, 1.0] {
+                g.add_solid(s * 8.6, main + 24.0, 0.8, 25.0, 0.0, y - 1.0, y + 7.0);
+            }
+            self.harbour(g, zh);
+            let ids = g.venue.street(&[[0.0, plain_y(0.0, main + 3.0), main + 3.0], [0.0, plain_y(0.0, main + 25.0), main + 25.0], [0.0, plain_y(0.0, zh) + 0.10, zh - 16.0]], false);
+            if let Some(k) = g.venue.join([0.0, y + 0.2, main], 2.0) {
+                g.venue.link(ids[0], k);
             }
         }
         // Masts, tanks and ships between the domes
@@ -697,7 +839,7 @@ impl Structure {
             let d = (d / 74.0).round() * 74.0;
             let (x, z) = (d * a.sin(), d * a.cos());
             let y = drop(x, z) + 0.4;
-            let free = (0..9).all(|k| {
+            let free = !g.venue.passes(x, z, 36.0) && (0..9).all(|k| {
                 let (dx, dz) = if k == 0 { (0.0, 0.0) } else { let b = k as f64 * TAU / 8.0; (24.0 * b.sin(), 24.0 * b.cos()) };
                 g.push_out(DVec3::new(x + dx, y + 2.0, z + dz), 5.0, false).is_none()
             });
@@ -817,16 +959,35 @@ impl Structure {
                 g.add_solid(m * a.sin(), m * a.cos(), half, h, -a, y0 - 8.0, y0);
                 g.add_solid((ro + 3.0) * a.sin(), (ro + 3.0) * a.cos(), half, 3.0, -a, y0, y0 + step - 0.3);
             }
+            let lift = 0.35;
+            if (0..5).contains(&k) {
+                g.venue.street(&circle(0.0, 0.0, ri + 13.0, 16.0, |_, _| y0), true);
+                Plot::new(self, g, [(ro - 3.5) * f64::sin(lift), y0, (ro - 3.5) * f64::cos(lift)], TAU * 0.5 - lift).booth(0, [0.62, 0.64, 0.68]);
+                for i in 0..14 {
+                    let a = (i as f64 + r.at(80 + k, i)) * TAU / 14.0;
+                    let mut lot = Plot::new(self, g, [(ri + 8.5) * a.sin(), y0, (ri + 8.5) * a.cos()], TAU * 0.5 - a);
+                    if i % 3 == 0 {
+                        lot.perch(0.0, 0.0, (0.0, 1.0), Pose::Stand, false);
+                    } else {
+                        lot.bench(0.0, 0.0, 3, 1.0, false);
+                    }
+                }
+            }
             // Houses against the wall, trees along the edge
             let count = (TAU * ro / 30.0) as i32;
             for j in 0..count {
                 let s = |n: i32| r.at(300 + k * 256 + j, n);
                 let a = (j as f64 + 0.5) * TAU / count as f64;
-                if s(0) < 0.68 {
+                if s(0) < 0.68 && (a - lift).abs() * ro > 18.0 {
                     let (hx, hz) = (8.0 + 5.0 * s(1), width * (0.17 + 0.08 * s(2)));
                     let rho = ro - hz - 1.0;
-                    self.high_rise(g, rho * a.sin(), y0, rho * a.cos(), -a, hx, hz, step * (0.3 + 0.62 * s(3)), &s,
-                        [[0.66, 0.58, 0.48], [0.50, 0.55, 0.62], [0.70, 0.70, 0.68]][(s(6) * 3.0) as usize % 3]);
+                    let col = [[0.66, 0.58, 0.48], [0.50, 0.55, 0.62], [0.70, 0.70, 0.68]][(s(6) * 3.0) as usize % 3];
+                    let hgt = step * (0.3 + 0.62 * s(3));
+                    if k < 5 && s(12) < 0.62 {
+                        self.town_house(g, rho * a.sin(), y0, rho * a.cos(), TAU * 0.5 - a, hx, hz, hgt, &s, col, true);
+                    } else {
+                        self.high_rise(g, rho * a.sin(), y0, rho * a.cos(), -a, hx, hz, hgt, &s, col);
+                    }
                 }
                 if ri > 0.0 && s(11) < 0.6 {
                     let rho = ri + 5.0;
@@ -866,6 +1027,34 @@ impl Structure {
                 g.add_solid(m * a.sin(), m * a.cos(), 4.5, (reach - core * 0.7) * 0.5, -a, y0 - 1.6, y0);
             }
         }
+        // Ground around the edge, where the square slabs of the plain would reach over the hole
+        for (r0, r1, y) in [(p - 3.0, p + 34.0, 0.7 + drop(0.0, p)), (p + 34.0, p + 112.0, plain_y(0.0, p + 70.0))] {
+            for i in 0..60 {
+                let a = (i as f64 + 0.5) * TAU / 60.0;
+                let m = (r0 + r1) * 0.5;
+                g.add_solid(m * a.sin(), m * a.cos(), r1 * (TAU * 0.5 / 60.0).tan(), (r1 - r0) * 0.5, -a, y - 6.0, y);
+            }
+        }
+        // Ways on the surface, from the departure hall to the lift
+        g.venue.street(&circle(0.0, 0.0, p + 18.0, 20.0, |_, _| plain_y(0.0, p) + 0.3), true);
+        self.harbour(g, p + 52.0);
+        if let (Some(a), Some(b)) = (g.venue.join([0.0, 0.4, p + 18.0], 3.0), g.venue.join([0.0, 0.4, p + 36.0], 3.0)) {
+            g.venue.link(a, b);
+        }
+        Plot::new(self, g, [(p + 27.0) * f64::sin(0.35), plain_y(0.0, p) + 0.3, (p + 27.0) * f64::cos(0.35)], TAU * 0.5 - 0.35).booth(0, [0.62, 0.64, 0.68]);
+        let outer: Vec<[f64; 3]> = circle(0.0, 0.0, p + 56.0, 20.0, plain_y).into_iter().filter(|q| q[2] < 0.0 || q[0].abs() > 80.0).collect();
+        for w in outer.windows(2) {
+            if (w[0][0] - w[1][0]).hypot(w[0][2] - w[1][2]) < 24.0 {
+                g.venue.street(w, true);
+            }
+        }
+        for i in 1..8 {
+            let a = i as f64 * TAU / 8.0;
+            let q = [18.0, 56.0].map(|d| g.venue.join([(p + d) * a.sin(), 0.2, (p + d) * a.cos()], 6.0));
+            if let [Some(a), Some(b)] = q {
+                g.venue.link(a, b);
+            }
+        }
         // Quarter around the edge of the shaft
         for k in 0..3 {
             let rho = p + 86.0 + 62.0 * k as f64;
@@ -877,7 +1066,12 @@ impl Structure {
                 if s(0) < 0.25 || z > 0.0 && x.abs() < 100.0 {
                     continue;
                 }
-                self.high_rise(g, x, drop(x, z), z, -a, 12.0 + 9.0 * s(1), 11.0 + 8.0 * s(2), 12.0 + 95.0 * s(3).powi(3), &s, [0.54, 0.56, 0.60]);
+                let (hx, hz, hgt) = (12.0 + 9.0 * s(1), 11.0 + 8.0 * s(2), 12.0 + 95.0 * s(3).powi(3));
+                if k == 0 {
+                    self.town_house(g, x, plain_y(x, z), z, TAU * 0.5 - a, hx, hz, hgt, &s, [0.54, 0.56, 0.60], true);
+                } else {
+                    self.high_rise(g, x, drop(x, z), z, -a, hx, hz, hgt, &s, [0.54, 0.56, 0.60]);
+                }
             }
         }
         self.solar_field(g, r, -self.flat * 0.76, 5);
@@ -923,7 +1117,8 @@ impl Structure {
             })
             .collect();
         for (i, &(x, z, w)) in works.iter().enumerate() {
-            if works[..i].iter().any(|o| (o.0 - x).hypot(o.1 - z) < o.2 + w + 26.0) {
+            // The way from the barracks to the ships is kept free
+            if z + w > f * 0.10 || works[..i].iter().any(|o| (o.0 - x).hypot(o.1 - z) < o.2 + w + 26.0) {
                 continue;
             }
             let y = drop(x, z) + 0.4;
@@ -1007,21 +1202,50 @@ impl Structure {
                 }
             }
         }
-        // Barracks: half-buried barrels in rows, joined by a passage
+        // Barracks: half-buried barrels in rows, joined by a way that leads on to the departure hall
         let rows = 3 + (r.at(1, 2) * 3.0) as i32;
+        {
+            let (x, zh) = (-side * (f * 0.20 - 30.0), f * 0.20);
+            let (z0, z1) = (f * 0.12 - 60.0, f * 0.12 + 92.0 * (rows - 1) as f64 + 43.0);
+            let mut line: Vec<f64> = (0..rows).map(|i| f * 0.12 + 92.0 * i as f64 + 43.0).collect();
+            line.extend([z0, zh - 60.0, (z0 + z1) * 0.5]);
+            line.sort_by(f64::total_cmp);
+            line.dedup_by(|a, b| (*a - *b).abs() < 0.6);
+            let way: Vec<[f64; 3]> = line.iter().map(|&z| [x, plain_y(x, z), z]).collect();
+            g.venue.street(&way, true);
+            self.harbour(g, zh);
+            let ids = g.venue.street(&[[0.0, plain_y(0.0, zh) + 0.1, zh - 16.0], [0.0, plain_y(0.0, zh), zh - 60.0], [x * 0.5, plain_y(x * 0.5, zh), zh - 60.0]], true);
+            if let Some(k) = g.venue.join([x, plain_y(x, zh - 60.0), zh - 60.0], 3.0) {
+                g.venue.link(ids[2], k);
+            }
+        }
         for i in 0..rows {
             for j in 0..6 {
                 let (x, z) = (-side * (f * 0.20 + 34.0 * j as f64), f * 0.12 + 92.0 * i as f64);
                 let y = drop(x, z) + 0.4;
                 let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), 0.0);
-                vault(&mut b, 12.0, -32.0, 32.0, if (i + j) % 3 == 0 { HULLS[(self.seed + i) as usize % 6] } else { PALE }, mat::HULL, false);
-                for k in 0..5 {
+                vault(&mut b, 12.0, -32.0, 20.0, if (i + j) % 3 == 0 { HULLS[(self.seed + i) as usize % 6] } else { PALE }, mat::HULL, false);
+                for k in 0..4 {
                     let zz = -24.0 + 12.0 * k as f64;
                     b.add_box(-11.9, 11.9, 4.6, 6.4, zz - 2.0, zz + 2.0, WARM, mat::GLOW);
                 }
-                b.add_box(-3.0, 3.0, 0.0, 5.0, 32.0, 32.5, self.neon, mat::GLOW);
-                g.add_solid(x, z, 10.5, 32.0, 0.0, y - 1.0, y + 9.0);
+                b.add_box(-3.0, 3.0, 5.0, 6.0, 20.0, 20.5, self.neon, mat::GLOW);
+                g.add_solid(x, z - 6.0, 10.5, 26.0, 0.0, y - 1.0, y + 9.0);
+                // The common room in front of the bunks
+                let q = |n: i32| r.at(3100 + i * 8 + j, n);
+                let what = if j == 0 { crate::interior::Facility::Restaurant } else { trade(q(0)) };
+                Plot::new(self, g, [x, y, z + 27.0], 0.0).house(10.0, 7.0, what, q(1) as f32, [0.55, 0.55, 0.56], mat::HULL, (self.seed % 8) as u8, true);
+                let mut lot = Plot::new(self, g, [x + 14.0, y, z + 40.0], 0.0);
+                if j % 2 == 0 {
+                    lot.bench(0.0, 0.0, 4, 1.0, false);
+                } else {
+                    lot.perch(0.0, 0.0, (1.0, 0.0), Pose::Stand, false);
+                    lot.perch(1.1, 0.0, (-1.0, 0.1), Pose::Stand, false);
+                }
             }
+            let zs = f * 0.12 + 92.0 * i as f64 + 43.0;
+            let way: Vec<[f64; 3]> = (0..=8).map(|j| { let x = -side * (f * 0.20 - 30.0 + 27.0 * j as f64); [x, plain_y(x, zs), zs] }).collect();
+            g.venue.street(&way, true);
             let (x, z) = (-side * (f * 0.20 + 85.0), f * 0.12 + 92.0 * i as f64);
             self.high_rise(g, -side * (f * 0.20 + 85.0 + 150.0), drop(x, z), z, 0.0, 20.0, 26.0, 40.0 + 60.0 * r.at(20, i), &|n| r.at(21 + i, n), [0.58, 0.56, 0.52]);
         }
@@ -1074,6 +1298,24 @@ impl Structure {
                 b.add_box(-3.0, 3.0, 5.0, 10.0, 26.0, 82.0, PALE, mat::HULL);
             }
             g.add_solid(x, z, half, 26.0, -a, y - 1.0, y + h + 1.6);
+            // Shops along the inner side
+            if (2..n - 2).contains(&i) {
+                for u in [-1.0, 1.0] {
+                    let q = |k: i32| r.at(3200 + i * 2 + (u > 0.0) as i32, k);
+                    let (w, d) = ((half - 1.6) * 0.5, -32.6);
+                    let (c, sn) = (a.cos(), a.sin());
+                    let v = u * (w + 0.6);
+                    let (hx, hz) = (x + v * c + d * sn, z - v * sn + d * c);
+                    Plot::new(self, g, [hx, y, hz], TAU * 0.5 - a).house(w, 6.0, trade(0.15 + 0.85 * q(0)), q(1) as f32, [0.60, 0.60, 0.62], mat::HULL, (self.seed % 8) as u8, true);
+                }
+                let mut lot = Plot::new(self, g, [x - 52.0 * a.sin(), y, z - 52.0 * a.cos()], TAU * 0.5 - a);
+                if i % 2 == 0 {
+                    lot.bench(0.0, 0.0, 4, 1.0, false);
+                } else {
+                    lot.perch(0.0, 0.0, (1.0, 0.0), Pose::Stand, false);
+                    lot.perch(1.1, 0.0, (-1.0, 0.1), Pose::Stand, false);
+                }
+            }
             // Boarding arms with ships at them
             if gate {
                 let (x, z) = ((rad + 96.0) * a.sin(), (rad + 96.0) * a.cos());
@@ -1081,6 +1323,21 @@ impl Structure {
                 ring(&mut b, 26.0, 27.2, 0.1, 28, self.neon, mat::GLOW);
                 parked_ship(&mut b, 2.4, HULLS[i as usize % 6], NEON[i as usize % 6], r.at(2, i));
                 g.add_solid(x, z, 11.0, 18.0, -a, 0.0, 10.0);
+            }
+        }
+        // Across the forecourt to the departure hall
+        {
+            let q = rad - 46.0;
+            let arc: Vec<[f64; 3]> = (0..=40).map(|i| {
+                let a = TAU * 0.5 + (i as f64 / 40.0 - 0.5) * 3.4;
+                [q * a.sin(), plain_y(q * a.sin(), q * a.cos()), q * a.cos()]
+            }).collect();
+            g.venue.street(&arc, true);
+            self.harbour(g, 150.0);
+            g.venue.street(&[[0.0, 0.5, 134.0], [0.0, 0.4, 80.0], [0.0, 0.4, 0.0], [0.0, 0.4, -q * 0.5], arc[20]], true);
+            for s in [-1.0, 1.0] {
+                let e = arc[if s > 0.0 { 6 } else { 34 }];
+                g.venue.street(&[[0.0, 0.4, 0.0], [e[0] * 0.5, 0.4, e[2] * 0.5], e], true);
             }
         }
         // Control tower

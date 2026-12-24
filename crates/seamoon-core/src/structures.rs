@@ -11,6 +11,7 @@ use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use crate::habitat::Venue;
 use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
 use crate::moon::{moon_height, R_MOON};
@@ -38,6 +39,10 @@ pub(crate) mod mat {
     pub const ROCK: f32 = 10.0;
     /// Smooth paint, wood or cloth.
     pub const PAINT: f32 = 11.0;
+    /// Walls and furniture of a lit room, shelves full of things, and floors.
+    pub const ROOM: f32 = 12.0;
+    pub const GOODS: f32 = 13.0;
+    pub const ROOM_FLOOR: f32 = 14.0;
     /// This and above: signs, see `Sign::code`.
     pub const TEXT: f32 = 16.0;
 }
@@ -62,6 +67,8 @@ pub enum StructureKind {
     Terminal,
     Station,
     MoonCity,
+    /// On the coast of the Earth.
+    Spaceport,
 }
 
 /// What a station or a settlement on the Moon looks like.
@@ -84,6 +91,7 @@ pub enum Form {
     Shaft,
     Mine,
     Port,
+    Spaceport,
 }
 
 impl Form {
@@ -106,6 +114,7 @@ impl Form {
             Form::Shaft => "縦穴都市",
             Form::Mine => "採掘都市",
             Form::Port => "宇宙港",
+            Form::Spaceport => "地上宇宙港",
         }
     }
 }
@@ -149,6 +158,10 @@ pub struct StructureGeo {
     pub indices: Vec<u32>,
     solids: Vec<Solid>,
     buckets: HashMap<(i32, i32), Vec<u32>>,
+    /// Round places with air to breathe in a settlement on the Moon: `x, z, radius`.
+    pub(crate) air: Vec<[f64; 3]>,
+    /// Houses, ways and berths.
+    pub venue: Venue,
 }
 
 const BUCKET: f64 = 64.0;
@@ -186,6 +199,50 @@ impl StructureGeo {
             .filter(|(s, u, v)| u.abs() <= s.hx && v.abs() <= s.hz && s.y1 <= y_ref + 1.5)
             .map(|(s, _, _)| s.y1)
             .reduce(f64::max)
+    }
+
+    /// Underside of the lowest thing above the head of somebody whose feet are at `y`.
+    fn ceiling(&self, p: DVec3, y: f64) -> Option<f64> {
+        self.near(p).filter(|(s, u, v)| u.abs() <= s.hx && v.abs() <= s.hz && s.y0 > y + 1.0 && s.y0 < y + 9.0).map(|(s, _, _)| s.y0).reduce(f64::min)
+    }
+
+    /// Is there air to breathe at this place of a settlement on the Moon?
+    pub fn airy(&self, p: [f64; 3]) -> bool {
+        self.air.iter().any(|a| (p[0] - a[0]).hypot(p[2] - a[1]) < a[2])
+    }
+
+    /// Ground under somebody's feet.
+    pub fn ground(&self, p: [f64; 3]) -> Option<f64> {
+        self.deck(DVec3::new(p[0], p[1], p[2]), p[1] - 0.9)
+    }
+
+    /// Ways with room for two next to each other.
+    pub fn wide_ways(&self) -> std::collections::HashSet<(u32, u32)> {
+        let mut out = std::collections::HashSet::new();
+        for (a, n) in self.venue.nodes.iter().enumerate() {
+            for &b in n.to.iter().filter(|&&b| b as usize > a) {
+                let q = self.venue.nodes[b as usize].p;
+                let l = (q[0] - n.p[0]).hypot(q[2] - n.p[2]);
+                let k = (l / 0.8).ceil().max(1.0) as i32;
+                let free = l > 2.0 && (0..=k).all(|i| {
+                    let t = i as f64 / k as f64;
+                    let c: [f64; 3] = std::array::from_fn(|j| n.p[j] + (q[j] - n.p[j]) * t);
+                    self.push_out(DVec3::new(c[0], c[1] + 0.95, c[2]), 1.15, false).is_none()
+                });
+                if free {
+                    out.insert((a as u32, b));
+                }
+            }
+        }
+        out
+    }
+
+    /// Find out which of the ways can be walked.
+    fn settle_venue(&mut self, open: &dyn Fn([f64; 3]) -> bool) {
+        let mut v = std::mem::take(&mut self.venue);
+        let at = |p: [f64; 3], up: f64| DVec3::new(p[0], p[1] + up, p[2]);
+        v.settle(&|p| self.deck(at(p, 0.0), p[1] - 1.0), &|p| self.push_out(at(p, 0.95), 0.30, false).is_some(), open);
+        self.venue = v;
     }
 
     /// Push a sphere out of the first box it touches: `(push, normal)` in local axes.
@@ -324,25 +381,41 @@ pub fn all_structures() -> &'static [Structure] {
                 seed: 9000 + i as i32,
             });
         }
+        out.extend(crate::spaceport::structures());
         out
     })
 }
 
 impl Structure {
+    /// Floating in space, with a bay to fly into.
+    pub fn afloat(&self) -> bool {
+        matches!(self.kind, StructureKind::Terminal | StructureKind::Station)
+    }
+
+    pub fn axes(&self) -> (DVec3, DVec3, DVec3) {
+        (self.right, self.up, self.fwd)
+    }
+
     pub fn center_abs(&self, moon_center: DVec3) -> DVec3 {
         if self.on_moon { moon_center.add(self.center) } else { self.center }
     }
 
-    fn to_local(&self, rel: DVec3) -> DVec3 {
+    pub fn to_local(&self, rel: DVec3) -> DVec3 {
         DVec3::new(rel.dot(self.right), rel.dot(self.up), rel.dot(self.fwd))
     }
 
-    fn to_world(&self, l: DVec3) -> DVec3 {
+    pub fn to_world(&self, l: DVec3) -> DVec3 {
         self.right.scale(l.x).add(self.up.scale(l.y)).add(self.fwd.scale(l.z))
     }
 
     /// Where a visitor should appear, and the direction to look: lined up with the bay, or above the edge of the town.
     pub fn approach(&self) -> (DVec3, DVec3) {
+        if self.kind == StructureKind::Spaceport {
+            let p = self.center.add(self.to_world(DVec3::new(-150.0, 66.0, -175.0)));
+            let d = p.normalize();
+            let p = d.scale(p.len().max(R_EARTH + crate::terrain::terrain_height(d.x, d.y, d.z, 0.0) + 45.0));
+            return (p, self.center.add(self.to_world(DVec3::new(0.0, 6.0, 8.0))).sub(p).normalize());
+        }
         if self.kind != StructureKind::MoonCity {
             return (self.center.add(self.to_world(DVec3::new(0.0, 22.0, -self.radius - 350.0))), self.fwd);
         }
@@ -369,6 +442,7 @@ impl Structure {
             "カノープス", "プロキオン", "アルデバラン", "ベテルギウス", "カストル", "ポルックス", "フォーマルハウト", "アケルナル", "ミザール", "アルコル", "エニフ",
         ];
         match self.kind {
+            StructureKind::Spaceport => format!("{}宇宙港", crate::spaceport::hub_of(self).name()),
             StructureKind::MoonCity => format!("月面都市 {}", CITIES[n % 26]),
             StructureKind::Terminal => "軌道ターミナル".to_string(),
             StructureKind::Station => match n.checked_sub(NUM_EARTH_STATIONS) {
@@ -381,10 +455,11 @@ impl Structure {
         }
     }
 
-    /// Where it is: 0 on the Moon, 1 around the Earth, 2 on the way to the Moon, 3 around the Moon.
+    /// Where it is: 0 on the Moon, 1 around the Earth, 2 on the way to the Moon, 3 around the Moon, 4 on the Earth.
     pub fn region(&self) -> u8 {
         match (self.kind, self.on_moon) {
             (StructureKind::MoonCity, _) => 0,
+            (StructureKind::Spaceport, _) => 4,
             (_, true) => 3,
             _ if self.center.len() > 4.0 * R_EARTH => 2,
             _ => 1,
@@ -403,6 +478,7 @@ impl Structure {
             Form::Cylinders => 88_000.0,
             Form::Wheel => 24_000.0,
             Form::Terminal => 9_000.0,
+            Form::Spaceport => 2_400.0,
             Form::Asteroid | Form::Jellyfish => 5_200.0,
             Form::Nautilus => 11_000.0,
             Form::Isle => 3_100.0,
@@ -417,9 +493,54 @@ impl Structure {
         let mut g = StructureGeo::default();
         match self.kind {
             StructureKind::MoonCity => self.build_city(&mut g),
+            StructureKind::Spaceport => self.build_spaceport(&mut g),
             _ => self.build_station(&mut g),
         }
+        let air = g.air.clone();
+        g.settle_venue(&|p| self.kind == StructureKind::MoonCity && !air.iter().any(|a| (p[0] - a[0]).hypot(p[2] - a[1]) < a[2]));
+        if self.kind == StructureKind::MoonCity {
+            self.pave(&mut g);
+        }
         g
+    }
+
+    /// Paths and lamps along the ways under the domes.
+    fn pave(&self, g: &mut StructureGeo) {
+        const HALF: f64 = 1.7;
+        let nodes = std::mem::take(&mut g.venue.nodes);
+        let mut lights = Vec::new();
+        let at = |p: [f64; 3]| DVec3::new(p[0], p[1], p[2]);
+        let mut posts: Vec<[f64; 3]> = Vec::new();
+        for (i, a) in nodes.iter().enumerate() {
+            for b in a.to.iter().filter(|&&k| k as usize > i).map(|&k| &nodes[k as usize]) {
+                let (dx, dz) = (b.p[0] - a.p[0], b.p[2] - a.p[2]);
+                let l = dx.hypot(dz);
+                let mid: [f64; 3] = std::array::from_fn(|k| (a.p[k] + b.p[k]) * 0.5);
+                if a.open || b.open || l < 1.6 || [a.p, b.p, mid].iter().any(|&p| g.ceiling(at(p), p[1]).is_some()) {
+                    continue;
+                }
+                let (ux, uz) = (dx / l, dz / l);
+                let e = |p: [f64; 3], s: f64, w: f64| [p[0] + ux * s - uz * w, p[1] + 0.035, p[2] + uz * s + ux * w];
+                let mut m = self.at(g, &mut lights, DVec3::ZERO, 0.0);
+                let q = [e(a.p, -0.7, HALF), e(b.p, 0.7, HALF), e(b.p, 0.7, -HALF), e(a.p, -0.7, -HALF)].map(|p| m.pt(p[0], p[1], p[2]));
+                let up = m.up;
+                m.push_quad(q[0], q[1], q[2], q[3], up, [0.62, 0.52, 0.44], mat::INTERIOR);
+                if l > 7.0 {
+                    posts.push(e(mid, 0.0, HALF + 0.9));
+                }
+            }
+        }
+        g.venue.nodes = nodes;
+        for (i, p) in posts.iter().enumerate() {
+            let near = posts[..i].iter().any(|q| (q[0] - p[0]).hypot(q[2] - p[2]) < 24.0);
+            if near || !g.airy(*p) || g.push_out(at([p[0], p[1] + 1.0, p[2]]), 0.6, false).is_some() || g.venue.passes(p[0], p[2], 1.9) {
+                continue;
+            }
+            let mut m = self.at(g, &mut lights, DVec3::new(p[0], p[1] - 0.035, p[2]), 0.0);
+            m.add_box(-0.07, 0.07, 0.0, 3.4, -0.07, 0.07, [0.20, 0.23, 0.28], mat::PAINT);
+            m.add_box(-0.24, 0.24, 3.4, 3.62, -0.24, 0.24, [1.0, 0.84, 0.58], mat::GLOW);
+            g.add_solid(p[0], p[2], 0.09, 0.09, 0.0, p[1], p[1] + 3.6);
+        }
     }
 
     /// Mesh builder whose origin sits at local `(x, y, z)`, turned by `yaw` about `up`.
@@ -857,6 +978,8 @@ pub struct StructureWorld {
     loaded: RefCell<Vec<(usize, Rc<StructureGeo>)>>,
     /// Somebody is on the way there.
     expected: Cell<Option<usize>>,
+    /// Furniture of the rooms around the player and ships at their berths.
+    loose: RefCell<Option<(usize, StructureGeo)>>,
 }
 
 impl StructureWorld {
@@ -869,9 +992,24 @@ impl StructureWorld {
         }
     }
 
+    /// The whole of a structure close by, without its mesh.
+    pub fn geo(&self, i: usize) -> Option<Rc<StructureGeo>> {
+        self.loaded.borrow().iter().find(|e| e.0 == i).map(|e| e.1.clone())
+    }
+
+    /// Solid things in structure `i` that come and go: `x, z, half width, half depth, yaw, bottom, top`.
+    pub fn furnish(&self, i: usize, solids: &[[f64; 7]]) {
+        let mut g = StructureGeo::default();
+        for s in solids {
+            g.add_solid(s[0], s[1], s[2], s[3], s[4], s[5], s[6]);
+        }
+        *self.loose.borrow_mut() = Some((i, g));
+    }
+
     /// Keep colliders loaded around `pos`. Returns metres to the nearest structure's bounding sphere.
     pub fn update(&self, pos: DVec3, moon_center: DVec3) -> f64 {
-        let mut best = f64::INFINITY;
+        // Nothing of the kind this side of the orbit of the Moon
+        let mut best = if pos.len_sq() > 1.6e17 { crate::bodies::room(pos) } else { f64::INFINITY };
         let mut l = self.loaded.borrow_mut();
         for (i, s) in all_structures().iter().enumerate() {
             let d = pos.dist(s.center_abs(moon_center)) - s.radius;
@@ -904,12 +1042,16 @@ impl StructureWorld {
         let (c, pr) = if on_moon { (moon_center, R_MOON) } else { (DVec3::ZERO, R_EARTH) };
         let alt = p.sub(c).len() - pr;
         self.find(p, moon_center, |s, g, l| {
-            let y = g.deck(l, l.y + ref_alt - alt)?;
+            let feet = l.y + ref_alt - alt;
+            let loose = self.loose.borrow();
+            let more = loose.as_ref().filter(|q| std::ptr::eq(&all_structures()[q.0], s)).map(|q| &q.1);
+            let y = g.deck(l, feet).into_iter().chain(more.and_then(|m| m.deck(l, feet))).reduce(f64::max)?;
+            let top = g.ceiling(l, feet).into_iter().chain(more.and_then(|m| m.ceiling(l, feet))).reduce(f64::min);
             Some(SurfaceHit {
                 height_m: p.add(s.up.scale(y - l.y)).sub(c).len() - pr,
                 is_road: true,
                 is_bridge: false,
-                ceiling_m: None,
+                ceiling_m: top.map(|t| p.add(s.up.scale(t - l.y)).sub(c).len() - pr),
                 grip_mu: 1.05,
             })
         })
@@ -918,9 +1060,11 @@ impl StructureWorld {
     /// Keep a sphere of radius `r` outside walls (and floors / ceilings if `with_floors`): `(push, normal)`.
     pub fn push_out(&self, p: DVec3, r: f64, with_floors: bool, moon_center: DVec3) -> Option<(DVec3, DVec3)> {
         self.find(p, moon_center, |s, g, l| {
-            let (d, n) = g.push_out(l, r, with_floors)?;
+            let loose = self.loose.borrow();
+            let more = || loose.as_ref().filter(|q| std::ptr::eq(&all_structures()[q.0], s)).and_then(|q| q.1.push_out(l, r, with_floors));
+            let (d, n) = g.push_out(l, r, with_floors).or_else(more)?;
             Some((s.to_world(d), s.to_world(n)))
-        })
+        }).or_else(|| if p.len_sq() > 1.6e17 { crate::bodies::push_out(p, r) } else { None })
     }
 }
 
@@ -931,10 +1075,10 @@ mod tests {
     #[test]
     fn stations_are_varied_finite_and_have_a_clear_runway() {
         let mut sizes = std::collections::HashSet::new();
-        for s in all_structures().iter().filter(|s| s.kind != StructureKind::MoonCity) {
+        for s in all_structures().iter().filter(|s| s.afloat()) {
             let g = s.build();
             assert!(g.verts.iter().all(|v| v.is_finite()));
-            assert!(g.verts.len() / 10 < 80_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 130_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
             println!("STATION {} {:?} region {} pop {} verts {} solids {}", s.label(), s.form, s.region(), s.population(), g.verts.len() / 10, g.solids.len());
             sizes.insert(g.verts.len());
@@ -980,7 +1124,7 @@ mod tests {
             );
             assert!(g.verts.iter().all(|v| v.is_finite()));
             assert!(g.solids.len() > 300, "{} solids", g.solids.len());
-            assert!(g.verts.len() / 10 < 400_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 480_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
             // The runway is clear, and there is ground under it
             for i in 0..100 {

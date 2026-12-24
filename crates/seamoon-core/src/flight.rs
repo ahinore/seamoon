@@ -284,6 +284,8 @@ pub struct FlightSim {
     hop: Option<Hop>,
     /// The last automatic flight reached its end.
     pub arrived: bool,
+    /// Berth to get off at, when the flight under way was one with a passenger ship.
+    passage: Option<usize>,
 }
 
 fn walk_input(inp: &InputState) -> WalkInput {
@@ -344,6 +346,7 @@ impl FlightSim {
             voyage: None,
             hop: None,
             arrived: false,
+            passage: None,
         };
         // Default spawn: Earth forested coastal ridge (lat 61.70, lon 190.65) looking up at the Moon!
         s.spawn_earth_looking_at_moon(61.70, 190.65, 360.0);
@@ -622,6 +625,7 @@ impl FlightSim {
         }
         self.voyage = None;
         self.ride = None;
+        self.passage = None;
         self.mode = FlightMode::Hop;
         self.arrived = false;
         if let Goal::Site(i) = goal {
@@ -635,11 +639,42 @@ impl FlightSim {
         self.hop = Some(Hop::new(&start, goal));
     }
 
+    /// With a passenger ship to another structure, there to walk down the ramp of one of its berths.
+    pub fn board_liner(&mut self, site: usize, berth: usize) {
+        self.travel(Goal::Site(site));
+        self.passage = Some(berth);
+    }
+
+    pub fn is_passenger(&self) -> bool {
+        self.passage.is_some() && self.mode == FlightMode::Hop
+    }
+
+    pub fn structure_world(&self) -> &StructureWorld {
+        &self.structures
+    }
+
+    /// Off the ship at the end of the flight.
+    fn disembark(&mut self, site: usize, berth: usize) {
+        let s = &all_structures()[site];
+        self.structures.expect(site);
+        let Some(g) = self.structures.geo(site) else { return };
+        let Some((p, look)) = crate::space_life::arrival(s, &g, berth, self.sim_time) else { return };
+        let (cam, quat) = (self.cam_abs, self.quat);
+        let up = s.axes().1;
+        self.cam_abs = s.center_abs(self.moon_center).add(s.to_world(DVec3::new(p[0], p[1] + 1.8, p[2])));
+        self.look_along(s.to_world(look), up);
+        self.refresh_altitude();
+        let (on_moon, mc) = (self.on_moon, self.moon_center);
+        self.enter_walk_with_surface(&|p: DVec3, _: f64| Self::default_surface_hit(p, on_moon, mc));
+        (self.cam_abs, self.quat) = (cam, quat);
+        self.ease_camera(3.0);
+    }
+
     /// Structure that an automatic flight is heading for.
     pub fn expected_structure(&self) -> Option<usize> {
         match self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop)?.goal {
             Goal::Site(i) => Some(i),
-            Goal::Town(_) | Goal::Sight(_) => None,
+            Goal::Town(_) | Goal::Sight(_) | Goal::Body(_) => None,
         }
     }
 
@@ -658,8 +693,12 @@ impl FlightSim {
         }
         self.arrived = done;
         if done {
-            self.hop = None;
+            let goal = self.hop.take().map(|h| h.goal);
             self.mode = FlightMode::Free;
+            if let (Some(Goal::Site(i)), Some(b)) = (goal, self.passage.take()) {
+                self.refresh_altitude();
+                self.disembark(i, b);
+            }
         }
     }
 
@@ -796,7 +835,7 @@ impl FlightSim {
     /// Out of the vehicle, which may be gone already.
     /// Step out somewhere else, as from a lift.
     pub fn appear_at<F: Fn(DVec3, f64) -> SurfaceHit>(&mut self, p: DVec3, look: DVec3, surface_fn: &F) {
-        self.walker.reset_at(p, look, false, self.moon_center, surface_fn);
+        self.walker.reset_at(p, look, self.on_moon, self.moon_center, surface_fn);
         self.walker.cam_dist = 0.6;
     }
 
@@ -1745,7 +1784,7 @@ impl FlightSim {
             .unwrap()
     }
 
-    pub(crate) fn refresh_altitude(&mut self) {
+    pub fn refresh_altitude(&mut self) {
         let d_earth = self.cam_abs.len() - R_EARTH;
         let d_moon = self.cam_abs.dist(self.moon_center) - R_MOON;
         self.on_moon = d_moon < d_earth && d_moon < 50.0e6;
