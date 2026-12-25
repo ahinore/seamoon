@@ -7,6 +7,7 @@ mod finds;
 mod gl_utils;
 mod gpu_items;
 mod gpu_scatter;
+mod gpu_sea;
 mod gpu_space;
 mod gpu_structures;
 mod gpu_tiles;
@@ -91,6 +92,7 @@ impl SeamoonEngine {
             .map_err(|e| JsValue::from_str(&e))?;
 
         let mut sim = FlightSim::new();
+        sim.sea.simple = renderer.sea.waves.is_none();
         sim.aspect = w as f64 / h as f64;
         let last_stats = RenderStats {
             goal_ready: true,
@@ -291,6 +293,12 @@ impl SeamoonEngine {
 
     pub fn set_quality(&mut self, q: u8) {
         self.renderer.set_quality(q);
+    }
+
+    /// The sea as it was before the waves were worked out from the wind, to compare and for weak cards.
+    pub fn simple_sea(&mut self) -> Result<(), JsValue> {
+        self.sim.sea.simple = true;
+        self.renderer.simple_sea().map_err(|e| JsValue::from_str(&e))
     }
 
     pub fn on_moon(&self) -> bool {
@@ -603,6 +611,7 @@ impl SeamoonEngine {
                 &|p, _, rad, _| if (0.2..0.6).contains(&rad) { life.push_out(p, mc, rad) } else { None },
             );
         } else {
+            self.sim.gale = self.renderer.nature.gale();
             self.sim.step(dt_sec, &self.input);
         }
         self.ride(dt_sec);

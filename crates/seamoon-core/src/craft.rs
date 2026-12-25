@@ -7,7 +7,6 @@ use crate::moon::R_MOON;
 use crate::road_net::SurfaceHit;
 use crate::terrain::R_EARTH;
 use crate::walker::BODY_R;
-use crate::waves;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Craft {
@@ -1044,7 +1043,6 @@ impl FlightSim {
         }
         let in_door = self.boarding.filter(|b| b.inside()).map(|b| b.craft);
         let near = self.player_pos();
-        let trains = waves::trains(self.cam_abs.normalize());
         for p in &mut self.parked {
             let (c, r) = if p.on_moon { (self.moon_center, R_MOON) } else { (DVec3::ZERO, R_EARTH) };
             if p.on_moon != self.on_moon || p.pos(self.moon_center).dist(near) > 2500.0 {
@@ -1070,7 +1068,7 @@ impl FlightSim {
             if k.swims() && !p.on_moon {
                 let depth = -bed(p.rel);
                 if depth > 0.3 {
-                    let sea = |q: DVec3| waves::lift(&trains, q, self.sim_time, depth);
+                    let sea = |q: DVec3| self.sea.lift(q, self.sim_time, depth);
                     let float = sea(p.rel) + k.rest();
                     alt = if alt > float + 0.8 { alt - (12.0 * dt).min(alt - float) } else { alt + (float - alt) * (1.0 - (-4.0 * dt).exp()) };
                     let f = level(p.fwd, up);
@@ -1180,7 +1178,7 @@ impl FlightSim {
         // Whichever of the two is closer, or at speed one would fly right through the Moon
         let other = if self.on_moon { was.len() - R_EARTH } else { was.dist(self.moon_center) - R_MOON };
         let w = Around {
-            on_moon: self.on_moon, moon_center: self.moon_center, time: self.sim_time, sea_up: self.cam_abs.normalize(),
+            on_moon: self.on_moon, moon_center: self.moon_center, time: self.sim_time, sea: &self.sea,
             room: self.hull.above.max(3.0).min(self.clearance_m).min(other.abs().max(100.0)), auto_level: self.auto_level, surface, obstacle,
         };
         if self.hull.kind == Space { self.hull.fly(dt, inp, &w) } else { self.hull.sail(dt, inp, &w) }

@@ -11,6 +11,7 @@ use crate::hop::{Goal, Hop, Start, LOCAL_HOUR_M};
 use crate::structures::{all_structures, Form, StructureWorld};
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::vehicle::{VehicleInput, VehicleState};
+use crate::waves::Sea;
 use crate::cabin::{Carrier, Ride, BUGGY_EYE};
 use crate::craft::{Boarding, Craft, Ease, Parked};
 use crate::hull::HullState;
@@ -289,6 +290,9 @@ pub struct FlightSim {
 
     /// Ship, submarine or spaceship, whichever is in use.
     pub hull: HullState,
+    /// The waves near the camera, and how bad the weather is there (0..1).
+    pub sea: Sea,
+    pub gale: f64,
     /// Vehicles left standing, one of each kind at most.
     pub parked: Vec<Parked>,
     pub(crate) boarding: Option<Boarding>,
@@ -355,6 +359,8 @@ impl FlightSim {
             prev_fwd: DVec3::new(0.0, 0.0, -1.0),
             turn_axis_vel: DVec3::ZERO,
             hull: HullState::default(),
+            sea: Sea::new(DVec3::Z),
+            gale: 0.0,
             parked: Vec::new(),
             boarding: None,
             stopping: None,
@@ -1276,6 +1282,9 @@ impl FlightSim {
             self.chase_spring.shift_origin(shift);
         }
 
+        if !self.on_moon {
+            self.sea.step(dt, self.cam_abs, self.gale);
+        }
         let prev_pos = self.cam_abs;
         let (world, mc) = (self.load_structures(), self.moon_center);
         let on_moon = self.on_moon;

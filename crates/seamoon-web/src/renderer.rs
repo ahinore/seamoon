@@ -24,6 +24,7 @@ use web_sys::{
 
 use crate::atmosphere::AtmosphereLuts;
 use crate::dust::DustParticleSystem;
+use crate::gpu_sea::GpuSea;
 use crate::gl_utils::{
     build_sign_atlas,
     bind_ubo_block, create_empty_vao, init_clip_control, link_program, probe_float_caps,
@@ -190,13 +191,12 @@ pub struct WebGlRenderer {
     sign_atlas: WebGlTexture,
     u_road_offset: Option<WebGlUniformLocation>,
     u_prop_offset: Option<WebGlUniformLocation>,
-    u_sea_wave: Option<WebGlUniformLocation>,
     city_light_ubo: WebGlBuffer,
     city_light_ubo_data: [f32; 132],
 
     sky_prog: WebGlProgram,
     earth_prog: WebGlProgram,
-    sea_prog: WebGlProgram,
+    pub sea: SeaPass,
     moon_prog: WebGlProgram,
     tree_prog: WebGlProgram,
     bldg_prog: WebGlProgram,
@@ -211,7 +211,6 @@ pub struct WebGlRenderer {
     pub nature: crate::nature::Nature,
     falls: crate::falls::Falls,
     space: crate::gpu_space::GpuSpace,
-    u_wake: [Option<WebGlUniformLocation>; 2],
     u_mist: Option<WebGlUniformLocation>,
     u_sky_show: Option<WebGlUniformLocation>,
     u_item_fade: Option<WebGlUniformLocation>,
@@ -229,7 +228,6 @@ pub struct WebGlRenderer {
     u_earth_center: Option<WebGlUniformLocation>,
     u_earth_scale: Option<WebGlUniformLocation>,
     u_earth_morph: Option<WebGlUniformLocation>,
-    u_sea_center: Option<WebGlUniformLocation>,
     u_moon_center: Option<WebGlUniformLocation>,
     u_moon_scale: Option<WebGlUniformLocation>,
     u_moon_morph: Option<WebGlUniformLocation>,
@@ -277,14 +275,55 @@ pub struct WebGlRenderer {
 /// 4096 m origin-mod lattice so phases never jump when the floating origin wraps.
 fn sea_wave_uniforms(sim: &FlightSim, up: DVec3) -> [f32; 32] {
     let mut out = [0.0f32; 32];
-    for (o, (k, omega)) in out.chunks_exact_mut(4).zip(seamoon_core::waves::trains(up)) {
+    for (o, (k, omega)) in out.chunks_exact_mut(4).zip(seamoon_core::waves::simple::trains(up)) {
         let phase = (sim.sim_time * omega).rem_euclid(std::f64::consts::TAU);
         o.copy_from_slice(&[k.x as f32, k.y as f32, k.z as f32, phase as f32]);
     }
     out
 }
 
+/// All that draws the sea.
+pub struct SeaPass {
+    prog: WebGlProgram,
+    center: Option<WebGlUniformLocation>,
+    wave: Option<WebGlUniformLocation>,
+    wake: [Option<WebGlUniformLocation>; 2],
+    plane: Option<WebGlUniformLocation>,
+    at: Option<WebGlUniformLocation>,
+    /// None: a few waves of fixed size.
+    pub waves: Option<GpuSea>,
+}
+
+impl SeaPass {
+    /// `size`: points along the edge of a tile of waves, if the card can work them out.
+    fn new(gl: &GL, size: Option<i32>) -> Result<Self, String> {
+        let waves = size.and_then(|n| GpuSea::new(gl, n).ok());
+        let tiles = waves.is_some();
+        let fewer = format!("const float SEA_FEWER = {:?};\nuniform vec4 uSeaPlane", (f64::from(size.unwrap_or(256)) / 256.0).log2());
+        let prog = link_program(gl, &sea_vs(tiles).replacen("uniform vec4 uSeaPlane", &fewer, 1), &sea_fs(tiles), "sea")?;
+        bind_ubo_block(gl, &prog, "FrameUBO", 0);
+        bind_ubo_block(gl, &prog, "ShadowUBO", 1);
+        gl.use_program(Some(&prog));
+        for (name, unit) in [
+            ("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6),
+            ("uSeaWay", crate::gpu_sea::WAY_UNIT), ("uSeaSlope", crate::gpu_sea::SLOPE_UNIT),
+        ] {
+            gl.uniform1i(gl.get_uniform_location(&prog, name).as_ref(), unit);
+        }
+        let find = |n: &str| gl.get_uniform_location(&prog, n);
+        Ok(Self {
+            center: find("uTileRelCenter"), wave: find("uWave"), wake: [find("uWake"), find("uWakeDir")],
+            plane: find("uSeaPlane"), at: find("uSeaAt"), waves, prog,
+        })
+    }
+}
+
 impl WebGlRenderer {
+    pub fn simple_sea(&mut self) -> Result<(), String> {
+        self.sea = SeaPass::new(&self.gl, None)?;
+        Ok(())
+    }
+
     fn cloud_scale(mobile: bool, quality: u8) -> f32 {
         match (mobile, quality) {
             (true, 0) => 0.24,
@@ -335,7 +374,7 @@ impl WebGlRenderer {
         let e_vs = earth_vs();
         let sky_prog = link_program(&gl, FULLSCREEN_TRI_VS, &sky_stars_fs(), "sky_stars")?;
         let earth_prog = link_program(&gl, &e_vs, &earth_fs(), "earth")?;
-        let sea_prog = link_program(&gl, &sea_vs(), &sea_fs(), "sea")?;
+        let sea = SeaPass::new(&gl, (caps.rgba16f_renderable).then_some(if mobile { 128 } else { 256 }))?;
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
         let tree_prog = link_program(&gl, &tree_vs(), &tree_fs(), "trees")?;
         let bldg_fs_src = building_fs();
@@ -367,13 +406,13 @@ impl WebGlRenderer {
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
-            &sky_prog, &earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog,
+            &sky_prog, &earth_prog, &moon_prog, &tree_prog, &bldg_prog,
             &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &sea_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
         for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog] {
@@ -389,7 +428,6 @@ impl WebGlRenderer {
             }
         };
         set_samplers(&earth_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6), ("uTownMap", 13)]);
-        set_samplers(&sea_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6)]);
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&structure_prog, &[("uShadowMap", 6), ("uSignAtlas", 9)]);
         let structures = crate::gpu_structures::GpuStructures::new(&gl, structure_prog, mobile);
@@ -426,7 +464,6 @@ impl WebGlRenderer {
         let u_earth_center = gl.get_uniform_location(&earth_prog, "uTileRelCenter");
         let u_earth_scale = gl.get_uniform_location(&earth_prog, "uTileScale");
         let u_earth_morph = gl.get_uniform_location(&earth_prog, "uTileMorph");
-        let u_sea_center = gl.get_uniform_location(&sea_prog, "uTileRelCenter");
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
         let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
@@ -441,10 +478,8 @@ impl WebGlRenderer {
         let u_hero_glass_fade = gl.get_uniform_location(&hero_glass_prog, "uHeroFade");
         let u_prop_offset = gl.get_uniform_location(&prop_prog, "uCellOffset");
         let u_road_offset = gl.get_uniform_location(&road_prog, "uCellOffset");
-        let u_sea_wave = gl.get_uniform_location(&sea_prog, "uWave");
         let u_prop_fade = gl.get_uniform_location(&prop_prog, "uFadeRange");
         let u_item_fade = gl.get_uniform_location(&item_prog, "uFadeRange");
-        let u_wake = ["uWake", "uWakeDir"].map(|n| gl.get_uniform_location(&sea_prog, n));
         let u_wild_reach = gl.get_uniform_location(&wild_prog, "uReach");
         let (u_mist, u_sky_show) = (gl.get_uniform_location(&composite_prog, "uMist"), gl.get_uniform_location(&composite_prog, "uSkyShow"));
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
@@ -569,12 +604,11 @@ impl WebGlRenderer {
             sign_atlas,
             u_road_offset,
             u_prop_offset,
-            u_sea_wave,
             city_light_ubo,
             city_light_ubo_data,
             sky_prog,
             earth_prog,
-            sea_prog,
+            sea,
             moon_prog,
             tree_prog,
             bldg_prog,
@@ -590,7 +624,6 @@ impl WebGlRenderer {
             nature,
             falls,
             space,
-            u_wake,
             u_mist,
             u_sky_show,
             structures,
@@ -606,7 +639,6 @@ impl WebGlRenderer {
             u_earth_center,
             u_earth_scale,
             u_earth_morph,
-            u_sea_center,
             u_moon_center,
             u_moon_scale,
             u_moon_morph,
@@ -1046,6 +1078,16 @@ impl WebGlRenderer {
         self.wild.update(gl, sim, &view, &self.towns, &self.scatter, if self.mobile { 0.6 } else { 1.0 }, !in_voyage && !hopping);
         self.nature.update(sim, sun_h_cam as f64, under_roof);
 
+        // The waves of this moment, if any can be told apart
+        if !sim.on_moon && earth_alt_km < 30.0 {
+            let seen = sea_plan.draw_list.iter().any(|(k, _)| {
+                self.sea_gpu.tiles.get(k).is_some_and(|t| t.drawable && view.sees(t.center.sub(sim.origin), t.radius))
+            });
+            if let Some(waves) = self.sea.waves.as_mut().filter(|_| seen) {
+                waves.update(gl, sim, &self.empty_vao);
+            }
+        }
+
         // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(
             gl,
@@ -1332,22 +1374,28 @@ impl WebGlRenderer {
             if underwater_depth > 0.0 {
                 gl.disable(GL::CULL_FACE);
             }
-            gl.use_program(Some(&self.sea_prog));
-            gl.uniform4fv_with_f32_array(self.u_sea_wave.as_ref(), &sea_wave_uniforms(sim, earth_up));
+            gl.use_program(Some(&self.sea.prog));
+            if self.sea.waves.is_some() {
+                let (plane, at) = GpuSea::planes(sim);
+                gl.uniform4fv_with_f32_array(self.sea.plane.as_ref(), &plane);
+                gl.uniform2fv_with_f32_array(self.sea.at.as_ref(), &at);
+            } else {
+                gl.uniform4fv_with_f32_array(self.sea.wave.as_ref(), &sea_wave_uniforms(sim, earth_up));
+            }
             {
                 let h = &sim.hull;
                 let sails = sim.craft().is_some_and(|c| c.swims()) && h.afloat && h.alt > -2.5;
                 let (p, d) = (h.pos_abs.sub(sim.origin).to_f32(), h.fwd().to_f32());
                 let speed = if sails { h.speed_mps.max(0.0) } else { 0.0 };
-                gl.uniform4f(self.u_wake[0].as_ref(), p[0], p[1], p[2], speed as f32);
-                gl.uniform4f(self.u_wake[1].as_ref(), d[0], d[1], d[2], (h.turn / speed.max(3.0)) as f32);
+                gl.uniform4f(self.sea.wake[0].as_ref(), p[0], p[1], p[2], speed as f32);
+                gl.uniform4f(self.sea.wake[1].as_ref(), d[0], d[1], d[2], (h.turn / speed.max(3.0)) as f32);
             }
             for &(key, _) in &sea_plan.draw_list {
                 if let Some(tile) = self.sea_gpu.tiles.get(&key) {
                     if !tile.drawable { continue; }
                     let rel = tile.center.sub(sim.origin);
                     if !view.sees(rel, tile.radius) { continue; }
-                    gl.uniform3f(self.u_sea_center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                    gl.uniform3f(self.sea.center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                     gl.bind_vertex_array(Some(&tile.vao));
                     gl.draw_elements_with_i32(GL::TRIANGLES, self.sea_gpu.index_count, GL::UNSIGNED_SHORT, 0);
                     sea_drawn += 1;

@@ -3,7 +3,6 @@
 use seamoon_core::biome::{warmth, Biome, Site};
 use seamoon_core::flight::FlightSim;
 use seamoon_core::math::{smoothstep, DVec3};
-use seamoon_core::noise::grad_fbm3;
 use seamoon_core::terrain::R_EARTH;
 use seamoon_core::wild::{live_volcano, site_at};
 use web_sys::{WebGl2RenderingContext as GL, WebGlProgram, WebGlUniformLocation, WebGlVertexArrayObject};
@@ -60,10 +59,9 @@ impl Nature {
         &self.prog
     }
 
-    /// How bad the weather is here and now, 0..1, drifting over the globe.
-    fn storm(d: DVec3, t: f64) -> f64 {
-        let k = 7.0;
-        smoothstep(0.10, 0.30, grad_fbm3(d.x * k + t * 0.0011, d.y * k, d.z * k - t * 0.0008, 7717, 3, 0.0, 0.0))
+    /// How hard it blows, 0..1.
+    pub fn gale(&self) -> f64 {
+        self.now[0].max(self.now[1]).max(self.now[2])
     }
 
     pub fn update(&mut self, sim: &FlightSim, sun_h: f64, under_roof: bool) {
@@ -88,7 +86,7 @@ impl Nature {
         let Some((_, s, b)) = self.site.as_ref() else { return };
         let (b, warm) = (*b, warmth(d.y, s.h.max(0.0)));
         let night = 1.0 - smoothstep(-0.12, 0.02, sun_h);
-        let bad = Self::storm(d, sim.sim_time);
+        let bad = seamoon_core::wind::storm(d, sim.sim_time);
         let dry = matches!(b, Biome::Dunes | Biome::Badlands | Biome::SaltPan | Biome::Savanna | Biome::Steppe);
         let cold = smoothstep(0.24, 0.16, warm);
         let (mut rain, mut snow, mut sand, mut fog) = (0.0, 0.0, 0.0, 0.0);

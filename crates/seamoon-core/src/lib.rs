@@ -56,5 +56,6 @@ pub mod craft;
 pub mod craft_mesh;
 pub mod hull;
 pub mod waves;
+pub mod wind;
 pub mod wonders;
 pub mod aero;

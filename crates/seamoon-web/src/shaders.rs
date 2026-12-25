@@ -1472,15 +1472,43 @@ float swashUp(vec3 p, float t) {
 }
 "#;
 
-pub fn sea_vs() -> String {
+/// The tiles of `gpu_sea.rs`. Numbers as in `waves.rs`.
+const SEA_TILES_GLSL: &str = r#"
+#ifdef SEA_TILES
+precision highp sampler2DArray;
+uniform sampler2DArray uSeaWay;
+uniform sampler2DArray uSeaSlope;
+uniform vec4 uSeaPlane[4]; // downwind, share; to its right, wind (m/s) and storm (0..1)
+uniform vec2 uSeaAt[6];
+const vec3 SEA_TILE_M = vec3(503.0, 83.0, 13.0);
+
+vec3 seaGrown(float depth, float river) {
+  float d = max(depth, 0.0);
+  vec3 open = vec3(0.45 + 0.55 * smoothstep(5.0, 80.0, d), vec2(0.7 + 0.3 * smoothstep(3.0, 40.0, d)));
+  return min(open * (1.0 + 0.35 * exp(-d / vec3(6.0, 0.7, 0.1))), vec3(d * 0.15)) * (1.0 - 0.85 * river);
+}
+
+vec3 seaSpot(int plane, int tile, vec3 p) {
+  vec2 q = vec2(dot(p, uSeaPlane[plane * 2].xyz), dot(p, uSeaPlane[plane * 2 + 1].xyz));
+  return vec3(q / SEA_TILE_M[tile] + uSeaAt[plane * 3 + tile], float(tile));
+}
+#endif
+"#;
+
+fn sea_head(tiles: bool) -> &'static str {
+    if tiles { "#version 300 es\n#define SEA_TILES\n" } else { "#version 300 es\n" }
+}
+
+pub fn sea_vs(tiles: bool) -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n\
+        "{}precision highp float;\n\
          layout(location = 0) in vec3 aPos;\n\
          layout(location = 1) in vec3 aNormal;\n\
          layout(location = 2) in vec2 aDepth;\n\
-         {FRAME_UBO_GLSL}\n{PERIODIC_NOISE_GLSL}\n{SEA_WAVE_GLSL}\n\
+         {FRAME_UBO_GLSL}\n{PERIODIC_NOISE_GLSL}\n{SEA_WAVE_GLSL}\n{SEA_TILES_GLSL}\n\
          uniform vec3 uTileRelCenter;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout float vDepth;\nout float vRiver;\nout float vPxPerM;\nout vec3 vBase;\nout float vLift;\n{}",
+        sea_head(tiles),
         r#"
 void main() {
   vec3 base = aPos + uTileRelCenter;
@@ -1488,6 +1516,32 @@ void main() {
   float dist = distance(uCamPosAlt.xyz, base);
   vec3 dp = base + uOriginModMobile.xyz;
   float lift = 0.0;
+#ifdef SEA_TILES
+  if (dist < 9000.0) {
+    vec3 grown = seaGrown(aDepth.x, aDepth.y);
+    vec3 way = vec3(0.0);
+    // No waves shorter than the mesh can carry
+    float step = max(4.2, dist * 0.045);
+    for (int c = 0; c < 2; c++) {
+      float lod = log2(step * 0.7 * 256.0 / SEA_TILE_M[c]) + SEA_FEWER;
+      if (lod > 7.0) continue;
+      for (int p = 0; p < 2; p++) {
+        float share = uSeaPlane[p * 2].w;
+        if (share <= 0.0) continue;
+        vec3 w = textureLod(uSeaWay, seaSpot(p, c, base), max(lod, 0.0)).xyz * (share * grown[c]);
+        way += uSeaPlane[p * 2].xyz * w.x + uSeaPlane[p * 2 + 1].xyz * w.z;
+        lift += w.y;
+      }
+    }
+    way -= aNormal * dot(way, aNormal);
+    float nearShore = (1.0 - smoothstep(0.4, 2.6, aDepth.x)) * (1.0 - aDepth.y);
+    if (nearShore > 0.0) lift += swashUp(dp, uPlanetUpTime.w) * nearShore * (1.0 - smoothstep(260.0, 500.0, dist));
+    // The eye is either above the water or under it, never inside a crest
+    float eye = uCamPosAlt.w * 1000.0, close = 1.0 - smoothstep(6.0, 28.0, dist);
+    if (close > 0.0 && abs(eye) < 8.0) lift = mix(lift, (eye > 0.0) ? min(lift, eye - 0.7) : max(lift, eye + 0.6), close);
+    wPos += aNormal * lift + way;
+  }
+#else
   if (dist < 520.0) {
     vec3 side = vec3(0.0);
     for (int i = 0; i < 5; i++) {
@@ -1504,6 +1558,7 @@ void main() {
     if (nearShore > 0.0) lift += swashUp(dp, uPlanetUpTime.w) * nearShore * (1.0 - smoothstep(260.0, 500.0, dist));
     wPos += aNormal * lift + side;
   }
+#endif
   vWorld = wPos;
   vBase = base;
   vLift = lift;
@@ -1517,16 +1572,17 @@ void main() {
     )
 }
 
-pub fn sea_fs() -> String {
+pub fn sea_fs(tiles: bool) -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+        "{}precision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
          uniform vec4 uWake;\nuniform vec4 uWakeDir;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin float vDepth;\nin float vRiver;\nin float vPxPerM;\nin vec3 vBase;\nin float vLift;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{RIVER_WATER_GLSL}\n{SEA_WAVE_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{RIVER_WATER_GLSL}\n{SEA_WAVE_GLSL}\n{SEA_TILES_GLSL}\n{}",
+        sea_head(tiles),
         r#"
 void main() {
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
@@ -1569,6 +1625,41 @@ void main() {
   float unresolvedVar = 0.25;
   float crestFoam = 0.0;
 
+#ifdef SEA_TILES
+  float wind = uSeaPlane[1].w;
+  vec3 g = vec3(0.0);
+  float bumps = 0.0, ripple = 0.0;
+  {
+    vec3 foam = vec3(0.0);
+    // Gusts
+    if (wMacro > 0.001) windPatch = mix(0.5, smoothstep(0.24, 0.76, pNoise3Grad(detailP * (1.0 / 256.0) + uSeaPlane[0].xyz * (timeSec * 0.02), 16.0).x), wMacro);
+    vec3 grown = seaGrown(vDepth, vRiver) * mix(0.82, 1.18, windPatch);
+    for (int c = 0; c < 3; c++) {
+      for (int p = 0; p < 2; p++) {
+        float share = uSeaPlane[p * 2].w;
+        if (share <= 0.0) continue;
+        vec4 s = texture(uSeaSlope, seaSpot(p, c, vBase));
+        float a = share * grown[c];
+        g += (uSeaPlane[p * 2].xyz * s.x + uSeaPlane[p * 2 + 1].xyz * s.y) * a;
+        bumps += max(s.z - dot(s.xy, s.xy), 0.0) * a * a;
+        foam[c] += s.w * a;
+        if (c == 2) ripple += (s.x + s.y) * share;
+      }
+    }
+    float near = 1.0 - smoothstep(500.0, 1600.0, distance(uCamPosAlt.xyz, vWorld));
+    g -= N0 * dot(g, N0);
+    N = normalize(N0 - g);
+    // What we see never faces away from us
+    N = normalize(N + V * max(0.04 - dot(N, V), 0.0));
+    // Ripples too small for the tiles
+    bumps += (0.003 + 0.0025 * wind * mix(0.4, 1.6, windPatch)) * (1.0 - 0.7 * calm);
+    float top = clamp(vLift / (0.12 * wind), -1.0, 1.0) * near;
+    waveCrest = max(top, 0.0) * 0.45;
+    // Short waves break where they ride on the crest of a long one
+    crestFoam = clamp(foam.x + foam.y * (0.55 + 0.75 * top) + foam.z * 0.4 * max(top, 0.0), 0.0, 1.0) * mix(0.15, 1.5, windPatch);
+    crestFoam = min(crestFoam, 1.0);
+  }
+#else
   if (wMacro > 0.001) {
     vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 east = normalize(cross(refA, up));
@@ -1625,6 +1716,7 @@ void main() {
     if (gLen > 0.46) g *= (0.46 / gLen);
     N = normalize(N0 - g * 0.68);
   }
+#endif
 
   float sunH = dot(up, sunDir);
   float planetLit = (atmoRaySphere(roKm, sunDir, ATMO_RE - 0.08).x > 0.0) ? 0.0 : 1.0;
@@ -1664,15 +1756,35 @@ void main() {
   waterCol += vec3(0.02, 0.24, 0.22) * clamp(waveCrest * 1.4, 0.0, 1.0) * (0.35 + 0.65 * backScatter) * sunIrrad * sunVis * 0.55;
 
   float ndv = max(dot(N, V), 0.001);
+#ifdef SEA_TILES
+  // Rough water seen at a low angle: the facets that face us mirror less, and higher sky
+  float sigma = sqrt(bumps);
+  float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0 * exp(-2.69 * sigma)) / (1.0 + 22.7 * pow(sigma, 1.5));
+  vec3 R = normalize(reflect(-V, N) + up * (1.3 * sigma * (1.0 - ndv)));
+#else
   float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
   vec3 R = reflect(-V, N);
+#endif
   if (dot(R, up) < 0.02) R = normalize(R + up * (0.02 - dot(R, up)));
   vec3 envRefl = (camAltKm < 90.0) ? textureLod(uSkyViewLut, skyDirToUv(R, camUp, sunDir), 0.0).rgb : skyMs * 0.42;
+#ifdef SEA_TILES
+  if (uFlags.y > 0.5 && camAltKm < 1.0) {
+    // The clouds are mirrored too
+    vec3 pKm = roKm + R * min(1.9 / max(dot(R, up), 0.05), 30.0);
+    float cov = smoothstep(0.42, 0.72, pNoise3Grad(kOctRot * (pKm * 0.24) + vec3(timeSec * 0.012, 0.0, timeSec * 0.007), 128.0).x + 0.3 * uSeaPlane[3].w) * (1.0 - smoothstep(0.5, 1.0, camAltKm));
+    vec3 cloudy = vec3(0.97, 0.99, 1.03) * (dot(sunIrrad, vec3(0.3, 0.5, 0.2)) * (0.10 + 0.25 * pow(max(dot(R, sunDir), 0.0), 4.0)) + dot(skyMs, vec3(0.3, 0.5, 0.2)) * 0.42);
+    envRefl = mix(envRefl, cloudy, cov * 0.85);
+  }
+#endif
 
-  float rough = clamp(0.065 + unresolvedVar * 0.24 + windPatch * 0.04, 0.05, 0.48);
   vec3 H = normalize(sunDir + V);
   float ndh = max(dot(N, H), 0.0);
+#ifdef SEA_TILES
+  float a2 = clamp(bumps, 0.0008, 0.2);
+#else
+  float rough = clamp(0.065 + unresolvedVar * 0.24 + windPatch * 0.04, 0.05, 0.48);
   float a2 = rough * rough * rough * rough;
+#endif
   float denom = ndh * ndh * (a2 - 1.0) + 1.0;
   float D = a2 / max(ATMO_PI * denom * denom, 1e-5);
   vec3 sunGlitter = sunIrrad * D * fresnel * ndl * sunVis * 0.26;
@@ -1722,15 +1834,24 @@ void main() {
       crestFoam = max(crestFoam, churn * 0.5);
     }
   }
+  float broken = crestFoam;
   if (crestFoam > 0.01) {
     float cn = pNoise3Grad(detailP * (1.0 / 4.0) + vec3(timeSec * 0.07), 1024.0).x * 0.6 + pNoise3Grad(detailP * 1.0, 4096.0).x * 0.4;
+#ifdef SEA_TILES
+    // Dense where it has just broken, then lace, then streaks
+    float lace = smoothstep(0.66 - 0.49 * crestFoam, 0.97 - 0.48 * crestFoam, cn + ripple * 1.8) * smoothstep(0.0, 0.25, crestFoam);
+    broken = lace;
+    vec3 froth = foamLit * mix(vec3(0.60, 0.72, 0.76), vec3(1.0), lace);
+    col = mix(col, froth, mix(lace, crestFoam * 0.7, smoothstep(0.7, 3.5, pxFoot)) * 0.92);
+#else
     col = mix(col, foamLit, crestFoam * smoothstep(0.44, 0.72, cn) * 0.80);
+#endif
   }
 
   float nightSea = 1.0 - smoothstep(-0.10, 0.02, sunH);
   if (nightSea > 0.01 && seaWarm > 0.6) {
     // Sea sparkle: plankton lights up where the water breaks
-    float stir = clamp(crestFoam + ((vDepth < 4.0) ? (1.0 - smoothstep(0.2, 3.5, vDepth)) * shoreVis * 0.7 : 0.0), 0.0, 1.0);
+    float stir = clamp(broken + ((vDepth < 4.0) ? (1.0 - smoothstep(0.2, 3.5, vDepth)) * shoreVis * 0.7 : 0.0), 0.0, 1.0);
     col += vec3(0.02, 0.32, 0.55) * stir * nightSea * smoothstep(0.6, 0.72, seaWarm) * (0.25 + 0.75 * windPatch);
   }
   // Pack ice: floes with leads between them, closing up towards the pole
@@ -1761,7 +1882,7 @@ void main() {
   }
 
   // At the waterline this is exactly the river the terrain draws; it dissolves into the sea over the deepening channel
-  float mixN = (wMacro > 0.001) ? pNoise3Grad(detailP * (1.0 / 64.0), 64.0).x - 0.5 : 0.0;
+  float mixN = (wMacro > 0.001 && calm > 0.0) ? pNoise3Grad(detailP * (1.0 / 64.0), 64.0).x - 0.5 : 0.0;
   float plume = calm * (1.0 - smoothstep(6.0, 58.0, sea + mixN * 14.0 * smoothstep(0.5, 6.0, sea)));
   if (plume > 0.005) {
     // Same ripple fade as the terrain uses for its rivers

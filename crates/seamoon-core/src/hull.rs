@@ -6,7 +6,7 @@ use crate::math::{DQuat, DVec3};
 use crate::moon::R_MOON;
 use crate::road_net::SurfaceHit;
 use crate::terrain::{terrain_height, R_EARTH};
-use crate::waves;
+use crate::waves::Sea;
 
 /// Water a ship and a submarine need under them.
 pub const SHIP_DEPTH: f64 = 1.1;
@@ -25,8 +25,7 @@ pub struct Around<'a, FS, FO> {
     pub on_moon: bool,
     pub moon_center: DVec3,
     pub time: f64,
-    /// Zenith the swell is reckoned from: that of the camera.
-    pub sea_up: DVec3,
+    pub sea: &'a Sea,
     /// Room to manoeuvre: distance to the nearest ground, station or planet.
     pub room: f64,
     pub auto_level: bool,
@@ -194,8 +193,7 @@ impl HullState {
         }
 
         let bed_h = if w.on_moon { (w.surface)(p, self.alt).height_m } else { bed(p) };
-        let trains = waves::trains(w.sea_up);
-        let sea = |q: DVec3| waves::lift(&trains, q, w.time, -bed_h);
+        let sea = |q: DVec3| w.sea.lift(q, w.time, -bed_h);
         let water = if bed_h < 0.0 && !w.on_moon { sea(p) } else { (w.surface)(p, self.alt).height_m };
         let float = water + self.kind.rest();
         let was_up = self.v_up;
