@@ -8,6 +8,7 @@ fn air_glsl() -> String {
     format!(
         "uniform highp sampler3D uCloudAir; // surplus of water: the state before and the one to come\n\
          uniform highp sampler3D uCloudGrain; // billows, coarse and fine\n\
+         uniform highp sampler2D uCloudWet; // `airWeather` over the land around the eye\n\
          const float AIR_KM = {:?};\nconst float AIR_LOW = {:?};\nconst float AIR_TALL = {:?};\nconst float AIR_SPAN = {:?};\n{}",
         N as f64 * DX * 0.001,
         FIRST as f64 * DZ * 0.001,
@@ -16,22 +17,16 @@ fn air_glsl() -> String {
         r#"
 const float CLOUD_LOW = 1.40;
 const float CLOUD_TOP = 4.90;
+const float WET_KM = 262.0;
+// Every pattern repeats within the box, so that nothing jumps where the box begins anew
+const float BEND_KM = AIR_KM / 9.0;
+const float GRAIN_KM = AIR_KM / 3.0;
+const float FINE_KM = AIR_KM / 21.0;
 
 vec2 airPlace(vec3 pKm) { return vec2(dot(pKm, uAirX.xyz) + uAirX.w, dot(pKm, uAirZ.xyz) + uAirZ.w); }
 
-// More water where great weather systems lie (the same that are seen from orbit), and where it rains around the eye
-float airWeather(vec3 pKm) {
-  vec3 up = normalize(pKm);
-  float a = uPlanetUpTime.w * 0.00018, ca = cos(a), sa = sin(a);
-  vec3 p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
-  float lat = abs(p.y);
-  float belt = 0.72 + 0.40 * exp(-pow((lat - 0.56) / 0.24, 2.0)) + 0.36 * exp(-pow(lat / 0.14, 2.0)) - 0.28 * exp(-pow((lat - 0.30) / 0.11, 2.0));
-  vec4 n1 = pNoise3Grad(kOctRot * p * 6.5, 128.0);
-  float n2 = pNoise3Grad(kOctRot * (kOctRot * p + n1.yzw * 0.02) * 15.0 + vec3(3.2, 7.8, 1.4), 256.0).x;
-  float n3 = pNoise3Grad(kOctRot * p * 260.0, 1024.0).x;
-  float low = (n1.x * 0.42 + n2 * 0.26 + 0.16) * belt;
-  return mix(-0.10, 0.36, smoothstep(0.36, 0.64, low)) + (n3 - 0.5) * 0.30 + uAirInfo.y;
-}
+// More or less water in the air at `m`, km from the eye along the axes of the box
+float airWet(vec2 m) { return textureLod(uCloudWet, m / (2.0 * WET_KM) + 0.5, 0.0).r - 0.5 + uAirInfo.y; }
 
 // Surplus in g/kg at `at` = place on the box and height above the sea, km
 float airSurplus(vec3 at, float lod) {
@@ -47,18 +42,41 @@ float airThick(float s, float h) {
     )
 }
 
+/// More water where great weather systems lie (the same that are seen from orbit). Drawn over the land around the eye, so
+/// that every place has its own amount, whichever way it is looked at.
+pub fn cloud_wet_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nlayout(location = 0) out vec4 oCol;\n{FRAME_UBO_GLSL}\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+        r#"
+void main() {
+  vec2 m = (vUv * 2.0 - 1.0) * 262.0;
+  vec3 up = normalize(uPlanetUpTime.xyz * sqrt(ATMO_RE * ATMO_RE - dot(m, m)) + uAirX.xyz * m.x + uAirZ.xyz * m.y);
+  float a = uPlanetUpTime.w * CLOUD_DRIFT, ca = cos(a), sa = sin(a);
+  vec3 p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
+  float lat = abs(p.y);
+  float belt = 0.72 + 0.40 * exp(-pow((lat - 0.56) / 0.24, 2.0)) + 0.36 * exp(-pow(lat / 0.14, 2.0)) - 0.28 * exp(-pow((lat - 0.30) / 0.11, 2.0));
+  vec4 n1 = pNoise3Grad(kOctRot * p * 6.5, 128.0);
+  float n2 = pNoise3Grad(kOctRot * (kOctRot * p + n1.yzw * 0.02) * 15.0 + vec3(3.2, 7.8, 1.4), 256.0).x;
+  float n3 = pNoise3Grad(kOctRot * p * 260.0, 1024.0).x;
+  float low = (n1.x * 0.42 + n2 * 0.26 + 0.16) * belt;
+  oCol = vec4(mix(-0.10, 0.36, smoothstep(0.36, 0.64, low)) + (n3 - 0.5) * 0.30 + 0.5, 0.0, 0.0, 1.0);
+}
+"#
+    )
+}
+
 /// The clouds as the sun sees them, on the level of their bases around the eye: light that comes through, and what an
 /// eye below would see of them.
 pub fn cloud_map_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nlayout(location = 0) out vec4 oCol;\n{FRAME_UBO_GLSL}\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}\n{}",
+        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nlayout(location = 0) out vec4 oCol;\n{FRAME_UBO_GLSL}\n{ATMO_COMMON_GLSL}\n{}\n{}",
         air_glsl(),
         r#"
 void main() {
   vec3 up = uPlanetUpTime.xyz, sun = uSunDirInt.xyz;
   vec2 m = (vUv * 2.0 - 1.0) * CLOUD_MAP_KM;
   vec3 base = up * (ATMO_RE + CLOUD_MAP_H) + uAirX.xyz * m.x + uAirZ.xyz * m.y;
-  float w = airWeather(base);
+  float w = airWet(m);
   vec2 at = airPlace(base);
   float mu = max(dot(up, sun), 0.12);
   vec2 lean = vec2(dot(sun, uAirX.xyz), dot(sun, uAirZ.xyz)) / mu;
@@ -91,23 +109,32 @@ vec3 aerial(float slice, float row) {
   return textureLod(uAerialTex, uv, 0.0).rgb;
 }
 
+// Turned by whole numbers, so that the patterns still repeat within the box, but not in line with it
+const float FINE_MEAN = 0.551;
+const mat3 GRAIN_TURN = mat3(3.0, -4.0, 0.0, 4.0, 3.0, 0.0, 0.0, 0.0, 5.0);
+const mat3 FINE_TURN = mat3(1.0, 2.0, 2.0, 2.0, 1.0, -2.0, 2.0, -2.0, 1.0);
+
 // The box is bent a little, so that its cells do not show
 vec3 bent(vec3 at) {
-  vec2 b = textureLod(uCloudGrain, vec3(at.y, at.z * 1.1 - uAirInfo.z, at.x) / 6.1, 0.0).rg - 0.5;
+  vec2 b = textureLod(uCloudGrain, vec3(at.y, at.z * 1.1 - uAirInfo.z, at.x) / BEND_KM, 0.0).rg - 0.5;
   return at + vec3(b * 0.9, b.x * 0.35 * smoothstep(CLOUD_LOW, CLOUD_LOW + 0.55, at.z));
 }
 
-// Surplus with the billows that the box is too coarse for. `off` is what bending has moved
-float billowed(vec3 at, vec3 off, float w, float lod, float fine) {
+// Adds the billows that the box is too coarse for to a surplus of `s`. `off` is what bending has moved
+float billows(float s, vec3 at, vec3 off, float lod, float fine) {
   vec3 q = vec3(at.xy, at.z * 1.1 - uAirInfo.z);
   float calm = smoothstep(CLOUD_LOW, CLOUD_LOW + 0.55, at.z);
-  float s = airSurplus(at + off, 0.0) + w;
   // Billows belong to rising air; the clear air between has none
   float live = smoothstep(-0.55, 0.25, s);
-  s += (textureLod(uCloudGrain, q / 3.1, lod).r - 0.70) * mix(0.8, 2.3, calm) * live;
-  if (fine > 0.0 && s > -0.4) s += (textureLod(uCloudGrain, kOctRot * q / 0.83, 0.0).g - 0.62) * 0.95 * fine * live * mix(0.4, 1.0, calm);
+  s += (textureLod(uCloudGrain, GRAIN_TURN * (q + vec3(off.xy * 1.6, 0.0)) / GRAIN_KM, lod).r - 0.70) * mix(0.8, 2.3, calm) * live;
+  // Where they are too small to be seen their mean takes their place: clouds must not swell with distance
+  if (s > -0.4) {
+    float g = fine > 0.0 ? mix(FINE_MEAN, textureLod(uCloudGrain, FINE_TURN * q / FINE_KM, 0.0).g, fine) : FINE_MEAN;
+    s += (g - 0.62) * 0.95 * live * mix(0.4, 1.0, calm);
+  }
   return s;
 }
+float billowed(vec3 at, vec3 off, float w, float lod, float fine) { return billows(airSurplus(at + off, 0.0) + w, at, off, lod, fine); }
 
 @TAPS@
 void main() {
@@ -134,36 +161,36 @@ void main() {
     if (camAltKm < CLOUD_LOW) { t0 = max(low.y, 0.0); t1 = top.y; }
     else if (camAltKm <= CLOUD_TOP) { t0 = 0.0; t1 = low.x > 0.0 ? min(low.x, top.y) : top.y; }
     else { t0 = max(top.x, 0.0); t1 = low.x > 0.0 ? low.x : top.y; }
-    t1 = min(t1, min(tScene, min(t0 + 70.0, 170.0 + camAltKm)));
+    t1 = min(t1, min(tScene, 150.0 + camAltKm));
   }
   vec3 light = vec3(0.0);
   float trans = 1.0, far = 0.0, weight = 0.0;
   if (t1 > t0) {
-    vec3 upFar = normalize(ro + rd * t1);
-    float w0 = airWeather(ro + rd * t0), w1 = airWeather(ro + rd * t1);
     float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + uMarch.y * 0.61803399);
     // Along the ray the box coordinates run straight; only the height bends
     vec2 at0 = airPlace(ro), dir = vec2(dot(rd, uAirX.xyz), dot(rd, uAirZ.xyz));
     vec3 lean = vec3(dot(sunDir, uAirX.xyz), dot(sunDir, uAirZ.xyz), 0.0);
     float t = t0, last = 0.0;
-    float grow = 1.0 / uMarch.x, since = 1.0;
+    float grow = 1.0 / uMarch.x, since = 1.0, spent = 0.0;
     vec3 S = vec3(0.0);
     t += jit * max(0.05, t0 * 0.012);
-    for (int i = 0; i < 160; i++) {
-      if (float(i) >= uMarch.x || t > t1 || trans < 0.015) break;
+    for (int i = 0; i < 360; i++) {
+      if (spent >= uMarch.x || t > t1 || trans < 0.015) break;
       vec3 p = ro + rd * t;
       float r = length(p), h = r - ATMO_RE;
       vec3 at = vec3(at0 + dir * t, h);
-      float fine = uMarch.z * (1.0 - smoothstep(8.0, 24.0, t));
+      float fine = uMarch.z * (1.0 - smoothstep(14.0, 44.0, t));
       float unit = max(0.050, t * 0.0095) * 90.0 * grow;
-      float w = mix(w0, w1, clamp((t - t0) / max(t1 - t0, 0.01), 0.0, 1.0));
-      float s = airSurplus(at, 1.0) + w;
-      // Billows add at most a quarter of a gram here
-      if (s < -0.24) { t += max(unit * 1.6, min((-s - 0.12) * 0.9, 1.0)); continue; }
+      float w = airWet(dir * t);
       vec3 off = bent(at) - at;
-      s = billowed(at, off, w, t * 0.05, fine);
+      float s = airSurplus(at + off, 0.0) + w;
+      // Too dry for billows. A look at clear air costs little, and must not use up
+      // the steps for clouds behind it
+      if (s < -0.34) { t += max(unit * 2.2, min((-s - 0.22) * 1.2, max(1.0, t * 0.025))); spent += 0.3; continue; }
+      spent += 1.0;
+      s = billows(s, at, off, min(t * 0.02, 1.6), fine);
       float ext = airThick(s, h);
-      if (ext <= 0.0) { t += max(unit * 0.8, min(-s * 0.25, 0.20)); continue; }
+      if (ext <= 0.0) { t += max(unit * 1.4, min(-s * 0.45, 0.30)); spent -= 0.6; continue; }
       float dt = unit * mix(1.5, 0.8, trans);
       lean.z = dot(p / r, sunDir);
       // The eye takes sunlit clouds for brighter than they are

@@ -30,6 +30,7 @@ pub fn compile_shader(gl: &GL, shader_type: u32, src: &str, label: &str) -> Resu
 pub const CLOUD_MAP_UNIT: i32 = 24;
 pub const CLOUD_AIR_UNIT: i32 = 25;
 pub const CLOUD_GRAIN_UNIT: i32 = 26;
+pub const CLOUD_WET_UNIT: i32 = 27;
 
 pub fn link_program(gl: &GL, vs_src: &str, fs_src: &str, label: &str) -> Result<WebGlProgram, String> {
     let vs = compile_shader(gl, GL::VERTEX_SHADER, vs_src, &format!("{label}.vs"))?;
@@ -48,7 +49,7 @@ pub fn link_program(gl: &GL, vs_src: &str, fs_src: &str, label: &str) -> Result<
         .unwrap_or(false)
     {
         // These keep a unit of their own in every program
-        for (name, unit) in [("uCloudMap", CLOUD_MAP_UNIT), ("uCloudAir", CLOUD_AIR_UNIT), ("uCloudGrain", CLOUD_GRAIN_UNIT)] {
+        for (name, unit) in [("uCloudMap", CLOUD_MAP_UNIT), ("uCloudAir", CLOUD_AIR_UNIT), ("uCloudGrain", CLOUD_GRAIN_UNIT), ("uCloudWet", CLOUD_WET_UNIT)] {
             if let Some(at) = gl.get_uniform_location(&prog, name) {
                 gl.use_program(Some(&prog));
                 gl.uniform1i(Some(&at), unit);

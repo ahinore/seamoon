@@ -346,8 +346,11 @@ float cumulusBase(vec3 pKm, float timeSec) {
   return c0.x * 0.64 + c1 * 0.36;
 }
 
+// Turn of the weather around the globe per second, some 50 m/s
+const float CLOUD_DRIFT = 0.000008;
+
 float evalOrbitalCloudCover(vec3 up, float timeSec) {
-  float a = timeSec * 0.00018;
+  float a = timeSec * CLOUD_DRIFT;
   float ca = cos(a), sa = sin(a);
   vec3 p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
   float lat = abs(p.y);

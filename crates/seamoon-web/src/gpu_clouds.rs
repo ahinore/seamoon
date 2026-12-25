@@ -8,11 +8,12 @@ use seamoon_core::terrain::R_EARTH;
 use seamoon_core::wind;
 use web_sys::{WebGl2RenderingContext as GL, WebGlFramebuffer, WebGlProgram, WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject};
 
-use crate::cloud_shaders::{cloud_blend_fs, cloud_map_fs, cloud_march_fs, light_net_glsl, LIGHT_ROUNDS_GLSL};
-use crate::gl_utils::{bind_ubo_block, link_program, FloatCaps, RgbaRenderTarget, CLOUD_AIR_UNIT, CLOUD_GRAIN_UNIT, CLOUD_MAP_UNIT};
+use crate::cloud_shaders::{cloud_blend_fs, cloud_map_fs, cloud_march_fs, cloud_wet_fs, light_net_glsl, LIGHT_ROUNDS_GLSL};
+use crate::gl_utils::{bind_ubo_block, link_program, FloatCaps, RgbaRenderTarget, CLOUD_AIR_UNIT, CLOUD_GRAIN_UNIT, CLOUD_MAP_UNIT, CLOUD_WET_UNIT};
 use crate::shaders::{old_cloud_map_fs, FULLSCREEN_TRI_VS};
 
 const MAP_SIZE: i32 = 224;
+const WET_SIZE: i32 = 256;
 /// The air moves this much faster than the clock, so that one can see clouds grow.
 const HASTE: f64 = 2.0;
 /// Units that are free while the clouds are drawn: the scene's colour, history and blooms are bound anew after them.
@@ -71,6 +72,8 @@ pub struct Clouds {
     lie: Option<Lie>,
     time: f64,
     map: (WebGlProgram, WebGlFramebuffer, WebGlTexture),
+    /// How much water the weather brings, over the land around the eye.
+    wet: (WebGlProgram, RgbaRenderTarget),
     /// With the quick sum of light and, made when it is first wanted, with the network.
     march: [Option<(WebGlProgram, Option<WebGlUniformLocation>)>; 2],
     blend: WebGlProgram,
@@ -79,6 +82,8 @@ pub struct Clouds {
     flip: usize,
     frame: u32,
     fresh: bool,
+    /// Air and wind stand still, to compare pictures from different places.
+    pub held: bool,
 }
 
 fn volume(gl: &GL, unit: i32, format: u32, size: [i32; 3], tall: u32) -> Result<WebGlTexture, String> {
@@ -115,7 +120,7 @@ fn program(gl: &GL, fs: &str, name: &str, samplers: &[(&str, i32)]) -> Result<We
 }
 
 impl Clouds {
-    pub fn new(gl: &GL) -> Result<Self, String> {
+    pub fn new(gl: &GL, caps: &FloatCaps) -> Result<Self, String> {
         volume(gl, CLOUD_AIR_UNIT, GL::RG8, BOX, GL::CLAMP_TO_EDGE)?;
         volume(gl, CLOUD_GRAIN_UNIT, GL::RG8, [GRAIN as i32; 3], GL::REPEAT)?;
         let tex = gl.create_texture().ok_or("cloud map failed")?;
@@ -129,13 +134,16 @@ impl Clouds {
         gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
         gl.framebuffer_texture_2d(GL::FRAMEBUFFER, GL::COLOR_ATTACHMENT0, GL::TEXTURE_2D, Some(&tex), 0);
         gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        gl.active_texture(GL::TEXTURE0 + CLOUD_WET_UNIT as u32);
+        let wet = RgbaRenderTarget::new(gl, WET_SIZE, WET_SIZE, caps)?;
         gl.active_texture(GL::TEXTURE0);
         let blend = program(gl, &cloud_blend_fs(), "cloud_blend", &[("uNew", NEW_UNIT), ("uFar", FAR_UNIT), ("uOld", OLD_UNIT)])?;
         Ok(Self {
             old: false, states: [Vec::new(), Vec::new()], next: None, asked: false, share: 1.0, grown: 0.0, climb: 0.0, lie: None, time: 0.0,
+            wet: (program(gl, &cloud_wet_fs(), "cloud_wet", &[])?, wet),
             map: (program(gl, &cloud_map_fs(), "cloud_map", &[])?, fbo, tex),
             u_blend: ["uPrevViewProj", "uDeltaOrigin", "uFresh"].map(|n| gl.get_uniform_location(&blend, n)),
-            march: [None, None], blend, picture: None, flip: 0, frame: 0, fresh: true,
+            march: [None, None], blend, picture: None, flip: 0, frame: 0, fresh: true, held: false,
         })
     }
 
@@ -173,7 +181,7 @@ impl Clouds {
     /// frame's uniforms.
     pub fn update(&mut self, gl: &GL, sim: &FlightSim, damp: f64) -> [f32; 12] {
         let up = sim.cam_abs.normalize();
-        let dt = (sim.sim_time - self.time).clamp(0.0, 0.1);
+        let dt = if self.held { 0.0 } else { (sim.sim_time - self.time).clamp(0.0, 0.1) };
         self.time = sim.sim_time;
         let lie = self.lie.get_or_insert_with(|| Lie::new(up));
         lie.follow(up);
@@ -183,7 +191,7 @@ impl Clouds {
         lie.at.1 -= along.dot(lie.z) * speed * dt;
         let side = N as f64 * DX;
         lie.at = (lie.at.0.rem_euclid(side), lie.at.1.rem_euclid(side));
-        self.climb = (self.climb + dt * 0.0011 * HASTE) % (2.3 * 0.47 * 100.0);
+        self.climb = (self.climb + dt * 0.0011 * HASTE) % (N as f64 * DX * 0.001);
 
         self.share += dt * HASTE / STEP_S;
         if self.share >= 1.0 {
@@ -210,6 +218,29 @@ impl Clouds {
             z.x as f32, z.y as f32, z.z as f32, (lie.at.1 * 0.001) as f32,
             self.share as f32, (damp + grow) as f32, self.climb as f32, 0.0,
         ]
+    }
+
+    /// Draws the water that the weather brings for this frame. Goes before the map of light and the clouds.
+    pub fn draw_wet(&self, gl: &GL, vao: &WebGlVertexArrayObject) {
+        if self.old {
+            return;
+        }
+        let (prog, to) = &self.wet;
+        gl.active_texture(GL::TEXTURE0 + CLOUD_WET_UNIT as u32);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&to.fbo));
+        gl.viewport(0, 0, WET_SIZE, WET_SIZE);
+        gl.disable(GL::DEPTH_TEST);
+        gl.disable(GL::CULL_FACE);
+        gl.disable(GL::BLEND);
+        gl.use_program(Some(prog));
+        gl.bind_vertex_array(Some(vao));
+        gl.draw_arrays(GL::TRIANGLES, 0, 3);
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        gl.bind_texture(GL::TEXTURE_2D, Some(&to.color_tex));
+        gl.active_texture(GL::TEXTURE0);
+        gl.enable(GL::DEPTH_TEST);
+        gl.enable(GL::CULL_FACE);
     }
 
     /// Draws the map of light for this frame.

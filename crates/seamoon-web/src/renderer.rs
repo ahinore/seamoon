@@ -341,6 +341,10 @@ impl WebGlRenderer {
         Ok(())
     }
 
+    pub fn hold_clouds(&mut self, on: bool) {
+        self.clouds.held = on;
+    }
+
     /// Clouds as they were before air was simulated.
     pub fn simple_clouds(&mut self) -> Result<(), String> {
         self.clouds.simple(&self.gl)
@@ -568,7 +572,7 @@ impl WebGlRenderer {
         let moon_gpu = GpuTileLayer::new(&gl, BodyKind::Moon, m_res)?;
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
         let trees = crate::gpu_trees::Trees::new(&gl, &scatter.trees, false)?;
-        let clouds = crate::gpu_clouds::Clouds::new(&gl)?;
+        let clouds = crate::gpu_clouds::Clouds::new(&gl, &caps)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
         let towns = Towns::new(&gl, &earth_prog, mobile)?;
         let dust = DustParticleSystem::new(&gl, mobile)?;
@@ -1133,6 +1137,9 @@ impl WebGlRenderer {
         let blow = seamoon_core::wind::speed(here, seamoon_core::wind::storm(here, sim.sim_time));
         self.scatter.wind = [along.x as f32, along.y as f32, along.z as f32, blow as f32];
 
+        if self.clouds_enabled && !sim.on_moon && earth_alt_km < 110.0 {
+            self.clouds.draw_wet(gl, &self.empty_vao);
+        }
         if self.clouds_enabled && !sim.on_moon && earth_alt_km < 48.0 {
             self.clouds.draw_map(gl, &self.empty_vao);
         }

@@ -549,6 +549,11 @@ impl SeamoonEngine {
     }
 
     /// Weather asked for: 0 as it comes, 1 clear, 2 rain, 3 snow, 4 sandstorm, 5 mist.
+    /// For tests: clouds neither drift nor change.
+    pub fn hold_clouds(&mut self, on: bool) {
+        self.renderer.hold_clouds(on);
+    }
+
     pub fn set_weather(&mut self, k: u8) {
         use crate::nature::Wish::*;
         self.renderer.nature.wish = [Auto, Clear, Rain, Snow, Sand, Mist][k.min(5) as usize];
