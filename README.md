@@ -38,7 +38,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1510 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1510 KB` gzipped / ~`4411.5 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1510 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1510 KB` gzipped / ~`4443.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -87,12 +87,12 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `4.17 KB` | `15.05 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `33.48 KB` | `98.66 KB` |
-| `assets/worker-*.js` (background world building) | `5.87 KB` | `18.62 KB` |
-| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.39 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1452.39 KB` | `4255.49 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1510 KB` (`1.47 MB`)** | **`~4411.5 KB` (`4.31 MB`)** |
+| `index.html` (HTML + CSS) | `4.21 KB` | `15.13 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `33.58 KB` | `99.02 KB` |
+| `assets/worker-*.js` (background world building) | `5.80 KB` | `18.62 KB` |
+| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1459.58 KB` | `4286.57 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1510 KB` (`1.48 MB`)** | **`~4443.1 KB` (`4.34 MB`)** |
 
 ---
 
@@ -177,6 +177,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/sights.rs` | The 40 natural sights |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | Courses, currents and boulders of rivers / shallow water worked out around the camera, for rivers and beaches |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | How trees grow / how they answer the wind / pictures of leaves and bark, and drawing trees |
+| `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | Trial forest of splats: making them out of trees / the WebGPU page and its shaders (apart from the simulator) |
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | Convection of the air that clouds come from / drawing the clouds / their shaders |
 | `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | Tool that finds the true light in clouds and teaches it to a small network / its weights |
 | `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | Strength and direction of the wind / the FFT on the GPU that adds up the waves |
@@ -291,6 +292,8 @@ cargo test -p seamoon-core --release
 | Leonardo da Vinci's rule of branches | Commonly known rule (no particular text recorded) | Thickness of a limb from what grows on it | `tree_growth.rs` |
 | [Habel et al. 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | Search summary (paper not read) | Response to wind worked out beforehand; trunk, limbs and twigs bent in that order | `sway.rs`, `shaders.rs` |
 | Kaimal spectrum of turbulent wind | Commonly known formula (no particular text recorded) | Gusts that move the trees | `sway.rs` |
+| [mote](https://github.com/3merillon/mote) (MIT) | README, design notes, some shaders, the running demo | The nearest splat wins by a 64-bit atomic; pages of 256; far away only a first part, drawn larger (the code is our own) | `splats.rs`, `web/splat.wgsl` |
+| Duff et al. 2017 (axes from a normal) | Commonly known formula (paper not read) | Fitting the way of a splat into four bytes | `splats.rs`, `web/splat.wgsl` |
 | [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/) (Charles Grassi) | Whole article | Only the light that reaches each point of a cloud comes from a small 13→16→16→3 network, taught by a path tracer. The choice of inputs, the code and the weights are our own | `cloud_light.rs`, `cloud_net.rs`, `cloud_shaders.rs` |
 | [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | Search summary (paper not read) | The idea of growing clouds from convection on a coarse grid | `convection.rs` |
 | Wrenninge et al. 2013, approximate multiple scattering | Commonly known method (original paper not read) | Rounds of scattering added ever weaker and softer; used on phones and at "Fast" | `cloud_shaders.rs` |

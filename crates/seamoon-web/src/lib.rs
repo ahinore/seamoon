@@ -23,6 +23,7 @@ mod renderer;
 mod shaders;
 mod shadows;
 mod sound;
+mod splat_models;
 mod towns;
 mod tree_impostors;
 

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Seamoon — スプラットの森（試作）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; overflow: hidden; background: #02050b; color: #e8eef8; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #panel { position: fixed; left: 12px; top: 12px; width: 280px; padding: 12px 14px; border: 1px solid rgba(160, 200, 255, 0.24); border-radius: 10px; background: rgba(9, 16, 30, 0.78); }
+  #panel h1 { font-size: 15px; margin-bottom: 6px; }
+  #panel label { display: grid; grid-template-columns: 5em 1fr; align-items: center; margin-top: 6px; }
+  #numbers { margin-top: 10px; white-space: pre-line; font-variant-numeric: tabular-nums; color: #c4d3ea; }
+  #help { margin-top: 8px; color: #a9bcd8; font-size: 12px; }
+  #sorry { position: fixed; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="panel" hidden>
+  <h1>スプラットの森（試作）</h1>
+  <label>太陽<input id="sun" type="range" min="3" max="75" value="38" /></label>
+  <label>風<input id="wind" type="range" min="0" max="16" value="6" /></label>
+  <label>粒の大きさ<input id="grain" type="range" min="0.6" max="3" step="0.1" value="1.8" /></label>
+  <div id="numbers"></div>
+  <div id="help">ドラッグで見回す・WASDで移動・E/Qで上下・Shiftで加速</div>
+</div>
+<div id="sorry" hidden></div>
+<script type="module" src="/web/splat.ts"></script>
+</body>
+</html>

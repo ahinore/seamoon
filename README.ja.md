@@ -38,7 +38,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1510 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1510 KB`／展開後 約 `4411.5 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1510 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1510 KB`／展開後 約 `4443.1 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
 - **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップ（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
@@ -87,12 +87,12 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
-| `index.html`（HTML + CSS） | `4.17 KB` | `15.05 KB` |
-| `assets/index-*.js`（UI・入力・2Dマップ） | `33.48 KB` | `98.66 KB` |
-| `assets/worker-*.js`（バックグラウンド生成） | `5.87 KB` | `18.62 KB` |
-| `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.39 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1452.39 KB` | `4255.49 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1510 KB`（`1.47 MB`）** | **約 `4411.5 KB`（`4.31 MB`）** |
+| `index.html`（HTML + CSS） | `4.21 KB` | `15.13 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js`（UI・入力・2Dマップ） | `33.58 KB` | `99.02 KB` |
+| `assets/worker-*.js`（バックグラウンド生成） | `5.80 KB` | `18.62 KB` |
+| `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1459.58 KB` | `4286.57 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1510 KB`（`1.48 MB`）** | **約 `4443.1 KB`（`4.34 MB`）** |
 
 ---
 
@@ -178,6 +178,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/sights.rs` | 自然の名所40か所 |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | 川筋・流れの向きと速さ・岩／カメラの周りの川と岸の浅水計算 |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | 木の育ち方／風への揺れ方／葉と樹皮の絵と木の描画 |
+| `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | スプラットの森の試作：木から粒を作る／WebGPUのページと描画（本編とは別） |
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | 雲を作る空気の対流／雲の描画の手順／雲のシェーダー |
 | `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | 雲の光の正解を求めて小さなネットに学ばせる道具／その重み |
 | `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | 風の強さと向き／波を合成するGPUのFFT |
@@ -290,6 +291,8 @@ cargo test -p seamoon-core --release
 | ダ・ヴィンチの枝の太さの法則 | 一般に知られた法則（特定の文献は未記録） | 先にある枝の量から枝の太さを決める | `tree_growth.rs` |
 | [Habel ら 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | 検索結果の要約（本文は未読） | 風への応答を先に計算し、幹・枝・小枝の順に曲げる | `sway.rs`、`shaders.rs` |
 | Kaimalの風の乱れのスペクトル | 一般に知られた式（特定の文献は未記録） | 木を揺らす風の強弱 | `sway.rs` |
+| [mote](https://github.com/3merillon/mote)（MIT） | READMEと設計書、シェーダーの一部、公開デモの動作 | 最も手前の粒が勝つ64ビットの原子操作、256個ずつのまとまり、遠いほど先頭の一部だけを大きく描く間引き（コードは自作） | `splats.rs`、`web/splat.wgsl` |
+| Duff ら 2017（法線から2つの軸を作る式） | 一般に知られた式（本文は未読） | 粒の向きを4バイトに収める | `splats.rs`、`web/splat.wgsl` |
 | [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/)（Charles Grassi） | 全文 | 雲の各点に届く光だけを、パストレーサーで学ばせた13→16→16→3の小さなネットに置き換える。入力の中身・コード・重みは独自 | `cloud_light.rs`、`cloud_net.rs`、`cloud_shaders.rs` |
 | [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | 検索結果の要約（本文は未読） | 粗い格子で対流を計算して雲を育てる考え方 | `convection.rs` |
 | Wrenninge ほか 2013 の多重散乱の近似 | 一般に知られた方法（原論文は未読） | 散乱を重ねるたびに弱く・ぼかして足す式。スマホと「Fast」で使用 | `cloud_shaders.rs` |

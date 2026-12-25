@@ -5,6 +5,7 @@ pub mod signs;
 pub mod sky_harbour;
 pub mod space_life;
 pub mod spaceport;
+pub mod splats;
 pub mod noise;
 pub mod terrain;
 pub mod moon;
