@@ -2,7 +2,7 @@
 
 **ブラウザだけで、実物大の地球を歩き、走り、潜り、そのまま月まで飛んでいけるシミュレーター。**
 
-🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 1390 KB）
+🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 1510 KB）
 
 [![SEAMOON 紹介動画（音なし・早回し）](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -38,7 +38,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1390 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1390 KB`／展開後 約 `4144.3 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1510 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1510 KB`／展開後 約 `4411.5 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
 - **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップ（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
@@ -65,7 +65,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 - **離着陸できる宇宙ステーションと月面都市（`sky_harbour.rs` / `structures.rs` / `moon_city.rs`）。** 地球軌道・月への途中・月軌道に 52 基をプロシージャル配置。どれも「星の海の港」で、ガラス屋根の下に滑走路・運河・係留された船・家並みが続きます。くらげ・オウムガイ・灯台と錨・帆船・珊瑚・浮島・睡蓮・水車・三日月など 12 種類の形があり、航路ブイに沿って飛び込み、着陸・再離陸できます。月面には 26 の都市があり、クレーター都市・ドーム都市・縦穴都市・採掘都市・宇宙港の 5 種類です。
 - **宇宙で暮らす人々と旅客船（`habitat.rs` / `space_life.rs` / `spaceport.rs`）。** 月面都市と宇宙ステーションの中には、店・食堂・診療所・ジムなどの建物があり、人々が歩き、働き、ベンチで休み、店を出入りします。空気のない場所では宇宙服を着ます。地球の海沿いの16か所には宇宙港があり、旅客船が時刻どおりに発着して、地球・月・ステーションの間で人を運びます。タラップの前で `O` を押せば自分も乗れて、着いた先の港で歩いて降ります。
 - **小惑星帯・彗星・流れ星（`bodies.rs` / `gpu_space.rs`）。** 月の軌道の外側を小惑星帯が囲み、中へ入ると無数の岩がゆっくり回っています。名前のある小惑星が5つ、尾を引く彗星が3つあり、一覧から選んで訪ねられます。彗星は地球の夜空にも見え、ときどき流れ星も流れます。本物の小惑星帯は火星の外側にありますが、この世界では行ける距離に置いています。
-- **物理ベース大気・ボリューム雲・海・森林＆揺れる3D草地。** Hillaire 2020 多重散乱大気 LUT、3 ローブ Henyey–Greenstein＋モンテカルロ多重散乱の積雲および高層巻雲、多オクターブ海洋波＆海中 Beer–Lambert 光学、針葉樹／広葉樹の 2 階層ブランチ森林（遠景は起動時に立体の木を撮影した画像で最大 `19 km` 先まで連続描画・PROSPECT 葉透過光対応）、1 ドローコールで風になびく 3D 草地を実装しています。
+- **物理ベース大気・ボリューム雲・海・森林＆揺れる3D草地。** Hillaire 2020 多重散乱大気 LUT、対流の計算で育ち小さなニューラルネットで照らす積雲と高層巻雲、多オクターブ海洋波＆海中 Beer–Lambert 光学、針葉樹／広葉樹の 2 階層ブランチ森林（遠景は起動時に立体の木を撮影した画像で最大 `19 km` 先まで連続描画・PROSPECT 葉透過光対応）、1 ドローコールで風になびく 3D 草地を実装しています。
 - **5種類の乗り物と変形（`craft.rs` / `hull.rs`）。** 車・飛行機・船・潜水艦・宇宙船があり、乗ったまま別の乗り物へ変形できます。
   - **呼んで乗る**：歩いているときに乗り物を選ぶと、近くへやって来て、歩み寄ってドアやはしご、タラップから乗り込みます。降りた乗り物はその場に残り、近づいて `O` でまた乗れます。
   - **船と潜水艦**：波に揺られて進み、浅瀬では止まります。潜水艦は海底すれすれまで潜れます。
@@ -83,16 +83,16 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 
 ### ブラウザ読み込みサイズ（実測値）
 
-地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **全5ファイル・約 `1390 KB`** のみです。
+地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **全5ファイル・約 `1510 KB`** のみです。
 
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
-| `index.html`（HTML + CSS） | `4.15 KB` | `15.05 KB` |
-| `assets/index-*.js`（UI・入力・2Dマップ） | `32.64 KB` | `96.78 KB` |
-| `assets/worker-*.js`（バックグラウンド生成） | `5.78 KB` | `18.14 KB` |
-| `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.40 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1337.81 KB` | `3990.57 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1390 KB`（`1.36 MB`）** | **約 `4144.3 KB`（`4.05 MB`）** |
+| `index.html`（HTML + CSS） | `4.17 KB` | `15.05 KB` |
+| `assets/index-*.js`（UI・入力・2Dマップ） | `33.48 KB` | `98.66 KB` |
+| `assets/worker-*.js`（バックグラウンド生成） | `5.87 KB` | `18.62 KB` |
+| `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.39 KB` | `23.73 KB` |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1452.39 KB` | `4255.49 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1510 KB`（`1.47 MB`）** | **約 `4411.5 KB`（`4.31 MB`）** |
 
 ---
 
@@ -157,7 +157,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `?lat=44.365&lon=-120.595&alt=350` | 地球上の指定緯度・経度・高度（m）へスポーン（高度を負にすると海中。`&hdg=`・`&pitch=` も指定可） |
 | `?sunElev=-16` | 初期の太陽高度（度）を指定（負値で夜間都市を確認可能） |
 | `?wx=2` | 天気を指定（`0` おまかせ、`1` 晴れ、`2` 雨、`3` 雪、`4` 砂嵐、`5` 霧） |
-| `?sea=old` / `?river=old` / `?tree=old` | 新しい波／川・滝・岸の水の計算／育つ木を切り、以前の表示や負荷と比べる |
+| `?sea=old` / `?river=old` / `?tree=old` / `?cloud=old` | 新しい波／川・滝・岸の水の計算／育つ木／対流で育つ雲を切り、以前の表示や負荷と比べる |
+| `?cloud=sum` | 雲の光をニューラルネットではなく従来の式で計算する |
 | `?touch=1` / `?touch=0` | スマホ用タッチ UI の強制 ON / OFF |
 | `?revz=0` | Forward-Z パスを強制（iOS Safari フォールバック検証用） |
 | `?profile=0` | ローカル環境向けフレーム・プロファイラの無効化 |
@@ -177,6 +178,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/sights.rs` | 自然の名所40か所 |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | 川筋・流れの向きと速さ・岩／カメラの周りの川と岸の浅水計算 |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | 木の育ち方／風への揺れ方／葉と樹皮の絵と木の描画 |
+| `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | 雲を作る空気の対流／雲の描画の手順／雲のシェーダー |
+| `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | 雲の光の正解を求めて小さなネットに学ばせる道具／その重み |
 | `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | 風の強さと向き／波を合成するGPUのFFT |
 | `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | 大渓谷と大瀑布の地形／落ちる水の描画 |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | 乗り物の呼び出し・乗り降り・変形／船・潜水艦・宇宙船の動き |
@@ -287,6 +290,10 @@ cargo test -p seamoon-core --release
 | ダ・ヴィンチの枝の太さの法則 | 一般に知られた法則（特定の文献は未記録） | 先にある枝の量から枝の太さを決める | `tree_growth.rs` |
 | [Habel ら 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | 検索結果の要約（本文は未読） | 風への応答を先に計算し、幹・枝・小枝の順に曲げる | `sway.rs`、`shaders.rs` |
 | Kaimalの風の乱れのスペクトル | 一般に知られた式（特定の文献は未記録） | 木を揺らす風の強弱 | `sway.rs` |
+| [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/)（Charles Grassi） | 全文 | 雲の各点に届く光だけを、パストレーサーで学ばせた13→16→16→3の小さなネットに置き換える。入力の中身・コード・重みは独自 | `cloud_light.rs`、`cloud_net.rs`、`cloud_shaders.rs` |
+| [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | 検索結果の要約（本文は未読） | 粗い格子で対流を計算して雲を育てる考え方 | `convection.rs` |
+| Wrenninge ほか 2013 の多重散乱の近似 | 一般に知られた方法（原論文は未読） | 散乱を重ねるたびに弱く・ぼかして足す式。スマホと「Fast」で使用 | `cloud_shaders.rs` |
+| Boussinesq近似、van Leerの移流、SOR法 | 一般に知られた方法（特定の文献は未記録） | 空気の流れ・熱と水の移動・圧力の計算 | `convection.rs` |
 | [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf) の大気 | 参照した箇所の記録なし | 透過率・多重散乱・空の色の3つの表と、遠景のかすみ | `atmosphere.rs`、`shaders.rs` |
 | [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR)、FSR2 | 参照した箇所の記録なし | RCAS方式の鮮鋭化、過去のコマを使うアンチエイリアス | `shaders.rs`、`renderer.rs` |
 | Jimenez のブルーム、Karis の重み付け、AgX | 参照した箇所の記録なし | 光のにじみと色調の変換 | `shaders.rs` |
@@ -296,8 +303,6 @@ cargo test -p seamoon-core --release
 
 | 資料 | 確認した範囲 | 使う予定 |
 |---|---|---|
-| [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/)（Charles Grassi） | 全文 | 雲に届く光の計算を小さなニューラルネットに置き換える試験 |
-| [Nubis Cubed 2023](https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf)、[Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | 検索結果の要約 | 雲の光の格子と対流の計算 |
 | [mote](https://github.com/3merillon/mote)、[StochasticSplats](https://arxiv.org/abs/2503.24366) | moteは上の表のとおり、StochasticSplatsは検索結果の要約 | ガウシアンスプラッティングの試作 |
 
 詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) にあります。

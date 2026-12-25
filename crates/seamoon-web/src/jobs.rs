@@ -14,12 +14,14 @@ pub enum JobKind {
     Cell,
     /// The sheet of one settlement; the key is its L11 tile.
     Town,
+    /// The next state of the air that clouds are taken from.
+    Air,
 }
 
 impl JobKind {
     /// Built by the slower workers, delivered one per frame.
     fn slow(self) -> bool {
-        matches!(self, JobKind::Cell | JobKind::Town)
+        matches!(self, JobKind::Cell | JobKind::Town | JobKind::Air)
     }
 }
 
@@ -42,7 +44,7 @@ pub struct JobQueue {
 }
 
 fn parse(job: &[u32]) -> (JobKind, TileKey, usize) {
-    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell, JobKind::Town][job[0] as usize];
+    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell, JobKind::Town, JobKind::Air][job[0] as usize];
     (kind, TileKey { face: job[1] as u8, level: job[2] as u8, ix: job[3], iy: job[4] }, job[5] as usize)
 }
 
@@ -64,7 +66,7 @@ impl JobQueue {
         let queued = self.pending.iter().filter(|(p, later)| if kind.slow() { p.0 == kind } else { !p.0.slow() && !**later }).count();
         let max = match kind {
             JobKind::Cell => MAX_CELLS * self.builders,
-            JobKind::Town => MAX_TOWNS,
+            JobKind::Town | JobKind::Air => MAX_TOWNS,
             // What only flies past must not hold up the goal
             _ if self.pending.values().any(|later| *later) => MAX_TILES / 3,
             _ => MAX_TILES,
@@ -121,9 +123,26 @@ pub fn run(job: &[u32], mobile: bool) -> Vec<u8> {
         JobKind::Cell => return encode_cell(&build_cell(key, mobile)),
         // Nothing there: an empty sheet
         JobKind::Town => return encode_town(&build_town(key).unwrap_or_default()),
+        JobKind::Air => return next_air(),
         JobKind::Earth => BodyKind::Earth,
         JobKind::Sea => BodyKind::Sea,
         JobKind::Moon => BodyKind::Moon,
     };
     encode_tile(&build_tile(body, key, res))
+}
+
+/// The air lives on the worker that is asked for it. The first answer brings the billows along.
+fn next_air() -> Vec<u8> {
+    use seamoon_core::convection::{grain, Air};
+    thread_local!(static AIR: std::cell::RefCell<Option<Air>> = const { std::cell::RefCell::new(None) });
+    AIR.with(|a| match &mut *a.borrow_mut() {
+        Some(air) => {
+            air.step();
+            air.surplus()
+        }
+        none => {
+            let air = none.insert(Air::new(7));
+            [air.surplus(), grain()].concat()
+        }
+    })
 }

@@ -160,6 +160,12 @@ impl Nature {
         self.site.as_ref().map(|s| s.2)
     }
 
+    /// How much more water than usual is in the air around the eye, g/kg.
+    pub fn damp(&self) -> f64 {
+        let [rain, snow, _, fog] = self.now;
+        0.85 * rain.max(snow) + 0.10 * fog - if matches!(self.wish, Wish::Clear) { 0.25 } else { 0.0 }
+    }
+
     /// Rain, snow, sand and mist, 0..1.
     pub fn strength(&self) -> [f64; 4] {
         self.now

@@ -76,13 +76,20 @@ async function boot() {
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
   if (params.get('tree') === 'old') engine.simple_trees();
+  if (params.get('cloud') === 'sum') engine.plain_clouds();
+  if (params.get('cloud') === 'old' || params.get('workers') === '0') engine.simple_clouds();
   // One worker for terrain tiles, one for the much slower city cells and town plans, and where there are cores to spare
   // another one for cells. If either fails, build in place as before.
   const workers: Worker[] = [];
   const busy = [0, 0, 0];
+  // The air that clouds are made of is kept moving by a worker of its own
+  let sky: Worker | undefined;
   const stopWorkers = (why: unknown) => {
     console.warn('Background world building disabled:', why);
     for (const w of workers.splice(0)) w.terminate();
+    sky?.terminate();
+    sky = undefined;
+    engine.simple_clouds();
     engine.set_async_builds(false, 1);
   };
   if (params.get('workers') !== '0') {
@@ -106,6 +113,14 @@ async function boot() {
         };
         w.postMessage(null);
       }
+      if (params.get('cloud') !== 'old') {
+        sky = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+        sky.onerror = () => engine.simple_clouds();
+        sky.onmessage = (e: MessageEvent<{ job: Uint32Array; bytes: Uint8Array; error?: string }>) => {
+          if (e.data.error) engine.simple_clouds();
+          else engine.deliver_job(e.data.job, e.data.bytes);
+        };
+      }
     } catch (err) {
       stopWorkers(err);
     }
@@ -113,6 +128,10 @@ async function boot() {
   function postJobs() {
     const jobs = engine.take_jobs();
     for (let i = 0; i < jobs.length && workers.length; i += 6) {
+      if (jobs[i] === 5) {
+        sky?.postMessage({ job: jobs.slice(i, i + 6), mobile: isTouchDevice });
+        continue;
+      }
       // Town plans always go to the same one
       const n = jobs[i] < 3 ? 0 : jobs[i] === 3 && workers.length > 2 && busy[2] < busy[1] ? 2 : 1;
       busy[n]++;

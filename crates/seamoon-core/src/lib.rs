@@ -54,6 +54,8 @@ pub mod person;
 pub mod hop;
 pub mod rural;
 pub mod walker;
+pub mod cloud_net;
+pub mod convection;
 pub mod craft;
 pub mod craft_mesh;
 pub mod hull;

@@ -11,7 +11,7 @@ void main() {
 }
 "#;
 
-const FRAME_UBO_GLSL: &str = r#"
+pub(crate) const FRAME_UBO_GLSL: &str = r#"
 layout(std140) uniform FrameUBO {
   mat4 uViewProj;
   vec4 uCamPosAlt;       // xyz = camRel, w = camAltKm
@@ -24,7 +24,12 @@ layout(std140) uniform FrameUBO {
   vec4 uProjParams;      // x = near, y = far, z = reversedZ (>0.5 revZ), w = viewportH
   vec4 uFlags;           // x = atmoOn, y = cloudsOn, z = underwaterDepthM, w = exposure
   vec4 uCity;            // x = neon-megacity amount around camera (0..1), y = city ground altitude km
+  vec4 uAirX;            // the box of air that clouds are taken from: its first side, and the place of the Earth's centre on it, km
+  vec4 uAirZ;            // the same for the other side
+  vec4 uAirInfo;         // x = share of the state to come, y = more or less water, g/kg, z = climb of the billows, km
 };
+const float CLOUD_MAP_KM = 36.0;
+const float CLOUD_MAP_H = 1.5;
 // Moonlit night floor: keeps terrain, sea and facades legible instead of pure black
 const vec3 NIGHT_AMB = vec3(0.0040, 0.0068, 0.0140);
 "#;
@@ -155,7 +160,7 @@ vec3 evalCityLights(vec3 wPos, vec3 N, vec3 V, float rough, vec3 albedo) {
 }
 "#;
 
-const ATMO_COMMON_GLSL: &str = r#"
+pub(crate) const ATMO_COMMON_GLSL: &str = r#"
 const float ATMO_RE = 6371.0;
 const float ATMO_RA = 6471.0;
 const float ATMO_PI = 3.14159265359;
@@ -288,7 +293,7 @@ vec3 integrateAtmosphere(
 }
 "#;
 
-const PERIODIC_NOISE_GLSL: &str = r#"
+pub(crate) const PERIODIC_NOISE_GLSL: &str = r#"
 float pHash3(vec3 p) {
   p = fract(p * vec3(0.1031, 0.1030, 0.0973));
   p += dot(p, p.yxz + 33.33);
@@ -408,19 +413,22 @@ float evalWindGust(vec2 surfXY, float timeSec) {
   return clamp(smoothstep(0.24, 0.86, f1 * 0.50 + f2 * 0.28 + swell * 0.22), 0.0, 1.0);
 }
 
-// Analytical real-time cumulus cloud shadow matching `clouds_fs` coordinates & wind drift!
+#ifndef NO_CLOUDS
+uniform sampler2D uCloudMap;
+// Sunlight that the clouds let through, looked up on the map of this frame where the sunbeam meets the level of their bases
 float evalCloudShadow(vec3 roKm, vec3 up, vec3 sunDir, float timeSec, float cloudsOn, float camAltKm) {
   if (cloudsOn < 0.5 || camAltKm > 48.0) return 1.0;
   float mu = dot(up, sunDir);
   if (mu <= 0.02) return 1.0;
-  float hKm = max(length(roKm) - ATMO_RE, 0.0);
-  if (hKm > 2.8) return 1.0;
-  float tCloud = clamp((2.5 - hKm) / max(mu, 0.14), 0.0, 26.0);
-  vec3 pKm = roKm + sunDir * tCloud;
-  float cov = smoothstep(0.52, 0.66, cumulusBase(pKm, timeSec));
-  float altFade = (1.0 - smoothstep(26.0, 46.0, camAltKm)) * smoothstep(0.02, 0.14, mu);
-  return 1.0 - cov * 0.68 * altFade;
+  float hKm = length(roKm) - ATMO_RE;
+  vec3 p = roKm + sunDir * ((CLOUD_MAP_H - hKm) / max(mu, 0.12)) - uPlanetUpTime.xyz * (ATMO_RE + CLOUD_MAP_H);
+  vec2 spot = vec2(dot(p, uAirX.xyz), dot(p, uAirZ.xyz)) / (2.0 * CLOUD_MAP_KM);
+  float edge = smoothstep(0.5, 0.42, max(abs(spot.x), abs(spot.y)));
+  float vis = mix(0.80, textureLod(uCloudMap, spot + 0.5, 0.0).r, edge);
+  float fade = (1.0 - smoothstep(26.0, 46.0, camAltKm)) * smoothstep(0.02, 0.14, mu) * (1.0 - smoothstep(1.6, 3.2, hKm));
+  return mix(1.0, 0.16 + 0.84 * vis, fade);
 }
+#endif
 "#;
 
 pub const TRANSMITTANCE_FS: &str = concat!(
@@ -1850,8 +1858,9 @@ void main() {
 #ifdef SEA_TILES
   if (uFlags.y > 0.5 && camAltKm < 1.0) {
     // The clouds are mirrored too
-    vec3 pKm = roKm + R * min(1.9 / max(dot(R, up), 0.05), 30.0);
-    float cov = smoothstep(0.42, 0.72, pNoise3Grad(kOctRot * (pKm * 0.24) + vec3(timeSec * 0.012, 0.0, timeSec * 0.007), 128.0).x + 0.3 * uSeaPlane[3].w) * (1.0 - smoothstep(0.5, 1.0, camAltKm));
+    vec3 pKm = roKm + R * min(CLOUD_MAP_H / max(dot(R, up), 0.05), 30.0) - uPlanetUpTime.xyz * (ATMO_RE + CLOUD_MAP_H);
+    vec2 spot = vec2(dot(pKm, uAirX.xyz), dot(pKm, uAirZ.xyz)) / (2.0 * CLOUD_MAP_KM);
+    float cov = textureLod(uCloudMap, spot + 0.5, 1.5).g * smoothstep(0.5, 0.4, max(abs(spot.x), abs(spot.y))) * (1.0 - smoothstep(0.5, 1.0, camAltKm));
     vec3 cloudy = vec3(0.97, 0.99, 1.03) * (dot(sunIrrad, vec3(0.3, 0.5, 0.2)) * (0.10 + 0.25 * pow(max(dot(R, sunDir), 0.0), 4.0)) + dot(skyMs, vec3(0.3, 0.5, 0.2)) * 0.42);
     envRefl = mix(envRefl, cloudy, cov * 0.85);
   }
@@ -2483,7 +2492,6 @@ pub fn tree_vs() -> String {
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         uniform sampler2D uCloudShade;\n\
          uniform float uGround;\n\
          uniform float uImpostor;\n\
          uniform float uTreeReach;\n\
@@ -2598,12 +2606,7 @@ void main() {
   vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
-  // Looked up on the map of this frame where the sunbeam meets its plane
-  vec3 off = wPos - uCamPosAlt.xyz;
-  off -= sunDir * ((dot(off, up) + uGround) / max(sunH, 0.14));
-  vec2 spot = vec2(dot(off, east), dot(off, south)) / (2.0 * CLOUD_SHADE_M);
-  float cloudVis = max(abs(spot.x), abs(spot.y)) < 0.495 ? textureLod(uCloudShade, spot + 0.5, 0.0).r
-                 : evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
 
   vWorld = wPos;
   vNormal = uImpostor > 0.5 ? cardRight : normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
@@ -2638,22 +2641,20 @@ float treeReach(float tier, float maxDist) {
 // Photographs of the 3D trees: half the side of the square, and crown width per height of every shape
 const float IMPOSTOR_HALF = 0.75;
 const float TREE_VARIANTS = 3.0;
-const float CLOUD_SHADE_M = 12000.0;
 const float IMPOSTOR_ASPECT[8] = float[8](0.90, 0.58, 0.85, 1.35, 1.05, 0.90, 0.95, 0.55);
 "#;
 
-/// Shadows of the clouds on the land around the eye, for things with too many corners to work them out at each.
-pub fn cloud_shade_fs() -> String {
+/// The map of cloud shadows for the clouds of `clouds_fs`, which are noise.
+pub fn old_cloud_map_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform float uGround;\nlayout(location = 0) out vec4 oCol;\n{FRAME_UBO_GLSL}\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{TREE_REACH_GLSL}\n{}",
+        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nlayout(location = 0) out vec4 oCol;\n{FRAME_UBO_GLSL}\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
         r#"
 void main() {
   vec3 up = uPlanetUpTime.xyz;
-  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-  vec3 east = normalize(cross(refA, up));
-  vec2 p = (vUv * 2.0 - 1.0) * CLOUD_SHADE_M;
-  vec3 at = up * (ATMO_RE + max(uCamPosAlt.w, 0.01)) + (east * p.x + cross(east, up) * p.y - up * uGround) * 0.001;
-  oCol = vec4(evalCloudShadow(at, up, uSunDirInt.xyz, uPlanetUpTime.w, uFlags.y, uCamPosAlt.w));
+  vec2 m = (vUv * 2.0 - 1.0) * CLOUD_MAP_KM;
+  vec3 at = up * (ATMO_RE + CLOUD_MAP_H) + uAirX.xyz * m.x + uAirZ.xyz * m.y;
+  float beam = smoothstep(0.52, 0.66, cumulusBase(at + uSunDirInt.xyz * (1.0 / max(dot(up, uSunDirInt.xyz), 0.14)), uPlanetUpTime.w));
+  oCol = vec4(1.0 - 0.81 * beam, smoothstep(0.42, 0.72, cumulusBase(at, uPlanetUpTime.w)), 0.0, 1.0);
 }
 "#
     )
@@ -2994,7 +2995,7 @@ pub fn tree_bake_fs(simple: bool) -> String {
         "#version 300 es\nprecision highp float;\n\
          uniform vec4 uBake;\nin vec3 vNormal;\nin vec2 vUv;\nin vec3 vPartH;\n\
          layout(location = 0) out vec4 oSurf;\nlayout(location = 1) out vec4 oNormH;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{surface}\n{}",
+         #define NO_CLOUDS\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{surface}\n{}",
         r#"
 void main() {
   float isLeaf, boughAo, leafVar;
@@ -6163,15 +6164,7 @@ void main() {
     )
 }
 
-pub fn clouds_fs() -> String {
-    format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
-         uniform sampler2D uDepthTex;\n\
-         uniform sampler2D uTransmittanceLut;\n\
-         uniform sampler2D uMultiScatterLut;\n\
-         in vec2 vUv;\nout vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
-        r#"
+pub(crate) const CLOUD_VIEW_GLSL: &str = r#"
 float readDistKm(vec2 uv, vec3 rd, out bool isSky) {
   float d = textureLod(uDepthTex, uv, 0.0).r;
   bool revZ = uProjParams.z > 0.5;
@@ -6191,44 +6184,6 @@ float hgLobe(float mu, float g) {
 // 3-lobe Henyey-Greenstein phase function (silver lining forward spike + broad forward + soft back lobe)
 float cloudPhase3(float mu) {
   return 0.50 * hgLobe(mu, 0.80) + 0.40 * hgLobe(mu, -0.25) + 0.10 * hgLobe(mu, 0.97);
-}
-
-// Monte-Carlo-fitted cloud multiple scattering (lightweightvk_ai `codeCloudCompute`):
-// lateral diffusion inside thick cumulus + warm/cool hemisphere sky diffusion!
-float sunMultipleScat(float tauSun, float tauUp, float tauDown, float mu0) {
-  float lowOrders = 0.96 * exp(-0.39 * tauSun) * (1.0 - exp(-0.72 * (tauUp + tauDown)));
-  float diffusion = 4.6 * pow(max(mu0, 0.05), 1.32) * (tauDown + 0.5) / (tauUp + tauDown + 1.0)
-                  * (1.0 - exp(-0.56 * tauUp));
-  float lateral = max(tauSun * max(mu0, 0.05) - tauUp, 0.0);
-  return (lowOrders + diffusion / (1.0 + lateral / 7.0)) / (4.0 * ATMO_PI);
-}
-
-float skyShareScat(float a, float b) {
-  return 0.52 * exp(-0.43 * a)
-       + 1.15 * (b + 1.0) / (a + b + 2.0) * (1.0 - exp(-1.49 * a)) * (1.0 - exp(-0.28 * (a + b)));
-}
-
-// detail: 0 = lighting tap (cheap), 1 = mobile, 2 = desktop, 3 = desktop close-up
-float sampleCloudDensity(vec3 pKm, float timeSec, int detail) {
-  float h = length(pKm) - ATMO_RE;
-  float hNorm = clamp((h - 1.6) / 2.6, 0.0, 1.0);
-  if (hNorm <= 0.0 || hNorm >= 1.0) return 0.0;
-  // Flat condensation base; coverage shrinks with height so tops dome over instead of ending in slabs
-  float base = cumulusBase(pKm, timeSec) - 0.17 * hNorm * hNorm;
-  if (base <= 0.485) return 0.0; // empty air: skip all detail octaves
-
-  float erode = 0.045;
-  if (detail > 0) {
-    // Billow noise |2n-1|: rounded lobes separated by sharp creases = cauliflower cumulus
-    vec3 q = kOctRot * (pKm * 1.35) + vec3(timeSec * 0.030, 0.0, timeSec * 0.018);
-    float b2 = abs(pNoise3Grad(q, 512.0).x * 2.0 - 1.0);
-    float b3 = b2;
-    float b4 = b2;
-    if (detail > 1) b3 = abs(pNoise3Grad(kOctRot * (q * 2.3), 1024.0).x * 2.0 - 1.0);
-    if (detail > 2) b4 = abs(pNoise3Grad(q * 5.7, 2048.0).x * 2.0 - 1.0);
-    erode = (1.0 - (b2 * 0.52 + b3 * 0.31 + b4 * 0.17)) * 0.115 - 0.030;
-  }
-  return smoothstep(0.485, 0.575, base - erode) * smoothstep(0.0, 0.07, hNorm);
 }
 
 // High-altitude domain-warped sweeping cirrus plumes at 10.5 km (organic jetstream mares'-tails, zero ruler stripes!)
@@ -6268,6 +6223,55 @@ vec4 evalCirrusLayer(
   vec3 S = sunCol * (phase3 * 5.2 + 0.55) + ambCol * 0.85;
   return vec4(S * alpha, alpha);
 }
+"#;
+
+pub fn clouds_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+         uniform sampler2D uDepthTex;\n\
+         uniform sampler2D uTransmittanceLut;\n\
+         uniform sampler2D uMultiScatterLut;\n\
+         in vec2 vUv;\nout vec4 fragColor;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{CLOUD_VIEW_GLSL}\n{}",
+        r#"
+// Monte-Carlo-fitted cloud multiple scattering (lightweightvk_ai `codeCloudCompute`):
+// lateral diffusion inside thick cumulus + warm/cool hemisphere sky diffusion!
+float sunMultipleScat(float tauSun, float tauUp, float tauDown, float mu0) {
+  float lowOrders = 0.96 * exp(-0.39 * tauSun) * (1.0 - exp(-0.72 * (tauUp + tauDown)));
+  float diffusion = 4.6 * pow(max(mu0, 0.05), 1.32) * (tauDown + 0.5) / (tauUp + tauDown + 1.0)
+                  * (1.0 - exp(-0.56 * tauUp));
+  float lateral = max(tauSun * max(mu0, 0.05) - tauUp, 0.0);
+  return (lowOrders + diffusion / (1.0 + lateral / 7.0)) / (4.0 * ATMO_PI);
+}
+
+float skyShareScat(float a, float b) {
+  return 0.52 * exp(-0.43 * a)
+       + 1.15 * (b + 1.0) / (a + b + 2.0) * (1.0 - exp(-1.49 * a)) * (1.0 - exp(-0.28 * (a + b)));
+}
+
+// detail: 0 = lighting tap (cheap), 1 = mobile, 2 = desktop, 3 = desktop close-up
+float sampleCloudDensity(vec3 pKm, float timeSec, int detail) {
+  float h = length(pKm) - ATMO_RE;
+  float hNorm = clamp((h - 1.6) / 2.6, 0.0, 1.0);
+  if (hNorm <= 0.0 || hNorm >= 1.0) return 0.0;
+  // Flat condensation base; coverage shrinks with height so tops dome over instead of ending in slabs
+  float base = cumulusBase(pKm, timeSec) - 0.17 * hNorm * hNorm;
+  if (base <= 0.485) return 0.0; // empty air: skip all detail octaves
+
+  float erode = 0.045;
+  if (detail > 0) {
+    // Billow noise |2n-1|: rounded lobes separated by sharp creases = cauliflower cumulus
+    vec3 q = kOctRot * (pKm * 1.35) + vec3(timeSec * 0.030, 0.0, timeSec * 0.018);
+    float b2 = abs(pNoise3Grad(q, 512.0).x * 2.0 - 1.0);
+    float b3 = b2;
+    float b4 = b2;
+    if (detail > 1) b3 = abs(pNoise3Grad(kOctRot * (q * 2.3), 1024.0).x * 2.0 - 1.0);
+    if (detail > 2) b4 = abs(pNoise3Grad(q * 5.7, 2048.0).x * 2.0 - 1.0);
+    erode = (1.0 - (b2 * 0.52 + b3 * 0.31 + b4 * 0.17)) * 0.115 - 0.030;
+  }
+  return smoothstep(0.485, 0.575, base - erode) * smoothstep(0.0, 0.07, hNorm);
+}
+
 
 // Static Interleaved Gradient Noise (Jimenez) — zero grid periodicity, zero temporal flicker!
 float ign(vec2 fragCoord) {
@@ -6584,23 +6588,29 @@ void main() {
         }
       }
     } else {
-      vec3 atmoT;
-      vec3 atmoIn;
-      if (camAltKm > 80.0) {
+      vec3 atmoT = vec3(1.0);
+      vec3 atmoIn = vec3(0.0);
+      // From high up all the haze lies at the far end of the ray, where the slices are thick
+      float direct = smoothstep(26.0, 34.0, camAltKm);
+      if (direct > 0.0) {
         atmoIn = integrateAtmosphere(uTransmittanceLut, uMultiScatterLut, roKm, rd, tSceneKm, sunDir, sunInt, (mobile > 0.5) ? 6 : 8, atmoT);
-      } else {
+      }
+      if (direct < 1.0) {
+        vec3 nearIn, nearT;
         float z = 16.0 * pow(clamp(tSceneKm / 500.0, 0.0, 1.0), 1.0 / 3.0) - 1.0;
         if (z < 0.0) {
           // Optical depth is linear in distance inside the first slice, not in slice coordinate
           float f = (z + 1.0) * (z + 1.0) * (z + 1.0);
-          atmoIn = aerialTap(0.0, 0.0) * f;
-          atmoT = mix(vec3(1.0), aerialTap(0.0, 1.0), f);
+          nearIn = aerialTap(0.0, 0.0) * f;
+          nearT = mix(vec3(1.0), aerialTap(0.0, 1.0), f);
         } else {
           float k = min(floor(z), 14.0);
           float f = z - k;
-          atmoIn = mix(aerialTap(k, 0.0), aerialTap(k + 1.0, 0.0), f);
-          atmoT = mix(aerialTap(k, 1.0), aerialTap(k + 1.0, 1.0), f);
+          nearIn = mix(aerialTap(k, 0.0), aerialTap(k + 1.0, 0.0), f);
+          nearT = mix(aerialTap(k, 1.0), aerialTap(k + 1.0, 1.0), f);
         }
+        atmoIn = mix(nearIn, atmoIn, direct);
+        atmoT = mix(nearT, atmoT, direct);
       }
       // From orbit, thin the veil over the disc centre (limb glow untouched) so land & ocean keep their colour
       if (camAltKm > 80.0) {
@@ -6621,8 +6631,8 @@ void main() {
   if (uSkyShow.x > 0.01 && isSky && uFlags.z < 0.45 && uCamPosAlt.w < 60.0) col += aurora(rd, camUp, uPlanetUpTime.w) * uSkyShow.x;
 
   // Composite low-res Volumetric Cumulus Clouds with 4-tap soft tent filter (zero dither stripes!)
-  if (uFlags.y > 0.5 && camAltKm < 65.0 && underwaterDepthM < 0.45) {
-    vec2 ct = 0.70 / max(vec2(textureSize(uCloudTex, 0)), vec2(1.0));
+  if (uFlags.y > 0.5 && camAltKm < 110.0 && underwaterDepthM < 0.45) {
+    vec2 ct = 0.45 / max(vec2(textureSize(uCloudTex, 0)), vec2(1.0));
     vec4 cloud = 0.25 * (
       textureLod(uCloudTex, vUv + vec2(-ct.x, -ct.y), 0.0) +
       textureLod(uCloudTex, vUv + vec2( ct.x, -ct.y), 0.0) +
@@ -6630,7 +6640,7 @@ void main() {
       textureLod(uCloudTex, vUv + vec2( ct.x,  ct.y), 0.0)
     );
     // What stands below the clouds is in front of them: gaps between leaves must not spill onto the leaves
-    float under = 1.6 - camAltKm;
+    float under = 1.4 - camAltKm;
     if (!isSky && under > 0.0 && tSceneKm * max(dot(rd, camUp), 0.0) < under * 0.9 && tSceneKm < 30.0) cloud = vec4(0.0);
     col = col * clamp(1.0 - cloud.a, 0.0, 1.0) + cloud.rgb;
   }

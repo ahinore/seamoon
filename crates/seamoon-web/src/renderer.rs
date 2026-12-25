@@ -184,7 +184,7 @@ pub struct WebGlRenderer {
     atmo_luts: AtmosphereLuts,
     empty_vao: WebGlVertexArrayObject,
     frame_ubo: WebGlBuffer,
-    ubo_data: [f32; 56],
+    ubo_data: [f32; 68],
     /// Aerial-perspective froxel atlas: 16 depth slices of 64x48, in-scatter below / transmittance above.
     ap_rt: RgbaRenderTarget,
     ap_prog: WebGlProgram,
@@ -235,6 +235,9 @@ pub struct WebGlRenderer {
     u_moon_morph: Option<WebGlUniformLocation>,
     /// Photographs of the 3D trees: surface and normal atlas.
     trees: crate::gpu_trees::Trees,
+    clouds: crate::gpu_clouds::Clouds,
+    /// Light in clouds without the network.
+    pub plain_clouds: bool,
     u_bldg_lod: Option<WebGlUniformLocation>,
     u_bldg_far: Option<WebGlUniformLocation>,
     u_bldg_hero_fade: Option<WebGlUniformLocation>,
@@ -338,14 +341,19 @@ impl WebGlRenderer {
         Ok(())
     }
 
+    /// Clouds as they were before air was simulated.
+    pub fn simple_clouds(&mut self) -> Result<(), String> {
+        self.clouds.simple(&self.gl)
+    }
+
     fn cloud_scale(mobile: bool, quality: u8) -> f32 {
         match (mobile, quality) {
             (true, 0) => 0.24,
             (true, 1) => 0.32,
             (true, _) => 0.42,
             (false, 0) => 0.30,
-            (false, 1) => 0.42,
-            (false, _) => 0.52,
+            (false, 1) => 0.45,
+            (false, _) => 0.60,
         }
     }
 
@@ -510,7 +518,7 @@ impl WebGlRenderer {
         let frame_ubo = gl.create_buffer().ok_or("create_buffer FrameUBO failed")?;
         let ap_rt = RgbaRenderTarget::new(&gl, 1024, 96, &caps)?;
         let sign_atlas = build_sign_atlas(&gl)?;
-        let ubo_data = [0.0f32; 56];
+        let ubo_data = [0.0f32; 68];
         upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &frame_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 0, Some(&frame_ubo));
 
@@ -560,6 +568,7 @@ impl WebGlRenderer {
         let moon_gpu = GpuTileLayer::new(&gl, BodyKind::Moon, m_res)?;
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
         let trees = crate::gpu_trees::Trees::new(&gl, &scatter.trees, false)?;
+        let clouds = crate::gpu_clouds::Clouds::new(&gl)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
         let towns = Towns::new(&gl, &earth_prog, mobile)?;
         let dust = DustParticleSystem::new(&gl, mobile)?;
@@ -662,6 +671,8 @@ impl WebGlRenderer {
             u_moon_scale,
             u_moon_morph,
             trees,
+            clouds,
+            plain_clouds: false,
             u_bldg_lod,
             u_bldg_far,
             u_bldg_hero_fade,
@@ -701,6 +712,10 @@ impl WebGlRenderer {
     fn accept_results(&mut self, cam_abs: DVec3) -> Result<(), String> {
         let gl = &self.gl;
         for (kind, k, bytes) in self.jobs.take_ready() {
+            if kind == JobKind::Air {
+                self.clouds.accept(gl, bytes);
+                continue;
+            }
             if kind == JobKind::Town {
                 // SAFETY: only this binary's `run_job` produces results
                 unsafe { self.towns.accept(gl, k, &bytes, cam_abs)? };
@@ -715,7 +730,7 @@ impl WebGlRenderer {
                 JobKind::Earth => (&mut self.earth_gpu, &mut self.earth_lod),
                 JobKind::Sea => (&mut self.sea_gpu, &mut self.sea_lod),
                 JobKind::Moon => (&mut self.moon_gpu, &mut self.moon_lod),
-                JobKind::Town => unreachable!(),
+                JobKind::Town | JobKind::Air => unreachable!(),
             };
             // SAFETY: as above
             let built = unsafe { decode_tile(&bytes) };
@@ -1065,6 +1080,12 @@ impl WebGlRenderer {
         c[1] = if (ground_km - c[1]).abs() > 0.3 { ground_km } else { c[1] + (ground_km - c[1]) * 0.03 };
         let city = self.scatter.city;
         self.ubo_data[52..56].copy_from_slice(&[if sim.on_moon { 0.0 } else { city[0] }, city[1], 0.0, 0.0]);
+        // Rain falls from thick clouds, and a clear sky was asked for with few
+        let damp = self.nature.damp();
+        self.ubo_data[56..68].copy_from_slice(&self.clouds.update(gl, sim, damp));
+        if self.clouds_enabled && !sim.on_moon && earth_alt_km < 110.0 && self.jobs.is_async() && self.clouds.wants_air() {
+            self.jobs.request(JobKind::Air, TileKey { face: 0, level: 0, ix: 0, iy: 0 }, 0);
+        }
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.frame_ubo, &self.ubo_data);
 
         // 3a. Upload Dynamic 3D City Night Light UBO (up to 16 nearest streetlamps & neon signs around camera!)
@@ -1095,7 +1116,7 @@ impl WebGlRenderer {
         self.nature.update(sim, sun_h_cam as f64, under_roof);
 
         // The waves of this moment, if any can be told apart
-        if !sim.on_moon && earth_alt_km < 30.0 {
+        if !sim.on_moon && (earth_alt_km < 30.0 || self.sea.waves.as_ref().is_some_and(|w| w.untouched())) {
             let seen = sea_plan.draw_list.iter().any(|(k, _)| {
                 self.sea_gpu.tiles.get(k).is_some_and(|t| t.drawable && view.sees(t.center.sub(sim.origin), t.radius))
             });
@@ -1111,6 +1132,10 @@ impl WebGlRenderer {
         let (along, _) = seamoon_core::wind::axes(here);
         let blow = seamoon_core::wind::speed(here, seamoon_core::wind::storm(here, sim.sim_time));
         self.scatter.wind = [along.x as f32, along.y as f32, along.z as f32, blow as f32];
+
+        if self.clouds_enabled && !sim.on_moon && earth_alt_km < 48.0 {
+            self.clouds.draw_map(gl, &self.empty_vao);
+        }
 
         // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(
@@ -1159,9 +1184,6 @@ impl WebGlRenderer {
         gl.active_texture(GL::TEXTURE9);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.sign_atlas));
         self.trees.bind_photos(gl);
-        if self.scatter.total_tree_count() > 0 {
-            self.trees.shade(gl, sim.agl_m as f32);
-        }
         gl.active_texture(GL::TEXTURE10);
         gl.bind_texture(GL::TEXTURE_2D, None);
         if self.atmo_enabled && earth_alt_km <= 80.0 {
@@ -1204,7 +1226,7 @@ impl WebGlRenderer {
 
         // 4c. Forests
         if self.scatter.total_tree_count() > 0 && !deep {
-            draw_calls += self.trees.draw(gl, &self.scatter, self.mobile, self.quality, sim.agl_m as f32);
+            draw_calls += self.trees.draw(gl, &self.scatter, self.mobile, self.quality);
         }
 
         // 4c2. Single-Draw-Call 3D Wind-Animated Instanced Grass Field (buggy & low-flight meadows!)
@@ -1466,13 +1488,29 @@ impl WebGlRenderer {
         gl.active_texture(GL::TEXTURE4);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.scene_rt.depth_tex));
 
-        if self.clouds_enabled && earth_alt_km < 65.0 && underwater_depth < 0.45 {
+        let jumped = self.taa_reset || !in_voyage && !hopping && sim.cam_abs.dist(self.prev_cam_abs) > 2500.0;
+        if !self.clouds_enabled || earth_alt_km >= 110.0 || underwater_depth >= 0.45 {
+            self.clouds.skip();
+        } else if self.clouds.old {
             gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.cloud_rt.fbo));
             gl.viewport(0, 0, self.cloud_rt.width, self.cloud_rt.height);
             gl.use_program(Some(&self.cloud_prog));
             gl.bind_vertex_array(Some(&self.empty_vao));
             gl.draw_arrays(GL::TRIANGLES, 0, 3);
             draw_calls += 1;
+        } else {
+            gl.active_texture(GL::TEXTURE10);
+            gl.bind_texture(GL::TEXTURE_2D, Some(&self.ap_rt.color_tex));
+            let look = match (self.mobile, self.quality) {
+                (true, 0) => (44.0, false, false),
+                (true, _) => (60.0, false, false),
+                (false, 0) => (64.0, false, false),
+                (false, 1) => (90.0, true, !self.plain_clouds),
+                (false, _) => (120.0, true, !self.plain_clouds),
+            };
+            let was = (!jumped).then(|| (&self.prev_vp.0[..], sim.origin.sub(self.prev_origin)));
+            self.clouds.draw(gl, &self.caps, &self.empty_vao, (self.cloud_rt.width, self.cloud_rt.height), look, was)?;
+            draw_calls += 2;
         }
 
         // 5b. Karis-Weighted 4-Level HDR Bloom Pyramid (Jimenez downsample + additive 3x3 tent upsample!)
@@ -1511,7 +1549,7 @@ impl WebGlRenderer {
         gl.active_texture(GL::TEXTURE3);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.scene_rt.color_tex));
         gl.active_texture(GL::TEXTURE5);
-        gl.bind_texture(GL::TEXTURE_2D, Some(&self.cloud_rt.color_tex));
+        gl.bind_texture(GL::TEXTURE_2D, Some(self.clouds.picture().filter(|_| !self.clouds.old).unwrap_or(&self.cloud_rt.color_tex)));
         gl.active_texture(GL::TEXTURE8);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.bloom_rt[0].color_tex));
         gl.bind_vertex_array(Some(&self.empty_vao));

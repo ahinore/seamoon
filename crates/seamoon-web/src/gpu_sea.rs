@@ -348,6 +348,11 @@ impl GpuSea {
         gl.enable(GL::CULL_FACE);
     }
 
+    /// Nothing worked out yet: what the textures hold means nothing.
+    pub fn untouched(&self) -> bool {
+        self.clock.is_nan()
+    }
+
     /// Where the tiles lie, for `uSeaPlane` and `uSeaAt`: the two axes of each plane with its share in between, and the
     /// place of the origin on each tile.
     pub fn planes(sim: &FlightSim) -> ([f32; 16], [f32; 12]) {

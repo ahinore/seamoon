@@ -12,6 +12,8 @@ mod gpu_sea;
 mod gpu_space;
 mod gpu_structures;
 mod gpu_tiles;
+mod cloud_shaders;
+mod gpu_clouds;
 mod gpu_trees;
 mod gpu_wild;
 mod grass;
@@ -308,6 +310,12 @@ impl SeamoonEngine {
 
     /// Trees as they were before they grew, to compare.
     pub fn simple_trees(&mut self) -> Result<(), JsValue> { self.renderer.simple_trees().map_err(|e| JsValue::from_str(&e)) }
+
+    /// Clouds made of noise, as they were before air was simulated.
+    pub fn simple_clouds(&mut self) -> Result<(), JsValue> { self.renderer.simple_clouds().map_err(|e| JsValue::from_str(&e)) }
+
+    /// Light in clouds by the quick sum instead of the network.
+    pub fn plain_clouds(&mut self) { self.renderer.plain_clouds = true; }
 
     pub fn on_moon(&self) -> bool {
         self.sim.on_moon
