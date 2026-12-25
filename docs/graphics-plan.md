@@ -206,7 +206,7 @@
 - スプラット：[mote](https://github.com/3merillon/mote)（READMEと設計書、シェーダーの一部を確認）、[StochasticSplats](https://arxiv.org/abs/2503.24366v1)、[Mesh2Splat の紹介](https://radiancefields.com/mesh2splat-instant-3d-mesh-conversion-to-3d-gaussian-splatting)、[WebSplatter](https://websplatter.github.io/)、[Gaussian-Splat-Lite](https://github.com/WilliamLiu-1997/Gaussian-Splat-Lite)、[splatworld（草木の例）](https://github.com/apoage/splatworld)
 - 波：[web-ocean](https://raw.githubusercontent.com/noniv/web-ocean/main/README.md)、[GodotOceanWaves](https://github.com/sebbasim/GodotOceanWaves)、[Arc Blanc](https://arxiv.org/pdf/2503.03326)
 - 水流：[Chentanez & Müller 2010](https://matthias-research.github.io/pages/publications/hfFluid.pdf)、[Yu ら 2009](https://artis.inrialpes.fr/Publications/2009/YNBH09/)、[Procedural Riverscapes 2019](https://diglib.eg.org/handle/10.1111/cgf13814?show=full)
-- 木：[Habel ら 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/)
+- 木：[Habel ら 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/)、[Runions ら 2007](https://algorithmicbotany.org/papers/colonization.egwnp2007.html)
 - 雲：[Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/)（全文を確認）、[Nubis Cubed 2023](https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf)、[Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/)
 - WebGPUの対応状況：[gpuweb Implementation Status](https://github.com/gpuweb/gpuweb/wiki/Implementation-Status)
 
@@ -274,4 +274,38 @@ CPUは、船や潜水艦が近くにあるときだけ約1 ms増えます。
 - 岩に当たり判定がありません。
 - 船や歩行者は、計算した川の波では揺れません。
 - 川のある土地の地形タイルは、作るのに約35%長くかかります。
+- スマホの実機では測っていません。
+
+### 段階3 木（2026-12-25）
+
+- `tree_growth.rs` が木を育てます。樹冠の空間に光の点をまき、枝先が近い点へ伸びます。枝の太さは、その先が支える枝先の数から決めます。針葉樹・ヤシ・竹は、それぞれの生え方の規則で作ります。
+- 8種類の樹形に、育ち方の違う木を3本ずつ用意しました。1本につき、枝先まである近景用（約950〜3,500三角形）と、葉のかたまりで表す中景用（約230〜660三角形）があります。
+- 遠景は中景の木を撮影した画像です。見る方向に合う面を選ぶので、切り替わっても同じ木に見えます。
+- `sway.rs` が幹・枝・小枝を減衰振動とみなし、風の乱れへの応答を起動時に表にします。頂点シェーダーがそれを読んで階層順に曲げます。風向きと風速は `wind.rs` のものです。
+- 葉と樹皮の絵は起動時にGPUで描きます（256×256、20枚）。近くの葉は、裏から日が当たると光を透かし、裏面は少し白くなります。
+- 木の影は葉の形で抜けるので、木漏れ日が落ちます。
+- 雲の影を木の頂点ごとに計算していたのをやめ、周囲24 km四方の地図に毎コマ1回だけ描くようにしました。
+- 葉の隙間の雲が手前の葉にはみ出して白い点になるのを直しました。
+- 画質「Fast」のスマホは、近景用の木を使いません。URLに `?tree=old` を付けると以前の木になります。
+
+GPU時間（1898×982、画質 Balanced）。段階3の前は1回、後は2回測りました：
+
+| 視点 | 木：前 | 木：後 | 木の影：後 | 全体：前 | 全体：後 |
+|---|---:|---:|---:|---:|---:|
+| 紅葉の森 | 5.3 ms | 4.0 ms | 0.8 ms | 13.6 ms | 14.0〜14.1 ms |
+| 密林 | 3.6 ms | 3.1〜4.2 ms | 0.7〜0.9 ms | 10.7 ms | 11.1〜14.4 ms |
+| 針葉樹の森 | 3.8 ms | 2.4 ms | 0.4 ms | 15.0 ms | 11.9〜12.0 ms |
+| 桜の森 | 1.8 ms | 2.3 ms | 0.3 ms | 11.7 ms | 12.5〜12.6 ms |
+| 竹林 | 1.8 ms | 1.6 ms | 0.2 ms | 12.0 ms | 11.8〜11.9 ms |
+| 森を上から | 1.4 ms | 0.8 ms | 0.2 ms未満 | 13.5 ms | 13.0〜13.1 ms |
+
+- 桜の森は全体で約0.8〜0.9 ms増え、目標の0.5 msを超えました。密林は1回だけ14.4 msと高く出ました。
+- 軽くなった分には、雲の影の計算を減らしたことと、3Dの木から画像へ替わる距離を640 mから280 mへ縮めたことが含まれます。同じ条件で `?tree=old` にすると、木は今より0〜0.9 msほど軽くなります。
+- 全速で描き続けて移動したときの1コマは、中央値で0.9〜2.7 ms長くなりました（`?tree=old` との比較）。
+- 自動テストは114件すべて通りました。
+
+残っていること：
+
+- 下草・茂み・草は以前のままで、近くで見ると木より粗く見えます。
+- 葉は板に描いた絵なので、枝先に顔を近づけると平らに見えます。
 - スマホの実機では測っていません。

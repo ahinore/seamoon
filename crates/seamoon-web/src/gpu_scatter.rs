@@ -19,10 +19,10 @@ use seamoon_core::settlement::CityHubInfo;
 use seamoon_core::city_plan::dir_to_tangent;
 use seamoon_core::road_bed::FINE_M;
 use seamoon_core::road_net::{guardrail_push, SurfaceHit};
-use seamoon_core::trees::{shape_index, SHAPES};
+use seamoon_core::tree_growth::{self, VARIANTS};
+use seamoon_core::trees::{shape_index, Shape, SHAPES};
 use seamoon_core::scatter::{
     build_tree_impostor_mesh, TileScatter, INSTANCE_STRIDE_FLOATS, SCATTER_LEVEL,
-    TREE_VERTEX_STRIDE,
 };
 use seamoon_core::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use seamoon_core::terrain::{terrain_height, R_EARTH};
@@ -46,7 +46,7 @@ pub struct BatchedInstMesh {
 }
 
 impl BatchedInstMesh {
-    /// `is_tree = true`: 9-float stride (`pos3 + norm3 + uvPart3` at `loc 0, 1, 2`)
+    /// `is_tree = true`: stride of `tree_growth` (`pos3 + norm3 + uvPart3` at `loc 0, 1, 2`, wind at `loc 5`)
     /// `is_tree = false`: 8-float voxel building stride (`pos3 + norm3 + matAo2` at `loc 0, 1, 2`)
     fn new(gl: &GL, verts: &[f32], indices: &[u16], is_tree: bool, init_cap: usize) -> Result<Self, String> {
         let vao = gl.create_vertex_array().ok_or("inst vao failed")?;
@@ -58,13 +58,17 @@ impl BatchedInstMesh {
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, verts, GL::STATIC_DRAW);
         upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, indices, GL::STATIC_DRAW);
 
-        let v_stride = ((if is_tree { TREE_VERTEX_STRIDE } else { VOXEL_VERTEX_STRIDE }) * 4) as i32;
+        let v_stride = ((if is_tree { tree_growth::STRIDE } else { VOXEL_VERTEX_STRIDE }) * 4) as i32;
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, v_stride, 0);
         gl.enable_vertex_attrib_array(1);
         gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, v_stride, 12);
         gl.enable_vertex_attrib_array(2);
         gl.vertex_attrib_pointer_with_i32(2, if is_tree { 3 } else { 2 }, GL::FLOAT, false, v_stride, 24);
+        if is_tree {
+            gl.enable_vertex_attrib_array(5);
+            gl.vertex_attrib_pointer_with_i32(5, 4, GL::FLOAT, false, v_stride, 36);
+        }
 
         gl.bind_buffer(GL::ARRAY_BUFFER, Some(&inst_vbo));
         let i_stride = (INSTANCE_STRIDE_FLOATS * 4) as i32;
@@ -135,6 +139,15 @@ impl BatchedInstMesh {
             }
             self.push_one(src, i * INSTANCE_STRIDE_FLOATS, tile_rel, max_instances);
         }
+    }
+
+    /// Nearest first, so that what they hide need not be lit.
+    pub fn sort_from(&mut self, eye: [f32; 3]) {
+        let n = INSTANCE_STRIDE_FLOATS;
+        let far = |c: &[f32]| (0..3).map(|k| (c[k] - eye[k]).powi(2)).sum::<f32>();
+        let mut order: Vec<(f32, usize)> = self.scratch.chunks_exact(n).enumerate().map(|(i, c)| (far(c), i)).collect();
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        self.scratch = order.iter().flat_map(|&(_, i)| self.scratch[i * n..(i + 1) * n].iter().copied()).collect();
     }
 
     pub fn upload(&self, gl: &GL) {
@@ -592,8 +605,11 @@ impl CachedCell {
 }
 
 pub struct GpuScatterSystem {
-    /// One for every `trees::Shape`.
+    /// Light trees, `VARIANTS` for every `trees::Shape`, and the same with every twig for those close by.
     pub trees: Vec<BatchedInstMesh>,
+    pub close_trees: Vec<BatchedInstMesh>,
+    /// Where it blows to around the eye, and m/s.
+    pub wind: [f32; 4],
     pub impostors: BatchedInstMesh,
     /// The first this many impostors are close enough to cast shadows.
     pub impostor_shadow_count: i32,
@@ -663,9 +679,18 @@ impl GpuScatterSystem {
         for (av, ai) in &actor_meshes {
             actors.push(BatchedActorMesh::new(gl, av, ai, 384)?);
         }
+        const ALL: [Shape; SHAPES] = [Shape::Broadleaf, Shape::Conifer, Shape::Palm, Shape::Acacia, Shape::Mangrove, Shape::Giant, Shape::Baobab, Shape::Bamboo];
+        let (mut trees, mut close_trees) = (Vec::new(), Vec::new());
+        for (shape, variant) in ALL.iter().flat_map(|s| (0..VARIANTS).map(move |v| (*s, v))) {
+            let [close, light] = tree_growth::meshes(shape, variant);
+            close_trees.push(BatchedInstMesh::new(gl, &close.verts, &close.indices, true, 60)?);
+            trees.push(BatchedInstMesh::new(gl, &light.verts, &light.indices, true, 800)?);
+        }
         Ok(Self {
-            trees: (0..SHAPES).map(|i| { let (v, ix) = seamoon_core::trees::mesh(i); BatchedInstMesh::new(gl, &v, &ix, true, 1200) }).collect::<Result<_, _>>()?,
-            impostors: BatchedInstMesh::new(gl, &iv, &ii, true, 18000)?,
+            trees,
+            close_trees,
+            wind: [1.0, 0.0, 0.0, 6.0],
+            impostors: BatchedInstMesh::new(gl, &tree_growth::widen(&iv), &ii, true, 18000)?,
             impostor_shadow_count: 0,
             tree_reach: 1.0,
             tree_repack: false,
@@ -721,14 +746,37 @@ impl GpuScatterSystem {
         }
     }
 
-    /// Distance at which detailed 3D branching trees crossfade into ultra-light 4-tri impostors.
+    /// Trees as they were before they grew.
+    pub fn simple_trees(&mut self, gl: &GL) -> Result<(), String> {
+        self.close_trees.clear();
+        for i in 0..self.trees.len() {
+            let (v, ix) = seamoon_core::trees::mesh(i / VARIANTS);
+            self.trees[i] = BatchedInstMesh::new(gl, &tree_growth::widen(&v), &ix, true, 800)?;
+        }
+        self.has_packed = false;
+        Ok(())
+    }
+
+    /// Where trees with every twig give way to light ones; nowhere on a phone that shall be fast.
+    pub fn close_lod_dist(&self, quality: u8) -> (f32, f32) {
+        match (self.mobile, quality) {
+            _ if self.close_trees.is_empty() => (0.0, 0.0),
+            (true, 0) => (0.0, 0.0),
+            (true, _) => (20.0, 30.0),
+            (false, 0) => (28.0, 40.0),
+            (false, 1) => (36.0, 50.0),
+            (false, _) => (75.0, 100.0),
+        }
+    }
+
+    /// Distance at which 3D trees crossfade into photographs of them.
     pub fn near_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
         match (mobile, quality) {
-            (true, 0) => (300.0, 380.0),
-            (true, _) => (520.0, 640.0),
-            (false, 0) => (420.0, 520.0),
-            (false, 1) => (520.0, 640.0),
-            (false, _) => (940.0, 1100.0),
+            (true, 0) => (130.0, 180.0),
+            (true, _) => (190.0, 250.0),
+            (false, 0) => (180.0, 230.0),
+            (false, 1) => (220.0, 280.0),
+            (false, _) => (380.0, 460.0),
         }
     }
 
@@ -744,7 +792,7 @@ impl GpuScatterSystem {
     }
 
     pub fn clear_frame(&mut self) {
-        self.trees.iter_mut().for_each(|t| t.begin_frame());
+        self.trees.iter_mut().chain(&mut self.close_trees).for_each(|t| t.begin_frame());
         self.impostors.begin_frame();
         self.hero_buildings.active.clear();
         for b in &mut self.buildings {
@@ -1402,10 +1450,11 @@ impl GpuScatterSystem {
         self.frame += 1;
         let max_dist = Self::max_scatter_dist(self.mobile, quality);
         let (fade_in, fade_out) = Self::near_lod_dist(self.mobile, quality);
-        // Generous 85m overlap margin (> 32m repack stride) ensures EVERY tree in [fade_in, fade_out]
+        let close_out = self.close_lod_dist(quality).1;
+        // Overlap margin (> 22m repack stride, 1.7 times for small trees) ensures EVERY tree in [fade_in, fade_out]
         // is already packed in BOTH near 3D & far impostor buffers before entering the crossfade band!
-        let near_max2 = ((fade_out as f64) + 85.0).powi(2);
-        let far_min2 = ((fade_in as f64) - 85.0).max(0.0).powi(2);
+        let near_max2 = ((fade_out as f64) + 40.0).powi(2);
+        let far_min2 = ((fade_in as f64) - 40.0).max(0.0).powi(2);
         let far_max2 = (max_dist + 400.0).powi(2);
 
         let max_near_each = if self.mobile { 1400 } else if quality == 0 { 2000 } else { 3400 };
@@ -1546,7 +1595,7 @@ impl GpuScatterSystem {
 
         if need_repack {
             self.hero_pending = false;
-            self.trees.iter_mut().for_each(|t| t.begin_frame());
+            self.trees.iter_mut().chain(&mut self.close_trees).for_each(|t| t.begin_frame());
             self.impostors.begin_frame();
             self.hero_buildings.active.clear();
             self.hero_buildings.queue.clear();
@@ -1670,7 +1719,13 @@ impl GpuScatterSystem {
                             // As in `tree_vs`
                             let lod2 = d2 * ((12.0 / src[b + 4]).clamp(1.0, 1.7) as f64).powi(2);
                             if !cell_far_only && lod2 <= near_max2 {
-                                self.trees[shape_index(src[b + 7])].push_one(src, b, rel, max_near_each);
+                                // As in `tree_vs`
+                                let i = shape_index(src[b + 7]) * VARIANTS + (((src[b + 6] * 5.3).fract() * VARIANTS as f32) as usize).min(VARIANTS - 1);
+                                self.trees[i].push_one(src, b, rel, max_near_each);
+                                // The camera moves up to 22 m before the next repack
+                                if close_out > 0.0 && (d2.sqrt() as f32 - 24.0) * (12.0 / src[b + 4]).clamp(1.0, 1.7) < close_out {
+                                    self.close_trees[i].push_one(src, b, rel, 400);
+                                }
                             }
                             if cell_far_only || lod2 >= far_min2 {
                                 let tier = (src[b + 6] * 17.31 + 0.13).fract();
@@ -1760,7 +1815,10 @@ impl GpuScatterSystem {
                 self.tree_reach = (self.tree_reach * 1.05).min(1.0);
             }
 
-            self.trees.iter_mut().for_each(|t| t.upload(gl));
+            self.trees.iter_mut().chain(&mut self.close_trees).for_each(|t| {
+                t.sort_from([cx, cy, cz]);
+                t.upload(gl);
+            });
             self.impostors.upload(gl);
             for b in &self.buildings {
                 b.upload(gl);

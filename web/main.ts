@@ -75,6 +75,7 @@ async function boot() {
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
+  if (params.get('tree') === 'old') engine.simple_trees();
   // One worker for terrain tiles, one for the much slower city cells and town plans, and where there are cores to spare
   // another one for cells. If either fails, build in place as before.
   const workers: Worker[] = [];

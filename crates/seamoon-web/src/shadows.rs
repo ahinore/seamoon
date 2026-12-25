@@ -19,7 +19,7 @@ use web_sys::{
 use crate::gl_utils::{bind_ubo_block, link_program, update_f32_buffer_sub, upload_f32_buffer};
 use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart};
 use crate::gpu_tiles::GpuTileLayer;
-use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_item_vs, shadow_wild_vs, shadow_terrain_vs};
+use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_tree_fs, shadow_tree_vs, shadow_item_vs, shadow_wild_vs, shadow_terrain_vs};
 
 pub const CASCADE_COUNT: usize = 3;
 pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
@@ -37,8 +37,9 @@ pub struct ShadowCascades {
     u_terrain_center: Option<WebGlUniformLocation>,
     u_terrain_morph: Option<WebGlUniformLocation>,
     inst_prog: WebGlProgram,
+    tree_prog: WebGlProgram,
+    u_tree: [Option<WebGlUniformLocation>; 5],
     u_inst_vp: Option<WebGlUniformLocation>,
-    u_inst_reach: Option<WebGlUniformLocation>,
     hero_prog: WebGlProgram,
     u_hero_vp: Option<WebGlUniformLocation>,
     u_hero_offset: Option<WebGlUniformLocation>,
@@ -135,7 +136,10 @@ impl ShadowCascades {
         let u_terrain_center = gl.get_uniform_location(&terrain_prog, "uTileRelCenter");
         let u_terrain_morph = gl.get_uniform_location(&terrain_prog, "uTileMorph");
         let u_inst_vp = gl.get_uniform_location(&inst_prog, "uLightVP");
-        let u_inst_reach = gl.get_uniform_location(&inst_prog, "uTreeReach");
+        let tree_prog = link_program(gl, &shadow_tree_vs(), &shadow_tree_fs(), "shadow_trees")?;
+        bind_ubo_block(gl, &tree_prog, "FrameUBO", 0);
+        crate::gpu_trees::set_samplers(gl, &tree_prog);
+        let u_tree = ["uLightVP", "uTreeReach", "uBand", "uSolid", "uWind"].map(|n| gl.get_uniform_location(&tree_prog, n));
         let u_hero_vp = gl.get_uniform_location(&hero_prog, "uLightVP");
         let u_hero_offset = gl.get_uniform_location(&hero_prog, "uCellOffset");
         let u_actor_vp = gl.get_uniform_location(&actor_prog, "uLightVP");
@@ -152,7 +156,8 @@ impl ShadowCascades {
             u_terrain_morph,
             inst_prog,
             u_inst_vp,
-            u_inst_reach,
+            tree_prog,
+            u_tree,
             hero_prog,
             u_hero_vp,
             u_hero_offset,
@@ -407,7 +412,6 @@ impl ShadowCascades {
                         gl.use_program(Some(&self.inst_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_inst_vp.as_ref(), false, &l_vp_draw.0);
 
-                        gl.uniform1f(self.u_inst_reach.as_ref(), 0.0);
                         if has_near_bldgs {
                             for bldg in &scatter.buildings {
                                 if bldg.inst_count > 0 {
@@ -426,9 +430,18 @@ impl ShadowCascades {
                         if near_trees && (c == 0 || quality >= 1) {
                             gl.disable(GL::CULL_FACE);
                             let reach = GpuScatterSystem::max_scatter_dist(self.size < 1024, quality) as f32 * scatter.tree_reach;
-                            gl.uniform1f(self.u_inst_reach.as_ref(), reach);
+                            let (near_in, near_out) = GpuScatterSystem::near_lod_dist(self.size < 1024, quality);
+                            // Leaves are finer than the second map can hold: outlines do, but for what only the first one shows
+                            let outlines = if c == 1 { near_in - 10.0 } else { near_out };
+                            let [u_vp, u_reach, u_band, u_solid, u_wind] = &self.u_tree;
+                            gl.use_program(Some(&self.tree_prog));
+                            gl.uniform_matrix4fv_with_f32_array(u_vp.as_ref(), false, &l_vp_draw.0);
+                            gl.uniform1f(u_reach.as_ref(), reach);
+                            gl.uniform4fv_with_f32_array(u_wind.as_ref(), &scatter.wind);
                             // The finest cascade lies below the camera: from high up it holds far trees too
-                            if (c == 1 || sim.agl_m > 400.0) && scatter.impostor_shadow_count > 0 {
+                            if (c == 1 || sim.agl_m > 200.0 || near_out < 300.0) && scatter.impostor_shadow_count > 0 {
+                                gl.uniform2f(u_band.as_ref(), outlines, 1e9);
+                                gl.uniform1f(u_solid.as_ref(), 1.0);
                                 gl.bind_vertex_array(Some(&scatter.impostors.vao));
                                 gl.draw_elements_instanced_with_i32(
                                     GL::TRIANGLES,
@@ -439,7 +452,9 @@ impl ShadowCascades {
                                 );
                                 draw_calls += 1;
                             }
-                            for t in scatter.trees.iter().filter(|t| t.inst_count > 0) {
+                            gl.uniform2f(u_band.as_ref(), 0.0, near_out.min(CASCADE_RADII[0] as f32 + 60.0));
+                            gl.uniform1f(u_solid.as_ref(), scatter.close_trees.is_empty() as u8 as f32);
+                            for t in scatter.trees.iter().filter(|t| t.inst_count > 0 && (c == 0 || near_in > 280.0)) {
                                 gl.bind_vertex_array(Some(&t.vao));
                                 gl.draw_elements_instanced_with_i32(GL::TRIANGLES, t.index_count, GL::UNSIGNED_SHORT, 0, t.inst_count);
                                 draw_calls += 1;

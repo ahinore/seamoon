@@ -1,10 +1,12 @@
 //! Photographs the 3D tree meshes at start-up, so that far trees (one quad each) look like the near ones.
 //!
-//! Atlas: 4 columns for each `trees::Shape` (its 4 sides) x 4 rows (camera elevation 0, 25, 50, 80 degrees).
+//! Atlas: 4 columns for each `trees::Shape` (its 4 sides) x 4 rows (camera elevation 0, 25, 50, 80 degrees) for each
+//! of the trees that differ in growth.
 //! Texture 0 holds leaf variation, bough occlusion, leaf/bark and coverage; texture 1 the normal in the frame of the
 //! card (right, up, towards the camera) and the height within the tree. Both are premultiplied by coverage: empty
 //! texels are zero, so averaging them in mipmaps stays correct after dividing by it.
 
+use seamoon_core::tree_growth::VARIANTS;
 use web_sys::{WebGl2RenderingContext as GL, WebGlTexture};
 
 use crate::gl_utils::link_program;
@@ -15,9 +17,11 @@ const TILE: i32 = 128;
 /// `tree_vs` picks and blends the rows by the same angles.
 const ELEVATIONS_DEG: [f32; 4] = [0.0, 25.0, 50.0, 80.0];
 
-pub fn photograph_trees(gl: &GL, trees: &[BatchedInstMesh]) -> Result<[WebGlTexture; 2], String> {
-    let (w, h) = (TILE * 4 * trees.len() as i32, TILE * ELEVATIONS_DEG.len() as i32);
-    let prog = link_program(gl, &tree_bake_vs(), &tree_bake_fs(), "tree_photo")?;
+pub fn photograph_trees(gl: &GL, trees: &[BatchedInstMesh], simple: bool) -> Result<[WebGlTexture; 2], String> {
+    let (w, h) = (TILE * 4 * (trees.len() / VARIANTS) as i32, TILE * (ELEVATIONS_DEG.len() * VARIANTS) as i32);
+    let prog = link_program(gl, &tree_bake_vs(), &tree_bake_fs(simple), "tree_photo")?;
+    crate::gpu_trees::set_samplers(gl, &prog);
+    gl.active_texture(GL::TEXTURE11);
     let u_bake = gl.get_uniform_location(&prog, "uBake");
     let fbo = gl.create_framebuffer().ok_or("tree photo fbo failed")?;
     gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
@@ -56,13 +60,14 @@ pub fn photograph_trees(gl: &GL, trees: &[BatchedInstMesh]) -> Result<[WebGlText
     gl.clear_color(0.0, 0.0, 0.0, 0.0);
     gl.clear(GL::COLOR_BUFFER_BIT | GL::DEPTH_BUFFER_BIT);
     gl.use_program(Some(&prog));
-    for (kind, mesh) in trees.iter().enumerate() {
+    for (i, mesh) in trees.iter().enumerate() {
+        let (kind, variant) = (i / VARIANTS, i % VARIANTS);
         gl.bind_vertex_array(Some(&mesh.vao));
         for side in 0..4 {
             for (row, elev) in ELEVATIONS_DEG.iter().enumerate() {
-                gl.viewport((kind as i32 * 4 + side) * TILE, row as i32 * TILE, TILE, TILE);
+                gl.viewport((kind as i32 * 4 + side) * TILE, (row + variant * ELEVATIONS_DEG.len()) as i32 * TILE, TILE, TILE);
                 let azimuth = side as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
-                gl.uniform4f(u_bake.as_ref(), azimuth, elev.to_radians(), kind as f32, 0.12 + 0.24 * side as f32);
+                gl.uniform4f(u_bake.as_ref(), azimuth, elev.to_radians(), kind as f32, if simple { 0.12 + 0.24 * side as f32 } else { 0.4 });
                 gl.draw_elements_with_i32(GL::TRIANGLES, mesh.index_count, GL::UNSIGNED_SHORT, 0);
             }
         }

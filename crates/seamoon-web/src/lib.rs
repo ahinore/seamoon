@@ -12,6 +12,7 @@ mod gpu_sea;
 mod gpu_space;
 mod gpu_structures;
 mod gpu_tiles;
+mod gpu_trees;
 mod gpu_wild;
 mod grass;
 mod nature;
@@ -304,6 +305,9 @@ impl SeamoonEngine {
 
     /// Rivers, falls and beaches without the water worked out around the eye, to compare and for weak cards.
     pub fn simple_rivers(&mut self) { self.renderer.simple_rivers(); }
+
+    /// Trees as they were before they grew, to compare.
+    pub fn simple_trees(&mut self) -> Result<(), JsValue> { self.renderer.simple_trees().map_err(|e| JsValue::from_str(&e)) }
 
     pub fn on_moon(&self) -> bool {
         self.sim.on_moon

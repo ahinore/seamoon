@@ -42,7 +42,7 @@ use crate::shaders::{
     actor_fs, actor_vs, bloom_down_fs, bloom_up_fs, building_fs, clouds_fs, composite_fs, dust_fs,
     dust_vs, earth_fs, earth_vs, grass_fs, grass_vs, hero_bldg_vs, hero_glass_fs, moon_fs,
     present_sharpen_fs, prop_fs, prop_vs, road_fs, road_vs, sea_fs, sea_vs, sky_stars_fs, taa_fs,
-    tree_fs, tree_vs, voxel_bldg_vs, FULLSCREEN_TRI_VS,
+    voxel_bldg_vs, FULLSCREEN_TRI_VS,
 };
 use crate::shadows::ShadowCascades;
 
@@ -198,7 +198,6 @@ pub struct WebGlRenderer {
     earth_prog: WebGlProgram,
     pub sea: SeaPass,
     moon_prog: WebGlProgram,
-    tree_prog: WebGlProgram,
     bldg_prog: WebGlProgram,
     hero_bldg_prog: WebGlProgram,
     hero_glass_prog: WebGlProgram,
@@ -234,11 +233,8 @@ pub struct WebGlRenderer {
     u_moon_center: Option<WebGlUniformLocation>,
     u_moon_scale: Option<WebGlUniformLocation>,
     u_moon_morph: Option<WebGlUniformLocation>,
-    u_tree_lod: Option<WebGlUniformLocation>,
-    u_tree_impostor: Option<WebGlUniformLocation>,
-    u_tree_reach: Option<WebGlUniformLocation>,
     /// Photographs of the 3D trees: surface and normal atlas.
-    tree_atlas: [WebGlTexture; 2],
+    trees: crate::gpu_trees::Trees,
     u_bldg_lod: Option<WebGlUniformLocation>,
     u_bldg_far: Option<WebGlUniformLocation>,
     u_bldg_hero_fade: Option<WebGlUniformLocation>,
@@ -335,6 +331,13 @@ impl WebGlRenderer {
         self.falls.without_drops();
     }
 
+    /// Trees as they were before they grew.
+    pub fn simple_trees(&mut self) -> Result<(), String> {
+        self.scatter.simple_trees(&self.gl)?;
+        self.trees = crate::gpu_trees::Trees::new(&self.gl, &self.scatter.trees, true)?;
+        Ok(())
+    }
+
     fn cloud_scale(mobile: bool, quality: u8) -> f32 {
         match (mobile, quality) {
             (true, 0) => 0.24,
@@ -387,7 +390,6 @@ impl WebGlRenderer {
         let earth_prog = link_program(&gl, &e_vs, &earth_fs(), "earth")?;
         let sea = SeaPass::new(&gl, (caps.rgba16f_renderable).then_some(if mobile { 128 } else { 256 }))?;
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
-        let tree_prog = link_program(&gl, &tree_vs(), &tree_fs(), "trees")?;
         let bldg_fs_src = building_fs();
         let hero_vs_src = hero_bldg_vs();
         let bldg_prog = link_program(&gl, &voxel_bldg_vs(), &bldg_fs_src, "buildings")?;
@@ -425,13 +427,13 @@ impl WebGlRenderer {
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
-            &sky_prog, &earth_prog, &moon_prog, &tree_prog, &bldg_prog,
+            &sky_prog, &earth_prog, &moon_prog, &bldg_prog,
             &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_prog, &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
         for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog] {
@@ -450,7 +452,6 @@ impl WebGlRenderer {
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&structure_prog, &[("uShadowMap", 6), ("uSignAtlas", 9)]);
         let structures = crate::gpu_structures::GpuStructures::new(&gl, structure_prog, mobile);
-        set_samplers(&tree_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uTreeSurf", 11), ("uTreeNorm", 12)]);
         set_samplers(&bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&hero_bldg_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&hero_glass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1)]);
@@ -486,9 +487,6 @@ impl WebGlRenderer {
         let u_moon_center = gl.get_uniform_location(&moon_prog, "uTileRelCenter");
         let u_moon_scale = gl.get_uniform_location(&moon_prog, "uTileScale");
         let u_moon_morph = gl.get_uniform_location(&moon_prog, "uTileMorph");
-        let u_tree_lod = gl.get_uniform_location(&tree_prog, "uLodParams");
-        let u_tree_impostor = gl.get_uniform_location(&tree_prog, "uImpostor");
-        let u_tree_reach = gl.get_uniform_location(&tree_prog, "uTreeReach");
         let u_bldg_lod = gl.get_uniform_location(&bldg_prog, "uBldgLod");
         let u_bldg_far = gl.get_uniform_location(&bldg_prog, "uFarMode");
         let u_bldg_hero_fade = gl.get_uniform_location(&bldg_prog, "uHeroFade");
@@ -561,7 +559,7 @@ impl WebGlRenderer {
         let sea_gpu = GpuTileLayer::new(&gl, BodyKind::Sea, s_res)?;
         let moon_gpu = GpuTileLayer::new(&gl, BodyKind::Moon, m_res)?;
         let scatter = GpuScatterSystem::new(&gl, mobile)?;
-        let tree_atlas = crate::tree_impostors::photograph_trees(&gl, &scatter.trees)?;
+        let trees = crate::gpu_trees::Trees::new(&gl, &scatter.trees, false)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
         let towns = Towns::new(&gl, &earth_prog, mobile)?;
         let dust = DustParticleSystem::new(&gl, mobile)?;
@@ -629,7 +627,6 @@ impl WebGlRenderer {
             earth_prog,
             sea,
             moon_prog,
-            tree_prog,
             bldg_prog,
             hero_bldg_prog,
             hero_glass_prog,
@@ -664,10 +661,7 @@ impl WebGlRenderer {
             u_moon_center,
             u_moon_scale,
             u_moon_morph,
-            u_tree_lod,
-            u_tree_impostor,
-            u_tree_reach,
-            tree_atlas,
+            trees,
             u_bldg_lod,
             u_bldg_far,
             u_bldg_hero_fade,
@@ -1113,6 +1107,11 @@ impl WebGlRenderer {
         self.river.plain = self.simple_rivers || self.mobile && self.quality == 0;
         self.river.update(gl, sim, self.sea.waves.as_ref(), &self.empty_vao, 1.0 / 45.0);
 
+        let here = sim.cam_abs.normalize();
+        let (along, _) = seamoon_core::wind::axes(here);
+        let blow = seamoon_core::wind::speed(here, seamoon_core::wind::storm(here, sim.sim_time));
+        self.scatter.wind = [along.x as f32, along.y as f32, along.z as f32, blow as f32];
+
         // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(
             gl,
@@ -1159,10 +1158,10 @@ impl WebGlRenderer {
         // 3c. Aerial-perspective froxels: ~98k cheap pixels replace a per-pixel ray integration in the composite
         gl.active_texture(GL::TEXTURE9);
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.sign_atlas));
-        gl.active_texture(GL::TEXTURE11);
-        gl.bind_texture(GL::TEXTURE_2D, Some(&self.tree_atlas[0]));
-        gl.active_texture(GL::TEXTURE12);
-        gl.bind_texture(GL::TEXTURE_2D, Some(&self.tree_atlas[1]));
+        self.trees.bind_photos(gl);
+        if self.scatter.total_tree_count() > 0 {
+            self.trees.shade(gl, sim.agl_m as f32);
+        }
         gl.active_texture(GL::TEXTURE10);
         gl.bind_texture(GL::TEXTURE_2D, None);
         if self.atmo_enabled && earth_alt_km <= 80.0 {
@@ -1203,40 +1202,9 @@ impl WebGlRenderer {
         // Water swallows everything beyond a few hundred metres
         let deep = underwater_depth > 6.0;
 
-        // 4c. 2-Tier Multi-Species Instanced Forest (Near Branching Conifers + Broadleafs + Far 4-Tri Impostors!)
+        // 4c. Forests
         if self.scatter.total_tree_count() > 0 && !deep {
-            let (fade_in, fade_out) = GpuScatterSystem::near_lod_dist(self.mobile, self.quality);
-            gl.disable(GL::CULL_FACE);
-            gl.use_program(Some(&self.tree_prog));
-            let reach = GpuScatterSystem::max_scatter_dist(self.mobile, self.quality) as f32 * self.scatter.tree_reach;
-            gl.uniform1f(self.u_tree_reach.as_ref(), reach);
-
-            // Near/Mid Tier: Detailed 3D branching trees (crossfading smoothly out across fade_in..fade_out!)
-            if self.scatter.near_tree_count() > 0 {
-                gl.uniform4f(self.u_tree_lod.as_ref(), 0.0, 0.0, fade_in, fade_out);
-                gl.uniform1f(self.u_tree_impostor.as_ref(), 0.0);
-                for t in self.scatter.trees.iter().filter(|t| t.inst_count > 0) {
-                    gl.bind_vertex_array(Some(&t.vao));
-                    gl.draw_elements_instanced_with_i32(GL::TRIANGLES, t.index_count, GL::UNSIGNED_SHORT, 0, t.inst_count);
-                    draw_calls += 1;
-                }
-            }
-
-            // Far trees: camera-facing photographs of the same 3D trees
-            if self.scatter.impostors.inst_count > 0 {
-                gl.uniform4f(self.u_tree_lod.as_ref(), fade_in, fade_out, 0.0, 0.0);
-                gl.uniform1f(self.u_tree_impostor.as_ref(), 1.0);
-                gl.bind_vertex_array(Some(&self.scatter.impostors.vao));
-                gl.draw_elements_instanced_with_i32(
-                    GL::TRIANGLES,
-                    seamoon_core::scatter::IMPOSTOR_QUAD_INDICES as i32,
-                    GL::UNSIGNED_SHORT,
-                    0,
-                    self.scatter.impostors.inst_count,
-                );
-                draw_calls += 1;
-            }
-            gl.enable(GL::CULL_FACE);
+            draw_calls += self.trees.draw(gl, &self.scatter, self.mobile, self.quality, sim.agl_m as f32);
         }
 
         // 4c2. Single-Draw-Call 3D Wind-Animated Instanced Grass Field (buggy & low-flight meadows!)

@@ -35,6 +35,8 @@ pub mod street_props;
 pub mod landmarks;
 pub mod rail_net;
 pub mod biome;
+pub mod sway;
+pub mod tree_growth;
 pub mod trees;
 pub mod wild_mesh;
 pub mod wild;

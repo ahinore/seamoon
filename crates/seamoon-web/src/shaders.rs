@@ -2466,11 +2466,11 @@ void main() {
 "#
 }
 
-/// Dedicated 2-Tier Forest Tree Vertex Shader (9-float vertex stride: `loc 2 = vec3(u, v, part)`):
+/// Forest Tree Vertex Shader (vertices as `tree_growth` has them):
 /// - Hoists atmosphere LUTs + drifting cloud shadows to vertex stage (~3x faster fragment shader!)
 /// - Behind-camera frustum culling + seamless Near 3D <-> Far Impostor crossfade (`uLodParams`)
 /// - `uImpostor > 0.5`: one camera-facing quad textured with a photograph of the 3D tree (see `tree_impostors.rs`)
-/// - Flowing wind sway synced 1:1 with meadow wind gusts (`evalWindGust`)!
+/// - Trunk, limbs and sprigs swing in the wind (`treeSway`)
 pub fn tree_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n\
@@ -2479,23 +2479,37 @@ pub fn tree_vs() -> String {
          layout(location = 2) in vec3 aUvPart;\n\
          layout(location = 3) in vec4 iPosScaleXZ;\n\
          layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
+         layout(location = 5) in vec4 aGive; // phase and give of the limb, give of the sprig, clump\n\
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
+         uniform sampler2D uCloudShade;\n\
+         uniform float uGround;\n\
          uniform float uImpostor;\n\
          uniform float uTreeReach;\n\
          flat out vec3 vToward;\n\
          flat out vec4 vAtlas; // column, row, next row, row blend\n\
+         flat out vec2 vSide; // the next column and its share\n\
+         flat out float vClump;\n\
          flat out vec2 vShape; // shape and tint, as in `trees`\n\
          uniform vec4 uLodParams; // x = fadeIn0, y = fadeIn1, z = fadeOut0, w = fadeOut1 (m)\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout vec2 vUv;\nout float vPart;\nout float vHeightFrac;\nout float vSeed;\nout float vKind;\nout vec2 vLodFar;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{TREE_REACH_GLSL}\n{}",
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout vec2 vUv;\nout float vPart;\nout float vHeightFrac;\nout float vSeed;\nout float vKind;\nout vec3 vLodFar;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{TREE_REACH_GLSL}\n{TREE_SWAY_GLSL}\n{}",
         r#"
 void main() {
   vec3 toTree = iPosScaleXZ.xyz - uCamPosAlt.xyz;
   float instDist = length(toTree);
   // Fast behind-camera rejection (skips ~55% of off-screen forest trees before rasterization!)
   if (instDist > 45.0 && dot(toTree, uCamFwdFov.xyz) < -38.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  // Beside or above the picture
+  float size = (uImpostor > 0.5 ? 1.7 : 0.75) * max(iScaleYRotSeedKind.x, iPosScaleXZ.w) + 2.0;
+  vec4 mid4 = uViewProj * vec4(iPosScaleXZ.xyz + uPlanetUpTime.xyz * (0.5 * iScaleYRotSeedKind.x), 1.0);
+  vec2 lens = vec2(1.0 / (uCamFwdFov.w * uCamRightAspect.w), 1.0 / uCamFwdFov.w);
+  if (any(greaterThan(abs(mid4.xy), mid4.w + size * sqrt(1.0 + lens * lens)))) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -2546,6 +2560,8 @@ void main() {
   vec3 cardRight = vec3(0.0);
   vToward = vec3(0.0);
   vAtlas = vec4(0.0);
+  vSide = vec2(0.0);
+  vClump = aGive.w;
   if (uImpostor > 0.5) {
     float w = iPosScaleXZ.w * farBroadenXZ, h = iScaleYRotSeedKind.x * farBroadenY;
     vec3 mid = iPosScaleXZ.xyz + up * (0.5 * h);
@@ -2560,22 +2576,17 @@ void main() {
     float e = degrees(asin(max(se, 0.0)));
     float row = e < 25.0 ? e / 25.0 : e < 50.0 ? e / 25.0 : 2.0 + (e - 50.0) / 30.0;
     row = min(row, 3.0);
-    float col = floor(fract(iScaleYRotSeedKind.z * 7.7 + rot) * 4.0) + 4.0 * vShape.x;
-    vAtlas = vec4(col, floor(row), min(floor(row) + 1.0, 3.0), fract(row));
+    // The side that is seen from here, of the very tree that stands there close by
+    float side = (atan(dot(vToward, rx), dot(vToward, rz)) - 0.4) / 1.5707963;
+    vSide = vec2(mod(floor(side) + 1.0, 4.0) + 4.0 * vShape.x, smoothstep(0.30, 0.70, fract(side)));
+    float grown = 4.0 * floor(fract(iScaleYRotSeedKind.z * 5.3) * TREE_VARIANTS);
+    vAtlas = vec4(mod(floor(side), 4.0) + 4.0 * vShape.x, floor(row) + grown, min(floor(row) + 1.0, 3.0) + grown, fract(row));
   }
 
   float hNorm = clamp(aPos.y, 0.0, 1.0);
   float timeSec = uPlanetUpTime.w;
-  if (uImpostor < 0.5 && aUvPart.z > 0.15 && instDist < 1600.0) {
-    float flex = hNorm * hNorm;
-    vec3 worldAnchor = iPosScaleXZ.xyz + uOriginModMobile.xyz;
-    float gustPhase = dot(worldAnchor, east * 0.042 - south * 0.028) - timeSec * 1.45;
-    float gust = 0.55 + 0.45 * sin(gustPhase) * cos(gustPhase * 0.43 + iScaleYRotSeedKind.z * 6.283);
-    float flutter = sin(timeSec * 2.5 + iScaleYRotSeedKind.z * 19.7 + localScaled.x * 0.65) * 0.14;
-    vec3 windDir = normalize(east * 0.84 - south * 0.54);
-    vec3 windSide = cross(up, windDir);
-    float windFade = 1.0 - smoothstep(1000.0, 1600.0, instDist);
-    wPos += (windDir * (0.34 * gust) + windSide * flutter) * flex * windFade;
+  if (uImpostor < 0.5) {
+    wPos += treeSway(iPosScaleXZ.xyz + uOriginModMobile.xyz, up, hNorm, iScaleYRotSeedKind.x, iScaleYRotSeedKind.z, vShape.x, aGive, timeSec);
   }
 
   // Hoist atmosphere LUTs + drifting cloud shadows to vertex stage!
@@ -2587,7 +2598,12 @@ void main() {
   vec3 sunIrrad = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
-  float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
+  // Looked up on the map of this frame where the sunbeam meets its plane
+  vec3 off = wPos - uCamPosAlt.xyz;
+  off -= sunDir * ((dot(off, up) + uGround) / max(sunH, 0.14));
+  vec2 spot = vec2(dot(off, east), dot(off, south)) / (2.0 * CLOUD_SHADE_M);
+  float cloudVis = max(abs(spot.x), abs(spot.y)) < 0.495 ? textureLod(uCloudShade, spot + 0.5, 0.0).r
+                 : evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
 
   vWorld = wPos;
   vNormal = uImpostor > 0.5 ? cardRight : normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
@@ -2598,7 +2614,7 @@ void main() {
   vHeightFrac = hNorm;
   vSeed = iScaleYRotSeedKind.z;
   vKind = vShape.x == 1.0 ? 1.0 : 0.0;
-  vLodFar = vec2(lodAlpha, farAlpha);
+  vLodFar = vec3(lodIn, lodOut, farAlpha);
   gl_Position = uViewProj * vec4(wPos, 1.0);
   if (uImpostor > 0.5) {
     // Test depth at the front of the crown, so the flat card does not cut into the slope behind it
@@ -2621,12 +2637,263 @@ float treeReach(float tier, float maxDist) {
 }
 // Photographs of the 3D trees: half the side of the square, and crown width per height of every shape
 const float IMPOSTOR_HALF = 0.75;
+const float TREE_VARIANTS = 3.0;
+const float CLOUD_SHADE_M = 12000.0;
 const float IMPOSTOR_ASPECT[8] = float[8](0.90, 0.58, 0.85, 1.35, 1.05, 0.90, 0.95, 0.55);
 "#;
 
-/// Leaf-card cutout and detail normal, shared by the 3D trees and by the photographs taken of them.
+/// Shadows of the clouds on the land around the eye, for things with too many corners to work them out at each.
+pub fn cloud_shade_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform float uGround;\nlayout(location = 0) out vec4 oCol;\n{FRAME_UBO_GLSL}\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{TREE_REACH_GLSL}\n{}",
+        r#"
+void main() {
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, up));
+  vec2 p = (vUv * 2.0 - 1.0) * CLOUD_SHADE_M;
+  vec3 at = up * (ATMO_RE + max(uCamPosAlt.w, 0.01)) + (east * p.x + cross(east, up) * p.y - up * uGround) * 0.001;
+  oCol = vec4(evalCloudShadow(at, up, uSunDirInt.xyz, uPlanetUpTime.w, uFlags.y, uCamPosAlt.w));
+}
+"#
+    )
+}
+
+/// Paints one layer of the leaves: a sprig or a clump of a shape, or a bark. Everything is multiplied by coverage.
+pub fn tree_leaves_fs() -> String {
+    "#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform int uLayer;\nlayout(location = 0) out vec4 oCol;\n".to_string() + r#"
+const float SIZE = 256.0;
+float h1(float n) { return fract(sin(n * 12.9898 + 4.137) * 43758.5453); }
+vec4 best = vec4(0.0); // variation, tilt across and along, coverage
+
+void lay(vec3 c, float cov) { best = vec4(mix(best.xyz, c, cov), max(best.w, cov)); }
+
+// One blade: `len` long, `wide` its half width per length, `sharp` where it is widest
+void blade(vec2 p, vec2 at, float ang, float len, float wide, float sharp, float id, float shade, float up) {
+  vec2 d = vec2(cos(ang), sin(ang));
+  vec2 q = (p - at) / len;
+  float x = dot(q, d), y = dot(q, vec2(-d.y, d.x));
+  if (x < 0.0 || x > 1.0) return;
+  float w = wide * pow(max(sin(3.14159 * pow(x, sharp)), 0.0), 0.85) + 0.012;
+  float cov = clamp((w - abs(y)) * len * SIZE + 0.5, 0.0, 1.0);
+  if (cov <= 0.0) return;
+  float vein = smoothstep(0.10, 0.0, abs(y) / wide) * 0.16;
+  vec2 tilt = (vec2(h1(id + 3.7), h1(id + 8.1)) - 0.5) * 0.9 + vec2(-d.y, d.x) * sign(y) * 0.30 + vec2(0.0, up);
+  lay(vec3(clamp(0.24 + 0.52 * h1(id) + shade - vein + 0.10 * x, 0.08, 1.0), clamp(tilt * 0.5 + 0.5, 0.0, 1.0)), cov);
+}
+
+void twig(vec2 p, vec2 a, vec2 b, float r) {
+  vec2 d = b - a;
+  float t = clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0);
+  float cov = clamp((r * (1.0 - 0.6 * t) - length(p - a - d * t)) * SIZE + 0.5, 0.0, 1.0);
+  if (cov > 0.0) lay(vec3(0.05, 0.5, 0.5), cov);
+}
+
+// Side twigs left and right of a stem along x, each with leaves on both sides and one at its end
+void sprig(vec2 p, int twigs, int leaves, float reach, float len, float wide, float spread, float sharp) {
+  twig(p, vec2(0.0, 0.5), vec2(0.86, 0.5), 0.010);
+  for (int k = 0; k < twigs; k++) {
+    float t = (float(k) + 0.5) / float(twigs), side = (k & 1) == 0 ? 1.0 : -1.0;
+    float a = side * mix(0.95, 0.35, t) + (h1(float(k) + 0.3) - 0.5) * 0.3, l = reach * (1.0 - 0.62 * t) * (0.55 + 0.45 * smoothstep(0.0, 0.25, t));
+    vec2 b = vec2(0.03 + 0.80 * t, 0.5), d = vec2(cos(a), sin(a));
+    twig(p, b, b + d * l, 0.006);
+    for (int j = 0; j < leaves; j++) {
+      float u = (float(j) + 0.8) / float(leaves), id = float(k * 31 + j * 2) + 0.7;
+      for (float s = -1.0; s < 2.0; s += 2.0) {
+        blade(p, b + d * l * u, a + s * spread + (h1(id + s) - 0.5) * 0.5, len * (0.75 + 0.4 * h1(id + 5.0 + s)), wide, sharp, id + s * 0.31, 0.0, 0.0);
+      }
+    }
+    blade(p, b + d * l, a, len, wide, sharp, float(k) + 71.3, 0.08, 0.0);
+  }
+  blade(p, vec2(0.84, 0.5), 0.0, len, wide, sharp, 91.7, 0.10, 0.0);
+}
+
+void clump(vec2 p, int count, float len, float wide, float sharp, float hang) {
+  for (int i = 0; i < count; i++) {
+    float id = float(i) + 0.37, a = h1(id) * 6.28318;
+    float edge = 0.80 + 0.13 * sin(a * 3.0 + 1.1) + 0.07 * sin(a * 7.0);
+    float r = sqrt(h1(id + 17.0)) * edge * (0.49 - len * 0.55);
+    vec2 at = 0.5 + r * vec2(cos(a), sin(a));
+    float turn = mix(a + (h1(id + 29.0) - 0.5) * 2.6, -1.57 + (h1(id + 31.0) - 0.5) * 1.6, hang);
+    vec2 d = vec2(cos(turn), sin(turn));
+    // Later ones lie in front, in more light
+    blade(p, at - d * len * 0.4, turn, len * (0.75 + 0.5 * h1(id + 41.0)), wide, sharp, id, 0.22 * float(i) / float(count) - 0.15 + 0.62 * (at.y - 0.5), (at.y - 0.5) * 1.3);
+  }
+}
+
+// A shoot of spruce: needles along a stem and its side twigs, combed forwards
+void needles(vec2 p) {
+  float y = p.y - 0.5, side = sign(y);
+  y = abs(y);
+  for (int k = -1; k < 10; k++) {
+    vec2 a = vec2(0.02 + 0.093 * float(k) + (side > 0.0 ? 0.0 : 0.046), 0.0), d = vec2(0.70, 0.714);
+    float l = 0.50 * pow(max(1.0 - a.x, 0.0), 0.85) * (0.80 + 0.30 * h1(float(k) * 3.0 + side)) + 0.04;
+    if (k < 0) { a = vec2(0.0); d = vec2(1.0, 0.0); l = 0.97; }
+    vec2 q = vec2(p.x, y) - a;
+    float s = dot(q, d), c = dot(q, vec2(-d.y, d.x)), id = float(k) * 5.0 + side;
+    if (s < 0.0 || s > l + 0.03) continue;
+    float n = (s - abs(c) * 0.8) * 72.0;
+    float full = 0.031 * smoothstep(l + 0.03, l - 0.05, s) * (0.8 + 0.4 * h1(floor(n) + id));
+    float cov = clamp((full - abs(c)) * SIZE + 0.5, 0.0, 1.0) * smoothstep(0.86, 0.60, abs(fract(n) - 0.5) * 2.0);
+    vec2 tilt = vec2(d.y * side, -d.x) * sign(c) * 0.35 + (h1(id + 2.0) - 0.5) * 0.4;
+    if (cov > 0.0) lay(vec3(clamp(0.30 + 0.35 * h1(id) + 0.30 * s / l, 0.0, 1.0), tilt * 0.5 + 0.5), cov);
+    float wood = clamp((0.005 - abs(c)) * SIZE + 0.5, 0.0, 1.0) * step(s, l * 0.9);
+    if (wood > 0.0) lay(vec3(0.10, 0.5, 0.5), wood);
+  }
+}
+
+// Both halves of a palm frond, leaflets off a rib along x
+void frond(vec2 p) {
+  float y = abs(p.y - 0.5) * 2.0, side = sign(p.y - 0.5);
+  float env = smoothstep(-0.02, 0.16, p.x) * (1.0 - 0.80 * smoothstep(0.50, 1.02, p.x));
+  float n = (p.x - y * 0.20) * 24.0, id = floor(n) + side * 40.0;
+  float tip = env * (0.62 + 0.38 * h1(id));
+  float full = 0.31 * (1.0 - pow(clamp(y / tip, 0.0, 1.0), 2.0));
+  float cov = clamp((full - abs(fract(n) - 0.5)) / 24.0 * SIZE + 0.5, 0.0, 1.0) * step(y, tip) * step(0.0, n);
+  float fold = sign(fract(n) - 0.5);
+  if (cov > 0.0) lay(vec3(clamp(0.30 + 0.40 * h1(id + 7.0) + 0.15 * y, 0.0, 1.0), 0.5 + fold * 0.20, 0.5 + (h1(id + 3.0) - 0.5) * 0.4), cov);
+  float rib = clamp((0.016 * (1.1 - p.x) - abs(p.y - 0.5)) * SIZE + 0.5, 0.0, 1.0);
+  if (rib > 0.0) lay(vec3(0.78, 0.5, 0.5), rib);
+}
+
+float grid(vec2 p, vec2 per) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  #define G(o) h1(dot(mod(i + o, per), vec2(1.0, 57.0)) + per.x)
+  return mix(mix(G(vec2(0.0)), G(vec2(1.0, 0.0)), f.x), mix(G(vec2(0.0, 1.0)), G(vec2(1.0)), f.x), f.y);
+}
+
+// Height of the bark, seamless both ways
+float bark(vec2 p, int kind) {
+  float fine = grid(p * vec2(48.0, 24.0), vec2(48.0, 24.0));
+  if (kind == 0) {
+    // Plates between furrows that part and meet
+    float bend = grid(p * vec2(5.0, 4.0), vec2(5.0, 4.0));
+    float x = p.x * 9.0 + (bend - 0.5) * 1.8;
+    float cut = abs(fract(x) - 0.5) * 2.0;
+    float cross_ = abs(fract(p.y * 5.0 + h1(mod(floor(x), 9.0)) * 3.0 + grid(p * vec2(9.0, 5.0), vec2(9.0, 5.0)) * 0.5) - 0.5) * 2.0;
+    return clamp(smoothstep(1.0, 0.45, cut) * (0.55 + 0.45 * smoothstep(1.0, 0.80, cross_)) * (0.70 + 0.45 * fine), 0.0, 1.0);
+  }
+  if (kind == 1) {
+    // Smooth with dark cracks that run round it
+    float line = grid(p * vec2(4.0, 26.0), vec2(4.0, 26.0));
+    return clamp(0.80 + 0.2 * fine - 0.75 * smoothstep(0.80, 0.90, line) - 0.35 * smoothstep(0.62, 0.9, grid(p * vec2(3.0, 5.0), vec2(3.0, 5.0))), 0.0, 1.0);
+  }
+  if (kind == 2) {
+    float ring = fract(p.y * 4.0 + 0.10 * grid(p * vec2(6.0, 4.0), vec2(6.0, 4.0)));
+    return clamp(0.30 + 0.55 * ring * smoothstep(1.0, 0.86, ring) + 0.25 * fine, 0.0, 1.0);
+  }
+  float node = abs(fract(p.y + 0.5) - 0.5);
+  return clamp(0.62 + 0.06 * fine + 0.35 * smoothstep(0.030, 0.018, node) - 0.55 * smoothstep(0.012, 0.006, node), 0.0, 1.0);
+}
+
+void main() {
+  int s = uLayer;
+  if (s >= 16) {
+    float e = 1.0 / SIZE, h = bark(vUv, s - 16);
+    vec2 g = vec2(bark(vUv + vec2(e, 0.0), s - 16), bark(vUv + vec2(0.0, e), s - 16)) - h;
+    oCol = vec4(h, clamp(0.5 - g * 3.0, 0.0, 1.0), 1.0);
+    return;
+  }
+  vec2 p = vUv;
+  if (s == 0) sprig(p, 9, 3, 0.38, 0.125, 0.27, 0.90, 0.80);
+  if (s == 3) sprig(p, 11, 8, 0.40, 0.060, 0.26, 1.15, 0.90);
+  if (s == 4) sprig(p, 5, 3, 0.30, 0.200, 0.24, 0.75, 1.00);
+  if (s == 5) sprig(p, 6, 3, 0.34, 0.190, 0.23, 0.80, 0.90);
+  if (s == 6) sprig(p, 5, 2, 0.30, 0.200, 0.20, 0.90, 1.15);
+  if (s == 7) sprig(p, 5, 2, 0.22, 0.380, 0.065, 0.45, 0.75);
+  if (s == 1 || s == 9) needles(p);
+  if (s == 2 || s == 10) frond(p);
+  if (s == 8) clump(p, 210, 0.085, 0.29, 0.80, 0.0);
+  if (s == 11) clump(p, 260, 0.075, 0.28, 0.90, 0.0);
+  if (s == 12) clump(p, 200, 0.105, 0.25, 1.00, 0.0);
+  if (s == 13) clump(p, 230, 0.095, 0.25, 0.90, 0.2);
+  if (s == 14) clump(p, 110, 0.110, 0.22, 1.15, 0.0);
+  if (s == 15) clump(p, 170, 0.200, 0.08, 0.75, 0.7);
+  oCol = vec4(best.xyz * best.w, best.w);
+}
+"#
+}
+
+/// How far a point of a tree is carried by the wind: the trunk leans and rocks, limbs swing on it, sprigs flutter on
+/// them, each by its own row of `sway::table`. A gust reaches tree after tree as it travels.
+const TREE_SWAY_GLSL: &str = r#"
+uniform sampler2D uSway;
+uniform vec4 uWind; // where it blows to, and m/s
+const float TREE_SOFT[8] = float[8](1.0, 0.7, 1.7, 0.8, 0.6, 0.45, 0.12, 2.6);
+vec3 treeSway(vec3 foot, vec3 up, float h, float high, float seed, float shape, vec4 give, float t) {
+  float u = uWind.w, force = min(u * u / 64.0, 2.6);
+  float soft = TREE_SOFT[int(shape)] * high * 0.011 * force;
+  vec3 dir = uWind.xyz, across = cross(dir, up);
+  float at = (t - dot(foot, dir) / max(u, 3.0)) / 128.0 + seed * 0.011;
+  vec4 trunk = textureLod(uSway, vec2(at, 0.5 / 3.0), 0.0);
+  float b = soft * h * h;
+  vec3 d = dir * (b * (1.2 + 0.55 * trunk.x)) + across * (b * 0.35 * trunk.z);
+  if (give.y + give.z > 0.0) {
+    vec4 limb = textureLod(uSway, vec2(at + give.x * 0.37 + seed * 0.61, 1.5 / 3.0), 0.0);
+    vec4 twig = textureLod(uSway, vec2(at + give.x * 0.71 + give.y * 0.53 + seed * 0.23, 2.5 / 3.0), 0.0);
+    d += (dir * (0.3 + 0.5 * limb.x) + across * (0.40 * limb.z) + up * (0.45 * limb.y)) * (soft * 0.85 * give.y);
+    d += (up * twig.x + across * twig.z) * (give.z * high * 0.0022 * sqrt(force));
+  }
+  return d - up * (dot(d, d) / (2.0 * max(h * high, 1.0)));
+}
+"#;
+
+/// Leaves and bark out of the pictures of `gpu_trees.rs`, shared by the 3D trees and by the photographs taken of them.
 const TREE_SURFACE_GLSL: &str = r#"
-void treeCard(vec2 uv, float part, float h, float seed, float kind, out float isLeaf, out float boughAo, out float leafVar) {
+uniform highp sampler2DArray uLeaves;
+const bool GROWN = true;
+const float TREE_VARIANTS = 3.0;
+void treeCard(vec2 uv, float part, float clump, float h, float seed, float kind, out float isLeaf, out float boughAo, out float leafVar, out vec2 tilt) {
+  bool leafy = part > 0.15;
+  float bark = kind == 2.0 ? 18.0 : kind == 7.0 ? 19.0 : kind == 6.0 || (kind == 0.0 && seed > 0.80) ? 17.0 : 16.0;
+  vec2 g = fwidth(uv) * 256.0;
+  float keep = kind == 2.0 ? 0.0 : kind == 1.0 || kind == 7.0 ? 0.12 : 0.24;
+  vec4 s = texture(uLeaves, vec3(uv, leafy ? kind + 8.0 * step(0.5, clump) : bark));
+  // Averaged leaves would thin out with distance
+  if (leafy && s.a * (1.0 + keep * max(log2(max(g.x, g.y)), 0.0)) < 0.5) discard;
+  s.xyz /= max(s.a, 0.01);
+  isLeaf = leafy ? 1.0 : 0.0;
+  boughAo = leafy ? min(part * (0.62 + 0.70 * s.x), 1.0) : 1.0;
+  leafVar = s.x;
+  tilt = s.yz * 2.0 - 1.0;
+}
+
+vec3 treeNormal(vec3 N, vec3 V, vec3 up, vec2 uv, float isLeaf, float leafVar, vec2 tilt) {
+  N = normalize(N);
+  vec3 tang = normalize(cross(up, N) + vec3(1e-4, 0.0, 0.0));
+  return normalize(N + (tang * tilt.x + cross(N, tang) * tilt.y) * (isLeaf > 0.5 ? 0.62 : 0.95));
+}
+
+vec3 treeBark(vec2 uv, float seed, float conifer, float h, float shape, float rough) {
+  vec3 dark = mix(vec3(0.15, 0.105, 0.074), vec3(0.27, 0.205, 0.150), seed) * (0.30 + 1.05 * rough);
+  if (shape == 1.0) dark = mix(vec3(0.17, 0.110, 0.078), vec3(0.25, 0.165, 0.115), seed) * (0.35 + 0.95 * rough);
+  dark = mix(dark, vec3(0.095, 0.150, 0.055), smoothstep(0.16, 0.0, h) * smoothstep(0.35, 0.75, rough) * 0.55);
+  if (shape == 0.0 && seed > 0.80) return mix(vec3(0.10, 0.09, 0.08), vec3(0.60, 0.57, 0.51), rough);
+  if (shape == 5.0) return mix(vec3(0.20, 0.175, 0.145), vec3(0.36, 0.33, 0.28), seed) * (0.45 + 0.75 * rough);
+  if (shape == 2.0) return mix(vec3(0.17, 0.135, 0.10), vec3(0.36, 0.30, 0.235), rough);
+  if (shape == 6.0) return mix(vec3(0.20, 0.155, 0.13), vec3(0.36, 0.29, 0.245), rough);
+  if (shape == 7.0) return mix(vec3(0.12, 0.17, 0.06), vec3(0.34, 0.46, 0.14), rough);
+  return dark;
+}
+"#;
+
+/// Among leaves one look at the finest shadow map does.
+const LEAF_SHADOW_GLSL: &str = r#"
+float leafShadow(vec3 p, vec3 up, vec3 sunDir) {
+  vec3 q = (uShadowVP[0] * vec4(p + sunDir * 0.25, 1.0)).xyz;
+  vec2 e = abs(q.xy - 0.5) * 2.0;
+  if (uShadowParams.x < 0.5 || uShadowRadii.w <= 0.001 || max(e.x, e.y) > 0.80 || q.z <= 0.0 || q.z >= 1.0) return sampleSunShadow(p, up, sunDir);
+  return mix(1.0, texture(uShadowMap, vec4(q.xy, 0.0, q.z)), uShadowRadii.w);
+}
+"#;
+
+/// The same before trees grew: leaves cut out by noise.
+const TREE_SURFACE_OLD_GLSL: &str = r#"
+const bool GROWN = false;
+const float TREE_VARIANTS = 3.0;
+void treeCard(vec2 uv, float part, float clump, float h, float seed, float kind, out float isLeaf, out float boughAo, out float leafVar, out vec2 tilt) {
+  tilt = vec2(0.0);
   isLeaf = smoothstep(0.10, 0.42, part);
   boughAo = mix(1.0, clamp(part, 0.48, 1.0), isLeaf);
   leafVar = 0.5;
@@ -2672,7 +2939,7 @@ void treeCard(vec2 uv, float part, float h, float seed, float kind, out float is
   }
 }
 
-vec3 treeNormal(vec3 N, vec3 V, vec2 uv, float isLeaf, float leafVar) {
+vec3 treeNormal(vec3 N, vec3 V, vec3 up, vec2 uv, float isLeaf, float leafVar, vec2 tilt) {
   N = normalize(N);
   if (isLeaf <= 0.1) return N;
   if (dot(N, V) < 0.0) N = -N;
@@ -2681,6 +2948,19 @@ vec3 treeNormal(vec3 N, vec3 V, vec2 uv, float isLeaf, float leafVar) {
   vec3 bitang = cross(N, tang);
   return normalize(N + tang * (cardP.x * 0.38 + (leafVar - 0.5) * 0.52) + bitang * (cardP.y * 0.34 + (leafVar - 0.5) * 0.28));
 }
+
+vec3 treeBark(vec2 uv, float seed, float conifer, float h, float shape, float rough) {
+  float barkRidge = nVal2(vec2(uv.x * 26.0 + seed * 9.0, uv.y * 5.0));
+  float barkFine  = nVal2(vec2(uv.x * 52.0 + seed * 17.0, uv.y * 14.0));
+  vec3 darkBark = mix(vec3(0.14, 0.098, 0.068), vec3(0.24, 0.175, 0.122), seed) * (0.58 + 0.54 * barkRidge + 0.22 * (barkFine - 0.5));
+  darkBark = mix(darkBark, vec3(0.095, 0.155, 0.058), smoothstep(0.30, 0.02, h) * smoothstep(0.45, 0.80, barkRidge) * 0.45);
+  float birchBand = smoothstep(0.22, 0.32, nVal2(vec2(uv.x * 4.5 + seed * 5.0, uv.y * 28.0)));
+  vec3 bark = mix(darkBark, vec3(0.56, 0.53, 0.47) * (0.62 + 0.38 * birchBand), (1.0 - conifer) * smoothstep(0.76, 0.88, seed));
+  if (shape == 2.0) bark = mix(vec3(0.30, 0.25, 0.19), vec3(0.19, 0.15, 0.11), smoothstep(0.3, 0.7, abs(fract(h * 26.0) - 0.5) * 2.0));
+  if (shape == 6.0) bark = mix(vec3(0.33, 0.27, 0.23), vec3(0.24, 0.19, 0.16), barkRidge);
+  if (shape == 7.0) bark = mix(vec3(0.30, 0.40, 0.12), vec3(0.16, 0.24, 0.08), step(0.93, fract(h * 13.0)));
+  return bark;
+}
 "#;
 
 /// Photographs one 3D tree mesh from one side, into a tile of the impostor atlas.
@@ -2688,8 +2968,9 @@ pub fn tree_bake_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n\
          layout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec3 aNormal;\nlayout(location = 2) in vec3 aUvPart;\n\
+         layout(location = 5) in vec4 aGive;\n\
          uniform vec4 uBake; // azimuth, elevation (rad), kind, seed\n\
-         out vec3 vNormal;\nout vec2 vUv;\nout vec2 vPartH;\n{TREE_REACH_GLSL}\n{}",
+         out vec3 vNormal;\nout vec2 vUv;\nout vec3 vPartH;\n{TREE_REACH_GLSL}\n{}",
         r#"
 void main() {
   float ca = cos(uBake.x), sa = sin(uBake.x), ce = cos(uBake.y), se = sin(uBake.y);
@@ -2700,24 +2981,26 @@ void main() {
   vec3 n = spin * aNormal;
   vNormal = vec3(n.x, dot(n, cardUp), dot(n, toward));
   vUv = aUvPart.xy;
-  vPartH = vec2(aUvPart.z, clamp(aPos.y, 0.0, 1.0));
+  vPartH = vec3(aUvPart.z, clamp(aPos.y, 0.0, 1.0), aGive.w);
   gl_Position = vec4(p.x / IMPOSTOR_HALF, dot(p, cardUp) / IMPOSTOR_HALF, 0.5 - 0.3 * dot(p, toward), 1.0);
 }
 "#
     )
 }
 
-pub fn tree_bake_fs() -> String {
+pub fn tree_bake_fs(simple: bool) -> String {
+    let surface = if simple { TREE_SURFACE_OLD_GLSL } else { TREE_SURFACE_GLSL };
     format!(
         "#version 300 es\nprecision highp float;\n\
-         uniform vec4 uBake;\nin vec3 vNormal;\nin vec2 vUv;\nin vec2 vPartH;\n\
+         uniform vec4 uBake;\nin vec3 vNormal;\nin vec2 vUv;\nin vec3 vPartH;\n\
          layout(location = 0) out vec4 oSurf;\nlayout(location = 1) out vec4 oNormH;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{TREE_SURFACE_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{surface}\n{}",
         r#"
 void main() {
   float isLeaf, boughAo, leafVar;
-  treeCard(vUv, vPartH.x, vPartH.y, uBake.w, uBake.z, isLeaf, boughAo, leafVar);
-  vec3 N = treeNormal(vNormal, vec3(0.0, 0.0, 1.0), vUv, isLeaf, leafVar);
+  vec2 tilt;
+  treeCard(vUv, vPartH.x, vPartH.z, vPartH.y, uBake.w, uBake.z, isLeaf, boughAo, leafVar, tilt);
+  vec3 N = treeNormal(vNormal, vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0), vUv, isLeaf, leafVar, tilt);
   oSurf = vec4(leafVar, boughAo, isLeaf, 1.0);
   oNormH = vec4(N * 0.5 + 0.5, vPartH.y);
 }
@@ -2730,26 +3013,21 @@ void main() {
 /// - Conifer cards (`vKind > 0.5`): feathery alpha-cutout pine needle bough sprays
 /// - Broadleaf cards (`vKind <= 0.5`): organic scalloped multi-leaf cluster cards with sunlit gaps
 /// - Far Impostor mode (`uImpostor > 0.5`): the same surface read back from photographs of the 3D trees
-pub fn tree_fs() -> String {
+pub fn tree_fs(simple: bool) -> String {
+    let surface = if simple { TREE_SURFACE_OLD_GLSL } else { TREE_SURFACE_GLSL };
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
-         uniform float uImpostor;\nuniform sampler2D uTreeSurf;\nuniform sampler2D uTreeNorm;\nflat in vec3 vToward;\nflat in vec4 vAtlas;\nflat in vec2 vShape;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin vec2 vUv;\nin float vPart;\nin float vHeightFrac;\nin float vSeed;\nin float vKind;\nin vec2 vLodFar;\n\
+         uniform float uImpostor;\nuniform sampler2D uTreeSurf;\nuniform sampler2D uTreeNorm;\nflat in vec3 vToward;\nflat in vec4 vAtlas;\nflat in vec2 vSide;\nflat in vec2 vShape;\nflat in float vClump;\nuniform float uNearEnd;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin vec2 vUv;\nin float vPart;\nin float vHeightFrac;\nin float vSeed;\nin float vKind;\nin vec3 vLodFar;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{TREE_SURFACE_GLSL}\n{}",
+         {LEAF_SHADOW_GLSL}\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{surface}\n{}",
         r#"
 void main() {
   // Complementary screen-space IGN dithered LOD crossfade (ZERO tree height shrinking or sprouting!)
-  float lodAlpha = vLodFar.x;
-  float farAlpha = vLodFar.y;
-  if (lodAlpha < 0.995 || farAlpha < 0.995) {
-    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    if (uImpostor < 0.5) {
-      if (lodAlpha < 0.995 && dither >= lodAlpha) discard;
-    } else {
-      if (lodAlpha < 0.995 && dither < (1.0 - lodAlpha)) discard;
-      if (farAlpha < 0.995 && dither >= farAlpha) discard;
-    }
+  vec2 px = gl_FragCoord.xy;
+  if (min(vLodFar.x, min(vLodFar.y, vLodFar.z)) < 0.995) {
+    float dither = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+    if (dither < 1.0 - vLodFar.x || dither >= vLodFar.y || dither >= vLodFar.z) discard;
   }
 
   vec3 sunDir = uSunDirInt.xyz;
@@ -2757,15 +3035,19 @@ void main() {
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
   float dist = distance(uCamPosAlt.xyz, vWorld);
 
+  vec3 face = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
   float isLeaf, boughAo, leafVar;
+  vec2 tilt = vec2(0.0);
   float heightFrac = vHeightFrac;
   vec3 N;
   if (uImpostor > 0.5) {
-    vec2 grid = vec2(1.0 / 32.0, 1.0 / 4.0);
-    vec2 a = (vec2(vAtlas.x, vAtlas.y) + vUv) * grid, b = (vec2(vAtlas.x, vAtlas.z) + vUv) * grid;
-    vec4 surf = mix(texture(uTreeSurf, a), texture(uTreeSurf, b), vAtlas.w);
+    // Half way between two sides, some pixels show the one and some the other
+    vec2 grid = vec2(1.0 / 32.0, 1.0 / (4.0 * TREE_VARIANTS)), dx = dFdx(vUv) * grid, dy = dFdy(vUv) * grid;
+    float col = fract(52.9829189 * fract(dot(px + 23.0, vec2(0.00583715, 0.06711056)))) < vSide.y ? vSide.x : vAtlas.x;
+    vec2 a = (vec2(col, vAtlas.y) + vUv) * grid, b = (vec2(col, vAtlas.z) + vUv) * grid;
+    vec4 surf = mix(textureGrad(uTreeSurf, a, dx, dy), textureGrad(uTreeSurf, b, dx, dy), vAtlas.w);
     if (surf.a < 0.36) discard;
-    vec4 nh = mix(texture(uTreeNorm, a), texture(uTreeNorm, b), vAtlas.w) / surf.a;
+    vec4 nh = mix(textureGrad(uTreeNorm, a, dx, dy), textureGrad(uTreeNorm, b, dx, dy), vAtlas.w) / surf.a;
     surf.xyz /= surf.a;
     leafVar = surf.x;
     boughAo = surf.y;
@@ -2774,30 +3056,16 @@ void main() {
     vec3 n = nh.xyz * 2.0 - 1.0;
     N = normalize(vNormal * n.x + cross(vToward, vNormal) * n.y + vToward * n.z);
   } else {
-    treeCard(vUv, vPart, vHeightFrac, vSeed, vShape.x, isLeaf, boughAo, leafVar);
-    N = treeNormal(vNormal, V, vUv, isLeaf, leafVar);
+    treeCard(vUv, vPart, vClump, vHeightFrac, vSeed, vShape.x, isLeaf, boughAo, leafVar, tilt);
+    N = treeNormal(vNormal, V, up, vUv, isLeaf, leafVar, tilt);
   }
 
-  // Deeply furrowed bark + mossy base + rich multi-species woodland palette (spruce, pine, oak, birch, autumn!)
-  float barkRidge = nVal2(vec2(vUv.x * 26.0 + vSeed * 9.0, vUv.y * 5.0));
-  float barkFine  = nVal2(vec2(vUv.x * 52.0 + vSeed * 17.0, vUv.y * 14.0));
-  float barkFissure = 0.58 + 0.54 * barkRidge + 0.22 * (barkFine - 0.5);
-  vec3 darkBark = mix(vec3(0.14, 0.098, 0.068), vec3(0.24, 0.175, 0.122), vSeed) * barkFissure;
-  // Subtle green moss along the lower trunk base
-  float mossBase = smoothstep(0.30, 0.02, heightFrac) * smoothstep(0.45, 0.80, barkRidge);
-  darkBark = mix(darkBark, vec3(0.095, 0.155, 0.058), mossBase * 0.45);
-  // Occasional pale silvery birch bark with horizontal dark lenticels on broadleaf trees
-  float birchBand = smoothstep(0.22, 0.32, nVal2(vec2(vUv.x * 4.5 + vSeed * 5.0, vUv.y * 28.0)));
-  vec3 birchBark = vec3(0.56, 0.53, 0.47) * (0.62 + 0.38 * birchBand);
-  vec3 bark = mix(darkBark, birchBark, (1.0 - vKind) * smoothstep(0.76, 0.88, vSeed));
+  vec3 bark = treeBark(vUv, vSeed, vKind, heightFrac, vShape.x, leafVar);
 
   vec3 conifer = mix(vec3(0.036, 0.118, 0.044), vec3(0.088, 0.198, 0.062), vSeed);
   vec3 broadleaf = mix(vec3(0.082, 0.215, 0.048), vec3(0.195, 0.315, 0.072), vSeed);
   vec3 goldenCrown = vec3(0.32, 0.25, 0.058);
   broadleaf = mix(broadleaf, goldenCrown, smoothstep(0.84, 0.99, vSeed) * 0.62);
-  if (vShape.x == 2.0) bark = mix(vec3(0.30, 0.25, 0.19), vec3(0.19, 0.15, 0.11), smoothstep(0.3, 0.7, abs(fract(heightFrac * 26.0) - 0.5) * 2.0));
-  if (vShape.x == 6.0) bark = mix(vec3(0.33, 0.27, 0.23), vec3(0.24, 0.19, 0.16), barkRidge);
-  if (vShape.x == 7.0) bark = mix(vec3(0.30, 0.40, 0.12), vec3(0.16, 0.24, 0.08), step(0.93, fract(heightFrac * 13.0)));
   vec3 leaf = mix(broadleaf, conifer, vKind);
   if (vShape.y > 0.5) {
     vec3 a = vec3(0.70, 0.36, 0.44), b = vec3(0.88, 0.62, 0.68);                                  // blossom
@@ -2809,23 +3077,36 @@ void main() {
     if (vShape.y > 6.5) { a = vec3(0.170, 0.300, 0.055); b = vec3(0.300, 0.420, 0.100); }         // fresh
     leaf = mix(a, b, vSeed);
   }
-  leaf *= (0.68 + 0.62 * leafVar) * mix(0.78, 1.20, heightFrac);
+  leaf *= (GROWN ? 0.36 + 1.18 * leafVar : 0.68 + 0.62 * leafVar) * mix(0.78, 1.20, heightFrac);
   if (uImpostor > 0.5) leaf *= 1.0 + 0.11 * vKind; // averaged needles lose their brightest glints
+  // Close by, every leaf has a face in the light or lets it through, and a paler underside
+  float through = 0.12, facing = 1.0;
+  if (GROWN && uImpostor < 0.5 && isLeaf > 0.5) {
+    float w = 1.0 - smoothstep(50.0, 190.0, dist);
+    vec3 F = face;
+    if (abs(dot(F, V)) < 0.22 * w * fract(52.9829189 * fract(dot(gl_FragCoord.xy + 9.0, vec2(0.06711056, 0.00583715))))) discard;
+    if (dot(F, V) < 0.0) F = -F;
+    F = normalize(F + vec3(tilt.x, tilt.y, -tilt.x) * 0.65);
+    float s = dot(F, sunDir);
+    through = mix(0.12, max(-s, 0.0), w);
+    facing = mix(1.0, 0.42 + 1.25 * max(s, 0.0), w);
+    leaf = mix(leaf, mix(vec3(dot(leaf, vec3(0.3, 0.6, 0.1))), leaf, 0.72) * 1.12, smoothstep(0.05, -0.45, dot(F, up)) * w);
+  }
   vec3 albedo = mix(bark, leaf, isLeaf);
 
   // Vertex-lit atmosphere & cloud shadows + near cascaded shadows + PROSPECT backlit SSS + crownBounce!
   float sunH = dot(up, sunDir);
   float ndlRaw = dot(N, sunDir);
-  float ndl = clamp((ndlRaw + 0.28) / 1.28, 0.0, 1.0);
+  float ndl = clamp((ndlRaw + 0.28) / 1.28, 0.0, 1.0) * facing;
   // Self-shadowing: from the shadow map nearby, estimated from facing and height where its texels outgrow the crowns
-  float sunVis = mix(0.32, 1.0, smoothstep(-0.30, 0.85, ndlRaw * 0.60 + (heightFrac - 0.35) * 0.70 + 0.30 * vKind));
-  if (uImpostor < 0.5 && dist < 800.0) {
-    sunVis = mix(mix(0.32, 1.0, sampleSunShadow(vWorld, up, sunDir)), sunVis, smoothstep(560.0, 800.0, dist));
+  float sunVis = mix(GROWN ? 0.20 : 0.32, 1.0, smoothstep(-0.30, 0.85, ndlRaw * 0.60 + (heightFrac - 0.35) * 0.70 + 0.30 * vKind));
+  if (uImpostor < 0.5 && dist < uNearEnd * 1.05) {
+    sunVis = mix(mix(GROWN ? 0.14 : 0.32, 1.0, leafShadow(vWorld, up, sunDir)), sunVis, smoothstep(uNearEnd * 0.70, uNearEnd * 1.05, dist));
   }
   float crownAO = clamp((0.36 + 0.64 * heightFrac) * boughAo, 0.28, 1.0);
 
   float backScatter = pow(max(dot(-sunDir, V), 0.0), 3.5);
-  float leafTrans = isLeaf * (0.30 * max(-ndlRaw, 0.0) + 0.54 * backScatter * (0.45 + 0.55 * heightFrac))
+  float leafTrans = isLeaf * ((GROWN ? 0.80 * through : 0.30 * max(-ndlRaw, 0.0)) + (GROWN ? 0.40 : 0.54) * backScatter * (0.45 + 0.55 * heightFrac))
                   * smoothstep(-0.04, 0.16, sunH);
   vec3 crownBounceCol = vSunLit * (0.44 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo * isLeaf;
 
@@ -2835,7 +3116,7 @@ void main() {
 
   vec3 ambSky = vAmbSky * multiBounceAO(crownAO, albedo);
   vec3 col = albedo * (vSunLit * ndl * sunVis + ambSky)
-           + albedo * kLeafTransmission * (vSunLit * leafTrans * sunVis * 0.68)
+           + albedo * (!GROWN ? kLeafTransmission : vShape.y == 1.0 ? vec3(1.0, 0.86, 0.86) : vec3(1.18, 1.12, 0.40)) * (vSunLit * leafTrans * sunVis * 0.68)
            + albedo * crownBounceCol
            + vSunLit * spec;
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -6348,6 +6629,9 @@ void main() {
       textureLod(uCloudTex, vUv + vec2(-ct.x,  ct.y), 0.0) +
       textureLod(uCloudTex, vUv + vec2( ct.x,  ct.y), 0.0)
     );
+    // What stands below the clouds is in front of them: gaps between leaves must not spill onto the leaves
+    float under = 1.6 - camAltKm;
+    if (!isSky && under > 0.0 && tSceneKm * max(dot(rd, camUp), 0.0) < under * 0.9 && tSceneKm < 30.0) cloud = vec4(0.0);
     col = col * clamp(1.0 - cloud.a, 0.0, 1.0) + cloud.rgb;
   }
 
@@ -6721,7 +7005,7 @@ void main() {
     )
 }
 
-/// Depth-only vertex shader for Batched Instanced 3D City Buildings & Forest Trees in Shadow Maps.
+/// Depth-only vertex shader for Batched Instanced 3D City Buildings in Shadow Maps.
 pub fn shadow_inst_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n\
@@ -6729,11 +7013,10 @@ pub fn shadow_inst_vs() -> String {
          layout(location = 3) in vec4 iPosScaleXZ;\n\
          layout(location = 4) in vec4 iScaleYRotSeedKind;\n\
          {FRAME_UBO_GLSL}\n\
-         uniform mat4 uLightVP;\nuniform float uTreeReach; // 0 for buildings\n{TREE_REACH_GLSL}\n{}",
+         uniform mat4 uLightVP;\n{}",
         r#"
 void main() {
   float maxDist = max(uCamUpPad.w, 1000.0);
-  if (uTreeReach > 0.0) maxDist = treeReach(fract(iScaleYRotSeedKind.z * 17.31 + 0.13), uTreeReach);
   float instDist = distance(uCamPosAlt.xyz, iPosScaleXZ.xyz);
   float distFade = 1.0 - smoothstep(maxDist * 0.68, maxDist, instDist);
   if (distFade <= 0.02) {
@@ -6755,6 +7038,47 @@ void main() {
 }
 "#
     )
+}
+
+/// Shadows of trees, with the light that falls between their leaves.
+pub fn shadow_tree_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n\
+         layout(location = 0) in vec3 aPos;\nlayout(location = 2) in vec3 aUvPart;\nlayout(location = 3) in vec4 iPosScaleXZ;\n\
+         layout(location = 4) in vec4 iScaleYRotSeedKind;\nlayout(location = 5) in vec4 aGive;\n\
+         {FRAME_UBO_GLSL}\n\
+         uniform mat4 uLightVP;\nuniform float uTreeReach;\nuniform vec2 uBand; // nearest and farthest (m)\nout vec2 vUv;\nflat out float vLayer;\n{TREE_REACH_GLSL}\n{TREE_SWAY_GLSL}\n{}",
+        r#"
+void main() {
+  float maxDist = treeReach(fract(iScaleYRotSeedKind.z * 17.31 + 0.13), uTreeReach);
+  float instDist = distance(uCamPosAlt.xyz, iPosScaleXZ.xyz);
+  float distFade = 1.0 - smoothstep(maxDist * 0.68, maxDist, instDist);
+  // As in `tree_vs`
+  float lodDist = instDist * clamp(12.0 / iScaleYRotSeedKind.x, 1.0, 1.7);
+  if (distFade <= 0.02 || lodDist < uBand.x || lodDist >= uBand.y) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vec3 up = uPlanetUpTime.xyz;
+  vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 east = normalize(cross(refA, up));
+  vec3 south = cross(east, up);
+  float cs = cos(iScaleYRotSeedKind.y), sn = sin(iScaleYRotSeedKind.y);
+  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w) * distFade;
+  vec3 wPos = iPosScaleXZ.xyz + (east * cs + south * sn) * sp.x + up * sp.y + (south * cs - east * sn) * sp.z;
+  float shape = floor(iScaleYRotSeedKind.w + 0.02);
+  if (uBand.x <= 0.0) wPos += treeSway(iPosScaleXZ.xyz + uOriginModMobile.xyz, up, clamp(aPos.y, 0.0, 1.0), iScaleYRotSeedKind.x, iScaleYRotSeedKind.z, shape, aGive, uPlanetUpTime.w);
+  vUv = aUvPart.xy;
+  vLayer = aUvPart.z > 0.15 ? shape + 8.0 * step(0.5, aGive.w) : -1.0;
+  gl_Position = uLightVP * vec4(wPos, 1.0);
+}
+"#
+    )
+}
+
+pub fn shadow_tree_fs() -> String {
+    "#version 300 es\nprecision highp float;\nuniform highp sampler2DArray uLeaves;\nuniform float uSolid;\nin vec2 vUv;\nflat in float vLayer;\n\
+     void main() {\n  float a = textureLod(uLeaves, vec3(vUv, max(vLayer, 0.0)), 1.5).a;\n  if (uSolid < 0.5 && vLayer >= 0.0 && a < 0.45) discard;\n}\n".to_string()
 }
 
 /// Depth-only vertex shader for street furniture.
