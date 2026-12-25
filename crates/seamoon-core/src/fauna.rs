@@ -214,7 +214,7 @@ impl Band {
         if b == Biome::IceCap && home.y.abs() < 0.80 {
             b = Biome::Alpine;
         }
-        if r(2) > crowd(b, big) || land.built(home) || s.slope > 0.6 {
+        if r(2) > crowd(b, big) || land.built(home) || s.slope > 0.6 || s.h > 0.0 && crate::rivers::running(home) {
             return None;
         }
         let list = if big { large(b) } else { small(b) };
@@ -329,7 +329,8 @@ impl Band {
             }
             if h.is_nan() || (speed > 0.0 && (away < 160.0 || (frame + i as u32) % 5 == 0)) {
                 let d = self.dir(p[0], p[1]);
-                let raw = height(d);
+                // They keep out of a river as they keep out of the sea
+                let raw = if crate::rivers::running(d) { height(d).min(-2.0) } else { height(d) };
                 let y = if raw > 0.0 { land.shaped(d, raw).0 } else { raw };
                 if !h.is_nan() && !self.may_stand(y) && self.may_stand(h) {
                     // Water, or the other way round: turn back

@@ -86,6 +86,10 @@ fn height(d: DVec3) -> f64 {
 
 /// Best spot among 4x4 probes of a tile, with its livability.
 fn best_probe(level: u8, face: u8, ix: i32, iy: i32) -> Option<(DVec3, f64)> {
+    crate::rivers::siting(|| probe(level, face, ix, iy))
+}
+
+fn probe(level: u8, face: u8, ix: i32, iy: i32) -> Option<(DVec3, f64)> {
     let scale = 2.0 / (1i32 << level) as f64;
     let mut best: Option<(DVec3, f64)> = None;
     for i in 0..16 {
@@ -144,7 +148,7 @@ fn site(id: TileId) -> Option<Site> {
     if !in_grid(11, id) {
         return None;
     }
-    cached!(16384, TileId, id, Option<Site>, survey(id))
+    cached!(16384, TileId, id, Option<Site>, crate::rivers::siting(|| survey(id)))
 }
 
 fn survey(id: TileId) -> Option<Site> {

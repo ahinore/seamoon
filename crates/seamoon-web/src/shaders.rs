@@ -696,11 +696,12 @@ pub fn earth_vs() -> String {
          layout(location = 6) in vec3 aMorphNorm;\n\
          layout(location = 7) in vec3 aMorphCol;\n\
          layout(location = 8) in vec4 aGround;\n\
+         layout(location = 9) in vec4 aFlow;\n\
          {FRAME_UBO_GLSL}\n\
          uniform vec3 uTileRelCenter;\n\
          uniform float uTileScale;\n\
          uniform vec3 uTileMorph;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout vec4 vGround;\nout float vPxPerM;\n{}",
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout vec4 vGround;\nout vec4 vFlow;\nout float vPxPerM;\n{}",
         r#"
 void main() {
   // Per-vertex CDLOD radial morph + temporal birth slide:
@@ -718,6 +719,7 @@ void main() {
   vBiome = vec4(aBiome.x + aMorphPos.w * m, aBiome.yzw);
   vFeature = aFeature;
   vGround = aGround;
+  vFlow = aFlow * vec4(vec3(6.35), 127.0 / 63.0);
   float dist = distance(uCamPosAlt.xyz, wPos);
   vPxPerM = dist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0);
   gl_Position = uViewProj * vec4(wPos, 1.0);
@@ -732,9 +734,9 @@ pub fn earth_fs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin vec4 vGround;\nin float vPxPerM;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin vec4 vGround;\nin vec4 vFlow;\nin float vPxPerM;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{RIVER_WATER_GLSL}\n{DEEP_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PATCH_GLSL}\n{RIVER_WATER_GLSL}\n{DEEP_GLSL}\n{}",
         r#"
 // Painted plans of the nearest towns (`CityPlan::picture`): what is left of a town once its houses are too small
 uniform highp sampler2DArray uTownMap;
@@ -825,6 +827,18 @@ void main() {
   // orbital LOD levels (e.g. L6 next to L7 at 500 km alt) NEVER show a rectangular block boundary!
   float featDistW = 1.0 - smoothstep(55000.0, 135000.0, dist);
   float riverW  = vFeature.x * featDistW;
+  // Close by, the water stands where it has been worked out to stand
+  vec2 patchUv;
+  float patchW = (camAltKm < 7.0 && elev > -1.0) ? patchShare(vWorld, patchUv) : 0.0;
+  float seaSide = 0.0;
+  vec4 nearWater = vec4(0.0), current = vFlow;
+  if (patchW > 0.0) {
+    nearWater = texture(uPatchWater, patchUv);
+    vec4 st = texture(uPatchState, patchUv);
+    seaSide = st.w * patchW;
+    patchW *= 1.0 - st.w;
+    current.xyz = mix(current.xyz, uPatch[0].xyz * st.y + uPatch[1].xyz * st.z, patchW);
+  }
   float canyonW = vFeature.y * featDistW;
   float urbanPlanetary = vFeature.z; // Continuous planetary 2D city master map across L0..L16!
   float urbanW  = urbanPlanetary * featDistW;
@@ -908,6 +922,8 @@ void main() {
     normalGain = 0.0;
   } else if (elev <= 0.0) {
     // Detailed shallow seabed: rippled coastal sand & rocky reef patches
+    // What the waves lay bare is the sand of the beach
+    albedo = mix(albedo, vec3(0.33, 0.29, 0.21), smoothstep(-3.0, -0.8, elev) * (1.0 - smoothstep(1500.0, 4000.0, dist)));
     float ripple = 0.5 + 0.5 * sin(surfXY.x * 1.9 + surfXY.y * 0.7 + n4.x * 4.5);
     float grit = (n16.x - 0.5) * 0.24 * w16 + (n4.x - 0.5) * 0.20 * w4 + (ripple - 0.5) * 0.14 * w4
                + (n1.x - 0.5) * 0.18 * w1;
@@ -1253,7 +1269,8 @@ void main() {
     // 10. Organic riverbanks (noise-perturbed shoreline!) + physical Fresnel/glitter water matching sea_fs!
     float rEdge = riverW + (n16.x - 0.5) * 0.14 * w16 + (n4.x - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.08 * w1;
     if (rEdge > 0.16) {
-      float bankW = smoothstep(0.16, 0.36, rEdge) * (1.0 - smoothstep(0.36, 0.58, rEdge));
+      // Stones and bars that stand dry in the river are gravel too
+      float bankW = smoothstep(0.16, 0.36, rEdge) * (1.0 - smoothstep(0.36, 0.58, rEdge) * (1.0 - patchW));
       vec3 wetBank = mix(vec3(0.24, 0.21, 0.15), vec3(0.12, 0.11, 0.08), smoothstep(2.0, 16.0, elev));
       albedo = mix(albedo, wetBank * (1.0 + (n1.x - 0.5) * 0.28 * w1), bankW * 0.78);
       rough = mix(rough, 0.34, bankW);
@@ -1264,6 +1281,9 @@ void main() {
   float riverMask = (elev > -4.0)
     ? smoothstep(0.34, 0.56, riverW + (n16.x - 0.5) * 0.14 * w16 + (n4.x - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.08 * w1)
     : 0.0;
+  if (patchW > 0.0) {
+    riverMask = mix(riverMask, smoothstep(0.015, 0.075, nearWater.w), patchW);
+  }
   if (riverMask > 0.0 && camAltKm < 60.0) {
     // Water lies level: none on the face of a cliff that rises out of it
     vec3 faceN = cross(dFdx(vWorld), dFdy(vWorld));
@@ -1318,10 +1338,14 @@ void main() {
   }
 
   // Seamless physical river water optics matching `sea_fs` (Fresnel uSkyViewLut reflection + GGX glitter + estuary teal blend!)
+  // Sand is dark where the waves have just been
+  col *= 1.0 - 0.45 * seaSide * smoothstep(0.004, 0.03, nearWater.w);
   if (riverMask > 0.005) {
     float rVis = (dot(up, sunDir) > 0.001) ? sampleSunShadow(vWorld, up, sunDir) : 1.0;
     rVis *= cloudVis;
-    vec3 riverCol = riverWater(detailP, up, V, elev, w16, w4, rVis, sunIrrad, skyMs, dayAmt);
+    // Shallow along the banks, where the wet gravel shows through
+    float deep = 0.05 + 3.0 * smoothstep(0.36, 0.95, riverW + (n4.x - 0.5) * 0.10 * w4);
+    vec3 riverCol = riverWater(detailP, up, V, elev, w16, w4, rVis, sunIrrad, skyMs, dayAmt, current, mix(deep, nearWater.w, patchW), col * 0.62, nearWater, patchW);
     col = mix(col, riverCol, riverMask);
   }
 
@@ -1405,10 +1429,32 @@ void main() {
     )
 }
 
+/// The square of running water of `gpu_river.rs`, and ripples to lay over any water.
+const PATCH_GLSL: &str = r#"
+uniform sampler2D uRipple;
+uniform highp sampler2D uPatchWater; // slope along both axes, foam, depth
+uniform highp sampler2D uPatchState; // height above rest, current along both axes, sea
+uniform vec4 uPatch[3];              // axes, and where the origin lies on the tile; middle, share, edge (m)
+
+// How far the square holds at `p`, and the place on it
+float patchShare(vec3 p, out vec2 uv) {
+  vec2 q = vec2(dot(p, uPatch[0].xyz), dot(p, uPatch[1].xyz));
+  float edge = max(uPatch[2].w, 1.0);
+  uv = q / edge + vec2(uPatch[0].w, uPatch[1].w);
+  vec2 m = abs(q - uPatch[2].xy);
+  return uPatch[2].z * (1.0 - smoothstep(0.35, 0.45, max(m.x, m.y) / edge));
+}
+
+// Same for the sea, where only the shallows are worked out
+float shoreShare(vec3 p, float depth, out vec2 uv) {
+  return depth < 5.0 ? patchShare(p, uv) * (1.0 - smoothstep(2.8, 5.0, depth)) : 0.0;
+}
+"#;
+
 /// River water, shared by the terrain (rivers above sea level) and the sea (river mouths) so both draw the
 /// very same surface where they meet. `elev` is metres above the sea; `w16`/`w4` fade ripples with distance.
 const RIVER_WATER_GLSL: &str = r#"
-vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, float rVis, vec3 sunIrrad, vec3 skyMs, float dayAmt) {
+vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, float rVis, vec3 sunIrrad, vec3 skyMs, float dayAmt, vec4 flow, float deep, vec3 bed, vec4 near, float share) {
   vec3 sunDir = uSunDirInt.xyz;
   vec3 camUp = uPlanetUpTime.xyz;
   float camAltKm = uCamPosAlt.w;
@@ -1416,22 +1462,35 @@ vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, 
   vec3 refA = (abs(up.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
   vec3 east = normalize(cross(refA, up));
   vec3 north = cross(up, east);
-  vec3 wrG = vec3(0.0);
-  if (w16 > 0.005) {
-    vec4 wA = pNoise3Grad(detailP * (1.0 / 16.0) + east * (timeSec * 0.14), 256.0);
-    wrG += wA.yzw * (0.14 * w16);
+  // Ripples ride on the water: two copies that start over in turn, each unseen when it does
+  float speed = length(flow.xyz);
+  vec2 rp = vec2(dot(detailP, east), dot(detailP, north)), way = vec2(dot(flow.xyz, east), dot(flow.xyz, north));
+  float rough = smoothstep(0.5, 3.2, speed);
+  vec2 part = fract(vec2(timeSec / 3.0, timeSec / 3.0 + 0.5));
+  float turn = abs(part.x * 2.0 - 1.0), churn = 0.0, blot = 0.0;
+  vec2 rs = vec2(0.0);
+  for (int i = 0; i < 2; i++) {
+    float w = (i == 0) ? 1.0 - turn : turn;
+    vec2 q = rp - way * ((part[i] - 0.5) * 3.0) + float(i) * 11.3;
+    vec4 a = texture(uRipple, q / 41.0 + timeSec * vec2(0.004, 0.002));
+    vec4 b = texture(uRipple, q.yx / 11.7 - timeSec * vec2(0.013, -0.008));
+    vec4 c = texture(uRipple, q / 3.1 + timeSec * vec2(-0.030, 0.045));
+    rs += w * ((a.xy - 0.5) * (0.10 + 0.22 * rough) + (b.yx - 0.5) * (0.14 + 0.34 * rough) + (c.xy - 0.5) * (0.10 + 0.26 * rough));
+    churn += w * ((a.z - 0.5) * 0.45 + (b.z - 0.5) * 0.65 + (c.z - 0.5) * 0.65);
+    blot += w * (b.w * 0.45 + c.w * 0.55);
   }
-  if (w4 > 0.005) {
-    vec4 wB = pNoise3Grad(detailP * (1.0 / 4.0) - north * (timeSec * 0.24), 1024.0);
-    wrG += wB.yzw * (0.16 * w4);
-  }
+  vec3 wrG = east * rs.x + north * rs.y;
+  // The water that has been worked out: bow waves, wakes and standing waves
+  wrG += (uPatch[0].xyz * near.x + uPatch[1].xyz * near.y) * (1.9 * share);
   wrG -= up * dot(wrG, up);
   vec3 rN = normalize(up - wrG * 0.55);
   float rNdl = max(dot(up, sunDir), 0.0);
   // Match sea_fs shallow-estuary teal near sea level -> rich deep freshwater upstream
   float estuaryBlend = 1.0 - smoothstep(6.0, 130.0, elev);
   vec3 riverBody = mix(vec3(0.011, 0.072, 0.115), vec3(0.016, 0.118, 0.162), estuaryBlend);
+  riverBody = mix(riverBody, vec3(0.035, 0.150, 0.150), 0.45 * rough);
   vec3 rWater = riverBody * (sunIrrad * rNdl * rVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt));
+  rWater = mix(rWater, bed * exp(-deep * vec3(0.95, 0.42, 0.40)), exp(-deep * 1.15));
 
   float rNdv = max(dot(rN, V), 0.001);
   float rFresnel = 0.02 + 0.98 * pow(1.0 - rNdv, 5.0);
@@ -1447,7 +1506,16 @@ vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, 
   float rD = ra2 / max(ATMO_PI * rDen * rDen, 1e-5);
   vec3 rGlint = sunIrrad * rD * rFresnel * rNdl * rVis * 0.24;
 
-  return mix(rWater, rEnv, rFresnel * 0.86) + rGlint;
+  vec3 rCol = mix(rWater, rEnv, rFresnel * 0.86) + rGlint;
+  // Rapids: white where the water tumbles, torn along the current
+  float foam = mix(flow.w * 0.72, near.z, share);
+  // Bubbles hold together in lace, which closes where they are many
+  float lace = blot * 0.62 + clamp(0.5 + churn * 1.1, 0.0, 1.0) * 0.38;
+  float white = smoothstep(0.98 - 0.62 * foam, 1.20 - 0.56 * foam, lace + 0.18) * smoothstep(0.02, 0.20, foam);
+  white = mix(foam * 0.55, white, w16);
+  float fNdl = max(dot(normalize(up - wrG * 1.1), sunDir), 0.0);
+  vec3 froth = mix(vec3(0.50, 0.66, 0.69), vec3(0.92, 0.95, 0.96), smoothstep(0.30, 0.80, lace)) * (sunIrrad * mix(rNdl, fNdl, 0.8) * rVis + skyMs * 0.45 + NIGHT_AMB * (1.0 - dayAmt));
+  return mix(rCol, froth, white * 0.92);
 }
 "#;
 
@@ -1473,7 +1541,7 @@ float swashUp(vec3 p, float t) {
 "#;
 
 /// The tiles of `gpu_sea.rs`. Numbers as in `waves.rs`.
-const SEA_TILES_GLSL: &str = r#"
+pub const SEA_TILES_GLSL: &str = r#"
 #ifdef SEA_TILES
 precision highp sampler2DArray;
 uniform sampler2DArray uSeaWay;
@@ -1505,7 +1573,7 @@ pub fn sea_vs(tiles: bool) -> String {
          layout(location = 0) in vec3 aPos;\n\
          layout(location = 1) in vec3 aNormal;\n\
          layout(location = 2) in vec2 aDepth;\n\
-         {FRAME_UBO_GLSL}\n{PERIODIC_NOISE_GLSL}\n{SEA_WAVE_GLSL}\n{SEA_TILES_GLSL}\n\
+         {FRAME_UBO_GLSL}\n{PERIODIC_NOISE_GLSL}\n{SEA_WAVE_GLSL}\n{SEA_TILES_GLSL}\n{PATCH_GLSL}\n\
          uniform vec3 uTileRelCenter;\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout float vDepth;\nout float vRiver;\nout float vPxPerM;\nout vec3 vBase;\nout float vLift;\n{}",
         sea_head(tiles),
@@ -1536,6 +1604,12 @@ void main() {
     way -= aNormal * dot(way, aNormal);
     float nearShore = (1.0 - smoothstep(0.4, 2.6, aDepth.x)) * (1.0 - aDepth.y);
     if (nearShore > 0.0) lift += swashUp(dp, uPlanetUpTime.w) * nearShore * (1.0 - smoothstep(260.0, 500.0, dist));
+    vec2 uv;
+    float worked = shoreShare(base, aDepth.x, uv);
+    if (worked > 0.0) {
+      lift = mix(lift, textureLod(uPatchState, uv, 0.0).x, worked);
+      way *= 1.0 - worked;
+    }
     // The eye is either above the water or under it, never inside a crest
     float eye = uCamPosAlt.w * 1000.0, close = 1.0 - smoothstep(6.0, 28.0, dist);
     if (close > 0.0 && abs(eye) < 8.0) lift = mix(lift, (eye > 0.0) ? min(lift, eye - 0.7) : max(lift, eye + 0.6), close);
@@ -1581,7 +1655,7 @@ pub fn sea_fs(tiles: bool) -> String {
          uniform vec4 uWake;\nuniform vec4 uWakeDir;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin float vDepth;\nin float vRiver;\nin float vPxPerM;\nin vec3 vBase;\nin float vLift;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{RIVER_WATER_GLSL}\n{SEA_WAVE_GLSL}\n{SEA_TILES_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PATCH_GLSL}\n{RIVER_WATER_GLSL}\n{SEA_WAVE_GLSL}\n{SEA_TILES_GLSL}\n{}",
         sea_head(tiles),
         r#"
 void main() {
@@ -1625,6 +1699,9 @@ void main() {
   float unresolvedVar = 0.25;
   float crestFoam = 0.0;
 
+  vec2 patchUv;
+  float worked = (camAltKm < 0.4) ? shoreShare(vBase, vDepth, patchUv) : 0.0;
+  vec4 nearWater = (worked > 0.0) ? texture(uPatchWater, patchUv) : vec4(0.0);
 #ifdef SEA_TILES
   float wind = uSeaPlane[1].w;
   vec3 g = vec3(0.0);
@@ -1634,6 +1711,9 @@ void main() {
     // Gusts
     if (wMacro > 0.001) windPatch = mix(0.5, smoothstep(0.24, 0.76, pNoise3Grad(detailP * (1.0 / 256.0) + uSeaPlane[0].xyz * (timeSec * 0.02), 16.0).x), wMacro);
     vec3 grown = seaGrown(vDepth, vRiver) * mix(0.82, 1.18, windPatch);
+    // Long waves are worked out near the shore
+    grown.xy *= vec2(1.0 - worked, 1.0 - 0.75 * worked);
+    g += (uPatch[0].xyz * nearWater.x + uPatch[1].xyz * nearWater.y) * worked;
     for (int c = 0; c < 3; c++) {
       for (int p = 0; p < 2; p++) {
         float share = uSeaPlane[p * 2].w;
@@ -1796,6 +1876,7 @@ void main() {
   if (shoreVis > 0.0 && vDepth < 9.0) {
     // Column of water actually standing over the sand right now
     float film = vDepth + ((vLift != 0.0) ? vLift : swashUp(detailP, timeSec) * (1.0 - smoothstep(0.4, 2.6, vDepth)));
+    film = mix(film, nearWater.w, worked);
     // Clear shallows: the wet bottom shows through, tinted by the absorbed red
     vec3 sand = vec3(0.34, 0.29, 0.20) * exp(-max(film, 0.0) * vec3(0.90, 0.26, 0.20));
     vec3 bed = sand * (sunIrrad * ndl * sunVis + skyMs * 0.45 + NIGHT_AMB * (1.0 - dayAmt));
@@ -1810,10 +1891,17 @@ void main() {
     float along = pNoise3Grad(detailP * (1.0 / 64.0), 64.0).x * 9.0;
     float ph = sqrt(max(vDepth, 0.0)) * 7.2 + timeSec * 0.72 + along + n1 * 0.9;
     float saw = fract(ph / 6.2831853);
-    float breaker = smoothstep(0.0, 0.07, saw) * exp(-saw * 5.5) * smoothstep(0.05, 0.5, vDepth) * (1.0 - smoothstep(2.2, 5.0, vDepth));
+    float breaker = smoothstep(0.0, 0.07, saw) * exp(-saw * 5.5) * smoothstep(0.05, 0.5, vDepth) * (1.0 - smoothstep(2.2, 5.0, vDepth)) * (1.0 - worked);
     float edge = (1.0 - smoothstep(0.01, 0.13, abs(film - 0.05))) * smoothstep(0.10, 0.60, lace + 0.15);
     float wash = (1.0 - smoothstep(0.0, 1.1, film)) * 0.55;
-    float foam = max(breaker * smoothstep(0.18, 0.55, lace) * 1.25, max(edge, wash * smoothstep(0.45, 0.85, lace)));
+    float foam = max(breaker * smoothstep(0.18, 0.55, lace) * 1.25, max(edge, wash * smoothstep(0.45, 0.85, lace) * (1.0 - worked)));
+    if (worked > 0.0) {
+      // Bores and what they leave behind, as they were worked out
+      vec3 e1 = uPatch[0].xyz, e2 = uPatch[1].xyz;
+      vec2 q = vec2(dot(detailP, e1), dot(detailP, e2));
+      float net = texture(uRipple, q / 11.7).w * 0.45 + texture(uRipple, q.yx / 4.1).w * 0.55, f = nearWater.z;
+      foam = max(foam, worked * smoothstep(0.98 - 0.70 * f, 1.18 - 0.60 * f, net * 0.75 + n1 * 0.25 + 0.18) * smoothstep(0.02, 0.2, f));
+    }
     // Froth has relief: thick clots stay white, thin sheets let the water tint through
     vec3 froth = foamLit * mix(vec3(0.62, 0.74, 0.76), vec3(1.0), smoothstep(0.30, 0.85, n2 * 0.6 + n1 * 0.4));
     col = mix(col, froth, clamp(foam, 0.0, 0.94) * shoreVis);
@@ -1890,7 +1978,7 @@ void main() {
     float pxM = mix(mix(dpMin * 1.30, dpMax * 0.68, 0.50), dpMax * 1.10, 1.0 - smoothstep(0.06, 0.36, max(dot(N0, V), 0.0)));
     float w16r = (1.0 - smoothstep(3200.0, 24000.0, dist)) * smoothstep(12.0, 3.0, pxM);
     float w4r = (1.0 - smoothstep(550.0, 4200.0, dist)) * smoothstep(3.2, 0.7, pxM);
-    col = mix(col, riverWater(detailP, up, V, 0.0, w16r, w4r, sunVis, sunIrrad, skyMs, dayAmt), plume);
+    col = mix(col, riverWater(detailP, up, V, 0.0, w16r, w4r, sunVis, sunIrrad, skyMs, dayAmt, vec4(0.0), 30.0, vec3(0.0), vec4(0.0), 0.0), plume);
   }
 
   float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
@@ -4571,6 +4659,51 @@ pub fn speck_fs() -> String {
     "#version 300 es\nprecision highp float;\nin vec3 vCol;\nout vec4 fragColor;\nvoid main() {\n  float r = length(gl_PointCoord - 0.5) * 2.0;\n  fragColor = vec4(vCol * smoothstep(1.0, 0.2, r), 1.0);\n}\n".into()
 }
 
+/// Boulders in rivers: `aPos` on a unit ball, dented and set into the bed.
+pub fn stone_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec4 aAt;\nlayout(location = 2) in vec4 aLook;\n\
+         {FRAME_UBO_GLSL}\nuniform vec3 uBase;\nuniform sampler2D uTransmittanceLut;\nuniform sampler2D uMultiScatterLut;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vCol;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vFade;\n\
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        r#"
+// `aAt`: place and radius; `aLook`: height above the water, turn, hue
+vec3 shapeOf(vec3 p) {
+  vec3 q = p * 1.15 + aLook.z * 17.0;
+  float dent = pNoise3Grad(q, 64.0).x * 0.62 + pNoise3Grad(q * 2.3 + 5.0, 64.0).x * 0.26 + pNoise3Grad(q * 5.1, 64.0).x * 0.10;
+  return p * (0.62 + 0.72 * dent) * vec3(1.12, 0.86, 0.94);
+}
+void main() {
+  vec3 up = uPlanetUpTime.xyz, sunDir = uSunDirInt.xyz;
+  vec3 e = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up)), n = cross(up, e);
+  float cs = cos(aLook.y), sn = sin(aLook.y);
+  mat3 turn = mat3(e * cs + n * sn, up, e * sn - n * cs);
+  vec3 t1 = normalize(cross(aPos, abs(aPos.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0))), t2 = cross(aPos, t1);
+  vec3 s = shapeOf(aPos), nl = normalize(cross(shapeOf(normalize(aPos + t1 * 0.10)) - s, shapeOf(normalize(aPos + t2 * 0.10)) - s));
+  if (dot(nl, aPos) < 0.0) nl = -nl;
+  // Its top stands `aLook.x` out of the water
+  float high = s.y * aAt.w - (0.84 * aAt.w - aLook.x);
+  vec3 p = aAt.xyz + uBase + turn * vec3(s.x * aAt.w, 0.0, s.z * aAt.w) + up * high;
+  float dist = distance(p, uCamPosAlt.xyz), km = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(km, 0.01)) + (p - uCamPosAlt.xyz) * 0.001;
+  float r = max(length(roKm), ATMO_RE + 0.01), sunH = dot(up, sunDir), day = smoothstep(-0.14, 0.14, sunH);
+  vSunLit = sampleTransmittance(uTransmittanceLut, r, sunH) * uSunDirInt.w * 0.135 * evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, km);
+  vAmbSky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  vWorld = p;
+  vNormal = turn * nl;
+  float grain = pNoise3Grad(aPos * 7.0 + aLook.z * 31.0, 64.0).x;
+  vec3 rock = mix(vec3(0.33, 0.30, 0.26), vec3(0.47, 0.46, 0.43), aLook.z) * (0.72 + 0.56 * grain);
+  // Moss on top, dark and wet at the foot
+  rock = mix(rock, vec3(0.13, 0.19, 0.06), smoothstep(0.55, 0.95, nl.y) * smoothstep(0.42, 0.62, grain) * step(0.35, aLook.z) * 0.8);
+  rock *= mix(0.38, 1.0, smoothstep(0.02, 0.28, high));
+  vCol = vec4(rock, 0.0);
+  vFade = 1.0 - smoothstep(230.0, 300.0, dist);
+  gl_Position = uViewProj * vec4(p, 1.0);
+}
+"#
+    )
+}
+
 pub fn falls_vs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec3 aOut;\nlayout(location = 2) in vec3 aFlow;\n\
@@ -4597,6 +4730,81 @@ void main() {
 }
 "#
     )
+}
+
+/// Clots of water that break out of the falls: thrown over the edge, slowed by the air each after its size, and
+/// tossed up again from the pool.
+pub fn drops_vs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec4 aLip;\nlayout(location = 1) in vec4 aOut;\n\
+         {FRAME_UBO_GLSL}\nuniform vec3 uRel;\nuniform sampler2D uTransmittanceLut;\nuniform sampler2D uMultiScatterLut;\n\
+         const float DROP = {:?};\nout vec2 vQ;\nout vec4 vLook;\nout vec3 vLit;\n{ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
+        seamoon_core::wonders::DROP_M,
+        r#"
+void main() {
+  vec3 up = uPlanetUpTime.xyz, sunDir = uSunDirInt.xyz, outw = aOut.xyz, side = cross(up, outw);
+  float s1 = aLip.w, s2 = aOut.w, s3 = fract(s1 * 17.3 + s2 * 5.1);
+  // Small ones soon fall no faster
+  float most = mix(26.0, 62.0, s2 * s2), g = 9.81, e = exp(DROP * g / (most * most));
+  float land = log(e + sqrt(e * e - 1.0)) * most / g, toss = mix(5.0, 17.0, s3 * s3), hop = 2.0 * toss / g;
+  float t = fract(uPlanetUpTime.w / (land + hop) + s1 * 7.0) * (land + hop);
+  float run = 4.6 + 3.6 * s3 * s3, size, alpha;
+  vec3 p, v;
+  if (t < land) {
+    float x = g * t / most, c = 0.5 * (exp(x) + exp(-x));
+    v = outw * run - up * (most * sqrt(max(1.0 - 1.0 / (c * c), 0.0)));
+    p = outw * (1.2 + run * t) - up * (most * most / g * log(c) - 0.3);
+    size = mix(0.35, 1.5, s2) * (0.5 + 0.35 * t);
+    alpha = smoothstep(0.35, 1.3, t) * 0.85;
+  } else {
+    float b = t - land, a = (s1 * 91.0 - floor(s1 * 91.0) - 0.5) * 3.0;
+    vec3 way = outw * cos(a) + side * sin(a);
+    v = way * toss * 0.45 + up * (toss - g * b);
+    p = outw * (1.2 + run * land) - up * DROP + way * (toss * 0.45 * b) + up * (toss * b - 0.5 * g * b * b);
+    size = mix(0.8, 2.6, s2) * (0.6 + b);
+    alpha = 0.75 * (1.0 - b / hop);
+  }
+  p += aLip.xyz + uRel;
+  vec3 eye = uCamPosAlt.xyz - p;
+  float dist = length(eye);
+  eye /= max(dist, 0.01);
+  vec3 along = v - eye * dot(v, eye);
+  float speed = length(along);
+  along = speed > 0.1 ? along / speed : up;
+  alpha *= smoothstep(1.5, 9.0, dist) * (1.0 - smoothstep(1500.0, 2500.0, dist));
+  vQ = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
+  // Never thinner than can be seen
+  size = max(size, dist * 0.0011);
+  p += cross(along, eye) * (vQ.x * size) + along * (vQ.y * size * (1.0 + 0.055 * speed));
+  float sunH = dot(up, sunDir), day = smoothstep(-0.14, 0.14, sunH), km = uCamPosAlt.w;
+  vec3 roKm = up * (ATMO_RE + max(km, 0.01)) + (p - uCamPosAlt.xyz) * 0.001;
+  float r = max(length(roKm), ATMO_RE + 0.01), away = dot(eye, -sunDir);
+  vec3 sun = sampleTransmittance(uTransmittanceLut, r, sunH) * uSunDirInt.w * 0.135 * evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, km);
+  vec3 sky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  // Bright against the sun
+  vLit = vec3(0.90, 0.94, 0.96) * (sun * (0.55 + 0.25 * max(dot(outw, sunDir), 0.0) + 0.8 * pow(max(away, 0.0), 6.0)) + sky * 0.9);
+  vLook = vec4(s1 * 13.0, s2 * 7.0, alpha, size);
+  gl_Position = alpha > 0.01 ? uViewProj * vec4(p, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+}
+"#
+    )
+}
+
+pub fn drops_fs() -> String {
+    r#"#version 300 es
+precision highp float;
+uniform sampler2D uRipple;
+in vec2 vQ;
+in vec4 vLook;
+in vec3 vLit;
+out vec4 fragColor;
+void main() {
+  vec4 n = texture(uRipple, vLook.xy + vQ * vec2(0.09, 0.13));
+  float a = vLook.z * smoothstep(0.25, 0.75, (1.0 - dot(vQ, vQ)) * 0.75 + (n.z - 0.5) * 1.5 + (n.w - 0.4) * 0.5);
+  if (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) >= a) discard;
+  fragColor = vec4(vLit * (0.78 + 0.44 * n.z), 1.0);
+}
+"#.to_string()
 }
 
 pub fn falls_fs() -> String {

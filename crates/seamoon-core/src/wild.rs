@@ -186,6 +186,9 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
         if wonder && crate::wonders::cover(d).is_some_and(|c| c.0 > 0.1) {
             continue;
         }
+        if crate::rivers::running(d) {
+            continue;
+        }
         place(&mut out, rule, d, *biome, east, north, &r, land);
     }
     extras(&mut out, &sites, coarse, land);
@@ -295,7 +298,7 @@ fn extras(out: &mut Patch, sites: &[(Biome, Site)], coarse: usize, land: &dyn La
                 let h = height(d);
                 let here = site(d, h, 0.0);
                 // Still water is drawn as part of the ground
-                if here.river > 0.6 && !land.built(d) {
+                if here.river > 0.6 && !land.built(d) && !crate::rivers::running(d) {
                     push(out, Flora::Lotus, d, h + 0.03, 1.2 + 1.4 * r(k, 2), r(k, 3) * 6.3, hue(&[[1.0, 1.0, 1.0], [1.05, 0.95, 0.8]], r(k, 4), 0.5), r(k, 5), [0.0; 2], east, north);
                 }
             }

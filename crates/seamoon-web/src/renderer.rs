@@ -210,6 +210,9 @@ pub struct WebGlRenderer {
     pub wild: crate::gpu_wild::Wild,
     pub nature: crate::nature::Nature,
     falls: crate::falls::Falls,
+    river: crate::gpu_river::GpuRiver,
+    u_earth_patch: Option<WebGlUniformLocation>,
+    simple_rivers: bool,
     space: crate::gpu_space::GpuSpace,
     u_mist: Option<WebGlUniformLocation>,
     u_sky_show: Option<WebGlUniformLocation>,
@@ -289,6 +292,7 @@ pub struct SeaPass {
     wave: Option<WebGlUniformLocation>,
     wake: [Option<WebGlUniformLocation>; 2],
     plane: Option<WebGlUniformLocation>,
+    patch: Option<WebGlUniformLocation>,
     at: Option<WebGlUniformLocation>,
     /// None: a few waves of fixed size.
     pub waves: Option<GpuSea>,
@@ -310,10 +314,11 @@ impl SeaPass {
         ] {
             gl.uniform1i(gl.get_uniform_location(&prog, name).as_ref(), unit);
         }
+        crate::gpu_river::set_samplers(gl, &prog);
         let find = |n: &str| gl.get_uniform_location(&prog, n);
         Ok(Self {
             center: find("uTileRelCenter"), wave: find("uWave"), wake: [find("uWake"), find("uWakeDir")],
-            plane: find("uSeaPlane"), at: find("uSeaAt"), waves, prog,
+            patch: find("uPatch"), plane: find("uSeaPlane"), at: find("uSeaAt"), waves, prog,
         })
     }
 }
@@ -322,6 +327,12 @@ impl WebGlRenderer {
     pub fn simple_sea(&mut self) -> Result<(), String> {
         self.sea = SeaPass::new(&self.gl, None)?;
         Ok(())
+    }
+
+    /// Rivers and falls without the water worked out around the eye.
+    pub fn simple_rivers(&mut self) {
+        self.simple_rivers = true;
+        self.falls.without_drops();
     }
 
     fn cloud_scale(mobile: bool, quality: u8) -> f32 {
@@ -387,7 +398,15 @@ impl WebGlRenderer {
         let item_prog = link_program(&gl, &prop_vs(true), &prop_fs(), "street_items")?;
         let wild_prog = link_program(&gl, &crate::shaders::wild_vs(), &crate::shaders::wild_fs(), "wild")?;
         let nature = crate::nature::Nature::new(&gl)?;
-        let falls = crate::falls::Falls::new(&gl)?;
+        let falls = crate::falls::Falls::new(&gl, if mobile { 2200 } else { 9000 })?;
+        let river = {
+            let blank = create_empty_vao(&gl)?;
+            crate::gpu_river::GpuRiver::new(&gl, caps.rgba16f_renderable.then_some(if mobile { 256 } else { 512 }), sea.waves.is_some(), &blank)?
+        };
+        crate::gpu_river::bind_blocks(&gl, river.stone_program());
+        crate::gpu_river::set_samplers(&gl, falls.drops_program());
+        crate::gpu_river::set_samplers(&gl, &earth_prog);
+        let u_earth_patch = gl.get_uniform_location(&earth_prog, "uPatch");
         let space = crate::gpu_space::GpuSpace::new(&gl, mobile)?;
         for p in space.programs() {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
@@ -407,12 +426,12 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_prog, &moon_prog, &tree_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_prog, &moon_prog, &tree_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
         for p in [&earth_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog] {
@@ -443,7 +462,7 @@ impl WebGlRenderer {
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        for p in [&wild_prog, nature.program(), falls.program()] {
+        for p in [&wild_prog, nature.program(), falls.program(), falls.drops_program(), river.stone_program()] {
             set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uDepthTex", 4)]);
         }
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
@@ -623,6 +642,9 @@ impl WebGlRenderer {
             wild,
             nature,
             falls,
+            river,
+            u_earth_patch,
+            simple_rivers: false,
             space,
             u_mist,
             u_sky_show,
@@ -1088,6 +1110,9 @@ impl WebGlRenderer {
             }
         }
 
+        self.river.plain = self.simple_rivers || self.mobile && self.quality == 0;
+        self.river.update(gl, sim, self.sea.waves.as_ref(), &self.empty_vao, 1.0 / 45.0);
+
         // 3b. Render 3-Cascade Body-Anchored Sun Shadow Maps (rolling C0/C1/C2, 100% locked to orbiting Moon!)
         let mut draw_calls = self.shadows.render_and_upload(
             gl,
@@ -1261,6 +1286,7 @@ impl WebGlRenderer {
 
         self.falls.update(gl, sim);
         draw_calls += self.falls.draw(gl, sim);
+        draw_calls += self.river.draw_stones(gl, sim);
 
         // 4d0c. Instanced Living-City Voxel Cars, Buses, Trucks, Multi-Car Trains, Walking Pedestrians
         //       & 3rd-Person Player Voxel Buggy / Voxel Airplane!
@@ -1327,6 +1353,7 @@ impl WebGlRenderer {
 
         // 4b. Earth Terrain Tiles, after all opaque city geometry so towers occlude the costly ground shading (front-to-back! Pull distant Earth inside Forward-Z far plane when on Moon!)
         gl.use_program(Some(&self.earth_prog));
+        gl.uniform4fv_with_f32_array(self.u_earth_patch.as_ref(), &self.river.patch(sim));
         self.towns.bind(gl, sim.origin);
         let earth_dist = sim.origin.len();
         let earth_scale = if !self.reversed_z && sim.on_moon && earth_dist > eff_far * 0.45 {
@@ -1375,6 +1402,7 @@ impl WebGlRenderer {
                 gl.disable(GL::CULL_FACE);
             }
             gl.use_program(Some(&self.sea.prog));
+            gl.uniform4fv_with_f32_array(self.sea.patch.as_ref(), &self.river.patch(sim));
             if self.sea.waves.is_some() {
                 let (plane, at) = GpuSea::planes(sim);
                 gl.uniform4fv_with_f32_array(self.sea.plane.as_ref(), &plane);

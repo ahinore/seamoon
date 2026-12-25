@@ -109,6 +109,9 @@ impl GpuTileLayer {
                     // loc 8: aGround (vec4)
                     gl.enable_vertex_attrib_array(8);
                     gl.vertex_attrib_pointer_with_i32(8, 4, GL::FLOAT, false, stride, 108);
+                    // loc 9: aFlow (4 signed bytes)
+                    gl.enable_vertex_attrib_array(9);
+                    gl.vertex_attrib_pointer_with_i32(9, 4, GL::BYTE, true, stride, 124);
                 }
             }
             gl.bind_vertex_array(None);

@@ -15,10 +15,17 @@ const VIEWS = {
   oceanFar: 'lat=18&lon=-99&alt=12000&pitch=-25',
   roaring: 'lat=-48&lon=-174&alt=12&hdg=80&pitch=-8',
   beach: '#sight=流木の浜',
+  surf: 'lat=39.76821&lon=-143.65715&alt=5&hdg=245&pitch=-10',
+  surfSide: 'lat=-33.30326&lon=154.64745&alt=16&hdg=262&pitch=-20',
   low: 'lat=-48&lon=-174&alt=2&hdg=20&pitch=-3',
   under: 'lat=18&lon=-99&alt=-6&pitch=35',
   clouds: 'lat=18&lon=-99&alt=2600&pitch=0',
   forest: 'lat=61.70&lon=190.65&alt=260&pitch=-20',
+  river: 'lat=32.38478&lon=-173.54103&alt=9&hdg=80&pitch=-9',
+  riverHigh: 'lat=32.38478&lon=-173.54103&alt=420&hdg=80&pitch=-22',
+  rapids: 'lat=42.54198&lon=-72.16339&alt=6&hdg=48&pitch=-8',
+  brook: 'lat=-8.90643&lon=-44.61537&alt=5&hdg=355&pitch=-10',
+  brookCalm: 'lat=9.30205&lon=142.78907&alt=5&hdg=158&pitch=-10',
   falls: '#sight=大瀑布',
   canyon: '#sight=渓谷',
   city: '#city',
@@ -70,7 +77,7 @@ const PROFILE = `
 const z=ms=>new Promise(r=>setTimeout(r,ms)), e=window.sm;
 const gl=[...document.querySelectorAll('canvas')].map(c=>c.getContext('webgl2')).find(Boolean), X=gl.getExtension('EXT_disjoint_timer_query_webgl2');
 if(!X) return null;
-const KNOWN=[['clouds',/^fb.*gl_VertexID .*\\buDepthTex$/],['terrain',/aBiome.*uTileMorph/],['shadow of the land',/^fb aPos aMorphPos \\| uLightVP/],['grass',/aBlade/],['tone luts',/^fb gl_VertexID \\| $/],['sea',/aDepth/],['sea start',/uSpectrum/],['sea fft',/uStage/],['sea tiles',/uFoam/],['trees',/uImpostor/],['buildings',/uBldgLod/],['composite',/uBloomTex/],['taa',/uTaaParams/],['bloom',/uSrcTex/],['present',/uResolvedTex/],['stations & ruins',/uStruct/],['signs',/uFadeRange/],['roads',/aUKind/],['wild',/uWildReach|uReach/]];
+const KNOWN=[['clouds',/^fb.*gl_VertexID .*\\buDepthTex$/],['terrain',/aBiome.*uTileMorph/],['shadow of the land',/^fb aPos aMorphPos \\| uLightVP/],['grass',/aBlade/],['tone luts',/^fb gl_VertexID \\| $/],['sea',/aDepth/],['sea start',/uSpectrum/],['sea fft',/uStage/],['sea tiles',/uFoam/],['river',/uMid/],['stones',/uBase/],['drops',/aLip/],['trees',/uImpostor/],['buildings',/uBldgLod/],['composite',/uBloomTex/],['taa',/uTaaParams/],['bloom',/uSrcTex/],['present',/uResolvedTex/],['stations & ruins',/uStruct/],['signs',/uFadeRange/],['roads',/aUKind/],['wild',/uWildReach|uReach/]];
 const names=new Map(), label=p=>{if(!p)return'clear';if(!names.has(p)){const l=[];for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);i<n;i++)l.push(gl.getActiveAttrib(p,i).name);l.push('|');for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i<n;i++){const u=gl.getActiveUniform(p,i).name;if(!/^u(Transmittance|MultiScatter|SkyView)Lut|^uShadow|^u(Cam|ViewProj|Sun|Planet|Proj|Flags|Origin|City)/.test(u))l.push(u)}const s=l.join(' ');names.set(p,(KNOWN.find(k=>k[1].test('fb '+s))??[s.slice(0,60)])[0])}return names.get(p)};
 let on=false,cur=null,list=[],prog=null;const use=gl.useProgram;
 const cut=()=>{if(!on)return;if(cur){gl.endQuery(X.TIME_ELAPSED_EXT);list.push(cur)}const q=gl.createQuery();gl.beginQuery(X.TIME_ELAPSED_EXT,q);cur={q,l:label(prog)}};

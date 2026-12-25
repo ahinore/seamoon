@@ -34,12 +34,9 @@ pub fn cube_to_sphere_dir(face: u8, u: f64, v: f64) -> DVec3 {
     ).normalize()
 }
 
-/// Exact inverse of `cube_to_sphere_dir`: maps a unit sphere direction to its CubeSphere `TileKey` at `level`.
-#[inline]
-pub fn sphere_dir_to_tile_key(dir: DVec3, level: u8) -> TileKey {
-    let ax = dir.x.abs();
-    let ay = dir.y.abs();
-    let az = dir.z.abs();
+/// Exact inverse of `cube_to_sphere_dir`: face, and place on it from -1 to 1.
+pub fn face_spot(dir: DVec3) -> (u8, f64, f64) {
+    let (ax, ay, az) = (dir.x.abs(), dir.y.abs(), dir.z.abs());
     let face: u8 = if ax >= ay && ax >= az {
         if dir.x >= 0.0 { 0 } else { 1 }
     } else if ay >= ax && ay >= az {
@@ -50,11 +47,16 @@ pub fn sphere_dir_to_tile_key(dir: DVec3, level: u8) -> TileKey {
         5
     };
     let f = &FACES[face as usize];
-    let denom = (dir.x * f.axis[0] + dir.y * f.axis[1] + dir.z * f.axis[2]).max(1e-9);
-    let s = (dir.x * f.u[0] + dir.y * f.u[1] + dir.z * f.u[2]) / denom;
-    let t = (dir.x * f.v[0] + dir.y * f.v[1] + dir.z * f.v[2]) / denom;
-    let u = (s.atan() / std::f64::consts::FRAC_PI_4).clamp(-1.0, 1.0);
-    let v = (t.atan() / std::f64::consts::FRAC_PI_4).clamp(-1.0, 1.0);
+    let dot = |a: [f64; 3]| dir.x * a[0] + dir.y * a[1] + dir.z * a[2];
+    let denom = dot(f.axis).max(1e-9);
+    let on = |a: [f64; 3]| ((dot(a) / denom).atan() / std::f64::consts::FRAC_PI_4).clamp(-1.0, 1.0);
+    (face, on(f.u), on(f.v))
+}
+
+/// Maps a unit sphere direction to its CubeSphere `TileKey` at `level`.
+#[inline]
+pub fn sphere_dir_to_tile_key(dir: DVec3, level: u8) -> TileKey {
+    let (face, u, v) = face_spot(dir);
     let n = 1u32 << level;
     let max_i = (n - 1) as f64;
     let ix = (((u + 1.0) * 0.5) * (n as f64)).floor().clamp(0.0, max_i) as u32;
@@ -72,7 +74,11 @@ pub fn sphere_dir_to_tile_key(dir: DVec3, level: u8) -> TileKey {
 /// - loc 6: aMorphNorm (vec3) offset 21 (parentNorm - childNorm)
 /// - loc 7: aMorphCol (vec3)  offset 24 (parentCol - childCol)
 /// - loc 8: aGround (vec4)   offset 27 (`biome::ground` on land, `biome::seabed` under water)
-pub const TERRAIN_STRIDE_FLOATS: usize = 31;
+/// - loc 9: aFlow (4 signed bytes) offset 31 (way of the water / `FLOW_MAX`, rapids 0..1)
+pub const TERRAIN_STRIDE_FLOATS: usize = 32;
+
+/// Fastest water (m/s) a corner can carry.
+pub const FLOW_MAX: f64 = 6.35;
 
 /// Sea interleaved vertex stride:
 /// - loc 0: aPos (vec3)     offset 0
@@ -466,6 +472,10 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             vertices.push(m_col[1]);
             vertices.push(m_col[2]);
             vertices.extend_from_slice(&cover);
+            let (way, white) = if kind == BodyKind::Earth && !skirt && spacing < 1400.0 && h > -30.0 { crate::rivers::flow(d) } else { (DVec3::ZERO, 0.0) };
+            // The last byte stays small, or the four together could be no number at all
+            let b = |v: f64| (v / FLOW_MAX * 127.0).round().clamp(-127.0, 127.0) as i8 as u8;
+            vertices.push(f32::from_bits(u32::from_le_bytes([b(way.x), b(way.y), b(way.z), (white * 63.0) as u8])));
         }
     }
 
@@ -602,8 +612,8 @@ pub fn build_moon_fallback_mesh(res_per_face: usize, inset: f64) -> (Vec<f32>, V
                 vertices.push(d.y as f32);
                 vertices.push(d.z as f32);
                 vertices.push(1.0);
-                // Zero morph deltas on global fallback sphere (4 + 3 + 3 floats), and no ground cover
-                vertices.extend_from_slice(&[0.0f32; 14]);
+                // Zero morph deltas on global fallback sphere (4 + 3 + 3 floats), no ground cover and no water
+                vertices.extend_from_slice(&[0.0f32; 15]);
             }
         }
         for j in 0..res {

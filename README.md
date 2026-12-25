@@ -157,6 +157,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?lat=44.365&lon=-120.595&alt=350` | Teleport to specific Earth latitude/longitude/altitude (m), optional `&hdg=` & `&pitch=` (deg) |
 | `?wx=2` | Choose the weather (`0` automatic, `1` clear, `2` rain, `3` snow, `4` sandstorm, `5` mist) |
 | `?sunElev=-16` | Set initial solar elevation angle (degrees; negative for night cities) |
+| `?sea=old` / `?river=old` | Turn off the new waves / the simulated water of rivers, falls and beaches, to compare looks and cost |
 | `?touch=1` / `?touch=0` | Force mobile touch UI on / off |
 | `?revz=0` | Force Forward-Z depth path (for testing iOS Safari fallback) |
 | `?profile=0` | Disable local-only frame profiler telemetry |
@@ -173,6 +174,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/wild_mesh.rs` | Shapes of 56 plants, rocks and corals and 60 animals |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | Where plants and rocks stand / groups of animals and how they move |
 | `crates/seamoon-core/src/sights.rs` | The 40 natural sights |
+| `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | Courses, currents and boulders of rivers / shallow water worked out around the camera, for rivers and beaches |
+| `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | Strength and direction of the wind / the FFT on the GPU that adds up the waves |
 | `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | Land of the great canyons and falls / the falling water |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | Calling, boarding, leaving and changing vehicles / how ship, submarine and spaceship move |
 | `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | Shapes of ship, submarine and spaceship / the swell they ride, the same as drawn |
@@ -263,6 +266,38 @@ Run Rust unit tests:
 ```bash
 cargo test -p seamoon-core --release
 ```
+
+---
+
+## References and Where They Are Used
+
+"What was consulted" says how much was actually read. The waves and running water were written without copying source code from these. For older parts (atmosphere, post-processing) there is no record of what was consulted; the names listed are those found in code comments.
+
+### Implemented
+
+| Source | What was consulted | What was built | Where |
+|---|---|---|---|
+| [mote](https://github.com/3merillon/mote) (MIT) | README, design notes, some shaders, the running demo | Loading tiles ahead of a turn; fitting tile builds to the frame time | `lod.rs`, `flight.rs`, `renderer.rs` |
+| JONSWAP spectrum, Hasselmann spreading | Commonly known formulas (no particular text recorded) | Height and direction of the waves from wind speed and fetch | `waves.rs` |
+| Monahan & O'Muircheartaigh whitecap coverage | Commonly known formula (original paper not read) | Amount of whitecaps for the wind speed (raised about 1.3 times for looks) | `waves.rs`, `gpu_sea.rs` |
+| [web-ocean](https://github.com/noniv/web-ocean), [GodotOceanWaves](https://github.com/sebbasim/GodotOceanWaves), [Arc Blanc](https://arxiv.org/abs/2503.03326) | Search summaries | Three tiles of different size summed by FFT, with foam where waves fold over | `gpu_sea.rs` |
+| [Chentanez & Müller 2010](https://matthias-research.github.io/pages/publications/hfFluid.pdf) | Search summary (paper not read) | The idea of joining shallow water with particles: rivers and beaches use the shallow water equations, falls use particles | `gpu_river.rs`, `falls.rs` |
+| [Yu et al. 2009](https://artis.inrialpes.fr/Publications/2009/YNBH09/) | Search summary (paper not read) | The idea of carrying ripples along a river's flow field | `rivers.rs`, `shaders.rs` |
+| [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf), atmosphere | No record of the parts consulted | Transmittance, multiple scattering and sky-view tables; aerial perspective | `atmosphere.rs`, `shaders.rs` |
+| [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR), FSR2 | No record of the parts consulted | RCAS-style sharpening; temporal anti-aliasing | `shaders.rs`, `renderer.rs` |
+| Jimenez bloom, Karis weighting, AgX | No record of the parts consulted | Bloom and tone mapping | `shaders.rs` |
+| `lightweightvk_ai` (origin and license not confirmed) | Code comments name `codeGrassFS`, `codeCloudCompute` and `codeBloomCompute` | Grass shader (marked as ported), approximation of multiple scattering in clouds, bloom, wind over meadows | `shaders.rs` |
+
+### Candidates, not implemented yet
+
+| Source | What was consulted | Intended use |
+|---|---|---|
+| [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/) (Charles Grassi) | Whole article | Trial of a small neural network for the light that reaches each point of a cloud |
+| [Nubis Cubed 2023](https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf), [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | Search summaries | Light grid and convection of clouds |
+| [Habel et al. 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | Search summary | Branches swaying in the wind |
+| [mote](https://github.com/3merillon/mote), [StochasticSplats](https://arxiv.org/abs/2503.24366) | mote as above, StochasticSplats from a search summary | Gaussian splatting prototype |
+
+The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) (Japanese).
 
 ---
 

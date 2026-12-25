@@ -757,7 +757,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let h = ground(d);
         let east = terrain_height_at(d, r_east, 9.0);
         let slope = (east - h).abs().max((terrain_height_at(d, r_north, 9.0) - h).abs()) / 9.0;
-        if h < -0.9 || slope > 0.5 || crate::ruins::covered(d) {
+        if h < -0.9 || slope > 0.5 || crate::ruins::covered(d) || crate::rivers::running(d) {
             continue;
         }
         let site = crate::biome::site(d, h, slope);

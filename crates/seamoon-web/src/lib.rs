@@ -3,6 +3,7 @@
 mod atmosphere;
 mod dust;
 mod falls;
+mod gpu_river;
 mod finds;
 mod gl_utils;
 mod gpu_items;
@@ -300,6 +301,9 @@ impl SeamoonEngine {
         self.sim.sea.simple = true;
         self.renderer.simple_sea().map_err(|e| JsValue::from_str(&e))
     }
+
+    /// Rivers, falls and beaches without the water worked out around the eye, to compare and for weak cards.
+    pub fn simple_rivers(&mut self) { self.renderer.simple_rivers(); }
 
     pub fn on_moon(&self) -> bool {
         self.sim.on_moon

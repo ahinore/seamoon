@@ -157,6 +157,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `?lat=44.365&lon=-120.595&alt=350` | 地球上の指定緯度・経度・高度（m）へスポーン（高度を負にすると海中。`&hdg=`・`&pitch=` も指定可） |
 | `?sunElev=-16` | 初期の太陽高度（度）を指定（負値で夜間都市を確認可能） |
 | `?wx=2` | 天気を指定（`0` おまかせ、`1` 晴れ、`2` 雨、`3` 雪、`4` 砂嵐、`5` 霧） |
+| `?sea=old` / `?river=old` | 新しい波／川・滝・岸の水の計算を切り、以前の表示や負荷と比べる |
 | `?touch=1` / `?touch=0` | スマホ用タッチ UI の強制 ON / OFF |
 | `?revz=0` | Forward-Z パスを強制（iOS Safari フォールバック検証用） |
 | `?profile=0` | ローカル環境向けフレーム・プロファイラの無効化 |
@@ -174,6 +175,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/wild_mesh.rs` | 植物・岩・サンゴ56種類と動物60種類の形 |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | 植物や岩の置き場所／動物の群れと動き |
 | `crates/seamoon-core/src/sights.rs` | 自然の名所40か所 |
+| `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | 川筋・流れの向きと速さ・岩／カメラの周りの川と岸の浅水計算 |
+| `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | 風の強さと向き／波を合成するGPUのFFT |
 | `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | 大渓谷と大瀑布の地形／落ちる水の描画 |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | 乗り物の呼び出し・乗り降り・変形／船・潜水艦・宇宙船の動き |
 | `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | 船・潜水艦・宇宙船の形／船を揺らす波（描画と同じ波） |
@@ -262,6 +265,38 @@ Rust ユニットテスト実行:
 ```bash
 cargo test -p seamoon-core --release
 ```
+
+---
+
+## 参考資料と実装箇所
+
+「確認した範囲」には、実際に読んだところを書いています。波と水流は、資料のソースコードをコピーせずに書きました。それより前からある部分（大気・後処理など）は、参照した箇所の記録がなく、コード中のコメントに名前が残っているものを挙げています。
+
+### 実装済み
+
+| 資料 | 確認した範囲 | 実装した内容 | 場所 |
+|---|---|---|---|
+| [mote](https://github.com/3merillon/mote)（MIT） | READMEと設計書、シェーダーの一部、公開デモの動作 | 向きを変える先のタイルの先読み、コマ時間に合わせたタイル生成の調整 | `lod.rs`、`flight.rs`、`renderer.rs` |
+| JONSWAPスペクトル、Hasselmannの方向分布 | 一般に知られた式（特定の文献は未記録） | 風速と吹送距離から波の高さと向きを決める | `waves.rs` |
+| Monahan & O'Muircheartaigh の白波面積の式 | 一般に知られた式（原論文は未読） | 風速に応じた白波の量（見栄えのため約1.3倍） | `waves.rs`、`gpu_sea.rs` |
+| [web-ocean](https://github.com/noniv/web-ocean)、[GodotOceanWaves](https://github.com/sebbasim/GodotOceanWaves)、[Arc Blanc](https://arxiv.org/abs/2503.03326) | 検索結果の要約 | 大きさの違う3枚のタイルをFFTで合成し、波が折り重なる場所に泡を出す構成 | `gpu_sea.rs` |
+| [Chentanez & Müller 2010](https://matthias-research.github.io/pages/publications/hfFluid.pdf) | 検索結果の要約（本文は未読） | 浅水計算と粒子を組み合わせる考え方。川と岸は浅水方程式、滝は粒子 | `gpu_river.rs`、`falls.rs` |
+| [Yu ら 2009](https://artis.inrialpes.fr/Publications/2009/YNBH09/) | 検索結果の要約（本文は未読） | 川の流れの場に沿ってさざ波を流す考え方 | `rivers.rs`、`shaders.rs` |
+| [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf) の大気 | 参照した箇所の記録なし | 透過率・多重散乱・空の色の3つの表と、遠景のかすみ | `atmosphere.rs`、`shaders.rs` |
+| [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR)、FSR2 | 参照した箇所の記録なし | RCAS方式の鮮鋭化、過去のコマを使うアンチエイリアス | `shaders.rs`、`renderer.rs` |
+| Jimenez のブルーム、Karis の重み付け、AgX | 参照した箇所の記録なし | 光のにじみと色調の変換 | `shaders.rs` |
+| `lightweightvk_ai`（入手先とライセンスは未確認） | コード中のコメントに `codeGrassFS`、`codeCloudCompute`、`codeBloomCompute` の名前あり | 草のシェーダー（移植と記載）、雲の多重散乱の近似、ブルーム、草原の風 | `shaders.rs` |
+
+### 今後の候補（未実装）
+
+| 資料 | 確認した範囲 | 使う予定 |
+|---|---|---|
+| [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/)（Charles Grassi） | 全文 | 雲に届く光の計算を小さなニューラルネットに置き換える試験 |
+| [Nubis Cubed 2023](https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf)、[Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | 検索結果の要約 | 雲の光の格子と対流の計算 |
+| [Habel ら 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | 検索結果の要約 | 風による枝の揺れ |
+| [mote](https://github.com/3merillon/mote)、[StochasticSplats](https://arxiv.org/abs/2503.24366) | moteは上の表のとおり、StochasticSplatsは検索結果の要約 | ガウシアンスプラッティングの試作 |
+
+詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) にあります。
 
 ---
 

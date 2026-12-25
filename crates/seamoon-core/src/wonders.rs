@@ -2,7 +2,7 @@
 
 use crate::math::{smoothstep, DVec3};
 use crate::noise::{grad_fbm3, hash3a};
-use crate::terrain::{base_height, terrain_moisture, R_EARTH, SEED};
+use crate::terrain::{land_height, terrain_moisture, R_EARTH, SEED};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -77,7 +77,7 @@ fn found(c: [i32; 3]) -> Option<Wonder> {
         if [q.x * k - c[0] as f64, q.y * k - c[1] as f64, q.z * k - c[2] as f64].iter().any(|v| *v < edge || *v > 1.0 - edge) {
             continue;
         }
-        let ground = |d: DVec3| base_height(d.x, d.y, d.z, 60.0);
+        let ground = |d: DVec3| land_height(d.x, d.y, d.z, 60.0).0;
         let h0 = ground(q);
         let moist = terrain_moisture(q.x, q.y, q.z);
         let kind = if moist < -0.02 { Kind::Canyon } else { Kind::Falls };
@@ -141,6 +141,29 @@ pub fn cover(d: DVec3) -> Option<(f64, f64, f64)> {
     let w = near(d)?;
     let l = w.lie(d, w.h0, 0.0);
     (l.hold > 0.0).then_some((l.water, l.rock, l.hold))
+}
+
+/// Way of the water (m/s) and how white it is.
+pub fn flow(d: DVec3) -> Option<(DVec3, f64)> {
+    let w = near(d)?;
+    let l = w.lie(d, w.h0, 0.0);
+    if l.water <= 0.0 {
+        return None;
+    }
+    let (s, t) = w.local(d);
+    Some(match w.kind {
+        Kind::Canyon => {
+            let veer = w.bend(s).1;
+            (w.along.add(w.across.scale(veer)).normalize().scale(2.4), 0.12)
+        }
+        Kind::Falls => {
+            let past = s - w.lip(t);
+            // Slow in the lakes, faster towards the edge, wild below it
+            let fast = if past < 0.0 { 0.5 + 1.5 * smoothstep(-5000.0, -900.0, s) + 3.0 * smoothstep(-420.0, 0.0, past) } else { 0.4 + 2.8 * smoothstep(7600.0, 5200.0, s) };
+            let white = if past < 0.0 { smoothstep(-330.0, -30.0, past) * 0.75 } else { 0.95 * smoothstep(420.0, 60.0, past) + 0.25 * smoothstep(2600.0, 900.0, s) };
+            (w.along.scale(fast), white)
+        }
+    })
 }
 
 impl Wonder {
@@ -309,6 +332,26 @@ impl Wonder {
         (v, idx)
     }
 
+    /// Where clots of water break loose: `n` places along the edge, 8 numbers each: place as in `curtain`, a number of
+    /// its own (0..1), way outwards, and another number.
+    pub fn drops(&self, n: usize) -> Vec<f32> {
+        let zero = self.dir.scale(R_EARTH + self.h0);
+        let mut v = Vec::with_capacity(n * 8);
+        for i in 0..n {
+            let r = |k: f64| (i as f64 * k + 0.5).fract();
+            let t = HALF_M * (2.0 * r(0.754_877_666_246_693) - 1.0);
+            if !self.runs(t) {
+                continue;
+            }
+            let ds = self.lip(t + 12.0) - self.lip(t - 12.0);
+            let l = ds.hypot(24.0);
+            let o = self.along.scale(24.0 / l).add(self.across.scale(-ds / l));
+            let p = self.at(self.lip(t), t).scale(R_EARTH + self.h0).sub(zero);
+            v.extend([p.x, p.y, p.z, r(0.569_840_290_998_053), o.x, o.y, o.z, r(0.381_966_011_250_105)].map(|x| x as f32));
+        }
+        v
+    }
+
     /// Places in the pool where spray rises.
     pub fn spray(&self) -> impl Iterator<Item = DVec3> + '_ {
         (0..9).map(|i| -HALF_M * 0.9 + i as f64 * HALF_M * 0.225).filter(|t| self.runs(*t)).map(|t| self.at(self.lip(t) + 34.0, t * 0.97).scale(R_EARTH + self.below()))
@@ -368,13 +411,15 @@ mod tests {
                     }
                     let (v, idx) = w.curtain();
                     assert!(idx.iter().all(|i| (*i as usize) < v.len() / 9) && idx.len() > 5000);
+                    let d = w.drops(400);
+                    assert!(d.len() % 8 == 0 && d.len() > 300 * 8 && d.iter().all(|x| x.is_finite()));
                 }
             }
             // From well outside inwards no step
             let mut last = None;
             for i in 0..5000 {
                 let d = w.at(i as f64 * 5.0 + 9_000.0, 9_500.0);
-                let y = ground(d) - crate::biome::raise(d, base_height(d.x, d.y, d.z, 5.0), 5.0);
+                let y = ground(d) - crate::biome::raise(d, crate::terrain::base_height(d.x, d.y, d.z, 5.0), 5.0);
                 assert!(last.is_none_or(|l: f64| (y - l).abs() < 9.0), "{:?} {i} {last:?} {y}", w.kind);
                 last = Some(y);
             }

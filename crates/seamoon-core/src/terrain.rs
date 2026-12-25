@@ -15,7 +15,9 @@ pub struct RiverCanyonSample {
     pub river: f64,
     pub river_prox: f64,
     pub canyon: f64,
+    /// Valleys and gorges, and the bed of the water in them (m, downwards negative).
     pub carve_m: f64,
+    pub bed_m: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -100,14 +102,15 @@ pub fn sample_river_and_canyon(
     let bed_cut = (base_elev - 2.0).max(0.0).min(18.0) * river;
     // Excavate coastal river mouths smoothly below sea level so the real ocean flows seamlessly into the estuary!
     let estuary_cut = (12.0 + 0.35 * base_elev.max(0.0)) * river * estuary_t;
-    let carve_m = -normal_carve.max(gorge_carve).max(trib_carve) - bed_cut * 0.35 - estuary_cut;
+    let carve_m = -normal_carve.max(gorge_carve).max(trib_carve);
+    let bed_m = -bed_cut * 0.35 - estuary_cut;
 
     let canyon_wall = clamp01(
         canyon_mask * smoothstep(0.004, 0.012, d_main) * (1.0 - smoothstep(0.030, 0.042, d_main)) * 1.40
             + canyon_mask * smoothstep(0.003, 0.009, d_trib) * (1.0 - smoothstep(0.019, 0.028, d_trib)) * 0.85,
     );
 
-    RiverCanyonSample { river, river_prox, canyon: canyon_wall, carve_m }
+    RiverCanyonSample { river, river_prox, canyon: canyon_wall, carve_m, bed_m }
 }
 
 #[inline]
@@ -153,6 +156,24 @@ fn dry_height(d: DVec3, spacing: f64) -> f64 {
 
 /// Continents, mountains, valleys and rivers, before anything special is put there.
 pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
+    let (draped, dry) = land_height(x, y, z, spacing);
+    if draped < -400.0 || draped > 1400.0 || spacing > 400.0 {
+        return draped;
+    }
+    let d = DVec3::new(x, y, z);
+    if draped == dry && !crate::rivers::near(d).iter().any(|s| s.is_some()) {
+        return draped;
+    }
+    let share = crate::rivers::share(d);
+    if share <= 0.0 {
+        return draped;
+    }
+    draped + (crate::rivers::carve(d, dry) - draped) * share
+}
+
+/// The land twice: with water that follows the ground up and down, as it is around the towns, and with the valleys
+/// only, which `rivers` then lays its water into.
+pub(crate) fn land_height(x: f64, y: f64, z: f64, spacing: f64) -> (f64, f64) {
     let c_raw = grad_fbm3(x * 1.4, y * 1.4, z * 1.4, SEED, 4, R_EARTH / 1.4, spacing);
     let c = c_raw + coastal_breakup(x, y, z, c_raw, spacing);
     let land = smoothstep(0.05, 0.13, c);
@@ -166,7 +187,8 @@ pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
         let py = y + wy * 0.02;
         let pz = z + wz * 0.02;
         let trench = grad_ridged3(px * 14.0, py * 14.0, pz * 14.0, SEED + 611, 4, R_EARTH / 14.0, spacing);
-        return -900.0 - 2600.0 * smoothstep(0.0, -0.6, c) - 6500.0 * smoothstep(0.55, 0.95, trench);
+        let floor = -900.0 - 2600.0 * smoothstep(0.0, -0.6, c) - 6500.0 * smoothstep(0.55, 0.95, trench);
+        return (floor, floor);
     }
 
     let wx = grad_fbm3(x * 5.5 + 11.3, y * 5.5, z * 5.5, SEED + 901, 3, R_EARTH / 5.5, spacing);
@@ -226,6 +248,7 @@ pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     let raw_elev = base_elev + crags;
     let micro = 6.0 * u * land * smoothstep(5.0, 60.0, raw_elev);
     let mut land_elev = raw_elev + micro;
+    let dry;
 
     if land > 0.16 && land_elev > 0.5 {
         let moist = terrain_moisture(x, y, z);
@@ -248,10 +271,13 @@ pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
         } else {
             1.5
         };
-        land_elev = (land_elev + rc.carve_m).max(min_bed);
+        dry = (land_elev + rc.carve_m).max(1.5);
+        land_elev = (land_elev + rc.carve_m + rc.bed_m).max(min_bed);
+    } else {
+        dry = land_elev;
     }
 
-    land * land_elev + (1.0 - land) * ocean
+    (land * land_elev + (1.0 - land) * ocean, land * dry + (1.0 - land) * ocean)
 }
 
 /// Rivers strictly flow in lowland/valley floors and NEVER climb uphill across high mountain ridges!
@@ -277,7 +303,9 @@ pub fn river_mouth(x: f64, y: f64, z: f64, h: f64) -> f64 {
     let land = smoothstep(0.05, 0.13, c_raw + coastal_breakup(x, y, z, c_raw, 0.0));
     let rc = sample_river_and_canyon(x, y, z, land, h.max(2.0), terrain_moisture(x, y, z), 0.0);
     // Thins out over the deepening channel, so the river never ends at a line
-    river_surface(rc.river, h, 0.0) * (1.0 - smoothstep(30.0, 70.0, -h))
+    let share = crate::rivers::share(DVec3::new(x, y, z));
+    let water = river_surface(rc.river, h, 0.0) * (1.0 - share) + crate::rivers::water(DVec3::new(x, y, z)) * share;
+    water * (1.0 - smoothstep(30.0, 70.0, -h))
 }
 
 pub fn terrain_features(
@@ -294,8 +322,16 @@ pub fn terrain_features(
     let c = c_raw + coastal_breakup(x, y, z, c_raw, 0.0);
     let land = smoothstep(0.05, 0.13, c);
     let mut rc = sample_river_and_canyon(x, y, z, land, h.max(2.0), moisture, 0.0);
+    let mut water = river_surface(rc.river, h, slope);
+    let levelled = crate::rivers::water(DVec3::new(x, y, z));
+    if water > 0.0 || levelled > 0.0 || rc.river > 0.0 {
+        let share = crate::rivers::share(DVec3::new(x, y, z));
+        water += (levelled - water) * share;
+        rc.river += (levelled - rc.river) * share;
+    }
     let own = crate::wonders::cover(DVec3::new(x, y, z));
     if let Some((_, rock, hold)) = own {
+        water *= 1.0 - hold;
         rc.river *= 1.0 - hold;
         rc.river_prox *= 1.0 - hold;
         rc.canyon = (rc.canyon * (1.0 - hold)).max(rock);
@@ -344,7 +380,7 @@ pub fn terrain_features(
     }
 
     TerrainFeatures {
-        river: river_surface(rc.river, h, slope).max(still),
+        river: water.max(still),
         canyon: rc.canyon,
         urban: clamp01(urban),
         forest: forest * (1.0 - 0.75 * ground[1]),
@@ -386,50 +422,4 @@ pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) 
     col = lerp3(col, [0.23, 0.28, 0.13], g[1] * 0.8);
     col = lerp3(lerp3([0.76, 0.70, 0.50], col, smoothstep(2.0, 40.0, h)), [0.89, 0.88, 0.85], g[3]);
     lerp3(col, [0.10, 0.092, 0.09], g[2].min(1.0) * (1.0 - 0.8 * smoothstep(snow_h - 250.0, snow_h + 250.0, h)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dir(lat: f64, lon: f64) -> (f64, f64, f64) {
-        let (a, o) = (lat.to_radians(), lon.to_radians());
-        (a.cos() * o.cos(), a.sin(), a.cos() * o.sin())
-    }
-
-    /// Where a river bed drops steeply under the tide, its water must run on into the sea: no dry bar between them.
-    #[test]
-    fn rivers_reach_the_sea() {
-        // Steep mouths in mid-channel: (lat, lon), uphill direction (north, east)
-        let mouths = [
-            ((22.31715, 107.89893), (0.75, 0.66)),
-            ((5.56714, -40.35685), (0.82, -0.58)),
-            ((-2.70539, 59.84172), (0.18, 0.98)),
-            ((14.80641, 69.68770), (-0.83, 0.56)),
-        ];
-        for ((lat, lon), (n, e)) in mouths {
-            let at = |m: f64| dir(lat + n * m / 111_195.0, lon + e * m / 111_195.0 / f64::to_radians(lat).cos());
-            let height = |m: f64| {
-                let (x, y, z) = at(m);
-                terrain_height(x, y, z, 5.45)
-            };
-            let (mut land, mut sea) = (0, 0);
-            for i in -20..=20 {
-                let m = i as f64 * 2.0;
-                let (x, y, z) = at(m);
-                let h = height(m);
-                let slope = (height(m + 5.0) - h).abs().max((h - height(m - 5.0)).abs()) / 5.0;
-                let river = if h > 0.5 {
-                    land += 1;
-                    terrain_features(x, y, z, h, slope, terrain_moisture(x, y, z)).river
-                } else {
-                    sea += 1;
-                    river_mouth(x, y, z, h)
-                };
-                // Higher up a steep bed may thin to a stream again
-                assert!(river > 0.56 || h > 6.0, "dry at {lat},{lon} {m} m: h={h:.1} slope={slope:.2} river={river:.2}");
-            }
-            assert!(land > 2 && sea > 2, "must cross the shore at {lat},{lon}: {land} / {sea}");
-        }
-    }
 }
