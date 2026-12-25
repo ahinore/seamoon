@@ -21,6 +21,7 @@ pub mod indoors;
 pub mod interior;
 pub mod cabin;
 pub mod road_bed;
+pub mod ruins;
 pub mod station;
 pub mod road_net;
 pub mod settlement;

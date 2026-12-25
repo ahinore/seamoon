@@ -4,6 +4,7 @@
 
 use crate::bodies::bodies;
 use crate::math::{smoothstep, DQuat, DVec3};
+use crate::ruins::{self, RuinId};
 use crate::moon::{moon_height, R_MOON};
 use crate::settlement::CityHubInfo;
 use crate::sights::SIGHTS;
@@ -19,6 +20,8 @@ pub enum Goal {
     Sight(usize),
     /// Number in [`bodies`].
     Body(usize),
+    /// Has to be one that exists, see [`ruins::get`].
+    Ruin(RuinId),
 }
 
 impl Goal {
@@ -28,6 +31,15 @@ impl Goal {
             Goal::Site(i) => all_structures()[*i].label(),
             Goal::Sight(i) => SIGHTS[*i].name.into(),
             Goal::Body(i) => bodies()[*i].name.into(),
+            Goal::Ruin(id) => ruins::get(*id).map_or(String::new(), |r| r.name()),
+        }
+    }
+
+    fn on_moon(&self) -> bool {
+        match self {
+            Goal::Site(i) => all_structures()[*i].on_moon,
+            Goal::Ruin(id) => id.moon,
+            Goal::Town(_) | Goal::Sight(_) | Goal::Body(_) => false,
         }
     }
 }
@@ -239,6 +251,8 @@ pub struct Hop {
     turn: (f64, f64),
     /// How deep to go down into the sea at the end (m), and for how long.
     dive: (f64, f64),
+    /// How deep under the sea it begins.
+    sunk: f64,
     /// Direction of the sun at the start and at the end. Without it the hour of the day comes along.
     sun: Option<(DVec3, DVec3)>,
     t: f64,
@@ -302,6 +316,14 @@ fn arrival(goal: &Goal, from: DVec3) -> (DVec3, DVec3, DVec3) {
             (place, place.add(s.view().scale(200.0)), d)
         }
         Goal::Body(i) => bodies()[*i].approach(),
+        Goal::Ruin(id) => {
+            let r = ruins::get(*id).expect("a ruin that exists");
+            let (p, look) = r.approach();
+            let up = p.normalize();
+            // Down to those in the sea from just above the waves
+            let place = if r.sunken { up.scale(R_EARTH + 5.0) } else { p };
+            (place, place.add(look.sub(p)), up)
+        }
         Goal::Site(i) => {
             let s = &all_structures()[*i];
             let (p, look) = s.approach();
@@ -319,7 +341,7 @@ impl Hop {
     pub fn new(s: &Start, goal: Goal) -> Hop {
         let list = all_structures();
         let on_moon = s.cam.dist(s.moon) < 6.0e7;
-        let to_moon = matches!(goal, Goal::Site(i) if list[i].on_moon);
+        let to_moon = goal.on_moon();
         let centre = |moon: bool| if moon { s.moon } else { DVec3::ZERO };
         let same = on_moon == to_moon;
         let here = s.cam.sub(centre(on_moon));
@@ -393,8 +415,13 @@ impl Hop {
         let level = ahead.sub(up.scale(ahead.dot(up))).normalize();
         let sun = match goal {
             Goal::Site(i) if same && !on_moon && !list[i].afloat() && here.len() < R_EARTH + LOCAL_HOUR_M => None,
-            Goal::Town(_) | Goal::Sight(_) if same && here.len() < R_EARTH + LOCAL_HOUR_M => None,
-            Goal::Town(_) | Goal::Sight(_) => {
+            Goal::Town(_) | Goal::Sight(_) | Goal::Ruin(RuinId { moon: false, .. }) if same && here.len() < R_EARTH + LOCAL_HOUR_M => None,
+            // Long shadows across the dust
+            Goal::Ruin(id) if id.moon => {
+                let side = if id.c[0] & 1 == 0 { 1.0 } else { -1.0 };
+                Some(up.scale(0.42).add(level.scale(-0.45)).add(level.cross(up).scale(0.80 * side)))
+            }
+            Goal::Town(_) | Goal::Sight(_) | Goal::Ruin(_) => {
                 let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
                 let (el, az) = (s.sun_elev.to_radians(), s.sun_bearing.to_radians());
                 Some(up.scale(el.sin()).add(up.cross(east).scale(az.cos()).add(east.scale(az.sin())).scale(el.cos())))
@@ -426,9 +453,17 @@ impl Hop {
                 let deep = -terrain_height(up.x, up.y, up.z, 0.0) - SIGHTS[i].high;
                 if deep > 0.0 { (deep + 5.0, 3.0 + 1.1 * (1.0 + deep / 8.0).ln()) } else { (0.0, 0.0) }
             }
+            Goal::Ruin(id) => match ruins::get(id).filter(|r| r.sunken) {
+                Some(r) => {
+                    let deep = R_EARTH - r.approach().0.len();
+                    (deep + 5.0, 3.0 + 1.1 * (1.0 + deep / 8.0).ln())
+                }
+                None => (0.0, 0.0),
+            },
             _ => (0.0, 0.0),
         };
-        Hop { dive, ready: true, hold, rate: 1.0, waited: 0.0, goal, legs, end: (place, aim, up), quat: s.quat, turn, sun: sun.map(|e| (s.sun, e.normalize())), t: 0.0, duration }
+        let sunk = if on_moon { 0.0 } else { (R_EARTH + 1.0 - here.len()).max(0.0) };
+        Hop { dive, sunk, ready: true, hold, rate: 1.0, waited: 0.0, goal, legs, end: (place, aim, up), quat: s.quat, turn, sun: sun.map(|e| (s.sun, e.normalize())), t: 0.0, duration }
     }
 
     /// Sun direction for this moment, unless the hour of the day comes along.
@@ -478,7 +513,11 @@ impl Hop {
             };
             (pos, ahead, up) = (pos.scale(1.0 - w).add(p.scale(w)), ahead.scale(1.0 - w).add(f.scale(w)), up.scale(1.0 - w).add(n.scale(w)));
         }
-        let to_moon = matches!(self.goal, Goal::Site(i) if all_structures()[i].on_moon);
+        if self.sunk > 0.0 {
+            // Up to the surface first
+            pos = pos.sub(pos.normalize().scale(self.sunk * (1.0 - smoothstep(0.0, 2.0 + 0.8 * (1.0 + self.sunk / 8.0).ln(), self.t))));
+        }
+        let to_moon = self.goal.on_moon();
         let (place, aim, goal_up) = self.end;
         let total = self.duration + self.dive.1;
         if self.t > self.duration && self.dive.1 > 0.0 {
@@ -506,6 +545,7 @@ impl Hop {
             Goal::Site(i) if !all_structures()[i].afloat() => (all_structures()[i].on_moon, None),
             Goal::Site(_) | Goal::Body(_) => return None,
             Goal::Sight(_) => (false, None),
+            Goal::Ruin(id) => (id.moon, None),
         };
         let (place, aim, up) = self.end;
         let fwd = aim.sub(place).normalize();
@@ -614,6 +654,42 @@ mod tests {
         }
         assert!(sim.arrived && sim.mode == FlightMode::Free);
         n as f64 / 60.0
+    }
+
+    /// To ruins on land, in the sea and on the Moon.
+    #[test]
+    fn flies_to_the_ruins() {
+        let mut sim = FlightSim::new();
+        sim.teleport_earth(44.3622, -120.5789, 320.0, 110.0, -8.0);
+        let all = |moon: bool, d: DVec3, reach: f64| ruins::cells_around(moon, d, reach).into_iter().filter_map(ruins::get).collect::<Vec<_>>();
+        let coast = sim.cam_abs.normalize();
+        let deep = DVec3::new(0.3, 0.4, -0.86).normalize();
+        let mut goals: Vec<_> = all(false, coast, 60_000.0).into_iter().take(4).collect();
+        goals.extend(all(true, deep, 40_000.0).into_iter().take(4));
+        let sea = (0..900).map(|i| DVec3::new((i as f64 * 2.4).cos(), i as f64 * 0.0018 - 0.8, (i as f64 * 2.4).sin()).normalize()).filter(|d| (-200.0..-25.0).contains(&terrain_height(d.x, d.y, d.z, 0.0)));
+        goals.extend(sea.flat_map(|d| all(false, d, 60_000.0)).filter(|r| r.sunken).take(2));
+        println!("GOALS {:?}", goals.iter().map(|r| r.name()).collect::<Vec<_>>());
+        assert!(goals.len() >= 9);
+        for r in goals.iter().step_by(3).chain(goals.iter().skip(1).step_by(3)).chain(goals.iter().skip(2).step_by(3)) {
+            sim.travel(Goal::Ruin(r.id));
+            let sunk = sim.altitude_m < 0.0;
+            if sunk {
+                let was = sim.altitude_m;
+                sim.step(1.0 / 60.0, &InputState::default());
+                assert!((sim.altitude_m - was).abs() < 1.0, "leaps out of the sea by {:.0} m", sim.altitude_m - was);
+            }
+            if r.sunken || sunk {
+                while sim.mode == FlightMode::Hop {
+                    sim.step(1.0 / 60.0, &InputState::default());
+                }
+            } else {
+                ride(&mut sim, &r.name());
+            }
+            let (p, look) = r.approach();
+            let here = sim.cam_abs.sub(if r.id.moon { sim.moon_center } else { DVec3::ZERO });
+            assert!(here.dist(p) < 5.0, "{} missed by {:.1}", r.name(), here.dist(p));
+            assert!(look.sub(p).normalize().dot(sim.cam_fwd()) > 0.99, "{} looks away", r.name());
+        }
     }
 
     /// Out to the asteroids and comets, from one to another, and back.

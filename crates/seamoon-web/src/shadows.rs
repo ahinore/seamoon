@@ -374,6 +374,12 @@ impl ShadowCascades {
                         }
                     }
 
+                    if structures.has_ruins() {
+                        gl.use_program(Some(&self.hero_prog));
+                        gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
+                        draw_calls += structures.draw_ruin_shadows(gl, sim, self.u_hero_offset.as_ref());
+                    }
+
                     // 2. Cast shadows from Tier-0 Hero Buildings (C0) + Long-Range Iconic Landmarks (C0 & C1)!
                     if c <= 1 {
                         gl.use_program(Some(&self.hero_prog));

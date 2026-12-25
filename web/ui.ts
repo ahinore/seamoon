@@ -7,11 +7,13 @@ export const MODE = { fly: 0, plane: 1, buggy: 2, voyage: 3, walk: 4, hop: 5, sh
 const TIERS = ['村', '小都市', '中都市', '大都市'];
 /** Numbers per place in `places`. */
 const PLACE_ROW = 4;
-type World = 'earth' | 'nature' | 'moon' | 'space';
+type World = 'earth' | 'nature' | 'ruins' | 'moon' | 'space';
+const RUINS_KEY = 'seamoon.ruins';
+const FOUND = '発見済み';
 /** Around the Earth, on the way to the Moon, around the Moon. */
 const REGIONS: Record<number, string> = { 1: '地球の軌道', 2: '月への途中', 3: '月の軌道', 4: '地球の宇宙港', 5: '小惑星帯', 6: '彗星' };
 
-interface Row { row: HTMLButtonElement; far: HTMLElement; name: string; group: string; pop: number; km: number }
+interface Row { about: HTMLElement; title: HTMLElement; row: HTMLButtonElement; far: HTMLElement; name: string; group: string; pop: number; km: number }
 /** Numbers per town in `atlas_towns`. */
 const ROW = 4;
 
@@ -89,6 +91,7 @@ export class Ui {
   private readonly rows = new Map<number, Row>();
   /** Cities on the Moon and stations, by their numbers. */
   private readonly places = new Map<number, Row & { world: World }>();
+  private readonly ruins = new Map<number, Row & { found: boolean }>();
   private world: World = 'earth';
   private open: 'menu' | 'towns' | 'lift' | null = null;
   /** Kind of town or place to show, or all. */
@@ -98,8 +101,12 @@ export class Ui {
   private listedAt = 0;
   private pressed = false;
   private travelling = false;
+  private moon = false;
   private bannerUntil = 0;
-  private lastMode = -1;
+  private lastMode = '';
+  /** Something found not long ago, and until when to speak of it. */
+  private find = '';
+  private findUntil = 0;
   private pad: boolean;
 
   constructor(private readonly host: UiHost) {
@@ -108,6 +115,9 @@ export class Ui {
       const k = Number(localStorage.getItem(ZOOM_KEY));
       if (k > 0) host.engine.set_cam_zoom(k);
     } catch { /* no storage: start at the usual distance */ }
+    try {
+      host.engine.restore_ruins(localStorage.getItem(RUINS_KEY) ?? '');
+    } catch { /* nothing found yet */ }
     document.body.classList.toggle('show-pad', this.pad);
     this.buildMenu();
     for (const b of document.querySelectorAll<HTMLButtonElement>('#modes button')) {
@@ -211,10 +221,12 @@ export class Ui {
         { label: '行き先を選ぶ', key: 'J', code: 'KeyJ', choices: [
           { label: '都市', run: () => { this.showWorld('earth'); this.show('towns'); } },
           { label: '自然', run: () => { this.showWorld('nature'); this.show('towns'); } },
+          { label: '遺跡', run: () => { this.showWorld('ruins'); this.show('towns'); } },
           { label: '月面', run: () => { this.showWorld('moon'); this.show('towns'); } },
           { label: '宇宙', run: () => { this.showWorld('space'); this.show('towns'); } },
         ] },
         { label: 'まだ見ていない都市', key: 'U', code: 'KeyU', choices: [{ label: '飛んでいく', run: away(() => e.fly_to_next_city()) }] },
+        { label: 'まだ見ていない遺跡', key: 'I', code: 'KeyI', choices: [{ label: '飛んでいく', run: away(() => e.fly_to_next_ruin()) }] },
         { label: '月と地球の間', key: 'P', code: 'KeyP', choices: [{ label: '自動で飛ぶ', on: () => e.mode_id() === MODE.voyage, run: away(() => e.toggle_voyage()) }] },
         { label: '宇宙ステーション', key: 'N', code: 'KeyN', choices: [{ label: '次へ飛ぶ', run: away(() => e.fly_to_next_structure(false)) }] },
         { label: '月面都市', key: 'K', code: 'KeyK', choices: [{ label: '次へ飛ぶ', run: away(() => e.fly_to_next_structure(true)) }] },
@@ -222,7 +234,7 @@ export class Ui {
       ['乗り物', [
         { label: '歩く・降りる', key: 'R', code: 'KeyR', choices: [{ label: '歩く', on: () => e.mode_id() === MODE.walk, run: swap(MODE.walk) }] },
         { label: '近くの乗り物に乗る・降りる', key: 'O', code: 'KeyO', choices: [{ label: '乗る・座る・降りる', run: () => this.ride() }] },
-        { label: '車', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
+        { label: '車(月面では探査車)', key: 'B', code: 'KeyB', choices: [{ label: '運転する', on: () => e.mode_id() === MODE.buggy, run: swap(MODE.buggy) }] },
         { label: '飛行機', key: 'C', code: 'KeyC', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.plane, run: swap(MODE.plane) }] },
         { label: '船', key: '5', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.ship, run: swap(MODE.ship) }] },
         { label: '潜水艦', key: '6', choices: [{ label: '操縦する', on: () => e.mode_id() === MODE.sub, run: swap(MODE.sub) }] },
@@ -345,8 +357,14 @@ export class Ui {
 
   /** Called every frame. */
   update(now: number) {
+    const moon = this.host.engine.on_moon();
+    if (moon !== this.moon) {
+      this.moon = moon;
+      document.querySelector<HTMLButtonElement>('#modes [data-mode="2"]')!.textContent = moon ? '探査車' : '車';
+    }
     if (this.open === 'towns') {
       if (this.exploring && this.world === 'earth') this.exploring = this.host.engine.explore_atlas(2) < 1;
+      if (this.world === 'ruins') this.host.engine.explore_ruins();
       if (now - this.listedAt > (this.exploring ? 600 : 1500) && !this.pressed) {
         this.listedAt = now;
         this.list();
@@ -360,7 +378,7 @@ export class Ui {
     this.group = '';
     this.listedAt = 0;
     $('town-list').scrollTop = 0;
-    const groups = w === 'earth' ? [...TIERS].reverse() : w === 'space' ? Object.values(REGIONS) : [...new Set([...this.eachPlace()].filter((p) => p.world === w).map((p) => p.group))];
+    const groups = w === 'earth' ? [...TIERS].reverse() : w === 'space' ? Object.values(REGIONS) : w === 'ruins' ? ['地球', '月', FOUND] : [...new Set([...this.eachPlace()].filter((p) => p.world === w).map((p) => p.group))];
     $('town-tiers').replaceChildren(...['', ...groups].map((g) => {
       const b = el('button', '', g || 'すべて');
       b.type = 'button';
@@ -406,21 +424,47 @@ export class Ui {
     return this.places.values();
   }
 
+  /** Only those one has been to go by their names. */
+  private eachRuin() {
+    const { engine } = this.host;
+    const t = engine.ruins();
+    for (let i = 0; i < t.length; i += 4) {
+      const [id, moon, found, km] = t.subarray(i, i + 4);
+      let r = this.ruins.get(id);
+      if (!r || r.found !== found > 0) {
+        const [name, kind, story] = engine.ruin_name(id).split('|');
+        const where = moon ? '月' : '地球';
+        const [title, about] = found ? [name, `${where} ・ ${story}`] : [`？ ${kind}`, `${where} ・ まだ誰も訪れていません`];
+        if (!r) {
+          r = { ...this.makeRow(title, about, () => engine.fly_to_ruin(id)), group: where, pop: 0, km, found: false };
+          this.ruins.set(id, r);
+        }
+        r.title.textContent = r.name = title;
+        r.about.textContent = about;
+        r.found = found > 0;
+      }
+      r.km = km;
+      r.far.textContent = distance(km);
+    }
+  }
+
   private makeRow(name: string, about: string, go: () => boolean) {
     const row = el('button', 'town');
     row.type = 'button';
     const left = el('span', 'who');
-    left.append(el('b', '', name), el('small', '', about));
+    const [title, small] = [el('b', '', name), el('small', '', about)];
+    left.append(title, small);
     const far = el('span', 'far');
     row.append(left, far);
     this.onClick(row, () => { if (go()) this.show(null); });
-    return { row, far, name };
+    return { row, far, name, title, about: small };
   }
 
   private list() {
     const { engine } = this.host;
     if (this.world !== 'earth') {
-      this.eachPlace();
+      if (this.world === 'ruins') this.eachRuin();
+      else this.eachPlace();
       this.arrange();
       return;
     }
@@ -452,10 +496,10 @@ export class Ui {
     for (const b of document.querySelectorAll<HTMLButtonElement>('#worlds button')) b.setAttribute('aria-pressed', String(b.dataset.world === this.world));
     for (const b of document.querySelectorAll<HTMLButtonElement>('#town-tiers button')) b.setAttribute('aria-pressed', String(b.dataset.group === this.group));
     for (const b of document.querySelectorAll<HTMLButtonElement>('#town-order button')) b.setAttribute('aria-pressed', String((b.dataset.order === 'people') === this.byPeople));
-    const all: Row[] = this.world === 'earth' ? [...this.rows.values()] : [...this.places.values()].filter((p) => p.world === this.world);
+    const all: Row[] = this.world === 'earth' ? [...this.rows.values()] : this.world === 'ruins' ? [...this.ruins.values()] : [...this.places.values()].filter((p) => p.world === this.world);
     const show = all
-      .filter((r) => (!this.group || r.group === this.group) && (!q || r.name.includes(q)))
-      .sort((a, b) => (this.byPeople && this.world !== 'nature' ? b.pop - a.pop : a.km - b.km));
+      .filter((r) => (!this.group || r.group === this.group || (this.group === FOUND && (r as { found?: boolean }).found)) && (!q || r.name.includes(q)))
+      .sort((a, b) => (this.byPeople && this.world !== 'nature' && this.world !== 'ruins' ? b.pop - a.pop : a.km - b.km));
     const box = $('town-list');
     const want = show.map((r) => r.row);
     if (want.length !== box.children.length || want.some((r, i) => box.children[i] !== r)) {
@@ -465,9 +509,10 @@ export class Ui {
       box.scrollTop = top;
       if (held instanceof HTMLElement && box.contains(held)) held.focus({ preventScroll: true });
     }
-    $('town-order').hidden = this.world === 'nature';
+    $('town-order').hidden = this.world === 'nature' || this.world === 'ruins';
     $('town-note').textContent = this.exploring && this.world === 'earth'
       ? `${show.length}か所 ・ 世界の都市を調べています…`
+      : this.world === 'ruins' ? `${show.length}か所 ・ 発見 ${this.host.engine.found_count()}`
       : show.length ? `${show.length}か所` : '条件に合う場所がありません';
   }
 
@@ -490,7 +535,17 @@ export class Ui {
       if (arrived) this.host.sound.cue('arrive');
       this.bannerUntil = now + 4000;
     }
-    const notice = this.travelling ? '' : engine.notice();
+    const news = engine.take_find();
+    if (news) {
+      const [name, story] = news.split('|');
+      this.find = `遺跡を発見(${engine.found_count()}か所目) ${name} — ${story}`;
+      this.findUntil = now + 9000;
+      this.host.sound.cue('arrive');
+      try {
+        localStorage.setItem(RUINS_KEY, engine.found_ruins());
+      } catch { /* only for this visit then */ }
+    }
+    const notice = this.travelling ? '' : engine.notice() || (now < this.findUntil ? this.find : '');
     if (notice) {
       $('banner-text').textContent = notice;
       this.bannerUntil = now + 300;
@@ -501,11 +556,14 @@ export class Ui {
     $('ride').hidden = !ride;
     if (ride) $('ride-text').textContent = ride;
     if (this.open === 'lift' && !engine.lift_floors()) this.show(null);
-    if (mode === this.lastMode) return;
-    this.lastMode = mode;
+    const rover = mode === MODE.buggy && engine.on_moon();
+    const key = `${mode}${engine.on_moon()}`;
+    if (key === this.lastMode) return;
+    this.lastMode = key;
     document.body.dataset.mode = String(mode);
     const known = HINT[mode] ? mode : MODE.fly;
-    $('hint').textContent = this.travelling ? '' : HINT[known];
+    $('hint').textContent = this.travelling ? '' : rover ? '月面探査車  W 走る ・ S ブレーキと後退 ・ A/D ハンドル ・ Shift ターボ ・ Space ドリフト'
+      : mode === MODE.walk && engine.on_moon() ? 'WASD 歩く ・ Shift 走る ・ Space ジャンプ(月では高く跳べます)' : HINT[known];
     $('help').replaceChildren(...(this.host.touch ? TOUCH_HELP : HELP)[known].flatMap(([k, v]) => [el('dt', '', k), el('dd', '', v)]));
     const names: Record<string, string[]> = {
       [MODE.fly]: ['上昇', '下降', '加速'], [MODE.plane]: ['推力 +', '推力 −', '全開'],

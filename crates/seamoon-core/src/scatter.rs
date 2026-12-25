@@ -660,7 +660,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     };
                     // Sample at L16 terrain spacing (5.45m) so trees sit flush on slopes with ZERO floating!
                     let th = ground(td);
-                    if th < 18.0 || th > 2800.0 {
+                    if th < 18.0 || th > 2800.0 || crate::ruins::covered(td) {
                         continue;
                     }
                     // Keep inter-city expressways, sidewalks, railway tracks, landmarks & ALL placed buildings 100% clear of forest trees!
@@ -757,7 +757,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let h = ground(d);
         let east = terrain_height_at(d, r_east, 9.0);
         let slope = (east - h).abs().max((terrain_height_at(d, r_north, 9.0) - h).abs()) / 9.0;
-        if h < -0.9 || slope > 0.5 {
+        if h < -0.9 || slope > 0.5 || crate::ruins::covered(d) {
             continue;
         }
         let site = crate::biome::site(d, h, slope);
@@ -1121,6 +1121,37 @@ pub fn build_building_unit_mesh() -> (Vec<f32>, Vec<u16>) {
 /// Fast lightweight 2D surface topographic map sampler around `cam_abs` (for thin TS 2D NavMap overlay).
 /// Supports seamless altitude-adaptive zoom from local city scale (`10 km`) up to continental scale (`1,800 km`)
 /// using exact spherical great-circle projection and wide-area peak urban detection so cities remain clearly visible!
+/// The same for the Moon: grey hills lit from the north-west, with its cities in amber.
+pub fn sample_moon_map_rgba(rel: DVec3, radius_m: f64, grid: usize) -> Vec<u8> {
+    use crate::moon::{moon_height, R_MOON};
+    let up = rel.normalize();
+    let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
+    let north = up.cross(east).normalize();
+    let spacing = radius_m * 2.0 / grid.max(1) as f64;
+    let at = |i: usize| 2.0 * (i as f64 + 0.5) / grid as f64 - 1.0;
+    let dirs: Vec<DVec3> = (0..grid * grid)
+        .map(|i| {
+            let (x, z) = (at(i % grid) * radius_m, -at(i / grid) * radius_m);
+            let (s, c) = (x.hypot(z) / R_MOON).min(1.45).sin_cos();
+            up.scale(c).add(east.scale(x).add(north.scale(z)).normalize().scale(s)).normalize()
+        })
+        .collect();
+    let h: Vec<f64> = dirs.iter().map(|d| moon_height(d.x, d.y, d.z, spacing)).collect();
+    let cities: Vec<_> = crate::moon_city::moon_sites().iter().filter(|s| s.dir.dist(up) * R_MOON < radius_m * 1.5 + s.r).collect();
+    let mut out = Vec::with_capacity(grid * grid * 4);
+    for (i, d) in dirs.iter().enumerate() {
+        let (x, y) = (i % grid, i / grid);
+        let v = |x: usize, y: usize| h[y.min(grid - 1) * grid + x.min(grid - 1)];
+        let slope = (v(x + 1, y) - v(x.saturating_sub(1), y) - v(x, y.saturating_sub(1)) + v(x, y + 1)) / (2.0 * spacing);
+        let k = (0.40 + 1.3 * slope + 0.00004 * h[i]).clamp(0.10, 0.92) as f32;
+        let town = cities.iter().any(|s| s.dir.dist(*d) * R_MOON < s.r.max(spacing * 0.7));
+        let c = if town { [0.98, 0.72, 0.26] } else { [k, k * 1.01, k * 1.06] };
+        out.extend(c.iter().map(|v| (v.min(1.0) * 255.0) as u8));
+        out.push(255);
+    }
+    out
+}
+
 pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize, towns: &[CityHubInfo]) -> Vec<u8> {
     let prior = crate::math::smoothstep(38_000.0, 160_000.0, radius_m);
 

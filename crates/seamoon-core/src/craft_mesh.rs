@@ -64,6 +64,15 @@ impl Shape {
         }
     }
 
+    /// A round face looking ahead.
+    fn disc(&mut self, z: f32, (cx, cy): (f32, f32), r: f32, c: [f32; 3]) {
+        let q = round(cx, cy, r, 12);
+        for j in (0..12).step_by(2) {
+            let at = |i: usize| [q[i % 12][0], q[i % 12][1], z];
+            self.0.push_quad_auto([[cx, cy, z], at(j), at(j + 1), at(j + 2)], [0.0, 0.0, 1.0], c, 0.0);
+        }
+    }
+
     /// A plate with corners `(x, z)` between the heights `y0` and `y1`.
     fn plate(&mut self, p: [[f32; 2]; 4], y: [f32; 2], c: [f32; 3], flag: f32) {
         let at = |i: usize, y: f32| [p[i][0], y, p[i][1]];
@@ -104,6 +113,96 @@ fn round(cx: f32, cy: f32, r: f32, n: usize) -> Ring {
 /// A left half from the top down, and its mirror image.
 fn both(half: &[[f32; 2]]) -> Ring {
     half.iter().copied().chain(half.iter().rev().map(|p| [-p[0], p[1]])).collect()
+}
+
+/// The rover for the Moon, 5.6 m long: a glass nose, a lab behind the seats and six wheels with claws. Seats and door
+/// are where those of the car are.
+pub fn build_rover() -> (Vec<f32>, Vec<u16>) {
+    let mut s = Shape::new();
+    let (paint, foil, frame) = (TINT, [0.86, 0.62, 0.20], [0.24, 0.26, 0.29]);
+    // Frame, floor and lower walls; the right door opens
+    s.block((-0.95, 0.95), (0.34, 0.48), (-3.12, 1.62), frame, 0.0);
+    s.block((-1.02, -0.84), (0.48, 0.98), (-1.18, 0.62), paint, -1.0);
+    s.block((0.84, 1.02), (0.48, 0.98), (-1.18, 0.62), paint, -16.0);
+    s.block((1.02, 1.05), (0.66, 0.80), (-1.00, -0.10), foil, -16.0);
+    s.block((-1.05, -1.02), (0.66, 0.80), (-1.18, 0.62), foil, 0.0);
+    s.block((-0.98, 0.98), (0.48, 0.92), (0.62, 1.10), paint, -1.0);
+    // Glass from the knees up: solid from outside, clear from within
+    let hoop = |w: f32, y0: f32, y1: f32| both(&[[-w * 0.62, y1], [-w * 0.94, y1 - 0.17], [-w, y0 + (y1 - y0) * 0.45], [-w * 0.96, y0]]);
+    let nose = [(0.64, hoop(0.99, 0.94, 1.74)), (1.10, hoop(0.94, 0.90, 1.66)), (1.42, hoop(0.80, 0.86, 1.46)), (1.58, hoop(0.52, 0.84, 1.18))];
+    s.loft(&nose, |_| (GLASS, 0.0));
+    s.cap(1.58, &nose[3].1, true, GLASS, 0.0);
+    for x in [-1.0f32, 1.0] {
+        let n = [x, 0.0, 0.0];
+        s.0.add_pane(n, [x * 0.90, x * 0.90, 0.98, 1.60, -1.18, 0.62], GLASS, if x > 0.0 { -16.0 } else { 0.0 });
+    }
+    s.pair((0.86, 0.94), (0.96, 1.66), (0.56, 0.66), frame, 0.0);
+    s.pair((0.86, 0.94), (0.96, 1.66), (-1.24, -1.14), frame, 0.0);
+    s.block((-0.92, 0.92), (1.62, 1.76), (-1.24, 0.66), WHITE, 0.0);
+    s.block((-0.70, 0.70), (1.76, 1.84), (-1.10, 0.50), paint, -1.0);
+    // Below the glass: lamps, a bumper and the folded arm
+    s.block((-0.80, 0.80), (0.42, 0.86), (1.10, 1.56), WHITE, 0.0);
+    s.block((-0.98, 0.98), (0.40, 0.54), (1.56, 1.76), frame, 0.0);
+    s.pair((0.44, 0.74), (0.58, 0.80), (1.54, 1.62), LAMP, 1.0);
+    s.block((-0.62, 0.62), (1.84, 1.96), (0.36, 0.50), frame, 0.0);
+    for i in 0..4 {
+        let x = -0.54 + 0.29 * i as f32;
+        s.block((x, x + 0.21), (1.855, 1.945), (0.49, 0.53), LAMP, 1.0);
+    }
+    s.block((-0.34, -0.22), (0.54, 0.66), (1.62, 2.18), STEEL, 0.0);
+    s.block((-0.34, 0.30), (0.66, 0.76), (2.06, 2.18), STEEL, 0.0);
+    s.block((0.20, 0.38), (0.44, 0.66), (2.03, 2.21), foil, 0.0);
+    // Inside
+    crate::cabin::dashboard(&mut s.0, 0.82, 0.38, 0.98, 0.50);
+    for x in [-0.38, 0.38] {
+        crate::cabin::bucket_seat(&mut s.0, x, 0.64, -0.10, [0.86, 0.46, 0.12]);
+    }
+    s.block((-0.09, 0.09), (0.48, 0.64), (-0.50, 0.40), frame, 0.0);
+    // The lab: foil below, white above, a hatch, lockers and lamps at the back
+    s.block((-0.94, 0.94), (0.48, 0.86), (-3.06, -1.24), foil, 0.0);
+    let bay = |w: f32| both(&[[-w * 0.80, 1.72], [-w, 1.50], [-w, 1.04], [-w * 0.98, 0.86]]);
+    let lab = [(-3.06, bay(0.86)), (-2.90, bay(0.96)), (-1.24, bay(0.96))];
+    s.loft(&lab, |j| if j == 2 || j == 4 { (paint, -1.0) } else { (WHITE, 0.0) });
+    s.cap(-3.06, &lab[0].1, false, WHITE, 0.0);
+    s.cap(-1.24, &lab[2].1, true, WHITE, 0.0);
+    s.block((-0.36, 0.36), (0.92, 1.56), (-3.10, -3.05), STEEL, 0.0);
+    s.block((-0.18, 0.18), (1.22, 1.42), (-3.12, -3.09), GLASS, 0.0);
+    s.pair((0.52, 0.78), (0.94, 1.08), (-3.12, -3.05), [1.0, 0.12, 0.08], 2.0);
+    s.pair((0.955, 0.985), (1.10, 1.40), (-2.52, -2.02), GLASS, 0.0);
+    // Solar panel on struts
+    s.pair((0.60, 0.66), (1.70, 1.98), (-2.80, -2.74), STEEL, 0.0);
+    s.pair((0.60, 0.66), (1.70, 1.86), (-1.60, -1.54), STEEL, 0.0);
+    s.plate([[-1.18, -2.98], [1.18, -2.98], [1.18, -1.36], [-1.18, -1.36]], [1.94, 1.98], [0.05, 0.10, 0.28], 0.0);
+    for i in 0..5 {
+        let x = -1.18 + 0.59 * i as f32;
+        s.block((x - 0.012, x + 0.012), (1.975, 1.99), (-2.98, -1.36), STEEL, 0.0);
+    }
+    s.block((-1.18, 1.18), (1.975, 1.99), (-2.19, -2.15), STEEL, 0.0);
+    // A dish on its mast, turned ahead and up, and a whip aerial
+    s.block((-0.80, -0.74), (1.76, 2.62), (-1.16, -1.10), STEEL, 0.0);
+    let dish = [(-1.12, round(-0.77, 2.70, 0.05, 10)), (-0.98, round(-0.77, 2.70, 0.30, 10)), (-0.90, round(-0.77, 2.70, 0.40, 10))];
+    s.loft(&dish, |_| (WHITE, 0.0));
+    s.disc(-0.90, (-0.77, 2.70), 0.40, foil);
+    s.block((-0.79, -0.75), (2.68, 2.72), (-0.92, -0.68), DARK, 0.0);
+    s.block((0.80, 0.83), (1.76, 3.30), (-1.16, -1.13), DARK, 0.0);
+    s.block((0.785, 0.845), (3.30, 3.36), (-1.175, -1.115), [1.0, 0.30, 0.10], 1.0);
+    // Six wheels on rocking arms, under mudguards. The number behind the point says that they belong to the rover
+    for x in [-1.0f32, 1.0] {
+        for (z, k) in [(1.75f32, 0.25f32), (-1.72, 0.40), (-2.80, 0.25)] {
+            let base = if z > 0.0 { 4.0 } else { 6.0 } + if x > 0.0 { 1.0 } else { 0.0 };
+            s.0.add_round_wheel(1.30 * x, 0.50, z, 0.51, 0.36, 0.19, x, [0.80, 0.82, 0.85], -(base + k));
+            let (a, b) = (1.12 * x, 1.50 * x);
+            s.block((a.min(b), a.max(b)), (1.05, 1.10), (z - 0.42, z + 0.42), WHITE, 0.0);
+            for e in [-1.0f32, 1.0] {
+                s.0.push_quad_auto([[a, 1.10, z + 0.42 * e], [b, 1.10, z + 0.42 * e], [b, 0.90, z + 0.60 * e], [a, 0.90, z + 0.60 * e]], [0.0, 0.67, 0.74 * e], WHITE, 0.0);
+            }
+            let (a, b) = (0.90 * x, 1.14 * x);
+            s.block((a.min(b), a.max(b)), (0.44, 0.56), (z - 0.07, z + 0.07), STEEL, 0.0);
+            s.block((1.00 * x - 0.05, 1.00 * x + 0.05), (0.50, 1.08), (z - 0.05, z + 0.05), foil, 0.0);
+        }
+        s.block((0.99 * x - 0.05, 0.99 * x + 0.05), (0.56, 0.68), (-2.86, -1.66), frame, 0.0);
+    }
+    s.done()
 }
 
 /// A motor cruiser 16.5 m long. The origin is on the water line.

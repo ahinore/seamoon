@@ -3723,6 +3723,18 @@ void nod(inout vec3 p, inout vec3 n, vec2 hinge, float a) {
   n.yz = vec2(n.y * c + n.z * s, n.z * c - n.y * s);
 }
 
+// Hub of a wheel of the car, or of the rover if there is something behind the point of its flag
+vec3 wheelHub(float flag) {
+  float k = fract(-flag), side = (flag < -4.5 && flag > -5.5) || flag < -6.5 ? 1.0 : -1.0;
+  if (k < 0.1) return vec3(1.02 * side, 0.38, flag > -5.5 ? 1.38 : -1.38);
+  return vec3(1.30 * side, 0.50, flag > -5.5 ? 1.75 : k < 0.32 ? -2.80 : -1.72);
+}
+
+// How far it turns with the steering: the last wheels of the rover help
+float wheelTurn(float flag) {
+  return flag > -5.5 ? 1.0 : fract(-flag) > 0.1 && fract(-flag) < 0.32 ? -0.6 : 0.0;
+}
+
 // `pack` holds how far the door is open (0..100) + 128 times the legs (0..100), and turns of the propeller behind the
 // point; for the car the door comes on top of its wheels
 void craftPart(inout vec3 p, inout vec3 n, float flag, float pack) {
@@ -3833,10 +3845,8 @@ void main() {
     ln = vec3(ln.x * cf - ln.y * sf, ln.x * sf + ln.y * cf, ln.z);
     lp = pivot + rel;
   } else if (flag < -3.5) {
-    float wx = (flag < -4.5 && flag > -5.5) || (flag < -6.5) ? 1.02 : -1.02;
-    float wz = (flag > -5.5) ? 1.38 : -1.38;
-    float wy = 0.38;
-    vec3 rel = lp - vec3(wx, wy, wz);
+    vec3 hub = wheelHub(flag);
+    vec3 rel = lp - hub;
     float wheelPack = iTintPad.w;
     float spinAng = fract(wheelPack) * 6.2831853;
     float cs = cos(spinAng), sn = sin(spinAng);
@@ -3844,14 +3854,14 @@ void main() {
     rel = vec3(rel.x, rel.y * cs - rel.z * sn, rel.y * sn + rel.z * cs);
     ln = vec3(ln.x, ln.y * cs - ln.z * sn, ln.y * sn + ln.z * cs);
     // 2. Steer Front-Left (-4) & Front-Right (-5) wheels around kingpin (+Y) matching steering angle!
-    if (flag > -5.5) {
+    if (wheelTurn(flag) != 0.0) {
       float steerNorm = mod(floor(wheelPack), 4096.0) / 4095.0;
-      float steerAng = (steerNorm * 2.0 - 1.0) * 0.70;
+      float steerAng = (steerNorm * 2.0 - 1.0) * 0.70 * wheelTurn(flag);
       float cy = cos(steerAng), sy = sin(steerAng);
       rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
       ln = vec3(ln.x * cy + ln.z * sy, ln.y, -ln.x * sy + ln.z * cy);
     }
-    lp = vec3(wx, wy, wz) + rel;
+    lp = hub + rel;
   }
 
   // Smooth GPU-animated 3D Buggy <-> Airplane mechanical transformation (`iUpPad.w`)!
@@ -3936,6 +3946,13 @@ void main() {
   vMorphGlow = morphGlow;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  // Out in space and on the Moon no air of the Earth reddens or dims the sun; dust and hulls around throw some light back
+  if (camAltKm > 120.0) {
+    float space = smoothstep(120.0, 240.0, camAltKm);
+    float high = smoothstep(-0.05, 0.30, dot(up0, sunDir));
+    vSunLit = mix(vSunLit, vec3(1.72, 1.69, 1.62), space);
+    vAmbSky = mix(vAmbSky, vec3(0.045, 0.048, 0.058) + vec3(0.36, 0.355, 0.35) * high * (0.62 - 0.38 * dot(wNorm, up0)), space);
+  }
   // In a lit room, brighter from above
   if (person && personBits(iUpPad.w, 21, 1) == 1) vAmbSky = vAmbSky * 0.45 + vec3(0.36, 0.315, 0.255) * (0.80 + 0.30 * dot(wNorm, up0));
   // A ship under the lamps of its berth
@@ -3958,7 +3975,7 @@ void main() {
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
   vec3 sunDir = uSunDirInt.xyz;
   float sunH = dot(uPlanetUpTime.xyz, sunDir);
-  float night = smoothstep(0.18, -0.06, sunH);
+  float night = uCamPosAlt.w > 200.0 ? 0.35 : smoothstep(0.18, -0.06, sunH);
 
   vec3 albedo = vColFlag.rgb;
   float flag = vColFlag.a;
@@ -4039,6 +4056,10 @@ void main() {
   vLifeSeedSmoke = iRotLifeSeed.yzw;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.58, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  if (camAltKm > 200.0) {
+    vSunLit = vec3(1.44, 1.42, 1.38);
+    vAmbSky = vec3(0.20, 0.20, 0.205);
+  }
   gl_Position = uViewProj * vec4(wPos, 1.0);
 }
 "#
@@ -5142,13 +5163,22 @@ pub fn structure_vs() -> String {
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalN;\nout vec3 vCol;\nflat out float vMat;\n{}",
         r#"
 void main() {
-  vWorld = aPos + uCellOffset;
-  vNormal = aNormal;
-  // Rows of uAxes are the structure's right / up / fwd
-  vLocal = aPos * uAxes;
-  vLocalN = aNormal * uAxes;
-  vCol = aColEmis.rgb;
+  vec3 pos = aPos, nor = aNormal;
   vMat = aColEmis.a;
+  if (vMat < -0.5) {
+    // Drifts around the middle of a ruin
+    vMat = -vMat;
+    vec3 up = uAxes[1];
+    float a = uPlanetUpTime.w * 0.06, c = cos(a), s = sin(a);
+    pos = pos * c + cross(up, pos) * s + up * (dot(up, pos) * (1.0 - c) + 0.8 * sin(uPlanetUpTime.w * 0.5));
+    nor = nor * c + cross(up, nor) * s + up * dot(up, nor) * (1.0 - c);
+  }
+  vWorld = pos + uCellOffset;
+  vNormal = nor;
+  // Rows of uAxes are the structure's right / up / fwd
+  vLocal = pos * uAxes;
+  vLocalN = nor * uAxes;
+  vCol = aColEmis.rgb;
   gl_Position = uViewProj * vec4(vWorld, 1.0);
 }
 "#
@@ -5178,6 +5208,26 @@ float gridLine(float x, float w) {
   float d = abs(fract(x - 0.5) - 0.5);
   return clamp((w + fw * 0.5 - d) / fw, 0.0, 1.0) * min(1.0, 2.0 * w / fw + 0.15);
 }
+// Signs nobody can read: strokes on a small raster, one sign to each unit of g
+float signs(vec2 g) {
+  vec2 c = floor(g), f = fract(g);
+  vec2 q = f * 4.0;
+  vec2 k = floor(q);
+  float w = clamp(max(fwidth(q.x), fwidth(q.y)), 0.02, 1.0);
+  float r = h21(c + 0.5);
+  if (r < 0.16) return 0.0;
+  float on = 0.0;
+  // Bars along the lines of the raster, each half of them there or not
+  float vx = abs(q.x - 1.0), vy = abs(q.x - 3.0), hx = abs(q.y - (r < 0.5 ? 1.0 : 2.0)), hy = abs(q.y - 3.0);
+  float inX = step(0.85, q.x) * step(q.x, 3.15), inY = step(0.6, q.y) * step(q.y, 3.4);
+  float half1 = floor(q.y / 2.0), half2 = floor(q.x / 2.0);
+  on = max(on, (1.0 - smoothstep(0.16, 0.16 + w, vx)) * inY * step(0.35, h21(c * 1.7 + half1)));
+  on = max(on, (1.0 - smoothstep(0.16, 0.16 + w, vy)) * inY * step(0.45, h21(c * 2.3 + half1 + 4.0)));
+  on = max(on, (1.0 - smoothstep(0.16, 0.16 + w, hx)) * inX * step(0.30, h21(c * 3.1 + half2 + 9.0)));
+  on = max(on, (1.0 - smoothstep(0.16, 0.16 + w, hy)) * inX * step(0.55, h21(c * 4.3 + half2 + 15.0)));
+  float dotR = length(q - vec2(2.0, 0.55 + 2.9 * step(0.5, fract(r * 7.0))));
+  return max(on, (1.0 - smoothstep(0.26, 0.26 + w, dotR)) * step(0.6, fract(r * 13.0)));
+}
 const float BAY_W = 62.0;
 const float BAY_H = 52.0;
 
@@ -5200,12 +5250,15 @@ void main() {
   float dist = distance(uCamPosAlt.xyz, vWorld);
   float T = uPlanetUpTime.w;
   bool city = uStruct.x > 0.5;
+  // Works of those who were here before us; uStruct.y = 2 once the player has found this one
+  bool ruin = uStruct.x > 1.5;
   float night = uStruct.w;
+  float beat = ruin ? (0.68 + 0.32 * sin(T * 0.8 + p.y * 0.07 - length(p.xz) * 0.035)) * (0.55 + 0.45 * (uStruct.y - 1.0)) : 1.0;
   int m = int(vMat + 0.5);
 
   if (m == 2) {
     // Lamps: dim a little by day so they never wash out sunlit plating
-    fragColor = vec4(vCol * mix(city ? 0.8 : 1.6, 2.4, night), 1.0);
+    fragColor = vec4(vCol * mix(city ? 0.8 : 1.6, 2.4, night) * (0.35 + 0.65 * beat), 1.0);
     return;
   }
   if (m == 8) {
@@ -5231,6 +5284,47 @@ void main() {
   float gloss = 0.15;
   vec2 uv = (abs(n.y) > 0.7) ? p.xz : ((abs(n.x) > abs(n.z)) ? p.zy : p.xy);
 
+  if (abs(vMat - 5.5) < 0.2) {
+    // Crystal: light caught inside, bright along the edges of sight
+    float fr = pow(1.0 - abs(dot(N, V)), 2.5);
+    vec3 vl = normalize(V * uAxes);
+    float vein = h21(floor((p + vl * 1.7) / 1.3).xz + floor(p.y / 2.1));
+    vec3 c = albedo * (sun * 1.0 + shine) * (0.55 + 0.45 * vein);
+    c += mix(albedo, uNeon.rgb, 0.5) * (0.10 + 0.55 * fr + 0.25 * vein * vein) * beat * mix(0.55, 1.5, night);
+    c += vec3(1.3) * pow(max(dot(reflect(-sunDir, N), V), 0.0), 90.0) * uStruct.z;
+    fragColor = vec4(c, 1.0);
+    return;
+  }
+  if (ruin && (m == 15 || m == 1)) {
+    // Courses of enormous stones that no knife fits between, with lines of writing that still shine
+    vec2 q = uv / vec2(3.4, 1.7);
+    q.x += 0.5 * mod(floor(q.y), 2.0) + 0.37 * h21(vec2(floor(q.y), 2.0));
+    float fine = 1.0 - smoothstep(0.25, 1.1, fwidth(q.x) + fwidth(q.y));
+    float tone = mix(0.5, h21(floor(q)), fine);
+    float wear = h21(floor(uv / 0.35));
+    float close = 1.0 - smoothstep(0.3, 1.5, fwidth(uv.x) * 3.0 + fwidth(uv.y) * 3.0);
+    albedo *= (0.78 + 0.34 * tone) * (1.0 - 0.55 * fine * max(gridLine(q.x, 0.010), gridLine(q.y, 0.018))) * (1.0 + (wear - 0.5) * 0.16 * close);
+    // Washed out near the ground
+    albedo *= 0.80 + 0.20 * smoothstep(0.0, 7.0, p.y);
+    float lines = 0.0;
+    if (abs(n.y) < 0.86) {
+      vec2 g = uv / 1.15;
+      float row = floor(g.y);
+      float band = step(mod(row, 9.0), 1.5) * step(0.35, h21(vec2(floor(row / 9.0), floor(g.x / 23.0))));
+      float v = 1.0 - smoothstep(0.12, 0.7, max(fwidth(g.x), fwidth(g.y)));
+      lines = band * mix(0.16, signs(g), v);
+      // Fine channels run up from band to band
+      vec2 e = vec2(uv.x / 6.9, uv.y / 10.35);
+      lines = max(lines, gridLine(e.x, 0.006) * step(0.62, h21(floor(e + vec2(0.5, 0.0)))) * 0.8);
+    } else {
+      float r = length(p.xz);
+      lines = gridLine(r / 9.0, 0.006) * step(0.5, h21(vec2(floor(r / 9.0 + 0.5), floor(atan(p.x, p.z) * 5.0)))) * 0.8;
+    }
+    vec3 fill = m == 1 ? vec3(0.07, 0.075, 0.09) + uNeon.rgb * 0.16 * beat : vec3(0.02, 0.022, 0.03);
+    vec3 c = albedo * (sun * 1.44 + shine * (m == 1 ? 0.35 : 1.0) + fill) + uNeon.rgb * lines * beat * mix(0.75, 1.9, m == 1 ? 0.7 : night);
+    fragColor = vec4(c, 1.0);
+    return;
+  }
   if (m >= 12 && m <= 14) {
     // In a lit room: warm lamps under the ceiling, corners a little darker
     if (m == 13) {
@@ -6404,21 +6498,19 @@ void main() {
     rel = vec3(rel.x * cf - rel.y * sf, rel.x * sf + rel.y * cf, rel.z);
     lp = pivot + rel;
   } else if (flag < -3.5) {
-    float wx = (flag < -4.5 && flag > -5.5) || (flag < -6.5) ? 1.02 : -1.02;
-    float wz = (flag > -5.5) ? 1.38 : -1.38;
-    float wy = 0.38;
-    vec3 rel = lp - vec3(wx, wy, wz);
+    vec3 hub = wheelHub(flag);
+    vec3 rel = lp - hub;
     float wheelPack = iTintPad.w;
     float spinAng = fract(wheelPack) * 6.2831853;
     float cs = cos(spinAng), sn = sin(spinAng);
     rel = vec3(rel.x, rel.y * cs - rel.z * sn, rel.y * sn + rel.z * cs);
-    if (flag > -5.5) {
+    if (wheelTurn(flag) != 0.0) {
       float steerNorm = mod(floor(wheelPack), 4096.0) / 4095.0;
-      float steerAng = (steerNorm * 2.0 - 1.0) * 0.70;
+      float steerAng = (steerNorm * 2.0 - 1.0) * 0.70 * wheelTurn(flag);
       float cy = cos(steerAng), sy = sin(steerAng);
       rel = vec3(rel.x * cy + rel.z * sy, rel.y, -rel.x * sy + rel.z * cy);
     }
-    lp = vec3(wx, wy, wz) + rel;
+    lp = hub + rel;
   }
 
   float morph = flag < -19.5 || iUpPad.w < -7.5 ? 0.0 : iUpPad.w;

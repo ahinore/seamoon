@@ -181,7 +181,7 @@ impl Ears {
         let (i, c, d) = sim.nearest_structure();
         let s = &all_structures()[i];
         o[28] = (d - s.radius) as f32;
-        o[29] = match s.kind { StructureKind::Terminal => 0.0, StructureKind::Station => 1.0, StructureKind::MoonCity => 2.0, StructureKind::Spaceport => 3.0 };
+        o[29] = match s.kind { StructureKind::Terminal => 0.0, StructureKind::Station => 1.0, StructureKind::MoonCity | StructureKind::Ruin => 2.0, StructureKind::Spaceport => 3.0 };
         o[30] = pan(c);
         // On foot
         let w = &sim.walker;

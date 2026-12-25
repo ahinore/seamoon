@@ -719,6 +719,21 @@ pub fn trunks_near(p: DVec3, reach: f64) -> Vec<Rc<Trunk>> {
     out
 }
 
+/// Is `p` surely farther than `room` from every road and railway between two towns? Needs none of their plans.
+pub fn clear_of_trunks(p: DVec3, room: f64) -> bool {
+    let hubs = settlements_around(sphere_dir_to_tile_key(p, 11), 4);
+    let (e, n) = (hub_e(p), hub_n(p));
+    hubs.iter().all(|a| {
+        let (ax, az) = dir_to_tangent(p, e, n, a.dir);
+        hubs.iter().filter(|b| a.id < b.id).all(|b| {
+            let (bx, bz) = dir_to_tangent(p, e, n, b.dir);
+            let d = (bx - ax).hypot(bz - az);
+            seg_dist((ax, az), (bx, bz), 0.0, 0.0).0 > room + 0.12 * d + a.radius.max(b.radius) * 1.3
+                || !(road_neighbours(a).iter().any(|g| g.id == b.id) || crate::rail_net::rail_neighbours(a).iter().any(|g| g.id == b.id))
+        })
+    })
+}
+
 fn hub_e(p: DVec3) -> DVec3 {
     crate::settlement::hub_frame(p).0
 }
@@ -773,7 +788,7 @@ pub fn plans_near(p: DVec3, reach: f64) -> Vec<Rc<CityPlan>> {
         .collect()
 }
 
-fn extent_of(h: &CityHubInfo) -> f64 {
+pub(crate) fn extent_of(h: &CityHubInfo) -> f64 {
     h.radius * (h.shape.longest() * 1.10).clamp(1.42, crate::town_shape::MAX_REACH) + 140.0
 }
 

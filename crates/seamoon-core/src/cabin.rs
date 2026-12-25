@@ -23,7 +23,7 @@ const WARM: Col = [1.0, 0.91, 0.68];
 const SCREEN: Col = [0.35, 0.80, 1.0];
 
 /// Dashboard with lit instruments, a wheel in front of the driver at `dx`, and what stands between the seats.
-fn dashboard(b: &mut VoxelActorBuilder, hw: f32, dx: f32, y: f32, z: f32) {
+pub(crate) fn dashboard(b: &mut VoxelActorBuilder, hw: f32, dx: f32, y: f32, z: f32) {
     b.add_box(-hw, hw, y - 0.34, y - 0.04, z - 0.16, z + 0.08, DARK, 0.0);
     b.add_box(-hw, hw, y - 0.06, y, z - 0.10, z + 0.10, [0.22, 0.23, 0.26], 0.0);
     // Instruments behind the wheel, a map in the middle, vents
@@ -47,7 +47,7 @@ fn dashboard(b: &mut VoxelActorBuilder, hw: f32, dx: f32, y: f32, z: f32) {
     b.add_box(dx - 0.05, dx + 0.05, wy - 0.05, wy + 0.05, wz - 0.02, z - 0.12, [0.13, 0.13, 0.15], 0.0);
 }
 
-fn bucket_seat(b: &mut VoxelActorBuilder, x: f32, y: f32, z: f32, col: Col) {
+pub(crate) fn bucket_seat(b: &mut VoxelActorBuilder, x: f32, y: f32, z: f32, col: Col) {
     let trim = [col[0] * 0.6, col[1] * 0.6, col[2] * 0.6];
     b.add_box(x - 0.24, x + 0.24, y - 0.16, y, z - 0.24, z + 0.24, col, 0.0);
     b.add_box(x - 0.27, x - 0.21, y - 0.10, y + 0.06, z - 0.22, z + 0.20, trim, 0.0);

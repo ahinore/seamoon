@@ -57,6 +57,9 @@ impl Craft {
         }
     }
 
+    /// What it is called there: on the Moon the car is a rover.
+    pub fn title(self, on_moon: bool) -> &'static str { if on_moon && self == Buggy { "月面探査車" } else { self.name() } }
+
     /// Height of the middle of the body over the origin.
     pub fn mid(self) -> f64 { if self == Buggy { 0.82 } else { 0.0 } }
 
@@ -76,8 +79,9 @@ impl Craft {
     fn depth(self) -> f64 { if self == Sub { SUB_DEPTH } else { SHIP_DEPTH } }
 
     /// Half length and half width of the ground it stands on.
-    fn foot(self) -> (f64, f64) {
+    fn foot(self, on_moon: bool) -> (f64, f64) {
         match self {
+            Buggy if on_moon => (3.3, 1.55),
             Buggy => (2.4, 1.15),
             Plane => (5.8, 6.2),
             Ship => (8.6, 2.5),
@@ -86,8 +90,12 @@ impl Craft {
         }
     }
 
-    fn blocks(self) -> Blocks {
+    fn blocks(self, on_moon: bool) -> Blocks {
         match self {
+            Buggy if on_moon => &[
+                [-1.05, 1.05, 0.0, 1.0, -3.2, 2.2], [-1.0, 1.0, 0.9, 1.84, -3.1, 0.9],
+                [-1.52, -1.0, 0.0, 1.0, 1.25, 2.25], [1.0, 1.52, 0.0, 1.0, 1.25, 2.25], [-1.52, -1.0, 0.0, 1.0, -3.3, -1.22], [1.0, 1.52, 0.0, 1.0, -3.3, -1.22],
+            ],
             Buggy => &[[-1.05, 1.05, 0.0, 0.98, -2.3, 2.3], [-0.85, 0.85, 0.9, 1.56, -1.2, 0.64]],
             Plane => &[[-0.8, 0.8, -0.85, 0.68, -5.6, 5.6], [-6.2, 6.2, -0.2, 0.14, -2.4, 1.3]],
             Ship => &[[-2.15, 2.15, -0.8, 1.1, -7.0, 5.2], [-1.3, 1.3, -0.6, 1.1, 5.2, 7.6], [-1.45, 1.45, 1.1, 3.35, -1.7, 3.4], [-1.9, 1.9, -0.4, 0.5, -8.3, -7.0]],
@@ -168,7 +176,7 @@ impl Parked {
             return None;
         }
         let l = self.local(p, mc);
-        let b = self.craft.blocks().iter().filter(|b| l[0] > b[0] && l[0] < b[1] && l[2] > b[4] && l[2] < b[5] && l[1] > b[3] - 0.80);
+        let b = self.craft.blocks(self.on_moon).iter().filter(|b| l[0] > b[0] && l[0] < b[1] && l[2] > b[4] && l[2] < b[5] && l[1] > b[3] - 0.80);
         b.map(|b| b[3] - l[1]).max_by(|a, b| a.total_cmp(b))
     }
 
@@ -178,7 +186,7 @@ impl Parked {
             return None;
         }
         let l = self.local(p, mc);
-        for b in self.craft.blocks() {
+        for b in self.craft.blocks(self.on_moon) {
             if l[1] > b[3] - 0.60 || l[1] + 1.7 < b[2] {
                 continue;
             }
@@ -205,7 +213,7 @@ impl Parked {
     fn gap(&self, p: DVec3, mc: DVec3) -> f64 {
         let l = self.local(p, mc);
         let out = |v: f64, a: f64, b: f64| (a - v).max(v - b).max(0.0);
-        self.craft.blocks().iter().map(|b| out(l[0], b[0], b[1]).hypot(out(l[2], b[4], b[5])).hypot(out(l[1] + 0.9, b[2] - 0.9, b[3] + 0.9))).fold(f64::MAX, f64::min)
+        self.craft.blocks(self.on_moon).iter().map(|b| out(l[0], b[0], b[1]).hypot(out(l[2], b[4], b[5])).hypot(out(l[1] + 0.9, b[2] - 0.9, b[3] + 0.9))).fold(f64::MAX, f64::min)
     }
 }
 
@@ -374,11 +382,11 @@ impl FlightSim {
 
     /// Would `k` standing at `p` stay clear of the other vehicles there?
     fn apart(&self, k: Craft, p: DVec3, fwd: DVec3) -> bool {
-        let (l, w) = k.foot();
+        let (l, w) = k.foot(self.on_moon);
         let up = p.sub(self.body().0).normalize();
         let right = fwd.cross(up).normalize();
         self.parked.iter().filter(|q| q.craft != k && q.on_moon == self.on_moon).all(|q| {
-            let (ql, qw) = q.craft.foot();
+            let (ql, qw) = q.craft.foot(q.on_moon);
             let d = q.pos(self.moon_center).sub(p);
             let (qf, qr) = (level(q.fwd, up), q.right());
             // Two rectangles: some side of one of them has the other beyond it
@@ -407,7 +415,7 @@ impl FlightSim {
                 // Its side to the shore, or whichever way there is room
                 let side = out.cross(up).normalize();
                 for f in [side, side.neg(), out, out.neg()] {
-                    let l = k.foot().0;
+                    let l = k.foot(self.on_moon).0;
                     let wet = |s: f64| {
                         let q = p.add(f.scale(s));
                         self.floats(k, q) && surface(q, 1.0).height_m.abs() < 0.3
@@ -432,7 +440,7 @@ impl FlightSim {
         let (feet, alt0) = (self.walker.pos_abs, self.walker.alt);
         let up = feet.sub(c).normalize();
         let a0 = level(self.walker.heading, up);
-        let (hl, hw) = k.foot();
+        let (hl, hw) = k.foot(self.on_moon);
         let slack = if k == Buggy { 0.45 } else { 0.9 };
         // Where the door is, so that the way there is short: that point goes nearest to the walker
         let door = k.way_in(1.0)[0];
@@ -612,7 +620,7 @@ impl FlightSim {
             return;
         }
         if k.swims() && !self.floats(k, mid) {
-            self.notify(format!("{}になるには、十分な深さの海の上か中にいる必要があります", k.name()));
+            self.notify(format!("{}になるには、十分な深さの海の上か中にいる必要があります", k.title(self.on_moon)));
             return;
         }
         self.parked.retain(|q| q.craft != k);
@@ -684,7 +692,7 @@ impl FlightSim {
         let on_deck = self.parked.iter().any(|p| p.on_moon == self.on_moon && p.deck(feet, self.moon_center).is_some_and(|d| d > -0.4));
         let spot = if k.swims() { self.find_water(k, feet, if on_deck { 13.0 } else { 6.0 }, surface).map(|(p, f)| (p, f, p.normalize())) } else { self.find_room(k, surface, obstacle) };
         let Some((p, fwd, up)) = spot else {
-            if k.swims() { self.no_water() } else { self.notify(format!("ここは{}を呼ぶには狭すぎます。もっと広い場所で呼んでください", k.name())) }
+            if k.swims() { self.no_water() } else { self.notify(format!("ここは{}を呼ぶには狭すぎます。もっと広い場所で呼んでください", k.title(self.on_moon))) }
             return;
         };
         let p = p.add(up.scale(k.rest()));
@@ -860,7 +868,7 @@ impl FlightSim {
                     return true;
                 }
                 let goal = [way[0][0], way[0][2]];
-                let foot = b.craft.blocks()[0];
+                let foot = b.craft.blocks(self.on_moon)[0];
                 let half = [foot[1] + BODY_R + 0.05, foot[5].max(-foot[4]) + BODY_R + 0.05];
                 // The way to the wheel of the car starts right beside it
                 let half = [half[0].min(goal[0].abs().max(1.0) - 0.05), half[1]];

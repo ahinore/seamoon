@@ -3,6 +3,7 @@
 mod atmosphere;
 mod dust;
 mod falls;
+mod finds;
 mod gl_utils;
 mod gpu_items;
 mod gpu_scatter;
@@ -28,7 +29,7 @@ use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
 use seamoon_core::road_net::SurfaceHit;
 use seamoon_core::settlement::{discover_radar_towns, nearest_city, settlement_by_number, Atlas, CityHubInfo};
-use seamoon_core::scatter::sample_surface_map_rgba;
+use seamoon_core::scatter::{sample_moon_map_rgba, sample_surface_map_rgba};
 use seamoon_core::hop::Goal;
 use seamoon_core::sights::{REALMS, SIGHTS};
 use seamoon_core::structures::{all_structures, StructureKind};
@@ -38,6 +39,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, WebGl2RenderingContext as GL};
 
 use crate::renderer::{RenderStats, WebGlRenderer};
+use crate::finds::Finds;
 
 #[wasm_bindgen]
 pub struct SeamoonEngine {
@@ -55,6 +57,8 @@ pub struct SeamoonEngine {
     /// Known towns of the globe, once the list has been opened.
     atlas: Option<Atlas>,
     ears: sound::Ears,
+    /// Ruins known so far, and those the player has been to.
+    finds: Finds,
 }
 
 /// Up here nobody needs to know yet what is on the ground.
@@ -128,6 +132,7 @@ impl SeamoonEngine {
             visited_cities: Vec::new(),
             atlas: None,
             ears: sound::Ears::default(),
+            finds: Finds::default(),
         })
     }
 
@@ -288,6 +293,10 @@ impl SeamoonEngine {
         self.renderer.set_quality(q);
     }
 
+    pub fn on_moon(&self) -> bool {
+        self.sim.on_moon
+    }
+
     pub fn mode_id(&self) -> u8 {
         self.sim.mode as u8
     }
@@ -353,6 +362,85 @@ impl SeamoonEngine {
             self.sim.travel(Goal::Sight(i));
         }
         i < SIGHTS.len()
+    }
+
+    /// Look for more ruins, those on record first. Costs a few milliseconds.
+    pub fn explore_ruins(&mut self) {
+        self.finds.explore(&self.sim);
+    }
+
+    /// Ruins known: `[number, on the Moon, found, distance_km]*`.
+    pub fn ruins(&self) -> Vec<f64> {
+        let (mc, found) = (self.sim.moon_center, &self.renderer.structures.found);
+        self.finds.known.iter().enumerate().flat_map(|(i, r)| [i as f64, r.id.moon as u8 as f64, found.contains(&r.id) as u8 as f64, r.center_abs(mc).dist(self.sim.cam_abs) * 1e-3]).collect()
+    }
+
+    /// `name|kind|story` of one of them.
+    pub fn ruin_name(&self, i: usize) -> String {
+        self.finds.known.get(i).map_or(String::new(), |r| {
+            format!("{}|{}{}|{}", r.name(), if r.sunken { "海に沈んだ" } else { "" }, r.relic.label(), r.relic.about())
+        })
+    }
+
+    pub fn fly_to_ruin(&mut self, i: usize) -> bool {
+        let Some(id) = self.finds.known.get(i).map(|r| r.id) else { return false };
+        self.sim.travel(Goal::Ruin(id));
+        true
+    }
+
+    /// To the nearest one not found yet.
+    pub fn fly_to_next_ruin(&mut self) -> bool {
+        let Some(id) = self.finds.nearest_new(&self.sim, &self.renderer.structures.found) else { return false };
+        self.sim.travel(Goal::Ruin(id));
+        true
+    }
+
+    /// `name|story` of a ruin the player has just come to, once.
+    pub fn take_find(&mut self) -> String {
+        self.finds.news.take().map_or(String::new(), |r| format!("{}|{}", r.name(), r.relic.about()))
+    }
+
+    /// What to keep for the next visit, and to give back then.
+    pub fn found_ruins(&self) -> String {
+        let mut v: Vec<String> = self.renderer.structures.found.iter().map(|r| r.to_string()).collect();
+        v.sort();
+        v.join(" ")
+    }
+
+    pub fn restore_ruins(&mut self, s: &str) {
+        let ids: Vec<_> = s.split(' ').filter_map(|v| v.parse().ok()).collect();
+        self.finds.recall(&ids);
+        self.renderer.structures.found.extend(ids);
+    }
+
+    pub fn found_count(&self) -> usize {
+        self.renderer.structures.found.len()
+    }
+
+    /// The nearest ruin nobody has been to, as `nearest_structure_marker`.
+    pub fn ruin_marker(&self, aspect: f64) -> Vec<f64> {
+        let s = &self.renderer.structures;
+        let next = s.near.iter().find(|r| !s.found.contains(&r.0.id));
+        let Some((r, d)) = next.filter(|_| !matches!(self.sim.mode, FlightMode::Hop | FlightMode::Voyage)) else { return vec![0.0; 4] };
+        let top = r.center_abs(self.sim.moon_center).add(r.s.up.scale(r.s.flat * 0.5));
+        let [x, y, z] = self.on_screen(top, aspect);
+        let dived = !self.sim.on_moon && self.sim.altitude_m < -1.0 && !r.sunken;
+        let vis = z > 0.0 && !dived && x.abs() < 0.97 && y.abs() < 0.95;
+        vec![x * 0.5 + 0.5, 0.5 - y * 0.5, *d, vis as u8 as f64]
+    }
+
+    /// Ruins on the map: `[number, dx_km, dz_km, found]*`.
+    pub fn map_ruins(&self, radius_m: f64) -> Vec<f64> {
+        let rel = self.sim.cam_over();
+        let up = rel.normalize();
+        let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
+        let north = up.cross(east);
+        let big = if self.sim.on_moon { R_MOON } else { R_EARTH };
+        let found = &self.renderer.structures.found;
+        self.finds.known.iter().enumerate()
+            .filter(|(_, r)| r.id.moon == self.sim.on_moon && r.s.up.dist(up) * big < radius_m)
+            .flat_map(|(i, r)| [i as f64, r.s.up.dot(east) * big * 1e-3, r.s.up.dot(north) * big * 1e-3, found.contains(&r.id) as u8 as f64])
+            .collect()
     }
 
     pub fn weather(&self) -> u8 {
@@ -464,14 +552,19 @@ impl SeamoonEngine {
         all_structures()[self.sim.nearest_structure().0].label()
     }
 
+    /// Where a point of the world is on the screen, -1..1, and how far ahead.
+    fn on_screen(&self, p: DVec3, aspect: f64) -> [f64; 3] {
+        let rel = p.sub(self.sim.cam_abs);
+        let z = rel.dot(self.sim.cam_fwd());
+        let th = (crate::renderer::FOV_Y * 0.5).tan();
+        [rel.dot(self.sim.cam_right()) / (z * th * aspect), rel.dot(self.sim.cam_up()) / (z * th), z]
+    }
+
     /// Where to draw its marker: `[x, y, distance_m, visible]`, x / y in 0..1 of the screen.
     pub fn nearest_structure_marker(&self, aspect: f64) -> Vec<f64> {
         let (_, c, d) = self.sim.nearest_structure();
         let rel = c.sub(self.sim.cam_abs);
-        let z = rel.dot(self.sim.cam_fwd());
-        let th = (crate::renderer::FOV_Y * 0.5).tan();
-        let x = rel.dot(self.sim.cam_right()) / (z * th * aspect);
-        let y = rel.dot(self.sim.cam_up()) / (z * th);
+        let [x, y, z] = self.on_screen(c, aspect);
         // Hidden behind the globe we are orbiting?
         let blocked = [(DVec3::ZERO, R_EARTH), (self.sim.moon_center, R_MOON)].iter().any(|&(b, r)| {
             let to = b.sub(self.sim.cam_abs);
@@ -519,6 +612,7 @@ impl SeamoonEngine {
 
         self.last_stats = self.renderer.render(&self.sim).map_err(|e| JsValue::from_str(&e))?;
         self.sim.set_hop_ready(self.last_stats.goal_ready);
+        self.finds.watch(&self.sim, &mut self.renderer.structures);
         Ok(())
     }
 
@@ -574,7 +668,7 @@ impl SeamoonEngine {
     /// What the ride button would do now, or nothing.
     pub fn ride_label(&self) -> String {
         if let Some(k) = self.sim.craft_near() {
-            return format!("{}に乗る", k.name());
+            return format!("{}に乗る", k.title(self.sim.on_moon));
         }
         if self.sim.boarding().is_some() || self.sim.mode != FlightMode::Walk {
             return String::new();
@@ -585,6 +679,13 @@ impl SeamoonEngine {
         }
         if self.sim.ride.is_none() && life.lift_near(self.sim.walker.pos_abs, self.sim.moon_center).is_some() {
             return "エレベーターに乗る".into();
+        }
+        if let Some(g) = self.finds.gate(&self.sim, &self.renderer.structures) {
+            return match (g.done, g.to) {
+                (_, Some(_)) => "門をくぐる".into(),
+                (false, None) => "門が共鳴しています…".into(),
+                _ => "門は眠っています".into(),
+            };
         }
         if self.sim.on_moon {
             return String::new();
@@ -641,6 +742,12 @@ impl SeamoonEngine {
             let goal = seamoon_core::space_life::destination(site, b);
             self.last_structure = goal;
             return self.sim.board_liner(goal, b);
+        }
+        if let Some(g) = self.finds.gate(&self.sim, &self.renderer.structures) {
+            if let Some(to) = g.to {
+                self.sim.travel(Goal::Ruin(to));
+            }
+            return;
         }
         if self.sim.on_moon {
             return;
@@ -705,6 +812,9 @@ impl SeamoonEngine {
 
     /// Sample a `grid x grid` RGBA surface topographic map in Rust WASM (<2 ms!).
     pub fn sample_surface_map(&mut self, radius_m: f64, grid: usize) -> Vec<u8> {
+        if self.sim.on_moon {
+            return sample_moon_map_rgba(self.sim.cam_over(), radius_m, grid);
+        }
         sample_surface_map_rgba(self.sim.cam_abs, radius_m, grid, &self.radar)
     }
 
@@ -753,7 +863,7 @@ impl SeamoonEngine {
     /// Compact navigation state for the 2D Surface / Space Map overlay:
     /// [latDeg, lonDeg, hdgDeg, altM, onMoon(0/1), moonX_Mm, moonZ_Mm, camX_Mm, camZ_Mm]
     pub fn nav_state(&self) -> Vec<f32> {
-        let dir = self.sim.cam_abs.normalize();
+        let dir = self.sim.cam_over().normalize();
         let lat = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
         let lon = dir.z.atan2(dir.x).to_degrees();
 
@@ -804,6 +914,10 @@ impl SeamoonEngine {
             } else {
                 String::new()
             };
+            if self.sim.on_moon {
+                let turbo = if v.turbo { " [ターボ]" } else { "" };
+                return format!("月面探査車 {:.0} km/h ・ {surf}{turbo} ・ {:.0}fps", v.speed_mps * 3.6, self.fps_ema);
+            }
             return format!(
                 "車 {:.0} km/h ・ {}速 {:.0}rpm ・ {surf} ・ {:.0}fps{drift_tag}",
                 v.speed_mps * 3.6,

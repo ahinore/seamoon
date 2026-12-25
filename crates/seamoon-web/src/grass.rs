@@ -319,7 +319,7 @@ impl GpuGrassField {
                     let d = p_surf.normalize();
                     let raw = terrain_height(d.x, d.y, d.z, seamoon_core::road_bed::FINE_M);
                     let (h, kerb) = scatter.ground_by_road(d, raw);
-                    let moist = if h >= 3.0 { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
+                    let moist = if h >= 3.0 && !seamoon_core::ruins::covered_if_known(d) { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
                     self.eco_grid[gz * g_dim + gx] = EcoCell { h, raw, moist, lush: 0.0, flower_ok: 0.0, by_road: kerb < 30.0 };
                     dirs.push(d);
                 }

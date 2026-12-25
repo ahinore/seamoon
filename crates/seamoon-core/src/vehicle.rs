@@ -1,4 +1,5 @@
-//! Authentic Automotive Vehicle Physics for Seamoon Buggy / Lunar Rover Mode.
+//! Authentic Automotive Vehicle Physics for Seamoon Buggy / Lunar Rover Mode. On the Moon the car is a six-wheeled
+//! rover: claws on its wheels and thrusters that press it down make up for the weak gravity.
 //!
 //! Features:
 //! - Dynamic bicycle + longitudinal/lateral weight-transfer & Pacejka-style tire grip model
@@ -8,7 +9,7 @@
 //! - Spring-damper suspension, dynamic squat/dive pitch & cornering roll, real Earth/Moon gravity jumps
 //! - Solid guardrail containment on elevated viaducts & smooth slide-along-wall building collisions
 
-use crate::math::{DQuat, DVec3};
+use crate::math::{smoothstep, DQuat, DVec3};
 use crate::moon::R_MOON;
 use crate::road_net::SurfaceHit;
 use crate::terrain::R_EARTH;
@@ -130,6 +131,9 @@ impl Default for VehicleState {
     }
 }
 
+/// The claws of the rover hold in the dust of the Moon almost like tires on a road.
+const ROVER_GRIP: f64 = 0.95;
+
 /// Pacejka Magic Formula-inspired normalized lateral tire force curve (`-1..+1`).
 /// Produces realistic linear grip up to peak slip (~9-11 deg), then smooth controllable breakaway for drifting!
 #[inline]
@@ -212,7 +216,7 @@ impl VehicleState {
         self.chassis_alt = desired_alt.max(hit.height_m);
         self.on_road = hit.is_road;
         self.on_bridge = hit.is_bridge;
-        self.grip_mu = if on_moon { 0.58 } else { hit.grip_mu };
+        self.grip_mu = if on_moon { ROVER_GRIP } else { hit.grip_mu };
 
         // Preserve EXACT 3D inertial velocity split into radial vertical + tangent horizontal components!
         self.vel_up = vel_world.dot(up);
@@ -287,16 +291,18 @@ impl VehicleState {
         let body_center = if on_moon { moon_center } else { DVec3::ZERO };
         let planet_r = if on_moon { R_MOON } else { R_EARTH };
         let g = if on_moon { 1.62 } else { 9.81 };
+        // What presses the tires to the ground
+        let load_g = if on_moon { 7.4 } else { g };
 
         // Vehicle physical constants (sporty AWD/RWD-biased rally buggy / GT coupe)
         const MASS: f64 = 1280.0;
         const I_Z: f64 = 1920.0;
-        const HALF_WB_F: f64 = 1.26; // a: CG to front axle (m)
-        const HALF_WB_R: f64 = 1.42; // b: CG to rear axle (m)
-        const WHEELBASE: f64 = HALF_WB_F + HALF_WB_R;
-        const HALF_TRACK: f64 = 0.88;
         const CG_HEIGHT: f64 = 0.54;
-        const WHEEL_R: f64 = 0.38;
+        // From the centre of gravity to the front and the rear axle (m), and half the track
+        #[allow(non_snake_case)]
+        let (HALF_WB_F, HALF_WB_R, HALF_TRACK, WHEEL_R) = if on_moon { (1.75, 2.26, 1.30, 0.50) } else { (1.26, 1.42, 0.88, 0.38) };
+        #[allow(non_snake_case)]
+        let WHEELBASE: f64 = HALF_WB_F + HALF_WB_R;
         const GEAR_RATIOS: [f64; 6] = [4.10, 2.65, 1.85, 1.38, 1.08, 0.86];
         const FINAL_DRIVE: f64 = 3.90;
 
@@ -371,17 +377,17 @@ impl VehicleState {
 
             self.on_road = s_c.is_road || (s_fl.is_road && s_fr.is_road);
             self.on_bridge = s_c.is_bridge || s_fl.is_bridge || s_fr.is_bridge || s_rl.is_bridge || s_rr.is_bridge;
-            self.grip_mu = if on_moon { 0.58 } else { s_c.grip_mu };
+            self.grip_mu = if on_moon { ROVER_GRIP } else { s_c.grip_mu };
 
             // -----------------------------------------------------------------
             // 2. Vertical Dynamics, Crest Launches, Gravity & Spring Suspension
             // -----------------------------------------------------------------
             // Use smooth geometric slope vertical speed (NEVER finite-difference step jumps over curbs!)
-            let slope_v_up = (v_long * self.ground_pitch.tan()).clamp(-10.0, 12.0);
+            let slope_v_up = (v_long * self.ground_pitch.tan()).clamp(if on_moon { -24.0 } else { -10.0 }, if on_moon { 4.5 } else { 12.0 });
             let gap = self.chassis_alt - surf_h;
             let was_grounded = self.grounded;
 
-            if gap <= 0.42 && self.vel_up <= slope_v_up + 2.4 {
+            if gap <= (if on_moon { 0.9 } else { 0.42 }) && self.vel_up <= slope_v_up + 2.4 {
                 if !was_grounded && self.vel_up < -1.2 {
                     // Absorb landing shock into suspension spring!
                     self.susp_vel += (-self.vel_up * 0.42).min(4.0);
@@ -405,7 +411,11 @@ impl VehicleState {
             } else {
                 // Airborne ballistic arc under planet gravity!
                 self.grounded = false;
-                self.vel_up -= g * hdt;
+                // Over the Moon the thrusters bring the rover down again, gently from high up
+                self.vel_up -= if on_moon { g + 5.2 * smoothstep(9.0, 2.0, gap) } else { g } * hdt;
+                if on_moon {
+                    self.vel_up = self.vel_up.max(-24.0);
+                }
                 self.chassis_alt += self.vel_up * hdt;
                 // Check bridge underside ceiling if jumping underneath an elevated viaduct
                 if let Some(ceil_h) = s_c.ceiling_m {
@@ -518,7 +528,7 @@ impl VehicleState {
                 let rpm_n = ((self.rpm - 950.0) / 6400.0).clamp(0.0, 1.0);
                 let torque_curve = 0.68 + 0.32 * (1.0 - (rpm_n - 0.58).powi(2) * 2.2).max(0.2);
                 let turbo_mult = if self.turbo { 1.55 } else { 1.0 };
-                let top_v = if self.turbo { 66.0 } else { 45.5 }; // ~238 km/h turbo, ~164 km/h normal
+                let top_v = if on_moon { if self.turbo { 44.0 } else { 26.0 } } else if self.turbo { 66.0 } else { 45.5 }; // ~238 km/h turbo, ~164 km/h normal
                 let f_drive = if throttle > 0.0 && v_long < top_v {
                     let gi = (self.gear.max(1) - 1) as usize;
                     let base_t = 340.0 * torque_curve * GEAR_RATIOS[gi] * FINAL_DRIVE / WHEEL_R;
@@ -550,9 +560,9 @@ impl VehicleState {
                 ax_local = f_long_total / MASS;
 
                 // Longitudinal weight transfer: braking loads front tires (sharp turn-in), accel loads rear!
-                let transfer = (MASS * ax_local * CG_HEIGHT / WHEELBASE).clamp(-0.32 * MASS * g, 0.32 * MASS * g);
-                let fz_front = (MASS * g * (HALF_WB_R / WHEELBASE) - transfer).max(MASS * g * 0.18);
-                let fz_rear = (MASS * g * (HALF_WB_F / WHEELBASE) + transfer).max(MASS * g * 0.18);
+                let transfer = (MASS * ax_local * CG_HEIGHT / WHEELBASE).clamp(-0.32 * MASS * load_g, 0.32 * MASS * load_g);
+                let fz_front = (MASS * load_g * (HALF_WB_R / WHEELBASE) - transfer).max(MASS * load_g * 0.18);
+                let fz_rear = (MASS * load_g * (HALF_WB_F / WHEELBASE) + transfer).max(MASS * load_g * 0.18);
 
                 // Slip angle of whole chassis (positive when nose points right of velocity -> right-hand drift!)
                 let chassis_slip = if speed > 2.5 {
@@ -627,7 +637,7 @@ impl VehicleState {
                 let rho_air = if on_moon { 0.0 } else { 1.225 };
                 ax_local = -0.5 * rho_air * 0.34 * 2.15 * v_long * v_long.abs() / MASS;
                 ay_local = -0.5 * rho_air * 0.45 * 2.15 * v_lat * v_lat.abs() / MASS;
-                yaw_acc = -self.yaw_rate * 1.4;
+                yaw_acc = -self.yaw_rate * 1.4 + if on_moon { 2.6 * self.steer_angle } else { 0.0 };
             }
 
             // Integrate chassis velocity in local frame, then map back to world tangent vector!
@@ -862,6 +872,59 @@ impl VehicleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the Moon: on its wheels nearly all the time, up and down craters, and it goes where it is steered.
+    #[test]
+    fn the_rover_drives_on_the_moon() {
+        let mc = DVec3::new(3.8e8, 0.0, 0.0);
+        let surf = |p: DVec3, _: f64| crate::flight::FlightSim::default_surface_hit(p, true, mc);
+        let none = |_: DVec3, _: f64, _: f64, _: bool| None;
+        let (mut air, mut steps, mut stuck) = (0, 0, 0);
+        for k in 0..16 {
+            let (a, y) = (k as f64 * 2.4, (k as f64 - 7.5) / 9.0);
+            let d = DVec3::new(a.cos() * (1.0 - y * y).sqrt(), y, a.sin() * (1.0 - y * y).sqrt());
+            let mut v = VehicleState::default();
+            let h = crate::moon::moon_height(d.x, d.y, d.z, 0.0);
+            let (mut cam, _) = v.reset_at(mc.add(d.scale(R_MOON + h + 1.0)), d.cross(DVec3::Y).normalize(), true, mc, &surf);
+            let start = v.pos_abs;
+            let mut drive = |v: &mut VehicleState, s: f64, n: i32| for _ in 0..n {
+                let i = VehicleInput { throttle_brake: 1.0, steer: s, handbrake: false, boost: false, look_dx: 0.0, look_dy: 0.0 };
+                cam = v.step(1.0 / 60.0, cam, true, mc, &i, &surf, &none).0;
+                steps += 1;
+                air += !v.grounded as i32;
+            };
+            drive(&mut v, 0.0, 900);
+            let gone = v.pos_abs.dist(start);
+            let (f0, mut turn, mut f) = (v.fwd, 0.0, v.fwd);
+            for _ in 0..30 {
+                drive(&mut v, 1.0, 10);
+                turn += f.dot(v.fwd).clamp(-1.0, 1.0).acos().to_degrees();
+                f = v.fwd;
+            }
+            println!("ROVER {k}: {gone:.0} m in 15 s, turns {turn:.0} deg in 5 s (net {:.0}), {:.0} m/s", f0.dot(f).clamp(-1.0, 1.0).acos().to_degrees(), v.speed_mps);
+            stuck += (gone < 120.0) as i32;
+            assert!(turn > 60.0, "{k} hardly turns: {turn}");
+        }
+        // Down the wall of a crater with a city in it, and across its floor
+        for s in crate::structures::all_structures().iter().filter(|s| s.on_moon && s.flat > 0.0).step_by(4) {
+            let mut v = VehicleState::default();
+            let c = s.center.normalize();
+            let d = c.add(s.right.scale(1.45 * s.flat / R_MOON)).normalize();
+            let h = crate::moon::moon_height(d.x, d.y, d.z, 0.0);
+            let (mut cam, _) = v.reset_at(mc.add(d.scale(R_MOON + h + 1.0)), s.right.neg(), true, mc, &surf);
+            let (mut up, mut high) = (0, 0.0f64);
+            for _ in 0..1500 {
+                let i = VehicleInput { throttle_brake: 1.0, steer: 0.0, handbrake: false, boost: false, look_dx: 0.0, look_dy: 0.0 };
+                cam = v.step(1.0 / 60.0, cam, true, mc, &i, &surf, &none).0;
+                up += !v.grounded as i32;
+                high = high.max(v.chassis_alt - surf(v.pos_abs, 0.0).height_m);
+            }
+            println!("ROVER at {}: {:.0} m lower, {:.0} % in the air, up to {high:.1} m, {:.0} m/s", s.label(), h - v.chassis_alt, up as f64 / 15.0, v.speed_mps);
+            assert!(up < 500 && high < 14.0);
+        }
+        println!("ROVER {:.0} % in the air, {stuck} stuck", 100.0 * air as f64 / steps as f64);
+        assert!(air * 5 < steps && stuck <= 2);
+    }
     use crate::road_net::{CellRoadCollider, RoadKind, RoadSegment};
 
     #[test]

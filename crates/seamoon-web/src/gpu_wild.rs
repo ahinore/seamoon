@@ -95,7 +95,7 @@ struct Ground<'a> {
 
 impl Land for Ground<'_> {
     fn built(&self, d: DVec3) -> bool {
-        self.towns.built(d)
+        self.towns.built(d) || seamoon_core::ruins::covered_if_known(d)
     }
     fn shaped(&self, d: DVec3, raw: f64) -> (f64, f64) {
         self.scatter.ground_by_road(d, raw)

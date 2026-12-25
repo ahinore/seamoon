@@ -76,11 +76,25 @@ pub struct LodFramePlan {
 
 pub struct QuadTreeLod {
     pub cfg: LodConfig,
+    /// Height of the ground below the camera, see [`ground_base`].
+    pub base: f64,
     resident: HashMap<TileKey, u64>,
     morph_t: HashMap<TileKey, f32>,
     frame: u64,
     /// Looking through the tiles for a later view (`prefetch`).
     ahead: bool,
+}
+
+/// What to put into [`QuadTreeLod::base`] for a camera at `rel` from the centre of the body.
+pub fn ground_base(moon: bool, rel: DVec3) -> f64 {
+    let d = rel.normalize();
+    let far = rel.len() - if moon { crate::moon::R_MOON } else { crate::terrain::R_EARTH };
+    let near = 1.0 - crate::math::smoothstep(40_000.0, 90_000.0, far);
+    if near <= 0.0 {
+        return 0.0;
+    }
+    let h = |d: DVec3| if moon { crate::moon::moon_height(d.x, d.y, d.z, 60.0) } else { crate::terrain::terrain_height(d.x, d.y, d.z, 60.0) };
+    near * h(d)
 }
 
 impl QuadTreeLod {
@@ -89,6 +103,7 @@ impl QuadTreeLod {
             resident: HashMap::with_capacity(cfg.cache_limit + 128),
             morph_t: HashMap::with_capacity(cfg.cache_limit + 128),
             cfg,
+            base: 0.0,
             frame: 0,
             ahead: false,
         }
@@ -310,7 +325,9 @@ impl QuadTreeLod {
             return;
         }
 
-        let dist_center = cam_body.dist(tile_center);
+        // To the ground as it lies around here: seen from the reference sphere, a plain two kilometres up or down
+        // would always be far away, and never drawn in detail
+        let dist_center = cam_body.dist(center_dir.scale(self.cfg.radius + self.base));
         let dist_surf = (dist_center - chord_edge * 0.72).max(1.0);
 
         let tile_px = (chord_edge / dist_surf) * proj_scale;

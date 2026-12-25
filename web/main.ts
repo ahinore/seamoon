@@ -317,8 +317,15 @@ async function boot() {
   const markerEl = document.getElementById('marker') as HTMLDivElement;
   let markerName = '';
   let markerTick = 0;
+  const ruinEl = document.getElementById('ruin-marker')!;
   function updateMarker() {
     if (markerTick++ % 30 === 0) markerName = engine.nearest_structure_label();
+    const [rx, ry, rd, seen] = engine.ruin_marker(canvas.width / canvas.height);
+    ruinEl.style.display = seen > 0 ? 'block' : 'none';
+    if (seen > 0) {
+      ruinEl.style.transform = `translate(${rx * window.innerWidth}px, ${ry * window.innerHeight}px)`;
+      ruinEl.textContent = `？ 未知の遺跡  ${rd < 1000 ? `${Math.round(rd / 10) * 10} m` : `${(rd / 1000).toFixed(1)} km`}`;
+    }
     const [x, y, d, visible] = engine.nearest_structure_marker(canvas.width / canvas.height);
     const show = visible > 0 && d > 2800 && d < 4e7;
     markerEl.style.display = show ? 'block' : 'none';

@@ -597,6 +597,18 @@ pub fn known_settlements(d: DVec3, rings: i32, mut budget: u32) -> Vec<CityHubIn
     tiles.iter().filter_map(|t| settlement_budgeted((k.face, k.ix as i32 + t.0, k.iy as i32 + t.1), &mut budget).flatten()).collect()
 }
 
+/// Are the tiles up to `rings` away all worked out? Works on at most `budget` more of them.
+pub fn surveyed(d: DVec3, rings: i32, budget: &mut u32) -> bool {
+    let k = sphere_dir_to_tile_key(d, 11);
+    let mut done = true;
+    for y in -rings..=rings {
+        for x in -rings..=rings {
+            done &= settlement_budgeted((k.face, k.ix as i32 + x, k.iy as i32 + y), budget).is_some();
+        }
+    }
+    done
+}
+
 /// Largest settlement in the L11 tiles around the best spot of an L9 or L7 tile.
 fn regional_centre(level: u8, id: TileId, budget: &mut u32) -> Option<CityHubInfo> {
     thread_local! {

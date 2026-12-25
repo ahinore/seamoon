@@ -37,6 +37,7 @@ export class NavMapOverlay {
   private curRadiusM = 12000;
   private lastSampleMs = 0;
   private grid = 44;
+  private wasMoon = false;
 
   constructor(canvas: HTMLCanvasElement, isMobile = false) {
     this.canvas = canvas;
@@ -131,7 +132,12 @@ export class NavMapOverlay {
 
     const inVoyage = engine.mode_id() === MODE.voyage;
     const isSpace = altM > 200_000 || inVoyage;
-    if (!isSpace && !onMoon) {
+    if (!isSpace) {
+      const globe = onMoon ? 1_737_400 : 6_371_000;
+      if (onMoon !== this.wasMoon) {
+        this.wasMoon = onMoon;
+        this.lastSampleMs = 0;
+      }
       const targetRadiusM = this.computeTargetRadiusM(altM);
       if (this.lastSampleMs === 0) {
         this.curRadiusM = targetRadiusM;
@@ -140,7 +146,7 @@ export class NavMapOverlay {
       }
 
       // Re-sample topographic bitmap when moving >= ~5% of current map radius OR when altitude zoom shifts radius >= 14%!
-      const moveDegThresh = Math.max(0.0025, (this.curRadiusM / 6_371_000) * (180 / Math.PI) * 0.055);
+      const moveDegThresh = Math.max(0.0025, (this.curRadiusM / globe) * (180 / Math.PI) * 0.055);
       const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > moveDegThresh;
       const zoomed = Math.abs(this.curRadiusM - this.lastSampleRadiusM) / Math.max(1, this.lastSampleRadiusM) > 0.14;
       const elapsed = nowMs - this.lastSampleMs;
@@ -169,7 +175,7 @@ export class NavMapOverlay {
       const radiusKm = this.curRadiusM * 0.001;
 
       // Smoothly shift cached terrain bitmap between resamples so terrain & live city markers stay glued together!
-      const degToM = (Math.PI / 180) * 6_371_000;
+      const degToM = (Math.PI / 180) * globe;
       let dLon = lon - this.lastSampleLon;
       if (dLon > 180) dLon -= 360;
       else if (dLon < -180) dLon += 360;
@@ -251,6 +257,34 @@ export class NavMapOverlay {
         if (radiusKm > 5) diamond(x, y, 2.2 + tier * 0.9, city ? '#ffb74d' : '#ffe082');
         labels.push([this.names.get(id)!, x * cosH - y * sinH, x * sinH + y * cosH]);
       }
+      // Ruins: stars once found, question marks before
+      const ruins = engine.map_ruins(this.curRadiusM);
+      // The corner map only has room for the nearest
+      const most = this.size === 2 ? 40 : 7;
+      const apart = [];
+      for (let i = 0; i < ruins.length; i += 4) apart.push(Math.hypot(ruins[i + 1], ruins[i + 2]));
+      const limit = [...apart].sort((a, b) => a - b)[most] ?? Infinity;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < ruins.length; i += 4) {
+        if (apart[i / 4] >= limit) continue;
+        const [id, dx, dz, found] = ruins.subarray(i, i + 4);
+        const [x, y] = [dx * kmToPx, -dz * kmToPx];
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate((hdg * Math.PI) / 180);
+        ctx.font = `bold ${this.size === 2 ? 15 : 12}px system-ui, sans-serif`;
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(20, 6, 0, 0.85)';
+        ctx.fillStyle = found ? '#7dffd0' : '#ffb35c';
+        const sign = found ? '▲' : '？';
+        ctx.strokeText(sign, 0, 0);
+        ctx.fillText(sign, 0, 0);
+        ctx.restore();
+        if (found) labels.unshift([engine.ruin_name(id).split('|')[0], x * cosH - y * sinH, x * sinH + y * cosH]);
+      }
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
       ctx.restore();
 
       // Subtle concentric range ring (50% radius) + outer radar border
@@ -296,10 +330,23 @@ export class NavMapOverlay {
       const rangeStr = `R:${radiusKm >= 10 ? Math.round(radiusKm) : radiusKm.toFixed(1)}km`;
       ctx.fillStyle = '#dceaff';
       ctx.font = 'bold 10px system-ui, sans-serif';
-      ctx.fillText(`地表マップ ${rangeStr}`, 8, 14);
+      ctx.fillText(`${onMoon ? '月面' : '地表'}マップ ${rangeStr}`, 8, 14);
       ctx.fillStyle = '#9ec2f0';
       ctx.font = '10px ui-monospace, monospace';
       ctx.fillText(`${Math.round(hdg)}°`, w - 30, 14);
+      if (onMoon) {
+        const km = engine.nearest_structure_marker(1)[2] * 1e-3;
+        ctx.fillStyle = '#ffd54f';
+        ctx.font = 'bold 10.5px system-ui, sans-serif';
+        ctx.fillText(engine.nearest_structure_label(), 8, h - 20, w - 62);
+        ctx.textAlign = 'right';
+        ctx.fillText(`${km < 100 ? km.toFixed(1) : Math.round(km)}km`, w - 7, h - 20);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#c9d8ee';
+        ctx.font = '10px system-ui, sans-serif';
+        ctx.fillText(`発見した遺跡 ${engine.found_count()}か所`, 8, h - 7, w - 14);
+        return;
+      }
       if (nearest < 0) {
         ctx.fillStyle = '#8aa2c2';
         ctx.fillText(`${lat.toFixed(1)},${lon.toFixed(1)}  上昇で探索`, 8, h - 8);

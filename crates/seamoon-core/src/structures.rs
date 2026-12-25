@@ -43,6 +43,9 @@ pub(crate) mod mat {
     pub const ROOM: f32 = 12.0;
     pub const GOODS: f32 = 13.0;
     pub const ROOM_FLOOR: f32 = 14.0;
+    /// Old stone with lines in it that glow. Below zero any of these drifts around the middle of a ruin.
+    pub const RUNES: f32 = 15.0;
+    pub const CRYSTAL: f32 = 5.5;
     /// This and above: signs, see `Sign::code`.
     pub const TEXT: f32 = 16.0;
 }
@@ -69,6 +72,8 @@ pub enum StructureKind {
     MoonCity,
     /// On the coast of the Earth.
     Spaceport,
+    /// See `ruins`; not one of [`all_structures`].
+    Ruin,
 }
 
 /// What a station or a settlement on the Moon looks like.
@@ -92,6 +97,7 @@ pub enum Form {
     Mine,
     Port,
     Spaceport,
+    Ruin,
 }
 
 impl Form {
@@ -115,6 +121,7 @@ impl Form {
             Form::Mine => "採掘都市",
             Form::Port => "宇宙港",
             Form::Spaceport => "地上宇宙港",
+            Form::Ruin => "遺跡",
         }
     }
 }
@@ -162,6 +169,10 @@ pub struct StructureGeo {
     pub(crate) air: Vec<[f64; 3]>,
     /// Houses, ways and berths.
     pub venue: Venue,
+    /// Smooth ground that belongs to it.
+    pub(crate) relief: Option<crate::ruins::Relief>,
+    /// Mesh of what drifts around the middle.
+    pub drift: (Vec<f32>, Vec<u32>),
 }
 
 const BUCKET: f64 = 64.0;
@@ -198,6 +209,7 @@ impl StructureGeo {
         self.near(p)
             .filter(|(s, u, v)| u.abs() <= s.hx && v.abs() <= s.hz && s.y1 <= y_ref + 1.5)
             .map(|(s, _, _)| s.y1)
+            .chain(self.relief.as_ref().and_then(|r| r.at(p.x, p.z)))
             .reduce(f64::max)
     }
 
@@ -442,6 +454,7 @@ impl Structure {
             "カノープス", "プロキオン", "アルデバラン", "ベテルギウス", "カストル", "ポルックス", "フォーマルハウト", "アケルナル", "ミザール", "アルコル", "エニフ",
         ];
         match self.kind {
+            StructureKind::Ruin => String::new(),
             StructureKind::Spaceport => format!("{}宇宙港", crate::spaceport::hub_of(self).name()),
             StructureKind::MoonCity => format!("月面都市 {}", CITIES[n % 26]),
             StructureKind::Terminal => "軌道ターミナル".to_string(),
@@ -459,7 +472,7 @@ impl Structure {
     pub fn region(&self) -> u8 {
         match (self.kind, self.on_moon) {
             (StructureKind::MoonCity, _) => 0,
-            (StructureKind::Spaceport, _) => 4,
+            (StructureKind::Spaceport | StructureKind::Ruin, _) => 4,
             (_, true) => 3,
             _ if self.center.len() > 4.0 * R_EARTH => 2,
             _ => 1,
@@ -980,6 +993,7 @@ pub struct StructureWorld {
     expected: Cell<Option<usize>>,
     /// Furniture of the rooms around the player and ships at their berths.
     loose: RefCell<Option<(usize, StructureGeo)>>,
+    ruins: RefCell<Vec<(Rc<crate::ruins::Ruin>, Rc<StructureGeo>)>>,
 }
 
 impl StructureWorld {
@@ -1025,7 +1039,30 @@ impl StructureWorld {
                 }
             }
         }
+        let on_moon = pos.dist(moon_center) < 6.0e7;
+        let rel = if on_moon { pos.sub(moon_center) } else { pos };
+        let mut ruins = self.ruins.borrow_mut();
+        ruins.retain(|r| r.0.id.moon == on_moon && r.0.s.center.dist(rel) < 4_000.0);
+        if rel.len() < if on_moon { R_MOON } else { R_EARTH } + 14_000.0 {
+            // Little by little: finding them takes a moment
+            for (r, d) in crate::ruins::around(on_moon, rel, 2_600.0, &mut 1) {
+                best = best.min((d - r.s.radius).max(60.0));
+                if ruins.iter().all(|q| q.0.id != r.id) {
+                    let mut g = r.build();
+                    (g.verts, g.indices, g.drift) = Default::default();
+                    ruins.push((r, Rc::new(g)));
+                }
+            }
+        }
         best
+    }
+
+    /// The ruin around `p`, if there is one, with `p` in its coordinates.
+    fn ruin<T>(&self, p: DVec3, moon_center: DVec3, f: impl Fn(&Structure, &StructureGeo, DVec3) -> Option<T>) -> Option<T> {
+        self.ruins.borrow().iter().find_map(|(r, g)| {
+            let rel = p.sub(r.s.center_abs(moon_center));
+            if rel.len() > r.s.radius { None } else { f(&r.s, g, r.s.to_local(rel)) }
+        })
     }
 
     /// Run `f` on each loaded structure containing `p`, with `p` in its local frame.
@@ -1054,7 +1091,15 @@ impl StructureWorld {
                 ceiling_m: top.map(|t| p.add(s.up.scale(t - l.y)).sub(c).len() - pr),
                 grip_mu: 1.05,
             })
-        })
+        }).or_else(|| self.ruin(p, moon_center, |s, g, l| {
+            let feet = l.y + ref_alt - alt;
+            let d = p.sub(c).normalize();
+            // Never below the ground it stands on
+            let land = if on_moon { moon_height(d.x, d.y, d.z, 0.0) } else { crate::terrain::terrain_height(d.x, d.y, d.z, 5.45).max(0.0) };
+            let over = |y: f64| p.add(s.up.scale(y - l.y)).sub(c).len() - pr;
+            let y = g.deck(l, feet).map(over).filter(|y| *y > land)?;
+            Some(SurfaceHit { height_m: y, is_road: false, is_bridge: false, ceiling_m: g.ceiling(l, feet).map(over), grip_mu: 0.95 })
+        }))
     }
 
     /// Keep a sphere of radius `r` outside walls (and floors / ceilings if `with_floors`): `(push, normal)`.
@@ -1064,7 +1109,12 @@ impl StructureWorld {
             let more = || loose.as_ref().filter(|q| std::ptr::eq(&all_structures()[q.0], s)).and_then(|q| q.1.push_out(l, r, with_floors));
             let (d, n) = g.push_out(l, r, with_floors).or_else(more)?;
             Some((s.to_world(d), s.to_world(n)))
-        }).or_else(|| if p.len_sq() > 1.6e17 { crate::bodies::push_out(p, r) } else { None })
+        }).or_else(|| self.ruin(p, moon_center, |s, g, l| {
+            if let Some(y) = g.relief.as_ref().filter(|_| with_floors).and_then(|q| q.at(l.x, l.z)).filter(|y| l.y < y + r) {
+                return Some((s.up.scale(y + r - l.y), s.up));
+            }
+            g.push_out(l, r, with_floors).map(|(d, n)| (s.to_world(d), s.to_world(n)))
+        })).or_else(|| if p.len_sq() > 1.6e17 { crate::bodies::push_out(p, r) } else { None })
     }
 }
 

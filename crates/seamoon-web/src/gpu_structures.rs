@@ -1,8 +1,13 @@
-//! GPU meshes for space stations and lunar cities (`seamoon_core::structures`), one draw call each.
+//! GPU meshes for space stations and lunar cities (`seamoon_core::structures`), one draw call each, and for the
+//! ruins (`seamoon_core::ruins`).
+
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
+use seamoon_core::ruins::{self, Ruin, RuinId};
 use seamoon_core::space_life::SpaceLife;
 use seamoon_core::street_props::PROP_VERTEX_STRIDE;
 use seamoon_core::structures::{all_structures, Structure, StructureKind};
@@ -17,6 +22,25 @@ const DRAW_DIST: f64 = 900_000.0;
 const MAX_LOADED: usize = 3;
 /// A spaceport is much smaller, and has air in front of it.
 const PORT_DIST: f64 = 14_000.0;
+/// Ruins are known this far around the player.
+const RUIN_DIST: f64 = 14_000.0;
+const MAX_RUINS: usize = 5;
+
+struct RuinMesh {
+    ruin: Rc<Ruin>,
+    solid: StaticMesh,
+    /// What drifts around its middle.
+    drift: Option<StaticMesh>,
+}
+
+impl RuinMesh {
+    fn dispose(&self, gl: &GL) {
+        self.solid.dispose(gl);
+        if let Some(d) = &self.drift {
+            d.dispose(gl);
+        }
+    }
+}
 
 fn reach(s: &Structure) -> f64 {
     if s.kind == StructureKind::Spaceport { PORT_DIST } else { DRAW_DIST }
@@ -35,6 +59,11 @@ pub struct GpuStructures {
     /// Furniture of the houses close by.
     rooms: Vec<(usize, Option<StaticMesh>)>,
     furnished: (Option<usize>, u32),
+    ruins: Vec<RuinMesh>,
+    /// Ruins around the player, the nearest first.
+    pub near: Vec<(Rc<Ruin>, f64)>,
+    /// Those the player has been to shine brighter.
+    pub found: HashSet<RuinId>,
 }
 
 /// Fraction of the solar disc visible from `p` past a sphere at `c`.
@@ -52,7 +81,7 @@ impl GpuStructures {
     pub fn new(gl: &GL, prog: WebGlProgram, mobile: bool) -> Self {
         let u = |n: &str| gl.get_uniform_location(&prog, n);
         let (u_offset, u_axes, u_struct, u_neon, u_air) = (u("uCellOffset"), u("uAxes"), u("uStruct"), u("uNeon"), u("uAir"));
-        Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0) }
+        Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0), ruins: Vec::new(), near: Vec::new(), found: HashSet::new() }
     }
 
     /// Let the people around the player go about their business, and furnish the houses nearby.
@@ -83,8 +112,101 @@ impl GpuStructures {
         self.furnished = now;
     }
 
+    /// Look for ruins, and build at most one of them.
+    fn update_ruins(&mut self, gl: &GL, sim: &FlightSim) {
+        let rel = sim.cam_over();
+        let low = rel.len() - if sim.on_moon { R_MOON } else { R_EARTH } < 2.0 * RUIN_DIST;
+        let goal = sim.expected_ruin();
+        self.near = if low { ruins::around(sim.on_moon, rel, RUIN_DIST, &mut u32::from(sim.mode != FlightMode::Hop)) } else { Vec::new() };
+        self.ruins.retain(|m| {
+            let keep = goal == Some(m.ruin.id) || m.ruin.id.moon == sim.on_moon && m.ruin.s.center.dist(rel) < RUIN_DIST * 1.2;
+            if !keep {
+                m.dispose(gl);
+            }
+            keep
+        });
+        let missing = |id: RuinId| self.ruins.iter().all(|m| m.ruin.id != id);
+        let next = if let Some(g) = goal {
+            ruins::get(g).filter(|r| missing(r.id)).map(|r| (r, 0.0))
+        } else if sim.mode == FlightMode::Hop {
+            None
+        } else {
+            self.near.iter().find(|r| missing(r.0.id)).cloned()
+        };
+        let Some((ruin, d)) = next else { return };
+        if self.ruins.len() >= MAX_RUINS {
+            let far = |m: &RuinMesh| if m.ruin.id.moon == ruin.id.moon { m.ruin.s.center.dist(rel) } else { f64::MAX };
+            let k = (0..self.ruins.len()).max_by(|&a, &b| far(&self.ruins[a]).total_cmp(&far(&self.ruins[b]))).unwrap();
+            if d > far(&self.ruins[k]) * 0.85 {
+                return;
+            }
+            self.ruins.swap_remove(k).dispose(gl);
+        }
+        let g = ruin.build();
+        let up = |v: Vec<f32>, i: Vec<u32>| StaticMesh::upload(gl, &pack_mesh(v, i, PROP_VERTEX_STRIDE), MeshLayout::Prop);
+        let drift = if g.drift.1.is_empty() { None } else { up(g.drift.0, g.drift.1) };
+        if let Some(solid) = up(g.verts, g.indices) {
+            self.ruins.push(RuinMesh { ruin, solid, drift });
+        }
+    }
+
+    fn draw_ruins(&self, gl: &GL, sim: &FlightSim) -> usize {
+        use seamoon_core::math::smoothstep;
+        let sun = sim.sun_dir();
+        let mut n = 0;
+        for m in &self.ruins {
+            let s = &m.ruin.s;
+            let c = m.ruin.center_abs(sim.moon_center);
+            if c.dist(sim.cam_abs) > RUIN_DIST * 1.2 {
+                continue;
+            }
+            let h = s.up.dot(sun);
+            let (lit, night) = if s.on_moon {
+                gl.uniform4f(self.u_air.as_ref(), 0.0, 0.0, 0.0, 0.0);
+                (smoothstep(-0.03, 0.03, h), 1.0 - smoothstep(-0.02, 0.10, h))
+            } else {
+                let day = smoothstep(-0.06, 0.16, h);
+                gl.uniform4f(self.u_air.as_ref(), (0.36 * day + 0.012) as f32, (0.42 * day + 0.016) as f32, (0.52 * day + 0.026) as f32, 0.0);
+                (smoothstep(-0.01, 0.20, h), 1.0 - day)
+            };
+            let o = c.sub(sim.origin).to_f32();
+            gl.uniform3f(self.u_offset.as_ref(), o[0], o[1], o[2]);
+            gl.uniform_matrix3fv_with_f32_array(self.u_axes.as_ref(), false, &[s.right.to_f32(), s.up.to_f32(), s.fwd.to_f32()].concat());
+            let known = self.found.contains(&m.ruin.id);
+            gl.uniform4f(self.u_struct.as_ref(), 2.0, if known { 2.0 } else { 1.0 }, lit as f32, night as f32);
+            gl.uniform4f(self.u_neon.as_ref(), s.neon[0], s.neon[1], s.neon[2], 0.0);
+            m.solid.draw(gl);
+            n += 1;
+            if let Some(d) = &m.drift {
+                d.draw(gl);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Shadows of the ruins alone.
+    pub fn draw_ruin_shadows(&self, gl: &GL, sim: &FlightSim, u_offset: Option<&WebGlUniformLocation>) -> usize {
+        let mut n = 0;
+        for m in &self.ruins {
+            let c = m.ruin.center_abs(sim.moon_center);
+            if c.dist(sim.cam_abs) < 8_000.0 {
+                let o = c.sub(sim.origin).to_f32();
+                gl.uniform3f(u_offset, o[0], o[1], o[2]);
+                m.solid.draw(gl);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn has_ruins(&self) -> bool {
+        !self.ruins.is_empty()
+    }
+
     /// Build at most one newly approached mesh and drop those left behind.
     pub fn update(&mut self, gl: &GL, sim: &FlightSim) {
+        self.update_ruins(gl, sim);
         let list = all_structures();
         let dist = |i: usize| list[i].center_abs(sim.moon_center).dist(sim.cam_abs);
         self.loaded.retain(|(i, m)| {
@@ -127,10 +249,11 @@ impl GpuStructures {
     }
 
     pub fn draw(&self, gl: &GL, sim: &FlightSim) -> usize {
-        if self.loaded.is_empty() {
+        if self.loaded.is_empty() && self.ruins.is_empty() {
             return 0;
         }
         gl.use_program(Some(&self.prog));
+        let more = self.draw_ruins(gl, sim);
         for (i, m) in &self.loaded {
             let s = &all_structures()[*i];
             let c = s.center_abs(sim.moon_center);
@@ -168,12 +291,12 @@ impl GpuStructures {
                 self.rooms.iter().filter_map(|r| r.1.as_ref()).for_each(|m| m.draw(gl));
             }
         }
-        self.loaded.len()
+        self.loaded.len() + more
     }
 
     /// Cast city shadows into the current cascade (`u_offset` belongs to the bound shadow program).
     pub fn draw_shadow(&self, gl: &GL, sim: &FlightSim, u_offset: Option<&WebGlUniformLocation>) -> usize {
-        let mut n = 0;
+        let mut n = self.draw_ruin_shadows(gl, sim, u_offset);
         for (i, m) in &self.loaded {
             let s = &all_structures()[*i];
             if !s.afloat() && s.center_abs(sim.moon_center).dist(sim.cam_abs) < 16_000.0 {

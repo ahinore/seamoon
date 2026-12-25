@@ -76,6 +76,8 @@ pub struct ChaseCameraSpring {
     pub up: DVec3,
     pub craft_vel_ema: DVec3,
     pub initialized: bool,
+    /// How much higher than usual, to see the craft over the ground in between.
+    lift: f64,
 }
 
 impl Default for ChaseCameraSpring {
@@ -88,6 +90,7 @@ impl Default for ChaseCameraSpring {
             up: DVec3::Y,
             craft_vel_ema: DVec3::ZERO,
             initialized: false,
+            lift: 0.0,
         }
     }
 }
@@ -192,14 +195,29 @@ impl ChaseCameraSpring {
             }
         }
 
+        // Over the edge of a crater the ground behind the craft would hide it
+        if on_moon {
+            let target = craft_pos.add(c_up.scale(1.4));
+            let need = [0.15, 0.3, 0.45, 0.6, 0.75, 0.88].iter().fold(0.0f64, |m, &t| {
+                let p = self.pos.lerp(target, t);
+                let over = planet_r + surface_fn(p, craft_alt + 2.5).height_m + 0.8 * (1.0 - t) - p.sub(body_center).len();
+                m.max(over / (1.0 - t))
+            });
+            let need = need.min(26.0);
+            self.lift += (need - self.lift) * (1.0 - (-dt * if need > self.lift { 9.0 } else { 2.2 }).exp());
+        } else {
+            self.lift = 0.0;
+        }
+        let eye = self.pos.add(c_up.scale(self.lift));
+
         // Smooth camera roll/up alignment
         let up_k = 1.0 - (-dt * 6.5).exp();
         let tup = if target_up.len_sq() > 1e-6 { target_up.normalize() } else { c_up };
         self.up = self.up.scale(1.0 - up_k).add(tup.scale(up_k)).normalize();
 
-        let mut look_fwd = self.look.sub(self.pos);
+        let mut look_fwd = self.look.sub(eye);
         if look_fwd.len_sq() < 1e-6 {
-            look_fwd = craft_pos.sub(self.pos);
+            look_fwd = craft_pos.sub(eye);
         }
         look_fwd = look_fwd.normalize();
         let mut look_right = look_fwd.cross(self.up);
@@ -209,7 +227,7 @@ impl ChaseCameraSpring {
         look_right = look_right.normalize();
         let look_up = look_right.cross(look_fwd).normalize();
         let q = DQuat::from_basis(look_right, look_up, look_fwd.neg());
-        (self.pos, q)
+        (eye, q)
     }
 }
 
@@ -674,8 +692,21 @@ impl FlightSim {
     pub fn expected_structure(&self) -> Option<usize> {
         match self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop)?.goal {
             Goal::Site(i) => Some(i),
-            Goal::Town(_) | Goal::Sight(_) | Goal::Body(_) => None,
+            Goal::Town(_) | Goal::Sight(_) | Goal::Body(_) | Goal::Ruin(_) => None,
         }
+    }
+
+    /// The same for a ruin.
+    pub fn expected_ruin(&self) -> Option<crate::ruins::RuinId> {
+        match self.hop.as_ref().filter(|_| self.mode == FlightMode::Hop)?.goal {
+            Goal::Ruin(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Camera from the centre of the Earth or the Moon, whichever it is at.
+    pub fn cam_over(&self) -> DVec3 {
+        self.cam_abs.sub(if self.on_moon { self.moon_center } else { DVec3::ZERO })
     }
 
     fn step_hop(&mut self, dt: f64) {
@@ -1142,8 +1173,10 @@ impl FlightSim {
         let q_yaw = DQuat::from_axis_angle(up, yaw_off);
         let trail_dir = q_yaw.rotate_vec(self.vehicle.fwd).normalize();
         let pitch_add = (-self.vehicle.cam_look_pitch * 0.65).clamp(-0.22, 0.45);
-        let buggy_dist = 9.2 + (self.vehicle.speed_mps * 0.055).min(2.8);
-        let buggy_lift = 3.35 + pitch_add * 4.5;
+        // The rover is bigger
+        let (far, high) = if self.on_moon { (11.6, 4.3) } else { (9.2, 3.35) };
+        let buggy_dist = far + (self.vehicle.speed_mps * 0.055).min(2.8);
+        let buggy_lift = high + pitch_add * 4.5;
         let dist = buggy_dist + (18.0 - buggy_dist) * morph_eased;
         let lift = buggy_lift + (4.8 - buggy_lift) * morph_eased;
         let look_ahead = 2.2 + (12.0 - 2.2) * morph_eased;
@@ -1246,10 +1279,12 @@ impl FlightSim {
         let prev_pos = self.cam_abs;
         let (world, mc) = (self.load_structures(), self.moon_center);
         let on_moon = self.on_moon;
-        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p, alt));
+        // What is given from outside still sees the Moon where it was a moment ago, some 17 m away
+        let gone = if on_moon { moon_delta } else { DVec3::ZERO };
+        let surface_fn = &|p: DVec3, alt: f64| world.surface(p, alt, on_moon, mc).unwrap_or_else(|| surface_fn(p.sub(gone), alt));
         let obstacle_fn = &|p: DVec3, alt: f64, r: f64, br: bool| {
             let up = p.sub(if on_moon { mc } else { DVec3::ZERO }).normalize();
-            world.push_out(p.add(up.scale(0.9)), r, false, mc).or_else(|| obstacle_fn(p, alt, r, br))
+            world.push_out(p.add(up.scale(0.9)), r, false, mc).or_else(|| obstacle_fn(p.sub(gone), alt, r, br))
         };
 
         // The vehicles standing around are solid, and can be stood on
@@ -1827,6 +1862,29 @@ impl FlightSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Moon moves 17 m a frame: whoever stands on it has to stand on the slope as it is now.
+    #[test]
+    fn stands_on_the_slopes_of_the_moon() {
+        for mode in [FlightMode::Buggy, FlightMode::Walk] {
+            let mut s = FlightSim::new();
+            s.spawn_moon_looking_at_earth();
+            if mode == FlightMode::Walk {
+                let mc = s.moon_center;
+                s.enter_walk_with_surface(&|p: DVec3, _: f64| FlightSim::default_surface_hit(p, true, mc));
+            } else {
+                s.set_mode(mode);
+            }
+            for _ in 0..1200 {
+                s.step(1.0 / 60.0, &InputState::default());
+            }
+            let rel = s.player_pos().sub(s.moon_center);
+            let d = rel.normalize();
+            let over = rel.len() - R_MOON - moon_height(d.x, d.y, d.z, 0.0);
+            assert!((-0.35..0.6).contains(&over), "{mode:?}: {over:.2} m over the ground");
+        }
+    }
+
     use crate::structures::StructureKind;
 
     /// Fly the plane into the terminal, stop on its deck, turn into a buggy, and take off again.

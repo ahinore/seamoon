@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1328 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1390 KB to load)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -24,6 +24,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 - **Ride** five vehicles: car, aircraft, ship, submarine and spaceship. Call one and it comes to you; on the move it changes into another.
 - **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 40 sights, great canyons and falls among them.
 - **Go to space**: 52 stations, 26 cities on the Moon, an asteroid belt and comets. Pick any place from the list and fly there without a break, or board a passenger ship at a spaceport on Earth.
+- **Search for ruins** of an unknown people on the Earth and on the Moon: pyramids, giant faces, gates and machines. On the Moon the car becomes a lunar rover.
 
 ### First steps
 
@@ -37,7 +38,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1328 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1328 KB` gzipped / ~`3903.2 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1390 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1390 KB` gzipped / ~`4144.3 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -73,6 +74,10 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **Buggy Mode**: Pacejka tire grip by surface (asphalt / grass / sand / snow), 5-speed automatic transmission, suspension pitch/roll, handbrake drifting (`Space`), turbo (`Shift`), and 3D collision for driving across arched river viaducts and entering buildings.
   - **Automatic Voyage**: 4-stage cinematic flight — coastal climb through clouds, full-globe showcase, sunlit Bézier cislunar transfer with pre-aligned horizon roll, and curved Apollo glideslope landing with half-lit Earth (or Moon) rising dead-center.
 - **High-Detail Lunar Surface.** Multi-scale orbital craters visible from Earth seamlessly blend into 5-octave Moon-anchored dusty regolith grit (`64 m` → `0.25 m`), rock flecks, and 3-octave 4096 m-periodic 3D Voronoi micro-craters (`256 m` / `32 m` / `6.4 m`) shaded with Hapke / Lommel–Seeliger lunar reflectance.
+- **Lunar Rover (`vehicle.rs`).** On the Moon the car (`3`) is a six-wheeled rover with clawed wheels and thrusters that press it down against the weak gravity, so it climbs crater slopes and throws up dust without tumbling. The map shows the real lunar surface around you.
+- **Ruins of an Unknown People (`ruins.rs` / `finds.rs`).** Fifteen kinds are scattered over the Earth and the Moon, each with a name of its own: step pyramids with a chamber inside, black pyramids, rocks shaped like faces, rows of stone heads, stone circles, black slabs, spiral towers, mazes, dead machines, giant hands, glowing ground drawings, floating stones, crystal forests, column temples, some of them under the sea, and gates.
+  - **Finding them**: a `？` on screen and on the map points to those not yet visited, and `I` flies to the next. Get close to discover one; the list keeps what you have found, also after closing the page.
+  - **Gates**: walk up to one and press `O` to step through to another gate, even from the Moon to the Earth.
 - **Sound and Music, All Computed (`web/sound/`).** There is not a single recording. Wind, rain, surf, waterfalls and crickets, steps that follow the ground underfoot, level crossings and trains, a voice for each vehicle and the calls of animals are heard according to place and distance. They are muffled indoors and under water, and the outside falls silent in the vacuum of space and on the Moon. A quiet score is composed on the spot for the wild, towns, the sea, space and the Moon, by day or night and by the culture of the town, with long rests in between.
 - **Desktop & Mobile Touch Ready.** Free Flight (6-DOF in space, auto-leveling below `25 km`), walking (`R`) and five vehicles (`1`–`7`), an **altitude-adaptive wide-area 2D Surface Topographic & City Map** (`R:10 km` on the ground → `R:1,800 km` at `200 km` altitude) / Space Map (`M`), and a dual-thumb touch HUD for iPhone / Android.
 
@@ -82,12 +87,12 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `4.15 KB` | `14.88 KB` |
-| `assets/index-*.js` (UI, input & 2D map) | `31.73 KB` | `91.44 KB` |
-| `assets/worker-*.js` (background world building) | `5.69 KB` | `18.14 KB` |
-| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1277.19 KB` | `3754.97 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1328 KB` (`1.30 MB`)** | **`~3903.2 KB` (`3.81 MB`)** |
+| `index.html` (HTML + CSS) | `4.15 KB` | `15.05 KB` |
+| `assets/index-*.js` (UI, input & 2D map) | `32.64 KB` | `96.78 KB` |
+| `assets/worker-*.js` (background world building) | `5.78 KB` | `18.14 KB` |
+| `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.40 KB` | `23.73 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1337.81 KB` | `3990.57 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1390 KB` (`1.36 MB`)** | **`~4144.3 KB` (`4.05 MB`)** |
 
 ---
 
@@ -102,11 +107,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `E` / `Q` | Ascend / descend along local up (Flight, Spaceship) / surface and dive (Submarine) |
 | `Space` | Ascend (Flight) / **Handbrake drift** (Buggy) / jump (Walk: clears ledges of about 1.6 m) / stop (Ship, Submarine, Spaceship) |
 | `1`–`7` | The buttons at the top: fly, walk, car, aircraft, ship, submarine, spaceship. On foot this calls the vehicle; inside one it changes shape |
-| `O` | On foot: get back into your own vehicle, or board, sit down in, or leave a car, bus, truck or train. In front of a lift: choose a floor. At the foot of a ramp: board the passenger ship |
+| `O` | On foot: get back into your own vehicle, or board, sit down in, or leave a car, bus, truck or train. In front of a lift: choose a floor. At the foot of a ramp: board the passenger ship. At a gate among the ruins: step through |
 | `Z` / `X` | Roll left / right (6-DOF space camera) |
 | `Shift` / Mouse wheel | Boost / Turbo (Buggy) / adjust speed multiplier |
 | `Tab` | Open / close the **menu** (everything below is also a button there) |
-| `J` | Open the **list of destinations** (towns on Earth, nature, Moon cities, space stations, spaceports on Earth, asteroids, comets); pick one to fly there without a break (7–15 seconds between towns, up to about 35 between worlds) |
+| `J` | Open the **list of destinations** (towns on Earth, nature, ruins, Moon cities, space stations, spaceports on Earth, asteroids, comets); pick one to fly there without a break (7–15 seconds between towns, up to about 35 between worlds) |
 | `R` | Toggle **Walk** mode (a vehicle stops and you get out) |
 | `F` / `G` | Switch view (from behind / own eyes) / transform into the matching vehicle (car and aircraft, ship and submarine, and so on) |
 | Mouse wheel / `,` / `.` in the view from behind | Change the camera distance (also in the menu; tall screens start a little farther away) |
@@ -116,6 +121,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `N` | Fly to the next **space station** |
 | `K` | Fly to the next **Moon city** |
 | `U` | Fly to the nearest **cyberpunk city** not visited yet |
+| `I` | Fly to the nearest **ruin** not visited yet |
 | `L` | Toggle horizon auto-leveling (auto-disables above `25 km` in space) |
 | `T` / `[` `]` | Cycle time of day / adjust sun elevation |
 | `V` | Cycle render quality (`Fast` / `Balanced` / `High`) |
@@ -202,12 +208,13 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/habitat.rs` | Shops, homes, benches and ways inside Moon cities, stations and spaceports |
 | `crates/seamoon-core/src/space_life.rs` | The people who live there, and the timetable and boarding of the passenger ships |
 | `crates/seamoon-core/src/bodies.rs` | Asteroid belt, asteroids, comets, shooting stars |
+| `crates/seamoon-core/src/ruins.rs` / `crates/seamoon-web/src/finds.rs` | Placement and shapes of the ruins / discovering them, and the gates |
 | `crates/seamoon-core/src/hero_building.rs` | Full-height enterable 3D Hero Buildings, interiors, glass & slope-grounded entrance ramps/stairs |
 | `crates/seamoon-core/src/furniture.rs` | Shapes and placement of about 40 kinds of street furniture (streets, gardens, parks, roofs, vacant ground) + 3D night light emitters |
 | `crates/seamoon-core/src/street_props.rs` | Lettered signs along the streets |
 | `crates/seamoon-web/src/gpu_items.rs` | Instanced drawing and shadows of the furniture, kind by kind |
 | `crates/seamoon-core/src/scatter.rs` | Canonical L13-anchored forest groves, 2D-map-driven cities, roads, props & wide-area 2D surface map sampler |
-| `crates/seamoon-core/src/vehicle.rs` | Pacejka tire & suspension Buggy physics, 5-speed transmission, handbrake drifting & viaduct collision |
+| `crates/seamoon-core/src/vehicle.rs` | Pacejka tire & suspension Buggy physics, the lunar rover, 5-speed transmission, handbrake drifting & viaduct collision |
 | `crates/seamoon-core/src/flight.rs` | Free 6-DOF, Cruise, Buggy integration & 4-stage Apollo Bézier Earth ⇄ Moon Voyage |
 | `crates/seamoon-web/src/shaders.rs` | All GLSL ES 3.00 shaders (Earth, Ocean, Moon, Sky, Clouds, Forests, Grass, Roads, Buildings, Props, City Lights, Bloom, TAA, AgX, RCAS) |
 | `crates/seamoon-web/src/atmosphere.rs` | Hillaire 2020 Transmittance, Multi-Scattering & Sky-View LUT passes |

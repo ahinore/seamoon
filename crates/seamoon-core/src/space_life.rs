@@ -921,7 +921,7 @@ impl SpaceLife {
         match s.kind {
             StructureKind::Terminal | StructureKind::Station => true,
             StructureKind::Spaceport => p[0].abs() < 18.0 && (p[2] + 24.0).abs() < 13.0 || v.houses.iter().any(|h| h.holds(p, 0.0)),
-            StructureKind::MoonCity => true,
+            StructureKind::MoonCity | StructureKind::Ruin => true,
         }
     }
 

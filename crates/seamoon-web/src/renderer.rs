@@ -788,6 +788,9 @@ impl WebGlRenderer {
         self.accept_results(sim.cam_abs)?;
         let gl = &self.gl;
         let t_m0 = js_sys::Date::now();
+        use seamoon_core::lod::ground_base;
+        self.moon_lod.base = ground_base(true, cam_moon);
+        self.earth_lod.base = ground_base(false, sim.cam_abs);
         let moon_plan = if cam_moon.len() < 80.0e6 {
             Some(self.moon_lod.update_with_lookahead(
                 cam_moon, right, cam_up, fwd, look_soon, fov_y, aspect, h as f64,
@@ -821,7 +824,9 @@ impl WebGlRenderer {
             } else {
                 (&mut self.earth_lod, JobKind::Earth, self.earth_gpu.res)
             };
+            let here = std::mem::replace(&mut lod.base, ground_base(o.moon, o.place));
             let missing = lod.prefetch(o.place, o.right, o.up, o.fwd, fov_y, aspect, h as f64);
+            lod.base = here;
             goal_ready = missing.len() < 6;
             for &(k, _) in missing.iter().take(24) {
                 self.jobs.request_ahead(kind, k, res);

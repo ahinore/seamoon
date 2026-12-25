@@ -1072,6 +1072,7 @@ impl GpuScatterSystem {
         self.hero_buildings.work_doors(&self.actor_scratch[ActorKind::Pedestrian as usize], walker, sim.origin, sim.cam_abs, dt);
         // The player's vehicles, those left standing as well. Car and plane have a change of shape of their own
         let halfway = sim.mode == FlightMode::Buggy || sim.third_person && sim.mode == FlightMode::Cruise;
+        let (car, car_paint) = Self::car(sim);
         let halfway = halfway && (0.005..0.995).contains(&sim.transform_morph_eased());
         let own = sim.craft().filter(|_| halfway);
         for c in crafts.iter().filter(|c| Some(c.craft) != own) {
@@ -1103,14 +1104,14 @@ impl GpuScatterSystem {
                         sim.vehicle.wheel_spin_rad,
                     );
                     push_actor_instance_full(
-                        &mut self.actor_scratch[ActorKind::PlayerBuggy as usize],
+                        &mut self.actor_scratch[car as usize],
                         buggy_pos.sub(sim.origin),
                         1.0,
                         fwd,
                         brake_glow,
                         up,
                         morph_pack,
-                        [0.92, 0.18, 0.16], // vibrant rally crimson-red!
+                        car_paint,
                         wheel_pack,
                     );
                 }
@@ -1141,9 +1142,17 @@ impl GpuScatterSystem {
         }
     }
 
+    /// The car, or the rover on the Moon.
+    fn car(sim: &FlightSim) -> (ActorKind, [f32; 3]) {
+        if sim.on_moon { (ActorKind::PlayerRover, [0.94, 0.42, 0.10]) } else { (ActorKind::PlayerBuggy, [0.92, 0.18, 0.16]) }
+    }
+
     fn push_craft(&mut self, sim: &FlightSim, c: &Shown) {
         let (kind, number, tint) = match c.craft {
-            Craft::Buggy => (ActorKind::PlayerBuggy, 1.0, [0.92, 0.18, 0.16]),
+            Craft::Buggy => {
+                let (kind, paint) = Self::car(sim);
+                (kind, 1.0, paint)
+            }
             Craft::Plane => (ActorKind::PlayerAirplane, 2.0, [0.14, 0.48, 0.96]),
             Craft::Ship => (ActorKind::PlayerShip, 3.0, [0.05, 0.22, 0.46]),
             Craft::Sub => (ActorKind::PlayerSub, 4.0, [0.96, 0.66, 0.08]),
