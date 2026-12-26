@@ -55,7 +55,10 @@ async function boot() {
   await init({ module_or_path: fetchWasm(wasmUrl, 4_800_000, (part) => loading.at('data', part)) });
 
   const forceForwardZ = params.get('revz') === '0';
-  let quality = isTouchDevice ? 0 : 1;
+  // `quality=low`, `standard` or `high`, or their numbers
+  const wished = (params.get('quality') ?? '').toLowerCase();
+  const level = Math.max(['low', 'standard', 'high'].indexOf(wished), ['0', '1', '2'].indexOf(wished));
+  let quality = level >= 0 ? level : isTouchDevice ? 0 : 1;
   // Automatic resolution: fraction of the quality preset's pixel size per axis
   const SCALES = [1, 0.86, 0.74, 0.62];
   let scaleStep = isTouchDevice ? 1 : 0;
@@ -80,6 +83,7 @@ async function boot() {
   await loading.before('plan');
   const rehearse = () => {
     const e = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
+    if (level >= 0) e.set_quality(quality);
     for (let i = 0; i < 8; i++) e.step_and_render(1 / 60);
     e.free();
   };
@@ -95,6 +99,7 @@ async function boot() {
   if (why && params.get('ahead') !== '0') await compileAhead(canvas, rehearse, compiled);
   await loading.before('engine');
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
+  if (level >= 0) engine.set_quality(quality);
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
   if (params.get('tree') === 'old') engine.simple_trees();

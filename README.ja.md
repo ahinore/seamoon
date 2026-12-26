@@ -4,6 +4,8 @@
 
 🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 1630 KB）
 
+✨ **[高画質モードで遊ぶ → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)**（近くの木・草・石・サンゴをガウシアンスプラッティングで描きます。WebGPU対応のブラウザと、性能の高いPC向け。WebGPUが使えない場合は通常の描画になります）
+
 [![SEAMOON 紹介動画（音なし・早回し）](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
 **[▶ 紹介動画を見る（1分6秒・1080p・音楽つき）](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** ・ [月への全自動飛行の動画（40秒）](docs/seamoon-demo.mp4) ・ [English README](README.md)
@@ -153,6 +155,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `?mode=ship` / `?mode=sub` / `?mode=space` | 船・潜水艦・宇宙船で開始（船と潜水艦は海の近くを `lat` / `lon` で指定） |
 | `?mode=walk` | 徒歩モードで開始（空中なら落下して着地） |
 | `?details=1` | 詳しい数値を表示して開始 |
+| `?quality=high` | 画質を指定して開く（`low` 軽い・`standard` 標準・`high` 高い） |
+| `?gpu=1` | WebGPUで描く（試験中）。近くの木・草・石・サンゴなどがガウシアンスプラッティングになります（画質「軽い」を除く）。`?gpu=1&quality=high` のように組み合わせられます |
 | `?moon=1` | 明るい月面（地球が正面中央に見える位置）から直接スタート |
 | `?station=0` | 宇宙ステーションの手前から開始（`0` は軌道ターミナル、`0`〜`51`。`&mode=cruise` で飛行機に搭乗） |
 | `?mooncity=0` | 月面都市の上空から開始（`0`〜`25`） |
@@ -310,12 +314,6 @@ cargo test -p seamoon-core --release
 | Jimenez のブルーム、Karis の重み付け、AgX | 参照した箇所の記録なし | 光のにじみと色調の変換 | `shaders.rs` |
 | `lightweightvk_ai`（入手先とライセンスは未確認） | コード中のコメントに `codeGrassFS`、`codeCloudCompute`、`codeBloomCompute` の名前あり | 草のシェーダー（移植と記載）、雲の多重散乱の近似、ブルーム、草原の風 | `shaders.rs` |
 
-### 今後の候補（未実装）
-
-| 資料 | 確認した範囲 | 使う予定 |
-|---|---|---|
-| [mote](https://github.com/3merillon/mote)、[StochasticSplats](https://arxiv.org/abs/2503.24366) | moteは上の表のとおり、StochasticSplatsは検索結果の要約 | ガウシアンスプラッティングの試作 |
-
 詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) にあります。
 
 ---
@@ -323,3 +321,46 @@ cargo test -p seamoon-core --release
 ## ライセンス
 
 [MIT](LICENSE)
+
+---
+
+## 参考URL一覧
+
+どこまで読み、何に使ったかは「[参考資料と実装箇所](#参考資料と実装箇所)」にあります。
+
+### 実装の参考にしたもの
+
+- **ガウシアンスプラッティング**
+  - mote: <https://github.com/3merillon/mote>
+- **波**
+  - web-ocean: <https://github.com/noniv/web-ocean>
+  - GodotOceanWaves: <https://github.com/sebbasim/GodotOceanWaves>
+  - Arc Blanc: <https://arxiv.org/abs/2503.03326>
+- **水流**
+  - Chentanez & Müller 2010: <https://matthias-research.github.io/pages/publications/hfFluid.pdf>
+  - Yu et al. 2009: <https://artis.inrialpes.fr/Publications/2009/YNBH09/>
+- **木**
+  - Runions et al. 2007: <https://algorithmicbotany.org/papers/colonization.egwnp2007.html>
+  - Habel et al. 2009: <https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/>
+- **雲**
+  - Neural Shaders, Explained With Clouds: <https://charlesgrassi.dev/blog/neural-volumetric-clouds/>
+  - Stormscapes 2020: <https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/>
+- **大気**
+  - Hillaire 2020: <https://sebh.github.io/publications/egsr2020.pdf>
+- **後処理**
+  - AMD FidelityFX FSR: <https://github.com/GPUOpen-Effects/FidelityFX-FSR>
+- **WebGPUの対応状況**
+  - gpuweb Implementation Status: <https://github.com/gpuweb/gpuweb/wiki/Implementation-Status>
+
+### 調査で見つけたが、実装には使っていないもの
+
+- **ガウシアンスプラッティング**
+  - StochasticSplats: <https://arxiv.org/abs/2503.24366>
+  - Mesh2Splat: <https://radiancefields.com/mesh2splat-instant-3d-mesh-conversion-to-3d-gaussian-splatting>
+  - WebSplatter: <https://websplatter.github.io/>
+  - Gaussian-Splat-Lite: <https://github.com/WilliamLiu-1997/Gaussian-Splat-Lite>
+  - splatworld: <https://github.com/apoage/splatworld>
+- **水流**
+  - Procedural Riverscapes 2019: <https://diglib.eg.org/handle/10.1111/cgf13814?show=full>
+- **雲**
+  - Nubis Cubed 2023: <https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf>

@@ -4,6 +4,8 @@
 
 🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1630 KB to load)
 
+✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (trees, grass, stones and corals close by are drawn with Gaussian splatting; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
+
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
 **[▶ Watch the trailer (1:06, 1080p, with music)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** · [Automatic voyage to the Moon (0:40)](docs/seamoon-demo.mp4) · [日本語版 README](README.ja.md)
@@ -153,6 +155,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=ship` / `?mode=sub` / `?mode=space` | Start in the ship, submarine or spaceship (for the first two give `lat` / `lon` near the sea) |
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
+| `?quality=high` | Open with this picture quality (`low`, `standard` or `high`) |
+| `?gpu=1` | Render with WebGPU (on trial): trees, grass, stones and corals close by become Gaussian splats, except at `low`. Can be combined, as in `?gpu=1&quality=high` |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
 | `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`51`; add `&mode=cruise` to fly the aircraft) |
 | `?mooncity=0` | Start above a Moon city (`0`–`25`) |
@@ -311,12 +315,6 @@ cargo test -p seamoon-core --release
 | Jimenez bloom, Karis weighting, AgX | No record of the parts consulted | Bloom and tone mapping | `shaders.rs` |
 | `lightweightvk_ai` (origin and license not confirmed) | Code comments name `codeGrassFS`, `codeCloudCompute` and `codeBloomCompute` | Grass shader (marked as ported), approximation of multiple scattering in clouds, bloom, wind over meadows | `shaders.rs` |
 
-### Candidates, not implemented yet
-
-| Source | What was consulted | Intended use |
-|---|---|---|
-| [mote](https://github.com/3merillon/mote), [StochasticSplats](https://arxiv.org/abs/2503.24366) | mote as above, StochasticSplats from a search summary | Gaussian splatting prototype |
-
 The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) (Japanese).
 
 ---
@@ -324,3 +322,46 @@ The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) 
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## List of Reference URLs
+
+How much of each was read, and what it was used for, is under [References and Where They Are Used](#references-and-where-they-are-used).
+
+### Consulted for the implementation
+
+- **Gaussian splatting**
+  - mote: <https://github.com/3merillon/mote>
+- **Waves**
+  - web-ocean: <https://github.com/noniv/web-ocean>
+  - GodotOceanWaves: <https://github.com/sebbasim/GodotOceanWaves>
+  - Arc Blanc: <https://arxiv.org/abs/2503.03326>
+- **Running water**
+  - Chentanez & Müller 2010: <https://matthias-research.github.io/pages/publications/hfFluid.pdf>
+  - Yu et al. 2009: <https://artis.inrialpes.fr/Publications/2009/YNBH09/>
+- **Trees**
+  - Runions et al. 2007: <https://algorithmicbotany.org/papers/colonization.egwnp2007.html>
+  - Habel et al. 2009: <https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/>
+- **Clouds**
+  - Neural Shaders, Explained With Clouds: <https://charlesgrassi.dev/blog/neural-volumetric-clouds/>
+  - Stormscapes 2020: <https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/>
+- **Atmosphere**
+  - Hillaire 2020: <https://sebh.github.io/publications/egsr2020.pdf>
+- **Post-processing**
+  - AMD FidelityFX FSR: <https://github.com/GPUOpen-Effects/FidelityFX-FSR>
+- **WebGPU support**
+  - gpuweb Implementation Status: <https://github.com/gpuweb/gpuweb/wiki/Implementation-Status>
+
+### Found while researching, not used
+
+- **Gaussian splatting**
+  - StochasticSplats: <https://arxiv.org/abs/2503.24366>
+  - Mesh2Splat: <https://radiancefields.com/mesh2splat-instant-3d-mesh-conversion-to-3d-gaussian-splatting>
+  - WebSplatter: <https://websplatter.github.io/>
+  - Gaussian-Splat-Lite: <https://github.com/WilliamLiu-1997/Gaussian-Splat-Lite>
+  - splatworld: <https://github.com/apoage/splatworld>
+- **Running water**
+  - Procedural Riverscapes 2019: <https://diglib.eg.org/handle/10.1111/cgf13814?show=full>
+- **Clouds**
+  - Nubis Cubed 2023: <https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf>
