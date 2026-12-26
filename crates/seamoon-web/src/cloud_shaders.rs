@@ -114,9 +114,9 @@ const float FINE_MEAN = 0.551;
 const mat3 GRAIN_TURN = mat3(3.0, -4.0, 0.0, 4.0, 3.0, 0.0, 0.0, 0.0, 5.0);
 const mat3 FINE_TURN = mat3(1.0, 2.0, 2.0, 2.0, 1.0, -2.0, 2.0, -2.0, 1.0);
 
-// The box is bent a little, so that its cells do not show
+// The box is bent a little, so that its cells do not show. How it is bent must not change with time: whole clouds would writhe
 vec3 bent(vec3 at) {
-  vec2 b = textureLod(uCloudGrain, vec3(at.y, at.z * 1.1 - uAirInfo.z, at.x) / BEND_KM, 0.0).rg - 0.5;
+  vec2 b = textureLod(uCloudGrain, vec3(at.y, at.z * 1.1, at.x) / BEND_KM, 0.0).rg - 0.5;
   return at + vec3(b * 0.9, b.x * 0.35 * smoothstep(CLOUD_LOW, CLOUD_LOW + 0.55, at.z));
 }
 
@@ -170,7 +170,7 @@ void main() {
     // Along the ray the box coordinates run straight; only the height bends
     vec2 at0 = airPlace(ro), dir = vec2(dot(rd, uAirX.xyz), dot(rd, uAirZ.xyz));
     vec3 lean = vec3(dot(sunDir, uAirX.xyz), dot(sunDir, uAirZ.xyz), 0.0);
-    float t = t0, last = 0.0;
+    float t = t0, rnd = jit;
     float grow = 1.0 / uMarch.x, since = 1.0, spent = 0.0;
     vec3 S = vec3(0.0);
     t += jit * max(0.05, t0 * 0.012);
@@ -184,13 +184,17 @@ void main() {
       float w = airWet(dir * t);
       vec3 off = bent(at) - at;
       float s = airSurplus(at + off, 0.0) + w;
+      // Strides through clear air are short enough not to leap over a bulge or a shred, and of uneven length: what they
+      // miss would otherwise be missed in every frame alike, and come and go as the eye moves
+      rnd = fract(rnd + 0.61803399);
+      float uneven = 0.6 + 0.8 * rnd, away = smoothstep(10.0, 30.0, t);
       // Too dry for billows. A look at clear air costs little, and must not use up
       // the steps for clouds behind it
-      if (s < -0.34) { t += max(unit * 2.2, min((-s - 0.22) * 1.2, max(1.0, t * 0.025))); spent += 0.3; continue; }
+      if (s < -0.34) { t += max(unit, min((-s - 0.24) * mix(0.7, 1.2, away), max(1.0, t * 0.025))) * uneven; spent += 0.15; continue; }
       spent += 1.0;
       s = billows(s, at, off, min(t * 0.02, 1.6), fine);
       float ext = airThick(s, h);
-      if (ext <= 0.0) { t += max(unit * 1.4, min(-s * 0.45, 0.30)); spent -= 0.6; continue; }
+      if (ext <= 0.0) { t += max(unit * 0.9, min(-s * mix(0.25, 0.45, away), 0.25)) * uneven; spent -= 0.7; continue; }
       float dt = unit * mix(1.5, 0.8, trans);
       lean.z = dot(p / r, sunDir);
       // The eye takes sunlit clouds for brighter than they are

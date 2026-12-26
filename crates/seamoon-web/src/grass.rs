@@ -7,6 +7,7 @@
 //!   with guaranteed non-truncating capacity so ZERO bands or directions ever drop out!
 
 use seamoon_core::math::{smoothstep, DVec3};
+use seamoon_core::biome::{site, Biome};
 use seamoon_core::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, R_EARTH};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
 use crate::towns::Towns;
@@ -65,10 +66,18 @@ struct EcoCell {
     /// Before roads shaped it.
     raw: f64,
     moist: f32,
+    /// What kind of undergrowth, for patches of splats, and how much of it.
+    biome: Option<Biome>,
+    cover: f32,
+    /// Water that stands or runs here, 0..1.
+    river: f32,
+    wood: f32,
     lush: f32,
     flower_ok: f32,
     /// A road or railway may cross here.
     by_road: bool,
+    /// What is known already: 1 the height, 2 the grass, 4 the kind of country.
+    known: u8,
 }
 
 pub struct GpuGrassField {
@@ -101,9 +110,118 @@ pub struct GpuGrassField {
     /// Cells whose roads the grid knows.
     eco_cells: u32,
     scratch: Vec<f32>,
+    /// Round patches of undergrowth for `gpu_splats.rs`, if they are wanted: place and share of it that grows, the way up and
+    /// turn, then seed, moisture, 1 for flowers, 1 for the floor of a forest.
+    pub patches: Option<Vec<[f32; 12]>>,
+    /// Spots of patches that running water covers, asked once.
+    wet: std::collections::HashMap<(i32, i32), bool>,
+    /// Grows with every new choice.
+    pub builds: u32,
+}
+
+/// Patches are this far apart, and this wide.
+const PATCH_STEP: f64 = 1.65;
+pub const PATCH: f32 = 2.0;
+/// Undergrowth goes over into tufts between these distances.
+pub const PATCH_BAND: [f32; 2] = [46.0, 72.0];
+
+/// What a patch of undergrowth is like in a country: the share of it that grows, height, dryness (0 is dry), colour of leaves or of
+/// what has fallen (as `lowLight` numbers them), whether that covers the ground, and the share of patches in bloom.
+fn undergrowth(b: Biome, wood: f64) -> Option<(f64, f64, f64, u32, f64, f64)> {
+    let deep = smoothstep(0.15, 0.55, wood);
+    Some(match b {
+        Biome::Rainforest => (0.95, 1.25, 1.0, 1, 0.45 + 0.4 * deep, 0.0),
+        Biome::Savanna => (0.85, 1.45, 0.2, 5, 0.0, 0.0),
+        Biome::Steppe => (0.75, 1.05, 0.1, 5, 0.0, 0.03),
+        Biome::Badlands => (0.16, 0.8, 0.0, 5, 0.0, 0.0),
+        Biome::Woods => (0.95, 1.0, 0.8, 1, 0.15 + 0.7 * deep, 0.12),
+        Biome::Bamboo => (0.9, 0.9, 0.7, 2, 0.45 + 0.4 * deep, 0.0),
+        Biome::Blossom => (0.95, 0.9, 0.75, 3, 0.25 + 0.5 * deep, 0.30),
+        Biome::Autumn => (0.95, 1.0, 0.65, 0, 0.30 + 0.6 * deep, 0.06),
+        Biome::Taiga => (0.9, 0.85, 0.5, 4, 0.35 + 0.5 * deep, 0.02),
+        Biome::Tundra => (0.6, 0.55, 0.2, 7, 0.0, 0.10),
+        Biome::Alpine => (0.7, 0.65, 0.5, 0, 0.0, 0.40),
+        Biome::Marsh => (0.95, 1.35, 0.8, 1, 0.0, 0.08),
+        Biome::Mangrove => (0.35, 0.8, 0.7, 1, 0.3, 0.0),
+        Biome::Oasis => (0.75, 1.1, 0.7, 2, 0.1, 0.15),
+        Biome::Meadow | Biome::LakeShore => (0.95, 1.1, 0.8, 1, 0.5 * deep, 0.30),
+        _ => return None,
+    })
+}
+
+/// Do herbs grow right down to the water here?
+fn wet_feet(b: Biome) -> bool {
+    matches!(b, Biome::Marsh | Biome::LakeShore | Biome::Oasis)
 }
 
 impl GpuGrassField {
+    /// Round patches of undergrowth that overlap, each of the country it lies in.
+    fn lay_patches(&mut self, cam_x: f64, cam_z: f64, origin: DVec3, scatter: &crate::gpu_scatter::GpuScatterSystem, towns: &Towns) {
+        let Some(patches) = self.patches.as_mut() else { return };
+        let (g_dim, grid_step, max_g) = (self.eco_dim, self.eco_step, (self.eco_dim - 2) as f64);
+        let anchor_pt = self.anchor_dir.scale(R_EARTH);
+        if self.wet.len() > 60_000 {
+            self.wet.clear();
+        }
+        let r_max = PATCH_BAND[1] as f64 + 6.0;
+        let range = |c: f64| ((c - r_max) / PATCH_STEP).floor() as i32..=((c + r_max) / PATCH_STEP).ceil() as i32;
+        for iz in range(cam_z) {
+            for ix in range(cam_x) {
+                let rnd = |k: u32| g_hash2(ix, iz, 907 + k * 17);
+                let (wx, wz) = ((ix as f64 + 0.5 + (rnd(0) - 0.5) * 0.8) * PATCH_STEP, (iz as f64 + 0.5 + (rnd(1) - 0.5) * 0.8) * PATCH_STEP);
+                if (wx - cam_x).hypot(wz - cam_z) > r_max {
+                    continue;
+                }
+                let fx = ((wx - self.eco_origin_x) / grid_step).clamp(1.0, max_g - 0.001);
+                let fz = ((wz - self.eco_origin_z) / grid_step).clamp(1.0, max_g - 0.001);
+                let (ux, uz) = (fx.floor() as usize, fz.floor() as usize);
+                let (tx, tz) = (fx - ux as f64, fz - uz as f64);
+                let c = [uz * g_dim + ux, uz * g_dim + ux + 1, (uz + 1) * g_dim + ux, (uz + 1) * g_dim + ux + 1].map(|i| self.eco_grid[i]);
+                let w = [(1.0 - tx) * (1.0 - tz), tx * (1.0 - tz), (1.0 - tx) * tz, tx * tz];
+                let mix = |f: &dyn Fn(&EcoCell) -> f64| c.iter().zip(w).map(|(c, w)| f(c) * w).sum::<f64>();
+                // Countries go over into each other patch by patch
+                let pick = c[(tx > rnd(7)) as usize + 2 * (tz > rnd(8)) as usize];
+                let Some((full, tall, wet, hue, floor, bloom)) = pick.biome.and_then(|b| undergrowth(b, mix(&|c| c.wood as f64))) else { continue };
+                let cover = mix(&|c| if c.biome.is_some() { c.cover as f64 } else { 0.0 });
+                if cover < 0.1 + 0.6 * rnd(9) {
+                    continue;
+                }
+                // Along still water it grows down to the edge, not beyond
+                if mix(&|c| c.river as f64) > 0.22 + 0.12 * rnd(11) {
+                    continue;
+                }
+                let d = anchor_pt.add(self.anchor_east.scale(wx)).add(self.anchor_north.scale(wz)).normalize();
+                if *self.wet.entry((ix, iz)).or_insert_with(|| seamoon_core::rivers::running(d) || towns.built(d)) {
+                    continue;
+                }
+                let mut h = mix(&|c| c.h);
+                if c.iter().any(|c| c.by_road) {
+                    let (ground, kerb) = scatter.ground_by_road(d, mix(&|c| c.raw));
+                    if kerb < 1.5 {
+                        continue;
+                    }
+                    h = ground;
+                }
+                let (sx, sz) = ((c[1].h - c[0].h) * (1.0 - tz) + (c[3].h - c[2].h) * tz, (c[2].h - c[0].h) * (1.0 - tx) + (c[3].h - c[1].h) * tx);
+                let n = d.sub(self.anchor_east.scale(sx / grid_step)).sub(self.anchor_north.scale(sz / grid_step)).normalize().to_f32();
+                let p = d.scale(R_EARTH + h).sub(origin).to_f32();
+                // Dense and thin spots in turn
+                let swell = (wx * 0.31 + (wz * 0.17).sin() * 2.0).sin() * (wz * 0.27 + (wx * 0.13).sin() * 2.0).sin();
+                let share = (full * cover * (0.80 + 0.35 * swell) * (0.75 + 0.45 * rnd(2))).clamp(0.05, 1.0);
+                let wood = rnd(3) < floor;
+                let bloom = !wood && ((wx * 0.14).sin() * (wz * 0.13).cos() + 1.0) * 0.35 + 0.3 * rnd(4) < bloom;
+                // Meadows are green where it rains and yellowish towards the steppe, as the ground is
+                let open = matches!(pick.biome, Some(Biome::Meadow)) as u8 as f64;
+                let rain = mix(&|c| c.moist as f64);
+                let moist = (wet - 0.32 * open + (0.45 + 1.4 * open) * rain + 0.15 * swell).clamp(0.0, 1.0);
+                // In bloom a patch has flowers of one colour, else its number is that of its leaves
+                let hue = if bloom { (rnd(4) * 97.0).fract() * 4.999 } else { hue as f64 };
+                let tall = tall * (0.85 + 0.3 * rnd(10));
+                patches.push([p[0], p[1], p[2], share as f32, n[0], n[1], n[2], (rnd(5) * std::f64::consts::TAU) as f32, (hue.floor() + rnd(6) * 0.999) as f32, moist as f32, (if bloom { 1.0 + tall } else { -1.0 - tall }) as f32, wood as u8 as f32]);
+            }
+        }
+    }
+
     pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
         let (verts, indices) = build_grass_tuft_mesh();
         let vao = gl.create_vertex_array().ok_or("create_vertex_array grass failed")?;
@@ -159,6 +277,9 @@ impl GpuGrassField {
             eco_towns: 0,
             eco_cells: 0,
             scratch: Vec::with_capacity(14000 * 8),
+            patches: None,
+            builds: 0,
+            wet: Default::default(),
         })
     }
 
@@ -174,6 +295,10 @@ impl GpuGrassField {
         scatter: &crate::gpu_scatter::GpuScatterSystem,
     ) {
         if on_moon || agl_m > 125.0 || agl_m < -2.0 {
+            if self.has_built {
+                self.patches.iter_mut().for_each(|p| p.clear());
+                self.builds += 1;
+            }
             self.inst_count = 0;
             self.has_built = false;
             self.has_eco = false;
@@ -185,6 +310,7 @@ impl GpuGrassField {
         // Tangent-plane re-anchoring every 900m (d is re-normalized to exact sphere!) -> zero grid shifts while driving!
         if !self.has_built || anchor_dist > 900.0 {
             self.anchor_dir = cam_dir;
+            self.wet.clear();
             let ref_a = if cam_dir.y.abs() < 0.92 {
                 DVec3::new(0.0, 1.0, 0.0)
             } else {
@@ -210,7 +336,9 @@ impl GpuGrassField {
         self.last_build_cam = cam_abs;
         self.last_origin = origin;
         self.has_built = true;
+        self.builds += 1;
         self.scratch.clear();
+        self.patches.iter_mut().for_each(|p| p.clear());
 
         // 4 NESTED (additive, 0..r_max) density layers with guaranteed >= +6m fade buffer (> 4.0m rebuild stride)!
         // Every tuft enters the GPU buffer while 100% invisible and fades in smoothly across staggered radii
@@ -284,8 +412,14 @@ impl GpuGrassField {
         let need_eco = !self.has_eco || self.eco_towns != towns.revision || self.eco_cells != known || eco_moved > 42.0 || (self.eco_step - grid_step).abs() > 0.1;
 
         if need_eco {
+            // Cells that were known before are taken over: only a rim is new when one moves on
+            let keep = self.has_eco && self.eco_towns == towns.revision && self.eco_cells == known && (self.eco_step - grid_step).abs() < 1e-9;
+            let old = (std::mem::take(&mut self.eco_grid), self.eco_dim as i32, (self.eco_origin_x / grid_step).round() as i32, (self.eco_origin_z / grid_step).round() as i32);
             self.last_eco_cam = cam_abs;
             self.has_eco = true;
+            if self.eco_towns != towns.revision {
+                self.wet.clear();
+            }
             self.eco_towns = towns.revision;
             self.eco_cells = known;
             self.eco_step = grid_step;
@@ -299,6 +433,16 @@ impl GpuGrassField {
             self.eco_dim = g_dim;
             self.eco_grid.clear();
             self.eco_grid.resize(g_dim * g_dim, EcoCell::default());
+            if keep {
+                for gz in 0..g_dim as i32 {
+                    for gx in 0..g_dim as i32 {
+                        let (x, z) = (gx + gx0 - old.2, gz + gz0 - old.3);
+                        if x >= 0 && z >= 0 && x < old.1 && z < old.1 {
+                            self.eco_grid[gz as usize * g_dim + gx as usize] = old.0[(z * old.1 + x) as usize];
+                        }
+                    }
+                }
+            }
             let circle_pad2 = (eco_r + grid_step * 2.2) * (eco_r + grid_step * 2.2);
 
             // Pass 1a: Heights & moisture (only inside the circular footprint!)
@@ -317,10 +461,14 @@ impl GpuGrassField {
                         .add(self.anchor_east.scale(wx))
                         .add(self.anchor_north.scale(wz));
                     let d = p_surf.normalize();
+                    if self.eco_grid[gz * g_dim + gx].known & 1 != 0 {
+                        dirs.push(d);
+                        continue;
+                    }
                     let raw = terrain_height(d.x, d.y, d.z, seamoon_core::road_bed::FINE_M);
                     let (h, kerb) = scatter.ground_by_road(d, raw);
                     let moist = if h >= 3.0 && !seamoon_core::ruins::covered_if_known(d) { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
-                    self.eco_grid[gz * g_dim + gx] = EcoCell { h, raw, moist, lush: 0.0, flower_ok: 0.0, by_road: kerb < 30.0 };
+                    self.eco_grid[gz * g_dim + gx] = EcoCell { h, raw, moist, biome: None, cover: 0.0, river: 0.0, wood: 0.0, lush: 0.0, flower_ok: 0.0, by_road: kerb < 30.0, known: 1 };
                     dirs.push(d);
                 }
             }
@@ -340,6 +488,25 @@ impl GpuGrassField {
                     let idx = gz * g_dim + gx;
                     let h = self.eco_grid[idx].h;
                     let moist = self.eco_grid[idx].moist as f64;
+                    if self.patches.is_some() && self.eco_grid[idx].known & 4 == 0 && h > 1.2 && moist > -0.99 && dx * dx + dz * dz < 132.0 * 132.0 {
+                        let slope = ((self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * grid_step)).hypot((self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * grid_step));
+                        let d = dirs[idx];
+                        if slope < 0.6 && !towns.built(d) && !towns.tended(d) {
+                            let s = site(d, h, slope);
+                            let snow = seamoon_core::terrain::snow_line(d.y, h, moist);
+                            let cell = &mut self.eco_grid[idx];
+                            cell.known |= 4;
+                            cell.biome = Some(s.biome());
+                            cell.wood = s.forest as f32;
+                            cell.river = s.river as f32;
+                            cell.cover = ((1.0 - smoothstep(0.38, 0.60, slope)) * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 }) * (1.0 - smoothstep(0.1, 0.2, s.canyon)) * (1.0 - smoothstep(snow - 230.0, snow - 60.0, h))) as f32;
+                        }
+                    }
+                    if self.eco_grid[idx].known & 2 != 0 {
+                        any_grass |= self.eco_grid[idx].lush >= 0.28;
+                        continue;
+                    }
+                    self.eco_grid[idx].known |= 2;
                     if h < 19.5 || moist < -0.14 {
                         continue;
                     }
@@ -396,6 +563,9 @@ impl GpuGrassField {
             }
             self.eco_has_grass = any_grass;
         }
+
+        // These know from `built` where towns stand, and need not keep out of a whole city
+        self.lay_patches(cam_x, cam_z, origin, scatter, towns);
 
         // Fast bypass when driving inside a city, desert, snowfield, or over ocean!
         if !self.eco_has_grass || bare == 0.0 {

@@ -450,7 +450,7 @@ fn light(@builtin(global_invocation_id) id: vec3u) {
       let q = F.eye.xyz + ray * z - p.at.xyz;
       let round = atan2(q.x, q.z) * 4.0;
       let rough = noise(vec2f(round * 2.0 + noise(q.xy * 3.0) * 1.5, q.y * 2.6)) * 0.65 + noise(vec2f(round * 7.0, q.y * 11.0)) * 0.35;
-      albedo = barkOf(p.kind.y, p.turn.z, mix(s.shade, rough * 1.15, 0.72 * (1.0 - smoothstep(12.0, 45.0, z))), low);
+      albedo = barkOf(p.kind.y, p.turn.z, mix(0.55, rough * 1.15, 0.72 * (1.0 - smoothstep(12.0, 45.0, z))), low);
       open = s.open * (0.45 + 0.5 * low);
       gloss = 0.03;
     } else if (s.kind == 2u) {

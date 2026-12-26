@@ -580,6 +580,21 @@ impl FlightSim {
         self.sync_world_sun_from_local();
     }
 
+    /// The same on the Moon, `agl_m` above its ground.
+    pub fn teleport_moon(&mut self, lat_deg: f64, lon_deg: f64, agl_m: f64, hdg_deg: f64, pitch_deg: f64) {
+        let ((sa, ca), (so, co)) = (lat_deg.to_radians().sin_cos(), lon_deg.to_radians().sin_cos());
+        let up = DVec3::new(ca * co, sa, ca * so);
+        self.cam_abs = self.moon_center.add(up.scale(R_MOON + moon_height(up.x, up.y, up.z, 0.0) + agl_m.max(1.0)));
+        self.origin = self.cam_abs;
+        self.mode = FlightMode::Free;
+        self.voyage = None;
+        let (east, north) = crate::settlement::hub_frame(up);
+        let ((sh, ch), (sp, cp)) = (hdg_deg.to_radians().sin_cos(), pitch_deg.to_radians().sin_cos());
+        self.look_along(north.scale(ch * cp).add(east.scale(sh * cp)).add(up.scale(sp)), up);
+        self.refresh_altitude();
+        self.sync_world_sun_from_local();
+    }
+
     pub fn look_along(&mut self, fwd: DVec3, up_hint: DVec3) {
         let f = fwd.normalize();
         let mut r = f.cross(up_hint);

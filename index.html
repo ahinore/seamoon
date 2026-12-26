@@ -152,6 +152,18 @@
     .act-btn.pressed { background: var(--on); border-color: var(--on); color: var(--on-text); }
     body[data-mode="4"] #act-down, body[data-mode="6"] #act-down, body:not([data-mode="0"]):not([data-mode="7"]):not([data-mode="8"]) #act-speed, body[data-mode="2"] .roll, body[data-mode="4"] .roll, body[data-mode="6"] .roll, body[data-mode="7"] .roll { display: none; }
     body[data-mode="3"] #touch-ui, body[data-mode="5"] #touch-ui { display: none; }
+    #loading {
+      position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+      background: radial-gradient(120% 90% at 50% 110%, #12355f 0%, #071327 45%, #02050b 80%); transition: opacity 0.8s ease;
+    }
+    #loading.gone { opacity: 0; pointer-events: none; }
+    #loading h1 { font-size: 30px; font-weight: 300; letter-spacing: 0.42em; margin-right: -0.42em; }
+    #loading-track { position: relative; width: min(420px, 74vw); height: 4px; border-radius: 2px; background: rgba(160, 200, 255, 0.16); overflow: hidden; }
+    #loading-bar { position: absolute; inset: 0; background: #8fc7ff; transform: scaleX(0); transform-origin: left; transition: transform 0.25s ease-out; }
+    /* Runs on even while the page itself is busy */
+    #loading-track::after { content: ''; position: absolute; inset: 0; width: 40%; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent); animation: glide 1.5s linear infinite; will-change: transform; }
+    @keyframes glide { from { transform: translateX(-110%); } to { transform: translateX(270%); } }
+    #loading-text { font-size: 13px; color: var(--soft); min-height: 1.5em; font-variant-numeric: tabular-nums; text-align: center; padding: 0 16px; }
     #err-banner {
       display: none; position: fixed; inset: 20px; z-index: 99;
       background: rgba(40, 8, 12, 0.92); border: 1px solid #ff6b6b; border-radius: 12px;
@@ -163,6 +175,11 @@
 </head>
 <body>
   <canvas id="gl-canvas"></canvas>
+  <div id="loading" role="progressbar" aria-label="読み込み" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <h1>SEAMOON</h1>
+    <div id="loading-track"><div id="loading-bar"></div></div>
+    <div id="loading-text">読み込んでいます</div>
+  </div>
   <div id="hud">Rust + WASM + WebGL2 起動中...</div>
   <div id="marker"></div>
   <div id="ruin-marker"></div>

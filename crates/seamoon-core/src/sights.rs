@@ -25,7 +25,7 @@ const fn s(realm: usize, name: &'static str, what: &'static str, biome: Biome, l
     Sight { name, what, realm, biome, lat, lon, high, heading, pitch }
 }
 
-pub const SIGHTS: [Sight; 40] = [
+pub const SIGHTS: [Sight; 46] = [
     s(0, "金の砂の海", "砂丘", Biome::Dunes, 33.756, 131.991, 30.0, 192.0, -8.0),
     s(0, "風紋の谷", "砂丘", Biome::Dunes, 28.492, 139.518, 26.0, 108.0, -8.0),
     s(0, "赤い石門の荒野", "奇岩とサボテン", Biome::Badlands, 38.348, 104.598, 7.0, 40.0, -3.0),
@@ -66,6 +66,12 @@ pub const SIGHTS: [Sight; 40] = [
     s(5, "黒い煙突の深淵", "熱水噴出孔", Biome::Vents, -10.737, -126.891, 9.0, 40.0, -8.0),
     s(5, "地の熱の谷", "熱水噴出孔", Biome::Vents, -24.954, 67.051, 9.0, 200.0, -8.0),
     s(5, "光る闇の平原", "深海", Biome::Abyss, 85.311, -161.284, 6.0, 40.0, -10.0),
+    s(2, "桜の入り江", "リアス海岸", Biome::Woods, 45.7368, 70.2278, 66.0, 180.0, -10.0),
+    s(2, "錦の入り江", "リアス海岸", Biome::Autumn, 38.4830, -75.9901, 67.0, 240.0, -11.0),
+    s(2, "石壁の峡湾", "フィヨルド", Biome::Meadow, 58.7023, -18.5153, 90.0, 0.0, -10.0),
+    s(2, "千の島の海", "多島海", Biome::Rainforest, 12.8744, 37.4958, 67.0, 30.0, -10.0),
+    s(1, "うねる大河の密林", "大河の密林", Biome::Rainforest, -11.7089, -156.0389, 120.0, 103.0, -16.0),
+    s(1, "百合の眠る古い川", "大河の密林", Biome::Rainforest, -11.9385, -168.9251, 7.0, 315.0, -6.0),
 ];
 
 impl Sight {
@@ -100,6 +106,9 @@ mod tests {
             let wonder = crate::wonders::near(s.dir()).map(|w| w.kind);
             assert_eq!(wonder == Some(crate::wonders::Kind::Canyon), s.what == "大渓谷", "{}", s.name);
             assert_eq!(wonder == Some(crate::wonders::Kind::Falls), s.what == "大瀑布", "{}", s.name);
+            let coast = crate::coasts::near(s.dir()).map(|c| crate::coasts::WHAT[c.kind as usize]);
+            assert_eq!(coast, crate::coasts::WHAT.into_iter().find(|w| *w == s.what), "{}", s.name);
+            assert_eq!(crate::basin::near(s.dir()).is_some(), s.what == crate::basin::WHAT, "{}", s.name);
             assert!((s.realm == 5) == (q.h < 0.0), "{} at {:.0} m", s.name, q.h);
         }
         assert!(bad.is_empty(), "{bad:#?}");

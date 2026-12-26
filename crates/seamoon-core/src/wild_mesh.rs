@@ -172,6 +172,41 @@ impl Shapes {
         self.flat(&top, hi, Move::Still);
     }
 
+    /// Broken rock of the Moon, a little smaller than its splats so that it throws their shadow and not one on them.
+    fn crag(&mut self, b: &crate::splat_things::Block, n: usize, rows: usize, lo: Rgb, hi: Rgb) {
+        let at = |i: usize, j: usize| -> P {
+            let (sy, cy) = ((j as f32 / rows as f32 - 0.5) * 3.0).sin_cos();
+            let (s, k) = ((i % n) as f32 / n as f32 * TAU).sin_cos();
+            let p = |t: f32| [b.c[0] + k * cy * b.r[0] * t, b.c[1] + sy * b.r[1] * t, b.c[2] + s * cy * b.r[2] * t];
+            let (mut a, mut z) = (0.2f32, 1.4f32);
+            for _ in 0..9 {
+                let m = (a + z) * 0.5;
+                if crate::splat_things::crag(p(m), b) < 0.0 { a = m } else { z = m }
+            }
+            p(a * 0.94)
+        };
+        for j in 0..rows {
+            for i in 0..n {
+                let (a, b1, d, e) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+                let mid = mul(add(add(a, b1), add(d, e)), 0.25);
+                for t in [[a, b1, d], [a, d, e]] {
+                    let mut nn = unit(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+                    let out = sub(mid, b.c);
+                    if nn[0] * out[0] + nn[1] * out[1] + nn[2] * out[2] < 0.0 {
+                        nn = mul(nn, -1.0);
+                    }
+                    let col = mul(mix(lo, hi, 0.45 + 0.55 * nn[1]), b.tone);
+                    let base = self.vert(t[0], nn, col, Move::Still);
+                    self.vert(t[1], nn, col, Move::Still);
+                    self.vert(t[2], nn, col, Move::Still);
+                    self.indices.extend([base, base + 1, base + 2]);
+                }
+            }
+        }
+        let top: Vec<P> = (0..n).map(|i| at(i, rows)).collect();
+        self.flat(&top, mul(hi, b.tone), Move::Still);
+    }
+
     /// Arching leaf from `p` towards `yaw`: rises by `rise` and hangs by `droop` at the tip.
     #[allow(clippy::too_many_arguments)]
     fn leaf(&mut self, p: P, yaw: f32, len: f32, w: f32, rise: f32, droop: f32, c0: Rgb, c1: Rgb, m: Move) {
@@ -251,7 +286,8 @@ kinds!(
         Log, Stump, CottonGrass, AlpineFlower, Heather, Banana, Driftwood, Shell, BeachGrass, Skull, Pebbles,
         Saguaro, Boulder, Hoodoo, Arch, TermiteMound, Basalt, Steam, IceBlock, SeaStack, Iceberg, DeadTree, Crystal,
         BrainCoral, StagCoral, TableCoral, FanCoral, TubeSponge, Anemone, GiantClam, Urchin, Starfish, SeaGrass,
-        SoftCoral, SeaRock, GlowCoral, TubeWorms, SeaPen, GardenEels, Bommie, Kelp, Smoker, Wreck, WhaleBones,
+        SoftCoral, SeaRock, GlowCoral, TubeWorms, SeaPen, GardenEels, Bommie, Kelp, Smoker, Wreck, WhaleBones, Skerry, Litter, Wrack,
+        MoonRock, MoonSlab, MoonRubble, MoonStones,
     }
 );
 
@@ -455,6 +491,12 @@ fn plant(s: &mut Shapes, k: Flora) {
                 s.tube(&[(p(0.03, y), 0.034), (p(0.13, y + 0.02), 0.038), (p(0.18, y + 0.10), 0.040), (p(0.18, t - 0.04), 0.038), (p(0.18, t), 0.022)], 7, c0, c1, Move::Still);
             }
         }
+        MoonRock | MoonSlab | MoonRubble | MoonStones => {
+            for b in crate::splat_things::moon_blocks(k, 0) {
+                let (n, rows) = if b.r[0] > 0.3 { (12, 8) } else if b.r[0] > 0.12 { (8, 5) } else { (6, 3) };
+                s.crag(&b, n, rows, [0.27, 0.265, 0.255], [0.47, 0.46, 0.44]);
+            }
+        }
         Boulder => {
             s.rock([0.0, 0.36, 0.0], [0.62, 0.62, 0.54], 0.18, 3, ROCK, ROCK_HI);
             s.rock([0.55, 0.12, 0.30], [0.28, 0.24, 0.26], 0.2, 7, ROCK, ROCK_HI);
@@ -472,6 +514,14 @@ fn plant(s: &mut Shapes, k: Flora) {
                 let a = i as f32 / 10.0 * std::f32::consts::PI;
                 let q = 0.17 + 0.10 * (a.cos().abs()).powi(2);
                 s.rock([a.cos() * 0.68, a.sin() * 0.82 + 0.02, 0.03 * (i % 3) as f32], [q * 1.05, q, q * 0.95], 0.14, i + 21, RED_ROCK, RED_HI);
+            }
+        }
+        // Fallen leaves and twigs, or weed the sea has thrown up; flat, one unit across
+        Litter | Wrack => {
+            let (c0, c1) = if k == Litter { ([0.20, 0.115, 0.045], [0.40, 0.25, 0.10]) } else { ([0.050, 0.050, 0.022], [0.130, 0.105, 0.040]) };
+            for i in 0..12u32 {
+                let (a, r) = (i as f32 * 2.4, 0.44 * (i as f32 / 12.0).sqrt());
+                s.leaf([a.cos() * r, 0.01, a.sin() * r], a * 3.1, 0.13, 0.07, 0.03, 0.03, c0, c1, Move::Still);
             }
         }
         TermiteMound => {
@@ -712,6 +762,14 @@ fn plant(s: &mut Shapes, k: Flora) {
                     s.rock([x + 0.02 * (j % 2) as f32, h * (t + 0.08), *z], [q, h * 0.14, q * 0.95], 0.24, (i * 9 + j) as u32 + 70, [0.045, 0.042, 0.045], [0.24, 0.17, 0.10]);
                 }
                 s.ball([*x, h * 0.97, *z], [0.035 * h, 0.012, 0.035 * h], 0.0, 1, [0.9, 0.20, 0.03], [1.0, 0.36, 0.06], Move::Glow(1.2));
+            }
+        }
+        // Reef of leaning blades that the tide runs through: one unit high, two wide
+        Skerry => {
+            for i in 0..9u32 {
+                let (x, z) = (-0.72 + 0.18 * i as f32, 0.34 * (rnd(i + 3) - 0.5));
+                let h = (1.0 - (x * 0.95).powi(2)) * (0.42 + 0.34 * rnd(i + 11));
+                s.rock([x, h * 0.22, z], [0.17, h * 0.78, 0.30 + 0.26 * rnd(i + 17)], 0.26, i + 131, [0.095, 0.088, 0.082], [0.330, 0.300, 0.265]);
             }
         }
         // Old steamer on its side: one unit long

@@ -91,10 +91,15 @@ await send('Page.enable');
 
 // Runs in the page: one timer query for each program in each pass
 const PROFILE = `
+// With gpu=1: whole passes for the sum, then every program by itself for the parts. Many frames at once, as a card that waits clocks down; its speed still varies, so compare with the frame rate too
+const onGpu=async(gl,e,z)=>{const go=async(split)=>{let c=null;for(let k=0;k<200;k++){if(k===100)c=gl.measure(split);e.step_and_render(1/60);gl.submit()}await gl.device.queue.onSubmittedWorkDone();await z(300);gl.clock=null;return c.sum};
+const whole=await go(false),parts=await go(true),sum={};let total=0;for(const k in whole)total+=whole[k]/100;for(const k in parts){const l=k==='mips'||k==='clear'?k:(KNOWN.find(x=>x[1].test('fb '+k))??[k.slice(0,60)])[0];sum[l]=(sum[l]??0)+parts[k]/100}return{total,sum,gl:0}};
 const z=ms=>new Promise(r=>setTimeout(r,ms)), e=window.sm;
-const gl=[...document.querySelectorAll('canvas')].map(c=>c.getContext('webgl2')).find(Boolean), X=gl.getExtension('EXT_disjoint_timer_query_webgl2');
-if(!X) return null;
-const KNOWN=[['clouds',/^fb.*gl_VertexID .*\\buDepthTex$/],['terrain',/aBiome.*uTileMorph/],['shadow of the land',/^fb aPos aMorphPos \\| uLightVP/],['grass',/aBlade/],['tone luts',/^fb gl_VertexID \\| $/],['sea',/aDepth/],['sea start',/uSpectrum/],['sea fft',/uStage/],['sea tiles',/uFoam/],['river',/uMid/],['stones',/uBase/],['drops',/aLip/],['trees',/uImpostor/],['buildings',/uBldgLod/],['composite',/uBloomTex/],['taa',/uTaaParams/],['bloom',/uSrcTex/],['present',/uResolvedTex/],['stations & ruins',/uStruct/],['signs',/uFadeRange/],['roads',/aUKind/],['wild',/uWildReach|uReach/]];
+const gl=[...document.querySelectorAll('canvas')].map(c=>c.getContext('webgl2')).find(Boolean);
+const X=gl.getExtension('EXT_disjoint_timer_query_webgl2');
+if(!X&&!gl.isGpu) return null;
+const KNOWN=[['clouds',/^fb.*gl_VertexID .*\\buDepthTex$|uMarch|uCloudGrain/],['terrain',/aBiome.*uTileMorph/],['shadow of the land',/^fb aPos aMorphPos \\| uLightVP/],['grass',/aBlade/],['tone luts',/^fb gl_VertexID \\| $/],['sea',/aDepth/],['sea start',/uSpectrum/],['sea fft',/uStage/],['sea tiles',/uFoam/],['river',/uMid/],['stones',/uBase/],['drops',/aLip/],['trees',/uImpostor/],['buildings',/uBldgLod/],['composite',/uBloomTex/],['taa',/uTaaParams/],['bloom',/uSrcTex/],['present',/uResolvedTex/],['stations & ruins',/uStruct/],['signs',/uFadeRange/],['roads',/aUKind/],['wild',/uWildReach|uReach/]];
+if(gl.isGpu) return await onGpu(gl,e,z);
 const names=new Map(), label=p=>{if(!p)return'clear';if(!names.has(p)){const l=[];for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);i<n;i++)l.push(gl.getActiveAttrib(p,i).name);l.push('|');for(let i=0,n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i<n;i++){const u=gl.getActiveUniform(p,i).name;if(!/^u(Transmittance|MultiScatter|SkyView)Lut|^uShadow|^u(Cam|ViewProj|Sun|Planet|Proj|Flags|Origin|City)/.test(u))l.push(u)}const s=l.join(' ');names.set(p,(KNOWN.find(k=>k[1].test('fb '+s))??[s.slice(0,60)])[0])}return names.get(p)};
 let on=false,cur=null,list=[],prog=null;const use=gl.useProgram;
 const cut=()=>{if(!on)return;if(cur){gl.endQuery(X.TIME_ELAPSED_EXT);list.push(cur)}const q=gl.createQuery();gl.beginQuery(X.TIME_ELAPSED_EXT,q);cur={q,l:label(prog)}};

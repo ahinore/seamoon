@@ -142,6 +142,11 @@ impl BatchedInstMesh {
     }
 
     /// Nearest first, so that what they hide need not be lit.
+    /// What was packed last, `INSTANCE_STRIDE_FLOATS` for each.
+    pub fn instances(&self) -> &[f32] {
+        &self.scratch
+    }
+
     pub fn sort_from(&mut self, eye: [f32; 3]) {
         let n = INSTANCE_STRIDE_FLOATS;
         let far = |c: &[f32]| (0..3).map(|k| (c[k] - eye[k]).powi(2)).sum::<f32>();
@@ -588,7 +593,10 @@ impl HeroBuildings {
 }
 
 struct CachedCell {
+    /// At the height of the sea.
     center: DVec3,
+    /// What stands here begins and ends this far above it.
+    high: [f64; 2],
     data: TileScatter,
     last_used: u64,
     /// Indexed by `CellLayer`; filled the first time the cell is visible.
@@ -600,8 +608,36 @@ struct CachedCell {
 
 impl CachedCell {
     fn new(b: CellBuild, last_used: u64) -> Self {
-        Self { center: b.center, data: b.data, last_used, gpu: None, meshes: Some(b.meshes), is_city: b.is_city }
+        let up = b.center.normalize();
+        let mut high = [f64::MAX, f64::MIN];
+        let trees = b.data.trees.chunks_exact(INSTANCE_STRIDE_FLOATS);
+        let houses = b.data.voxel_buildings.iter().flat_map(|v| v.chunks_exact(INSTANCE_STRIDE_FLOATS));
+        let [roads, props, marks, _] = &b.meshes;
+        let chunks = [roads, props, marks].into_iter().flat_map(|m| m.chunks.iter().map(|c| &c.center[..]));
+        for p in trees.chain(houses).chain(chunks) {
+            let h = p[0] as f64 * up.x + p[1] as f64 * up.y + p[2] as f64 * up.z;
+            high = [high[0].min(h), high[1].max(h)];
+        }
+        if high[0] > high[1] {
+            high = [0.0; 2];
+        }
+        Self { center: b.center, high, data: b.data, last_used, gpu: None, meshes: Some(b.meshes), is_city: b.is_city }
     }
+
+    /// How far `p` is from the middle, on whichever level of the mountain is nearest.
+    fn dist(&self, p: DVec3) -> f64 {
+        self.towards(p).len()
+    }
+
+    fn towards(&self, p: DVec3) -> DVec3 {
+        towards(self.center, self.high, p)
+    }
+}
+
+/// From `p` to the upright line over `center` between two heights.
+fn towards(center: DVec3, high: [f64; 2], p: DVec3) -> DVec3 {
+    let up = center.normalize();
+    center.add(up.scale(p.sub(center).dot(up).clamp(high[0], high[1]))).sub(p)
 }
 
 pub struct GpuScatterSystem {
@@ -616,6 +652,8 @@ pub struct GpuScatterSystem {
     /// `0..1`: shortens the thinning distances where a forest holds more trees than the impostor budget.
     pub tree_reach: f32,
     tree_repack: bool,
+    /// Grows with every new choice of what is drawn.
+    pub packs: u32,
     /// Tier-0 High-Detail Enterable Hero Buildings (< 148m desktop / < 95m mobile)
     pub hero_buildings: HeroBuildings,
     /// When the doors last moved.
@@ -679,9 +717,8 @@ impl GpuScatterSystem {
         for (av, ai) in &actor_meshes {
             actors.push(BatchedActorMesh::new(gl, av, ai, 384)?);
         }
-        const ALL: [Shape; SHAPES] = [Shape::Broadleaf, Shape::Conifer, Shape::Palm, Shape::Acacia, Shape::Mangrove, Shape::Giant, Shape::Baobab, Shape::Bamboo];
         let (mut trees, mut close_trees) = (Vec::new(), Vec::new());
-        for (shape, variant) in ALL.iter().flat_map(|s| (0..VARIANTS).map(move |v| (*s, v))) {
+        for (shape, variant) in seamoon_core::trees::ALL.iter().flat_map(|s| (0..VARIANTS).map(move |v| (*s, v))) {
             let [close, light] = tree_growth::meshes(shape, variant);
             close_trees.push(BatchedInstMesh::new(gl, &close.verts, &close.indices, true, 60)?);
             trees.push(BatchedInstMesh::new(gl, &light.verts, &light.indices, true, 800)?);
@@ -694,6 +731,7 @@ impl GpuScatterSystem {
             impostor_shadow_count: 0,
             tree_reach: 1.0,
             tree_repack: false,
+            packs: 0,
             hero_buildings: HeroBuildings::default(),
             doors_at: 0.0,
             buildings,
@@ -805,6 +843,11 @@ impl GpuScatterSystem {
         self.has_packed = false;
     }
 
+    /// Away from the ground where the last choice was made.
+    pub fn zenith(&self) -> [f32; 3] {
+        self.last_pack_cam.normalize().to_f32()
+    }
+
     pub fn near_tree_count(&self) -> i32 {
         self.trees.iter().map(|t| t.inst_count).sum()
     }
@@ -894,7 +937,7 @@ impl GpuScatterSystem {
             if cell.data.collider.is_empty() {
                 continue;
             }
-            if cell.center.dist(pos_abs) > 1450.0 {
+            if cell.dist(pos_abs) > 1450.0 {
                 continue;
             }
             let (deck_opt, ceil_opt) = cell.data.collider.query_road_deck(pos_abs, ref_alt_m);
@@ -966,7 +1009,7 @@ impl GpuScatterSystem {
 
     /// Level crossings within earshot.
     pub fn level_crossings(&self, p: DVec3) -> Vec<DVec3> {
-        let cells = self.cache.values().filter(|c| c.center.dist(p) < 1_600.0);
+        let cells = self.cache.values().filter(|c| c.dist(p) < 1_600.0);
         let all = cells.flat_map(|c| {
             let l = &c.data.collider;
             c.data.level_crossings.iter().map(move |x| c.center.add(l.east.scale(x.x)).add(l.north.scale(x.z)).normalize().scale(p.len()))
@@ -1242,7 +1285,7 @@ impl GpuScatterSystem {
             if cell.data.prop_lights.is_empty() {
                 continue;
             }
-            if cell.center.dist(cam_abs) > 1250.0 {
+            if cell.dist(cam_abs) > 1250.0 {
                 continue;
             }
             let cell_rel = cell.center.sub(origin);
@@ -1341,7 +1384,7 @@ impl GpuScatterSystem {
             if cell.data.collider.is_empty() {
                 continue;
             }
-            if cell.center.dist(pos_abs) > 1450.0 {
+            if cell.dist(pos_abs) > 1450.0 {
                 continue;
             }
             if let Some((p, n)) = cell.data.collider.resolve_obstacles(pos_abs, car_alt_m, car_radius, false) {
@@ -1351,7 +1394,7 @@ impl GpuScatterSystem {
             }
         }
         if on_bridge {
-            let near = self.cache.values().filter(|c| c.center.dist(pos_abs) <= 1450.0).map(|c| &c.data.collider);
+            let near = self.cache.values().filter(|c| c.dist(pos_abs) <= 1450.0).map(|c| &c.data.collider);
             if let Some((p, n)) = guardrail_push(near, pos_abs, car_alt_m, car_radius) {
                 total_push = total_push.add(p);
                 total_nrm = total_nrm.add(n);
@@ -1498,7 +1541,8 @@ impl GpuScatterSystem {
             let u = -1.0 + (ck.ix as f64 + 0.5) * step_l13;
             let v = -1.0 + (ck.iy as f64 + 0.5) * step_l13;
             let approx_pos = cube_to_sphere_dir(ck.face, u, v).scale(R_EARTH);
-            let to_c = approx_pos.sub(cam_abs);
+            // Whatever height a cell has that is not built yet
+            let to_c = self.cache.get(&ck).map_or_else(|| towards(approx_pos, [0.0, 2800.0], cam_abs), |c| c.towards(cam_abs));
             let d = to_c.len();
             if d > cell_reach {
                 return;
@@ -1624,7 +1668,7 @@ impl GpuScatterSystem {
             let mut hero_cands: Vec<(f64, f64, TileKey, u8, u32, [f32; 3], DVec3, f64, f64, f64, f32, f32)> = Vec::new();
             for &(ck, _) in &cells {
                 if let Some(cell) = self.cache.get(&ck) {
-                    if cell.data.building_count == 0 || cell.center.dist(cam_abs) > 1350.0 {
+                    if cell.data.building_count == 0 || cell.dist(cam_abs) > 1350.0 {
                         continue;
                     }
                     let rel = cell.center.sub(origin).to_f32();
@@ -1690,7 +1734,7 @@ impl GpuScatterSystem {
 
             for &(ck, _) in &cells {
                 if let Some(cell) = self.cache.get(&ck) {
-                    let cell_dist = cell.center.dist(cam_abs);
+                    let cell_dist = cell.dist(cam_abs);
                     if cell_dist > max_dist + 1300.0 {
                         continue;
                     }
@@ -1825,6 +1869,7 @@ impl GpuScatterSystem {
             }
             self.far_buildings.upload(gl);
             self.far_shapes.iter().for_each(|b| b.upload(gl));
+            self.packs = self.packs.wrapping_add(1).max(1);
             self.last_pack_cam = cam_abs;
             self.last_pack_fwd = cam_fwd;
             self.last_pack_origin = origin;
@@ -1850,7 +1895,7 @@ impl GpuScatterSystem {
         let mut city = 0.0f64;
         for &(ck, _) in &cells {
             let Some(cell) = self.cache.get_mut(&ck) else { continue };
-            let d = cell.center.dist(cam_abs);
+            let d = cell.dist(cam_abs);
             if cell.is_city {
                 let c = 1.0 - ((d - 900.0) / 4200.0).clamp(0.0, 1.0);
                 if c > city {

@@ -13,8 +13,8 @@ use crate::shaders::{tree_fs, tree_leaves_fs, tree_vs, FULLSCREEN_TRI_VS};
 /// Units that nothing else keeps a texture in.
 pub const LEAF_UNIT: i32 = 22;
 pub const SWAY_UNIT: i32 = 23;
-/// A sprig and a clump of leaves for every shape, then four barks.
-const LAYERS: i32 = SHAPES as i32 * 2 + 4;
+/// A sprig and a clump of leaves for each of the eight `trees::LOOK`, then four barks.
+const LAYERS: i32 = 20;
 const LEAF_SIZE: i32 = 256;
 
 pub struct Trees {
@@ -90,11 +90,11 @@ pub fn set_samplers(gl: &GL, p: &WebGlProgram) {
 
 impl Trees {
     /// `simple`: with the leaves of the time before trees grew.
-    pub fn new(gl: &GL, meshes: &[BatchedInstMesh], simple: bool) -> Result<Self, String> {
+    pub fn new(gl: &GL, meshes: &[BatchedInstMesh], simple: bool, mobile: bool) -> Result<Self, String> {
         debug_assert_eq!(meshes.len(), SHAPES * VARIANTS);
         paint_leaves(gl)?;
         load_sway(gl)?;
-        let photos = crate::tree_impostors::photograph_trees(gl, meshes, simple)?;
+        let photos = crate::tree_impostors::photograph_trees(gl, meshes, simple, mobile)?;
         let prog = link_program(gl, &tree_vs(), &tree_fs(simple), "trees")?;
         bind_ubo_block(gl, &prog, "FrameUBO", 0);
         bind_ubo_block(gl, &prog, "ShadowUBO", 1);
@@ -106,6 +106,21 @@ impl Trees {
         })
     }
 
+    /// Puts photographs of splats (`seamoon_core::splats::photographs`) in the place of those of a mesh.
+    pub fn hang(&self, gl: &GL, kind: usize, variant: usize, photos: &[u8]) {
+        use crate::tree_impostors::BANK;
+        use seamoon_core::splats::{PHOTO, PHOTO_ELEVATIONS_DEG, PHOTO_SIDES};
+        let (w, h) = ((PHOTO * PHOTO_SIDES) as i32, (PHOTO * PHOTO_ELEVATIONS_DEG.len()) as i32);
+        gl.active_texture(GL::TEXTURE11);
+        for (t, data) in self.photos.iter().zip(photos.chunks_exact(photos.len() / 2)) {
+            gl.bind_texture(GL::TEXTURE_2D, Some(t));
+            let _ = gl.tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_opt_u8_array(GL::TEXTURE_2D, 0, (kind % BANK) as i32 * w, (variant + kind / BANK * VARIANTS) as i32 * h, w, h, GL::RGBA, GL::UNSIGNED_BYTE, Some(data));
+            gl.generate_mipmap(GL::TEXTURE_2D);
+        }
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        gl.active_texture(GL::TEXTURE0);
+    }
+
     pub fn bind_photos(&self, gl: &GL) {
         for (k, t) in self.photos.iter().enumerate() {
             gl.active_texture(GL::TEXTURE11 + k as u32);
@@ -113,8 +128,8 @@ impl Trees {
         }
     }
 
-    /// Every twig close by, light meshes further off, then photographs.
-    pub fn draw(&self, gl: &GL, scatter: &GpuScatterSystem, mobile: bool, quality: u8) -> usize {
+    /// Every twig close by, light meshes further off, then photographs. `splats`: which of them are drawn as splats instead.
+    pub fn draw(&self, gl: &GL, scatter: &GpuScatterSystem, mobile: bool, quality: u8, splats: Option<&[bool]>) -> usize {
         let mut calls = 0;
         let (near_in, near_out) = GpuScatterSystem::near_lod_dist(mobile, quality);
         let (close_in, close_out) = scatter.close_lod_dist(quality);
@@ -130,7 +145,7 @@ impl Trees {
         ] {
             gl.uniform4fv_with_f32_array(self.u_lod.as_ref(), &band);
             gl.uniform1f(self.u_impostor.as_ref(), far);
-            for t in meshes.iter().filter(|t| t.inst_count > 0) {
+            for (_, t) in meshes.iter().enumerate().filter(|(i, t)| t.inst_count > 0 && (far > 0.5 || !splats.is_some_and(|s| s[*i]))) {
                 gl.bind_vertex_array(Some(&t.vao));
                 let count = if far > 0.5 { seamoon_core::scatter::IMPOSTOR_QUAD_INDICES as i32 } else { t.index_count };
                 gl.draw_elements_instanced_with_i32(GL::TRIANGLES, count, GL::UNSIGNED_SHORT, 0, t.inst_count);

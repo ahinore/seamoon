@@ -7,9 +7,20 @@ use crate::scatter::{build_broadleaf_unit_mesh, build_conifer_unit_mesh, push_br
 /// Shape of a tree; an instance holds `shape + tint / 10`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Shape { Broadleaf, Conifer, Palm, Acacia, Mangrove, Giant, Baobab, Bamboo }
+pub enum Shape { Broadleaf, Conifer, Palm, Acacia, Mangrove, Giant, Baobab, Bamboo, Birch, Cypress, Willow, Pine, TreeFern, Banyan, Acai }
 
-pub const SHAPES: usize = 8;
+pub const SHAPES: usize = 15;
+/// All of them, by their numbers.
+pub const ALL: [Shape; SHAPES] = {
+    use Shape::*;
+    [Broadleaf, Conifer, Palm, Acacia, Mangrove, Giant, Baobab, Bamboo, Birch, Cypress, Willow, Pine, TreeFern, Banyan, Acai]
+};
+/// Whose leaves and bark each has: only the first eight have pictures of their own. The shaders know this table too.
+pub const LOOK: [u8; SHAPES] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 0, 1, 2, 5, 2];
+
+impl Shape {
+    pub fn look(self) -> Shape { ALL[LOOK[self as usize] as usize] }
+}
 
 /// Colour of the leaves, as in `tree_fs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +38,7 @@ pub fn shape_index(kind: f32) -> usize {
 type Mesh = (Vec<f32>, Vec<u16>);
 
 pub fn mesh(i: usize) -> Mesh {
-    match i {
+    match LOOK[i] {
         0 => build_broadleaf_unit_mesh(),
         1 => build_conifer_unit_mesh(),
         2 => palm(),
@@ -181,19 +192,48 @@ fn bamboo() -> Mesh {
     (v, i)
 }
 
+/// Trees of a kind stand together: above zero in the stands of kind `salt`.
+fn stand(d: DVec3, metres: f64, salt: i32) -> f64 {
+    let k = crate::terrain::R_EARTH / metres;
+    crate::noise::grad_fbm3(d.x * k, d.y * k, d.z * k, crate::terrain::SEED + 5600 + salt, 2, metres, 0.0)
+}
+
 /// A tree of the wood at `d`: kind, height factor and crown width over height. `r` are three numbers from 0 to 1.
 pub fn forest_tree(d: DVec3, h: f64, moist: f64, first: bool, r: [f64; 3]) -> Option<(f32, f64, f64)> {
-    let olive = moist < 0.0 && warmth(d.y, h) > 0.5;
-    Some(match wood_of(d, h, moist) {
-        Biome::Rainforest if first && r[0] < 0.30 => (kind(Shape::Giant, Tint::Jungle), 1.75, 0.70),
-        Biome::Rainforest if r[0] < 0.48 => (kind(Shape::Palm, Tint::Jungle), 0.80, 0.85),
-        Biome::Rainforest => (kind(Shape::Broadleaf, Tint::Jungle), 1.15, 0.92),
+    let w = warmth(d.y, h);
+    let olive = moist < 0.0 && w > 0.5;
+    let birch = |p: f64| r[0] < p * crate::math::smoothstep(-0.02, 0.22, stand(d, 260.0, 1));
+    let wood = wood_of(d, h, moist);
+    Some(match wood {
+        Biome::Rainforest => {
+            // Fig trees with a wood of roots, thickets of slender palms on wet ground, tree ferns in the shade
+            let wet = crate::math::smoothstep(0.0, 0.25, stand(d, 210.0, 2) + 0.5 * (moist - 0.2));
+            let deep = crate::basin::hold(d) > 0.5;
+            match () {
+                // Crowns that touch, of giants that rise over them
+                _ if first && deep && r[0] < 0.34 => (kind(Shape::Giant, Tint::Jungle), 1.70, 0.86),
+                _ if first && deep && r[0] < 0.60 => (kind(Shape::Banyan, Tint::Jungle), 1.12, 1.35),
+                _ if first && deep => (kind(Shape::Broadleaf, Tint::Jungle), 1.25, 1.05),
+                _ if first && r[0] < 0.22 => (kind(Shape::Giant, Tint::Jungle), 1.75, 0.70),
+                _ if first && r[0] < 0.36 => (kind(Shape::Banyan, Tint::Jungle), 1.10, 1.30),
+                _ if !first && r[0] < 0.12 + 0.30 * wet => (kind(Shape::Acai, Tint::Jungle), 1.05, 0.60),
+                _ if !first && r[0] > 0.80 => (kind(Shape::TreeFern, Tint::Jungle), 0.42, 0.95),
+                _ if r[0] < 0.50 => (kind(Shape::Palm, Tint::Jungle), 0.80, 0.85),
+                _ => (kind(Shape::Broadleaf, Tint::Jungle), 1.15, 0.92),
+            }
+        }
         Biome::Savanna if r[0] < 0.70 => (kind(Shape::Acacia, Tint::Dry), 0.55, 1.35),
         Biome::Savanna => (kind(Shape::Broadleaf, Tint::Olive), 0.55, 1.0),
         Biome::Bamboo if r[0] < 0.9 => (kind(Shape::Bamboo, Tint::Fresh), 0.75, 0.42),
         Biome::Blossom if r[0] < 0.75 => (kind(Shape::Broadleaf, Tint::Blossom), 0.62, 1.05),
+        Biome::Autumn if birch(0.75) => (kind(Shape::Birch, Tint::Gold), 0.98, 0.56),
         Biome::Autumn if r[0] < 0.45 => (kind(Shape::Broadleaf, Tint::Scarlet), 0.92, 0.92),
         Biome::Autumn if r[0] < 0.80 => (kind(Shape::Broadleaf, Tint::Gold), 1.0, 0.86),
+        Biome::Woods | Biome::Taiga if !olive && birch(0.80) => (kind(Shape::Birch, Tint::Fresh), 0.95, 0.56),
+        // Tall pines on dry and stony ground, and along warm coasts
+        Biome::Woods | Biome::Taiga if stand(d, 420.0, 3) > 0.10 - 0.25 * (0.1 - moist).max(0.0) && r[0] < 0.75 => (kind(Shape::Pine, if olive { Tint::Olive } else { Tint::Green }), 1.02, 0.66),
+        _ if olive && r[0] < 0.22 => (kind(Shape::Cypress, Tint::Green), 0.80, 0.24),
+        Biome::Woods | Biome::Autumn if w > 0.52 && r[0] < 0.6 * crate::math::smoothstep(0.02, 0.22, stand(d, 300.0, 4)) => (kind(Shape::Cypress, Tint::Green), 0.95, 0.24),
         _ if olive && r[0] < 0.6 => (kind(Shape::Broadleaf, Tint::Olive), 0.55, 1.0),
         _ => return None,
     })
@@ -207,12 +247,17 @@ pub fn lone_tree(b: Biome, h: f64, moist: f64, r: [f64; 3]) -> Option<(f32, f64,
         Biome::Savanna => pick(0.62, Shape::Acacia, Tint::Dry, 9.5, 1.45),
         Biome::Mangrove => pick(1.0, Shape::Mangrove, Tint::Jungle, 8.0, 1.05),
         Biome::Marsh if r[2] < 0.5 => pick(0.45, Shape::Mangrove, Tint::Olive, 11.0, 0.80),
-        Biome::Marsh => pick(0.30, Shape::Broadleaf, Tint::Fresh, 9.0, 1.0),
+        Biome::Marsh => pick(0.30, Shape::Willow, Tint::Fresh, 9.0, 1.0),
         Biome::Beach if h > 2.2 && moist > -0.12 => pick(0.55, Shape::Palm, Tint::Green, 11.0, 0.80),
+        Biome::Beach if h > 3.0 && moist > -0.2 => pick(0.12, Shape::Pine, Tint::Olive, 11.0, 0.66),
         Biome::Oasis => pick(1.0, Shape::Palm, Tint::Green, 12.0, 0.78),
+        Biome::LakeShore if r[2] < 0.55 => pick(0.55, Shape::Willow, Tint::Fresh, 11.0, 1.0),
+        Biome::LakeShore if r[2] < 0.75 => pick(0.55, Shape::Birch, Tint::Fresh, 12.0, 0.56),
         Biome::LakeShore => pick(0.55, Shape::Broadleaf, Tint::Fresh, 10.0, 0.95),
         Biome::Meadow => pick(0.05, Shape::Broadleaf, Tint::Green, 13.0, 0.95),
+        Biome::Alpine if r[2] < 0.5 => pick(0.05, Shape::Pine, Tint::Olive, 7.0, 0.66),
         Biome::Alpine => pick(0.05, Shape::Conifer, Tint::Olive, 6.0, 0.9),
+        Biome::Steppe if r[2] < 0.4 => pick(0.05, Shape::Cypress, Tint::Olive, 11.0, 0.24),
         Biome::Steppe => pick(0.02, Shape::Broadleaf, Tint::Olive, 8.0, 1.0),
         _ => None,
     }

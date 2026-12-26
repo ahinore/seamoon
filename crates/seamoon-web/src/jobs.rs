@@ -16,12 +16,14 @@ pub enum JobKind {
     Town,
     /// The next state of the air that clouds are taken from.
     Air,
+    /// A tree as splats; the key's `ix` and `iy` are shape and variant.
+    Splats,
 }
 
 impl JobKind {
     /// Built by the slower workers, delivered one per frame.
     fn slow(self) -> bool {
-        matches!(self, JobKind::Cell | JobKind::Town | JobKind::Air)
+        matches!(self, JobKind::Cell | JobKind::Town | JobKind::Air | JobKind::Splats)
     }
 }
 
@@ -44,7 +46,7 @@ pub struct JobQueue {
 }
 
 fn parse(job: &[u32]) -> (JobKind, TileKey, usize) {
-    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell, JobKind::Town, JobKind::Air][job[0] as usize];
+    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell, JobKind::Town, JobKind::Air, JobKind::Splats][job[0] as usize];
     (kind, TileKey { face: job[1] as u8, level: job[2] as u8, ix: job[3], iy: job[4] }, job[5] as usize)
 }
 
@@ -66,7 +68,7 @@ impl JobQueue {
         let queued = self.pending.iter().filter(|(p, later)| if kind.slow() { p.0 == kind } else { !p.0.slow() && !**later }).count();
         let max = match kind {
             JobKind::Cell => MAX_CELLS * self.builders,
-            JobKind::Town | JobKind::Air => MAX_TOWNS,
+            JobKind::Town | JobKind::Air | JobKind::Splats => MAX_TOWNS,
             // What only flies past must not hold up the goal
             _ if self.pending.values().any(|later| *later) => MAX_TILES / 3,
             _ => MAX_TILES,
@@ -124,11 +126,34 @@ pub fn run(job: &[u32], mobile: bool) -> Vec<u8> {
         // Nothing there: an empty sheet
         JobKind::Town => return encode_town(&build_town(key).unwrap_or_default()),
         JobKind::Air => return next_air(),
+        JobKind::Splats => return splats(key),
         JobKind::Earth => BodyKind::Earth,
         JobKind::Sea => BodyKind::Sea,
         JobKind::Moon => BodyKind::Moon,
     };
     encode_tile(&build_tile(body, key, res))
+}
+
+pub fn splats(key: TileKey) -> Vec<u8> {
+    use seamoon_core::{splats, trees};
+    // Of trees the photographs come behind
+    splats::bytes(&match trees::ALL.get(key.ix as usize) {
+        Some(s) => {
+            let all = splats::tree(*s, key.iy as usize);
+            let mut out = splats::bytes(&all);
+            out.extend(splats::photographs(&all));
+            return out;
+        }
+        None => match key.iy {
+            v @ 0..4 => splats::undergrowth(v as usize),
+            v @ 4..12 => splats::wild(v as usize - 4),
+            v => {
+                use seamoon_core::splat_things::{thing, KINDS, THINGS};
+                let v = (v as usize - 12).min(THINGS.len() * KINDS - 1);
+                thing(THINGS[v / KINDS], v % KINDS)
+            }
+        },
+    })
 }
 
 /// The air lives on the worker that is asked for it. The first answer brings the billows along.

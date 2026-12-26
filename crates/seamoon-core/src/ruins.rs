@@ -274,7 +274,7 @@ pub fn find(id: RuinId, mut effort: u32) -> Option<Option<Rc<Ruin>>> {
 }
 
 fn on(r: &Ruin, d: DVec3) -> bool {
-    r.s.up.dist(d) * R_EARTH < r.s.flat * 1.08 + 4.0
+    r.s.up.dist(d) * radius(r.id.moon) < r.s.flat * 1.08 + 4.0
 }
 
 /// Is this ground of the Earth taken by a ruin, so that nothing grows there?
@@ -285,6 +285,11 @@ pub fn covered(d: DVec3) -> bool {
 /// The same without looking for any that are not known yet.
 pub fn covered_if_known(d: DVec3) -> bool {
     known(cell_at(false, d)).flatten().is_some_and(|r| on(&r, d))
+}
+
+/// The same for the Moon; `None` while it is not known.
+pub fn on_moon_if_known(d: DVec3) -> Option<bool> {
+    Some(known(cell_at(true, d))?.is_some_and(|r| on(&r, d)))
 }
 
 fn survey(id: RuinId) -> Option<Ruin> {
@@ -388,7 +393,7 @@ fn free(moon: bool, d: DVec3, y: f64, foot: f64, at_sea: bool) -> bool {
         return true;
     }
     let f = terrain_features(d.x, d.y, d.z, y, 0.0, terrain_moisture(d.x, d.y, d.z));
-    if f.river > 0.02 || f.canyon > 0.05 || crate::wonders::keep_clear(d) || crate::biome::cone(d).is_some() {
+    if f.river > 0.02 || f.canyon > 0.05 || crate::wonders::keep_clear(d) || crate::coasts::hold(d) > 0.0 || crate::basin::hold(d) > 0.0 || crate::biome::cone(d).is_some() {
         return false;
     }
     if crate::biome::lake(d).is_some_and(|l| l.spot.dir.dist(d) * R_EARTH < l.radius * 1.6 + foot) {

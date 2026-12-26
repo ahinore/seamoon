@@ -2,6 +2,8 @@ import init, { SeamoonEngine } from './pkg/seamoon_web.js';
 import { NavMapOverlay } from './navMap';
 import { Sound } from './sound';
 import { MODE, Ui } from './ui';
+import { compileAhead, fetchWasm, Loading } from './start';
+import wasmUrl from './pkg/seamoon_web_bg.wasm?url';
 
 const params = new URLSearchParams(location.search);
 const isLocalHost =
@@ -25,7 +27,9 @@ const canvas = document.getElementById('gl-canvas') as HTMLCanvasElement;
 const hudEl = document.getElementById('hud') as HTMLDivElement;
 const reticleEl = document.getElementById('reticle') as SVGElement;
 const errBanner = document.getElementById('err-banner') as HTMLDivElement;
+const loading = new Loading();
 function showError(err: unknown) {
+  loading.end();
   errBanner.style.display = 'block';
   errBanner.textContent = `Seamoon WebGL2/WASM Error:\n${String(err)}`;
   console.error(err);
@@ -47,7 +51,8 @@ function getPixelBudget(mobile: boolean, quality: number): { dprCap: number; max
 }
 
 async function boot() {
-  await init();
+  loading.at('data');
+  await init({ module_or_path: fetchWasm(wasmUrl, 4_800_000, (part) => loading.at('data', part)) });
 
   const forceForwardZ = params.get('revz') === '0';
   let quality = isTouchDevice ? 0 : 1;
@@ -72,10 +77,28 @@ async function boot() {
   };
   applyCanvasSize();
 
+  await loading.before('plan');
+  const rehearse = () => {
+    const e = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
+    for (let i = 0; i < 8; i++) e.step_and_render(1 / 60);
+    e.free();
+  };
+  // The last few take longest: time moves the bar a little too
+  const compiling = performance.now();
+  const compiled = (done: number, all: number) => loading.at('shaders', (0.75 * done) / Math.max(all, 1) + 0.25 * (1 - Math.exp((compiling - performance.now()) / 5000)), `${done} / ${all}`);
+  // The same renderer on WebGPU, if asked for
+  let why: string | null = 'not asked for';
+  if (params.get('gpu') === '1') {
+    why = await (await import('./gpu/gl')).useGpu(canvas, rehearse, compiled);
+    if (why) console.warn('WebGPU cannot be used here:', why);
+  }
+  if (why && params.get('ahead') !== '0') await compileAhead(canvas, rehearse, compiled);
+  await loading.before('engine');
   const engine = new SeamoonEngine(canvas, isTouchDevice, forceForwardZ);
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
   if (params.get('tree') === 'old') engine.simple_trees();
+  if (params.get('tree') === 'old' || params.get('tree') === 'mesh') engine.without_splats();
   if (params.get('cloud') === 'sum') engine.plain_clouds();
   if (params.get('cloud') === 'old' || params.get('workers') === '0') engine.simple_clouds();
   // One worker for terrain tiles, one for the much slower city cells and town plans, and where there are cores to spare
@@ -473,7 +496,21 @@ async function boot() {
     }
   }
 
+  // The bar goes once the land around the eye is there: nothing is being built any more, or it takes too long
+  const began = performance.now();
+  let calm = 0, most = 1, asked = false;
+  function watchWorld(now: number) {
+    const open = busy.reduce((a, b) => a + b, 0);
+    most = Math.max(most, open);
+    asked ||= open > 0;
+    // The workers need a moment before they can be asked for anything
+    calm = open === 0 && (asked || !workers.length) ? calm + 1 : 0;
+    loading.at('world', Math.max(asked ? 1 - open / most : 0, (now - began) / 8000) * 0.98);
+    if (calm > 12 || now - began > 8000) loading.end();
+  }
+
   function frame(now: number) {
+    if (!loading.over) watchWorld(now);
     const dtMs = now - lastTs;
     tuneResolution(now, dtMs);
     const dt = Math.min(dtMs * 0.001, 0.05);

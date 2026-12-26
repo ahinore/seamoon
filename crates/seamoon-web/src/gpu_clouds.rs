@@ -14,8 +14,8 @@ use crate::shaders::{old_cloud_map_fs, FULLSCREEN_TRI_VS};
 
 const MAP_SIZE: i32 = 224;
 const WET_SIZE: i32 = 256;
-/// The air moves this much faster than the clock, so that one can see clouds grow.
-const HASTE: f64 = 2.0;
+/// How much faster than the clock the air moves. At twice the speed clouds seemed to writhe while one flew past them.
+const HASTE: f64 = 1.0;
 /// Units that are free while the clouds are drawn: the scene's colour, history and blooms are bound anew after them.
 const NEW_UNIT: i32 = 3;
 const FAR_UNIT: i32 = 5;
@@ -191,7 +191,7 @@ impl Clouds {
         lie.at.1 -= along.dot(lie.z) * speed * dt;
         let side = N as f64 * DX;
         lie.at = (lie.at.0.rem_euclid(side), lie.at.1.rem_euclid(side));
-        self.climb = (self.climb + dt * 0.0011 * HASTE) % (N as f64 * DX * 0.001);
+        self.climb = (self.climb + dt * 0.0005 * HASTE) % (N as f64 * DX * 0.001);
 
         self.share += dt * HASTE / STEP_S;
         if self.share >= 1.0 {

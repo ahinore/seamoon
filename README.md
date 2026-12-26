@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1510 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1630 KB to load)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -22,7 +22,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 - **Walk** through towns, from metropolis to village, whose residents commute, shop and go home. Step into shops, offices and stations, and ride the buses and trains.
 - **Ride** five vehicles: car, aircraft, ship, submarine and spaceship. Call one and it comes to you; on the move it changes into another.
-- **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 40 sights, great canyons and falls among them.
+- **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 46 sights, great canyons and falls, drowned valleys and a great river of the jungle among them.
 - **Go to space**: 52 stations, 26 cities on the Moon, an asteroid belt and comets. Pick any place from the list and fly there without a break, or board a passenger ship at a spaceport on Earth.
 - **Search for ruins** of an unknown people on the Earth and on the Moon: pyramids, giant faces, gates and machines. On the Moon the car becomes a lunar rover.
 
@@ -38,7 +38,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1510 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1510 KB` gzipped / ~`4443.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1630 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1630 KB` gzipped / ~`4443.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -57,10 +57,12 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 - **Cyberpunk Megacities (`neon_city.rs`).** Large city cores grow into dense tower districts with signs that match what each building is used for (neon tubes, light boxes, painted boards, cloth, bulb letters and more, `signs.rs`), giant screens, skybridges, sagging cables, back alleys and wet streets that mirror the neon. Each city is a compact ~2.5 km island whose skyline peaks at the centre and at three high-rise districts along the ring expressway, stacked in layers: drivable elevated expressways (`skyway.rs`: a ring plus two diameters crossing at different heights), raised pedestrian decks with footbridges, and garden terraces up the towers.
 - **A Different Wild in Every Place (`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`).** Warmth, moisture, height and landform decide between 28 environments, each with its own plants, animals, ground and weather.
   - **Environments**: dunes, red badlands, salt flats and oases; rainforest, savanna, meadow, steppe, woods, bamboo, cherry blossom, autumn colours and taiga; marsh, mangrove, lakes and beaches; alpine heights, volcanoes, glaciers, tundra and pack ice; coral reefs, sea grass, kelp forests, sandy floors, the abyss and hot vents.
-  - **Living things**: 56 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
+  - **Living things**: 63 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
   - **Weather and sky**: rain, snow, sandstorms, mist, lightning, rainbows, aurora, petals, falling leaves, fireflies, and volcanoes with smoke and lava. It follows the environment, or your choice under Weather in the menu.
   - **Sights (`sights.rs`)**: 40 natural places in the list of destinations. At those in the sea the flight ends with a dive.
   - **Great canyons and falls (`wonders.rs`)**: Stepped canyons about 40 km long, and horseshoe falls 1 km wide and 95 m high, with a broad river above and a gorge below.
+  - **Rugged coasts (`coasts.rs`)**: Rias, fjords and bays full of limestone islands, 36 in all.
+  - **Jungles of the great rivers (`basin.rs`)**: Flat basins under a closed canopy, where a brown river about 1 km wide winds and has left old arms behind as crescent lakes.
 - **Living Shorelines.** Offshore swell steepens in the shallows and breaks, with foam and swash wetting the beach.
 - **Landable Space Stations & Moon Cities (`sky_harbour.rs` / `structures.rs` / `moon_city.rs`).** 52 procedural stations circle Earth, the Moon and the space between as harbours of a sea of stars: a runway between canals, moored boats and town houses under a glass roof. They come in twelve forms, among them a jellyfish, a nautilus, a lighthouse with its anchor, a junk under sail, a coral, a floating island, a water lily, a water wheel and a crescent moon. Follow the buoys in to land and take off again. The Moon has 26 cities of five kinds: crater, dome, shaft and mining cities and spaceports.
 - **People and Passenger Ships in Space (`habitat.rs` / `space_life.rs` / `spaceport.rs`).** Moon cities and stations have shops, canteens, clinics, gyms and homes to walk into, and people who stroll, work, rest on benches and go in and out. Where there is no air they wear space suits. Sixteen spaceports stand on the coasts of Earth, and passenger ships come and go to a timetable between Earth, the Moon and the stations. Press `O` at the foot of a ramp to go along, and walk off at the port of arrival.
@@ -74,7 +76,8 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **Buggy Mode**: Pacejka tire grip by surface (asphalt / grass / sand / snow), 5-speed automatic transmission, suspension pitch/roll, handbrake drifting (`Space`), turbo (`Shift`), and 3D collision for driving across arched river viaducts and entering buildings.
   - **Automatic Voyage**: 4-stage cinematic flight — coastal climb through clouds, full-globe showcase, sunlit Bézier cislunar transfer with pre-aligned horizon roll, and curved Apollo glideslope landing with half-lit Earth (or Moon) rising dead-center.
 - **High-Detail Lunar Surface.** Multi-scale orbital craters visible from Earth seamlessly blend into 5-octave Moon-anchored dusty regolith grit (`64 m` → `0.25 m`), rock flecks, and 3-octave 4096 m-periodic 3D Voronoi micro-craters (`256 m` / `32 m` / `6.4 m`) shaded with Hapke / Lommel–Seeliger lunar reflectance.
-- **Lunar Rover (`vehicle.rs`).** On the Moon the car (`3`) is a six-wheeled rover with clawed wheels and thrusters that press it down against the weak gravity, so it climbs crater slopes and throws up dust without tumbling. The map shows the real lunar surface around you.
+- **Rocks and Relief of the Moon (`moon.rs` / `wild.rs`).** Small craters a dozen metres wide and swells of the ground, with broken rock lying thick on the rims of young craters.
+- **Lunar Rover (`vehicle.rs`).** On the Moon the car (`3`) is a six-wheeled rover with clawed wheels and thrusters that press it down against the weak gravity, so it climbs crater slopes and throws up dust without tumbling. The map shows the real lunar surface around you. It finds its own way around large rocks.
 - **Ruins of an Unknown People (`ruins.rs` / `finds.rs`).** Fifteen kinds are scattered over the Earth and the Moon, each with a name of its own: step pyramids with a chamber inside, black pyramids, rocks shaped like faces, rows of stone heads, stone circles, black slabs, spiral towers, mazes, dead machines, giant hands, glowing ground drawings, floating stones, crystal forests, column temples, some of them under the sea, and gates.
   - **Finding them**: a `？` on screen and on the map points to those not yet visited, and `I` flies to the next. Get close to discover one; the list keeps what you have found, also after closing the page.
   - **Gates**: walk up to one and press `O` to step through to another gate, even from the Moon to the Earth.
@@ -87,12 +90,12 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
-| `index.html` (HTML + CSS) | `4.21 KB` | `15.13 KB` |
-| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `33.58 KB` | `99.02 KB` |
-| `assets/worker-*.js` (background world building) | `5.80 KB` | `18.62 KB` |
+| `index.html` (HTML + CSS) | `4.71 KB` | `16.68 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.38 KB` | `105.05 KB` |
+| `assets/worker-*.js` (background world building) | `5.99 KB` | `19.18 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1459.58 KB` | `4286.57 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1510 KB` (`1.48 MB`)** | **`~4443.1 KB` (`4.34 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1577.73 KB` | `4604.80 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1630 KB` (`1.60 MB`)** | **`~4769.4 KB` (`4.66 MB`)** |
 
 ---
 
@@ -172,16 +175,21 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/math.rs` | `f64`/`f32` vectors, quaternions, camera basis, Reversed-Z / Forward-Z projection |
 | `crates/seamoon-core/src/noise.rs` | Deterministic 3D gradient/value FBM & ridged noise |
 | `crates/seamoon-core/src/biome.rs` / `trees.rs` | The 28 environments, and the trees of each |
-| `crates/seamoon-core/src/wild_mesh.rs` | Shapes of 56 plants, rocks and corals and 60 animals |
+| `crates/seamoon-core/src/wild_mesh.rs` | Shapes of 63 plants, rocks and corals and 60 animals |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | Where plants and rocks stand / groups of animals and how they move |
 | `crates/seamoon-core/src/sights.rs` | The 40 natural sights |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | Courses, currents and boulders of rivers / shallow water worked out around the camera, for rivers and beaches |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | How trees grow / how they answer the wind / pictures of leaves and bark, and drawing trees |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | Trial forest of splats: making them out of trees / the WebGPU page and its shaders (apart from the simulator) |
+| `gpu_splats.rs` / `web/gpu/forest.ts` / `web/gpu/forest.wgsl` | The forest of splats with WebGPU: choosing trees, undergrowth and shrubs / handing them to the card / drawing them and the dappled light (`?gpu=1&tree=mesh` goes back to triangles) |
+| `web/gpu/gl.ts` / `web/gpu/translate.ts` | Rendering with WebGPU (`?gpu=1`, on trial): the WebGL2 calls of the renderer carried out with WebGPU / a translator from GLSL to WGSL |
+| `web/start.ts` | The bar shown while loading, and compiling shaders side by side (`?ahead=0` turns that off) |
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | Convection of the air that clouds come from / drawing the clouds / their shaders |
 | `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | Tool that finds the true light in clouds and teaches it to a small network / its weights |
 | `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | Strength and direction of the wind / the FFT on the GPU that adds up the waves |
 | `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | Land of the great canyons and falls / the falling water |
+| `crates/seamoon-core/src/coasts.rs` / `basin.rs` | Land of rias, fjords and island bays / of the jungles of the great rivers |
+| `crates/seamoon-core/src/splat_things.rs` | Stones, driftwood, corals, sea plants and rocks of the Moon as splats (used with WebGPU) |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | Calling, boarding, leaving and changing vehicles / how ship, submarine and spaceship move |
 | `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | Shapes of ship, submarine and spaceship / the swell they ride, the same as drawn |
 | `crates/seamoon-web/src/gpu_wild.rs` / `nature.rs` | Drawing wildlife / weather, aurora, rainbows and smoke |
@@ -292,8 +300,8 @@ cargo test -p seamoon-core --release
 | Leonardo da Vinci's rule of branches | Commonly known rule (no particular text recorded) | Thickness of a limb from what grows on it | `tree_growth.rs` |
 | [Habel et al. 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | Search summary (paper not read) | Response to wind worked out beforehand; trunk, limbs and twigs bent in that order | `sway.rs`, `shaders.rs` |
 | Kaimal spectrum of turbulent wind | Commonly known formula (no particular text recorded) | Gusts that move the trees | `sway.rs` |
-| [mote](https://github.com/3merillon/mote) (MIT) | README, design notes, some shaders, the running demo | The nearest splat wins by a 64-bit atomic; pages of 256; far away only a first part, drawn larger (the code is our own) | `splats.rs`, `web/splat.wgsl` |
-| Duff et al. 2017 (axes from a normal) | Commonly known formula (paper not read) | Fitting the way of a splat into four bytes | `splats.rs`, `web/splat.wgsl` |
+| [mote](https://github.com/3merillon/mote) (MIT) | README, design notes, some shaders, the running demo | The nearest splat wins by a 64-bit atomic; pages of 256; far away only a first part, drawn larger (the code is our own) | `splats.rs`, `web/splat.wgsl`, `web/gpu/forest.wgsl` |
+| Duff et al. 2017 (axes from a normal) | Commonly known formula (paper not read) | Fitting the way of a splat into four bytes | `splats.rs`, `web/splat.wgsl`, `web/gpu/forest.wgsl` |
 | [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/) (Charles Grassi) | Whole article | Only the light that reaches each point of a cloud comes from a small 13→16→16→3 network, taught by a path tracer. The choice of inputs, the code and the weights are our own | `cloud_light.rs`, `cloud_net.rs`, `cloud_shaders.rs` |
 | [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | Search summary (paper not read) | The idea of growing clouds from convection on a coarse grid | `convection.rs` |
 | Wrenninge et al. 2013, approximate multiple scattering | Commonly known method (original paper not read) | Rounds of scattering added ever weaker and softer; used on phones and at "Fast" | `cloud_shaders.rs` |

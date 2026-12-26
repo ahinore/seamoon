@@ -101,6 +101,14 @@ pub struct TileKey {
     pub iy: u32,
 }
 
+impl TileKey {
+    /// Where its middle lies on the globe.
+    pub fn middle(self) -> DVec3 {
+        let at = |i: u32| -1.0 + (i as f64 + 0.5) * 2.0 / (1u32 << self.level) as f64;
+        cube_to_sphere_dir(self.face, at(self.ix), at(self.iy))
+    }
+}
+
 pub struct BuiltTileData {
     pub center: DVec3,
     pub bound_radius: f64,
@@ -473,9 +481,11 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
             vertices.push(m_col[2]);
             vertices.extend_from_slice(&cover);
             let (way, white) = if kind == BodyKind::Earth && !skirt && spacing < 1400.0 && h > -30.0 { crate::rivers::flow(d) } else { (DVec3::ZERO, 0.0) };
+            // Below zero where the water stands still and is clear of silt
+            let white = if way != DVec3::ZERO && crate::basin::still(d) { -1.0 } else { white };
             // The last byte stays small, or the four together could be no number at all
             let b = |v: f64| (v / FLOW_MAX * 127.0).round().clamp(-127.0, 127.0) as i8 as u8;
-            vertices.push(f32::from_bits(u32::from_le_bytes([b(way.x), b(way.y), b(way.z), (white * 63.0) as u8])));
+            vertices.push(f32::from_bits(u32::from_le_bytes([b(way.x), b(way.y), b(way.z), (white * 63.0) as i8 as u8])));
         }
     }
 

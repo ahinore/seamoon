@@ -47,6 +47,8 @@ pub struct VehicleState {
     pub chassis_alt: f64,
     /// Clockwise yaw angular velocity around planet surface normal (rad/s; >0 = turning right).
     pub yaw_rate: f64,
+    /// Which way round a rock it goes, and for how many seconds it will remember.
+    around: f64,
     /// Current front-wheel steering angle (rad; >0 = steered right).
     pub steer_angle: f64,
     /// Accumulated rolling wheel rotation angle (rad, `[0, 2π)`) for animated 3D spinning tires!
@@ -100,6 +102,7 @@ impl Default for VehicleState {
             vel_up: 0.0,
             chassis_alt: 0.0,
             yaw_rate: 0.0,
+            around: 0.0,
             steer_angle: 0.0,
             wheel_spin_rad: 0.0,
             wheel_slip: 0.0,
@@ -660,6 +663,7 @@ impl VehicleState {
 
             self.vel_horiz = self.fwd.scale(new_v_long).add(new_right.scale(new_v_lat));
 
+            self.around -= self.around.signum() * hdt.min(self.around.abs());
             // Advance horizontal position along the sphere surface
             pos_base = pos_base.add(self.vel_horiz.scale(hdt));
 
@@ -675,6 +679,19 @@ impl VehicleState {
                     let v_tang = self.vel_horiz.sub(v_norm);
                     self.vel_horiz = v_tang.scale(1.0 - (0.35 * -vn / v_tang.len().max(1e-6)).min(0.5)).sub(v_norm.scale(0.24));
                     self.yaw_rate *= 0.65;
+                }
+                // Rocks lie everywhere on the Moon: the rover feels its way around them
+                if on_moon && throttle > 0.2 && self.fwd.dot(hit_nrm) < -0.05 {
+                    let up = pos_base.sub(body_center).normalize();
+                    let side = up.cross(hit_nrm).normalize();
+                    // Once begun to one hand it keeps to it, or it would never come out between two rocks
+                    if self.around == 0.0 {
+                        self.around = if side.dot(self.fwd) < 0.0 { -1.0 } else { 1.0 };
+                    }
+                    let side = side.scale(self.around.signum());
+                    self.around = self.around.signum() * 2.5;
+                    self.fwd = self.fwd.add(side.scale(2.2 * hdt)).normalize();
+                    self.vel_horiz = self.vel_horiz.add(side.scale(5.0 * throttle * hdt));
                 }
             }
 
@@ -922,6 +939,28 @@ mod tests {
             println!("ROVER at {}: {:.0} m lower, {:.0} % in the air, up to {high:.1} m, {:.0} m/s", s.label(), h - v.chassis_alt, up as f64 / 15.0, v.speed_mps);
             assert!(up < 500 && high < 14.0);
         }
+        // Straight at a rock: around it and on
+        let d = DVec3::new(0.6, 0.3, 0.7).normalize();
+        let h = crate::moon::moon_height(d.x, d.y, d.z, 0.0);
+        let mut v = VehicleState::default();
+        let ahead = d.cross(DVec3::Y).normalize();
+        let (mut cam, _) = v.reset_at(mc.add(d.scale(R_MOON + h + 1.0)), ahead, true, mc, &surf);
+        let (start, rock) = (v.pos_abs, v.pos_abs.add(v.fwd.scale(40.0)));
+        let across = v.fwd.cross(d).normalize();
+        // Three in a row, with gaps that are too narrow
+        let rocks = [-1.0, 0.0, 1.0].map(|k| rock.add(across.scale(k * 6.0)));
+        let block = |p: DVec3, _: f64, r: f64, _: bool| rocks.iter().find_map(|rock| {
+            let off = p.sub(*rock);
+            let up = p.sub(mc).normalize();
+            let flat = off.sub(up.scale(off.dot(up)));
+            (flat.len() < 2.5 + r).then(|| { let n = flat.normalize(); (n.scale(2.5 + r - flat.len()), n) })
+        });
+        for _ in 0..900 {
+            let i = VehicleInput { throttle_brake: 1.0, steer: 0.0, handbrake: false, boost: false, look_dx: 0.0, look_dy: 0.0 };
+            cam = v.step(1.0 / 60.0, cam, true, mc, &i, &surf, &block).0;
+        }
+        println!("ROVER {:.0} m from the start after a rock", v.pos_abs.dist(start));
+        assert!(v.pos_abs.dist(start) > 110.0);
         println!("ROVER {:.0} % in the air, {stuck} stuck", 100.0 * air as f64 / steps as f64);
         assert!(air * 5 < steps && stuck <= 2);
     }

@@ -610,6 +610,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     // PHASE 3: DENSE MULTI-AGE FOREST GROVES (O(1) terrain_cache screening -> ~3.5x faster!)
     // =========================================================================
     if terrain_cache.has_forest {
+    // The jungle of the great basins closes over its floor
+    let thick = crate::basin::hold(cd) > 0.6;
+    let grid_n = if thick { grid_n * 2 - 2 } else { grid_n };
+    let cell_u = scale / grid_n as f64;
     for gy in 0..grid_n {
         for gx in 0..grid_n {
             let jx = hash3a(gx as i32, gy as i32, key.level as i32, seed_base + 11);
@@ -660,7 +664,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     };
                     // Sample at L16 terrain spacing (5.45m) so trees sit flush on slopes with ZERO floating!
                     let th = ground(td);
-                    if th < 18.0 || th > 2800.0 || crate::ruins::covered(td) {
+                    if th < 18.0 || th > 2800.0 || crate::ruins::covered(td) || crate::rivers::water(td) > 0.22 && crate::rivers::share(td) > 0.5 {
                         continue;
                     }
                     // Keep inter-city expressways, sidewalks, railway tracks, landmarks & ALL placed buildings 100% clear of forest trees!
@@ -720,6 +724,8 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     };
                     let twp = td.scale(R_EARTH + th - 0.35);
                     let trel = twp.sub(cell_center);
+                    // Those that make it thick are of the classes that leave first with distance (`treeReach`)
+                    let sz_rnd = if thick && gx % 2 + gy % 2 > 0 { ((sz_rnd * 13.0).floor() + 1.0 - 0.13 + 0.02 + 0.46 * (sz_rnd * 13.0).fract()) / 17.31 } else { sz_rnd };
                     out.trees.extend_from_slice(&[
                         trel.x as f32, trel.y as f32, trel.z as f32,
                         crown_w as f32, trunk_h as f32, t_rot as f32,
@@ -767,6 +773,10 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             continue;
         }
         let Some((kind, tall, crown)) = crate::trees::lone_tree(biome, h, site.moist, [r(2), r(3), r(4)]) else { continue };
+        // In a marsh those on stilts stand in the shallows, the others on dry ground
+        if site.river > if crate::trees::shape_index(kind) == crate::trees::Shape::Mangrove as usize { 0.6 } else { 0.25 } {
+            continue;
+        }
         if has_roads && !road_net.is_clear_of_roads(x, z, 5.0, 4.2)
             || !rail.is_clear_of_rails(x, z, 4.8, 4.5)
             || lm_footprints.iter().any(|&(lx, lz, lr)| (x - lx).hypot(z - lz) < lr + 5.2)

@@ -21,7 +21,7 @@ pub struct Spot {
 }
 
 /// The spot of the cell around `d`, if there is one within `reach` metres. Never misses one beyond the cell's border.
-fn spot(d: DVec3, cell_m: f64, reach: f64, share: f64, salt: i32) -> Option<Spot> {
+pub(crate) fn spot(d: DVec3, cell_m: f64, reach: f64, share: f64, salt: i32) -> Option<Spot> {
     let k = R_EARTH / cell_m;
     let c = [(d.x * k).floor(), (d.y * k).floor(), (d.z * k).floor()];
     let h = |n: i32| hash3a(c[0] as i32, c[1] as i32, c[2] as i32, SEED + salt + n);
@@ -169,7 +169,7 @@ pub fn lake_at(d: DVec3, height: impl Fn(DVec3) -> f64, moist: impl Fn(DVec3) ->
         return None;
     }
     let c = l.spot.dir;
-    if crate::wonders::near(c).is_some() {
+    if crate::wonders::near(c).is_some() || crate::coasts::near(c).is_some() || crate::basin::near(c).is_some() {
         return None;
     }
     let m = moist(c);
@@ -208,21 +208,38 @@ pub fn urban_taste(d: DVec3) -> f64 {
     reg * 0.45 + blob * 0.55
 }
 
-/// Pools between the tussocks of a marsh, 0..1.
-pub fn pools(x: f64, y: f64, z: f64) -> f64 {
+/// Pools between the tussocks of a marsh, 0..1. They shrink, keeping their winding shores, as `dry` goes from 0 to 1.
+pub fn pools(x: f64, y: f64, z: f64, dry: f64) -> f64 {
     let k = R_EARTH / 170.0;
     let n = grad_fbm3(x * k, y * k, z * k, SEED + 1521, 2, 0.0, 0.0);
-    smoothstep(0.01, 0.10, n)
+    smoothstep(0.01, 0.10, n - 1.2 * dry)
 }
 
 /// What the ground of dry land is made of: `[dunes, marsh, volcanic rock and (above 1) lava, salt]`.
 pub fn ground(d: DVec3, h: f64, slope: f64, moist: f64) -> [f64; 4] {
-    let mut g = [0.0; 4];
+    on_slope(ground_if_level(d, h, moist), slope)
+}
+
+/// What of `ground_if_level` holds on ground this steep.
+pub fn on_slope(mut g: [f64; 4], slope: f64) -> [f64; 4] {
     let flat = 1.0 - smoothstep(0.05, 0.12, slope);
+    g[0] *= 1.0 - smoothstep(0.42, 0.62, slope);
+    g[1] *= flat;
+    g[3] *= flat;
+    g
+}
+
+/// `ground` were it level here.
+pub fn ground_if_level(d: DVec3, h: f64, moist: f64) -> [f64; 4] {
+    let mut g = [0.0; 4];
     let (dunes, marsh, salt) = regions(d.x, d.y, d.z, moist, 0.0);
-    g[0] = dunes * (1.0 - smoothstep(0.42, 0.62, slope)) * (1.0 - smoothstep(1100.0, 1500.0, h));
-    g[1] = marsh * flat * (1.0 - smoothstep(900.0, 1200.0, h));
-    g[3] = salt * flat * smoothstep(8.0, 20.0, h);
+    g[0] = dunes * (1.0 - smoothstep(1100.0, 1500.0, h));
+    g[1] = marsh * (1.0 - smoothstep(900.0, 1200.0, h));
+    g[3] = salt * smoothstep(8.0, 20.0, h);
+    let hilly = crate::coasts::hold(d).max(crate::basin::hold(d));
+    if hilly > 0.0 {
+        g = g.map(|v| v * (1.0 - hilly));
+    }
     if let Some((Cone::Volcano, s, r)) = cone(d) {
         let r = if h < 1400.0 && s.dist > r * 0.9 { r * 1.2 } else { r };
         let w = 1.0 - smoothstep(0.42, 0.78, s.dist / r + 0.5 * urban_taste(d));

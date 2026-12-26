@@ -52,8 +52,35 @@ impl Stream {
     }
 }
 
-/// The two noises whose zeros are the courses of great rivers and of their tributaries.
+/// The nearest point where a great river would run, were it not for the basins.
+pub(crate) fn to_course(d: DVec3) -> DVec3 {
+    let (e, n) = crate::settlement::hub_frame(d);
+    const E: f64 = 60.0;
+    let v = lines(d)[0];
+    let g = [e, n].map(|w| (lines(d.add(w.scale(E / R_EARTH)))[0] - v) / E);
+    let k = -v / (g[0] * g[0] + g[1] * g[1]).max(1e-18);
+    let far = (k * g[0].hypot(g[1])).abs();
+    let k = k * (12_000.0 / far.max(12_000.0));
+    d.add(e.scale(g[0] * k / R_EARTH)).add(n.scale(g[1] * k / R_EARTH)).normalize()
+}
+
+/// Which way that course runs at `d`.
+pub(crate) fn course_way(d: DVec3) -> DVec3 {
+    let (e, n) = crate::settlement::hub_frame(d);
+    let v = lines(d)[0];
+    let g = [e, n].map(|w| lines(d.add(w.scale(60.0 / R_EARTH)))[0] - v);
+    n.scale(g[0]).sub(e.scale(g[1])).normalize()
+}
+
 fn courses(p: DVec3) -> [f64; 2] {
+    match crate::basin::near(p) {
+        Some(b) => lines(p.add(b.wander(p).scale(1.0 / R_EARTH))),
+        None => lines(p),
+    }
+}
+
+/// The two noises whose zeros are the courses of great rivers and of their tributaries.
+fn lines(p: DVec3) -> [f64; 2] {
     let bend = |a: f64, b: f64, c: f64, s: i32| 0.0024 * grad_fbm3(p.x * 165.0 + a, p.y * 165.0 + b, p.z * 165.0 + c, SEED + s, 2, 0.0, 0.0);
     let q = DVec3::new(p.x + bend(4.1, 0.0, 0.0, 801), p.y + bend(0.0, 9.3, 0.0, 802), p.z + bend(0.0, 0.0, 2.7, 803));
     [
@@ -84,36 +111,52 @@ fn country(d: DVec3) -> f64 {
 
 /// Great river (0) or tributary (1) near `d`, if any.
 fn stream(d: DVec3, which: usize, value: f64, here: DVec3) -> Option<Stream> {
-    let slope2 = here.dot(here);
-    let dist = value.abs() / slope2.sqrt();
     let main = which == 0;
+    let plain = crate::basin::near(d);
+    // Where two bends of a wandering river almost touch, the slope between them is next to nothing: there they are one water
+    let slope2 = here.dot(here) + if plain.is_some() { if main { 1.4e-10 } else { 9e-10 } } else { 0.0 };
+    let dist = value.abs() / slope2.sqrt();
     let vale = if main { 700.0 } else { 260.0 };
-    if dist > vale + 260.0 {
+    if dist > vale + if plain.is_some() { 700.0 } else { 260.0 } {
         return None;
     }
     // Nearest point of the course
     let c = d.sub(here.scale(value / slope2 / R_EARTH)).normalize();
-    let lie = country(c);
+    let mut lie = country(c);
+    let wide = plain.map_or(0.0, |b| b.hold(c));
+    if let Some(b) = plain {
+        lie += (b.level + if main { 7.0 } else { 4.0 } - lie) * wide;
+    }
     if !(-90.0..1300.0).contains(&lie) {
         return None;
     }
     // With the higher noise on the left hand
     let along = here.cross(c).normalize();
     let reach = 350.0;
-    let fall = (country(c.sub(along.scale(reach / R_EARTH)).normalize()) - country(c.add(along.scale(reach / R_EARTH)).normalize())) / (2.0 * reach);
+    let fall = (country(c.sub(along.scale(reach / R_EARTH)).normalize()) - country(c.add(along.scale(reach / R_EARTH)).normalize())) / (2.0 * reach) * (1.0 - wide);
     let steep = fall.abs();
     // The coast falls away steeply nearly everywhere: that keeps no river from the sea
     let tight = steep * smoothstep(8.0, 60.0, lie);
     let mut hold = smoothstep(-90.0, -40.0, lie) * (1.0 - smoothstep(900.0, 1300.0, lie)) * (1.0 - smoothstep(0.10, 0.20, tight));
     if !main {
-        hold *= smoothstep(-0.03, 0.09, terrain_moisture(c.x, c.y, c.z));
+        hold *= smoothstep(-0.03, 0.09, terrain_moisture(c.x, c.y, c.z)).max(wide);
     }
     if hold <= 0.0 {
         return None;
     }
     let low = 1.0 - smoothstep(8.0, 120.0, lie);
     let mouth = 1.0 - smoothstep(2.0, 24.0, lie);
-    let half = if main { 62.0 + 70.0 * low + 70.0 * mouth } else { 15.0 + 13.0 * low + 14.0 * mouth } * (1.0 - 0.45 * smoothstep(0.015, 0.09, tight));
+    let mut half = if main { 62.0 + 70.0 * low + 70.0 * mouth } else { 15.0 + 13.0 * low + 14.0 * mouth } * (1.0 - 0.45 * smoothstep(0.015, 0.09, tight));
+    let mut dist = dist;
+    if let Some(b) = plain {
+        let (broad, isle) = b.trunk(c, d);
+        half += (if main { broad } else { 58.0 } - half) * wide;
+        // An island is as good as a bank, and clear of the banks themselves
+        if main && dist < half {
+            let isle = isle * wide * (1.0 - smoothstep(0.35, 0.72, dist / half));
+            dist += (half * 1.3 - dist) * isle;
+        }
+    }
     if dist > half + vale {
         return None;
     }
@@ -125,9 +168,10 @@ fn stream(d: DVec3, which: usize, value: f64, here: DVec3) -> Option<Stream> {
     // Where the country is steep it is all one rapid
     let even = smoothstep(0.012, 0.05, steep);
     let level = step * (x.floor() + smoothstep(0.30, 0.70, f) * (1.0 - even) + f * even);
+    let level = plain.map_or(level, |b| level + (b.level - level) * wide);
     let y = ((f - 0.30) / 0.40).clamp(0.0, 1.0);
     let drop = steep * (6.0 * y * (1.0 - y) / 0.40 * (1.0 - even) + even);
-    let still = clamp01(steep / 0.0012) * (1.0 - 0.7 * mouth);
+    let still = (clamp01(steep / 0.0012) * (1.0 - 0.7 * mouth)).max(if main { 1.9 } else { 0.8 } * wide);
     Some(Stream {
         level,
         dist,
@@ -150,7 +194,7 @@ pub fn near(d: DVec3) -> [Option<Stream>; 2] {
     }
     const SLOTS: usize = 8192;
     let v = courses(d);
-    if v[0].abs() > FAR[0] && v[1].abs() > FAR[1] {
+    if v[0].abs() > FAR[0] && v[1].abs() > FAR[1] && crate::basin::near(d).is_none() {
         return [None; 2];
     }
     let mix = (d.x.to_bits() ^ d.y.to_bits().rotate_left(21) ^ d.z.to_bits().rotate_left(42)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -175,13 +219,20 @@ fn seek(d: DVec3, v: [f64; 2]) -> [Option<Stream>; 2] {
     let mut out = [None; 2];
     let (e, n) = crate::settlement::hub_frame(d);
     const E: f64 = 30.0;
+    let plain = crate::basin::near(d);
+    let more = if plain.is_some() { 2.5 } else { 1.0 };
     let (ve, vn) = (courses(d.add(e.scale(E / R_EARTH))), courses(d.add(n.scale(E / R_EARTH))));
     for i in 0..2 {
-        if v[i].abs() <= FAR[i] {
+        if v[i].abs() <= FAR[i] * more {
             let g = e.scale((ve[i] - v[i]) / E).add(n.scale((vn[i] - v[i]) / E));
             if g.dot(g) > 1e-20 {
                 out[i] = stream(d, i, v[i], g);
             }
+        }
+    }
+    if let Some((b, (dist, half))) = plain.and_then(|b| Some((b, b.arm(d)?))) {
+        if out[1].is_none_or(|s| dist - half < s.dist - s.half) {
+            out[1] = Some(Stream { level: b.level, dist, half, way: e, speed: 0.05, white: 0.0, hold: 1.0, dig: 0.0, vale: 160.0 });
         }
     }
     if let [Some(a), Some(b)] = &mut out {
@@ -190,6 +241,8 @@ fn seek(d: DVec3, v: [f64; 2]) -> [Option<Stream>; 2] {
         b.level += (a.level - b.level) * k;
         b.dig += (a.dig - b.dig) * k;
         b.white *= 1.0 - k;
+        // It widens where it comes in, and leaves no sliver of land where it runs along the other
+        b.half += a.half * 0.16 * (1.0 - smoothstep(a.half * 0.95, a.half * 1.35, a.dist)) * a.hold;
     }
     out
 }
@@ -198,7 +251,11 @@ fn seek(d: DVec3, v: [f64; 2]) -> [Option<Stream>; 2] {
 pub fn carve(d: DVec3, h: f64) -> f64 {
     let [a, b] = near(d);
     let h = a.map_or(h, |s| s.shape(h));
-    b.map_or(h, |s| s.shape(h))
+    let Some(b) = b else { return h };
+    let lies = b.shape(h);
+    // It throws up no banks where it runs beside the other in the same bed
+    let within = a.map_or(0.0, |s| (1.0 - smoothstep(s.half * 0.9, s.half * 1.15, s.dist)) * s.hold);
+    if lies > h { lies + (h - lies) * within } else { lies }
 }
 
 thread_local! {
@@ -228,7 +285,7 @@ pub fn share(d: DVec3) -> f64 {
         return 0.0;
     }
     let k = crate::tiles::sphere_dir_to_tile_key(d, 11);
-    let mut out = 1.0f64;
+    let mut out = 1.0 - crate::coasts::hold(d);
     for (p, r) in towns((k.face, k.ix as i32, k.iy as i32)).iter() {
         out = out.min(smoothstep(*r, r + 700.0, p.dist(d) * R_EARTH));
     }
@@ -240,12 +297,12 @@ pub fn share(d: DVec3) -> f64 {
 
 fn sights() -> &'static [DVec3] {
     static ALL: std::sync::OnceLock<Vec<DVec3>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| crate::sights::SIGHTS.iter().map(|s| s.dir()).collect())
+    ALL.get_or_init(|| crate::sights::SIGHTS.iter().filter(|s| s.what != crate::basin::WHAT).map(|s| s.dir()).collect())
 }
 
 /// Share of water, 0..1.
 pub fn water(d: DVec3) -> f64 {
-    near(d).iter().flatten().map(|s| s.water()).fold(0.0, f64::max)
+    1.0 - near(d).iter().flatten().map(|s| 1.0 - s.water()).product::<f64>()
 }
 
 /// Way of the water (m/s) and rapids (0..1), of rivers and of the great wonders.

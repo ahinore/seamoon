@@ -149,14 +149,54 @@ pub fn terrain_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
     }
 }
 
+/// Water standing in a marsh, 0..1. `level` is `biome::ground_if_level`. The slope is that of the country, not of the mesh
+/// that is being made: were it the latter, water would come and go with the distance it is seen from.
+fn marsh_water(d: DVec3, level: &[f64; 4]) -> f64 {
+    if level[1] <= 0.3 {
+        return 0.0;
+    }
+    if biome::pools(d.x, d.y, d.z, 0.0) <= 0.0 {
+        return 0.0;
+    }
+    biome::pools(d.x, d.y, d.z, smoothstep(0.035, 0.12, country_slope(d))) * smoothstep(0.3, 0.6, level[1])
+}
+
+/// Slope over 150 m, whoever asks.
+fn country_slope(d: DVec3) -> f64 {
+    const LEVEL: u8 = 16;
+    fn node(key: (u8, i32, i32)) -> f32 {
+        crate::settlement::cached!(20_000, (u8, i32, i32), key, f32, {
+            let n = (1u32 << LEVEL) as f64;
+            let d = crate::tiles::cube_to_sphere_dir(key.0, key.1 as f64 / n * 2.0 - 1.0, key.2 as f64 / n * 2.0 - 1.0);
+            let (e, n) = crate::settlement::hub_frame(d);
+            let at = |v: DVec3, m: f64| dry_height(d.add(v.scale(m / R_EARTH)).normalize(), 60.0);
+            ((at(e, 75.0) - at(e, -75.0)) / 150.0).hypot((at(n, 75.0) - at(n, -75.0)) / 150.0) as f32
+        })
+    }
+    let (face, u, v) = crate::tiles::face_spot(d);
+    let n = (1u32 << LEVEL) as f64;
+    let (x, y) = ((u + 1.0) * 0.5 * n, (v + 1.0) * 0.5 * n);
+    let (i, j) = (x.floor(), y.floor());
+    let (fx, fy) = (x - i, y - j);
+    let at = |a: i32, b: i32| node((face, i as i32 + a, j as i32 + b)) as f64;
+    let (a, b) = (at(0, 0) + (at(1, 0) - at(0, 0)) * fx, at(0, 1) + (at(1, 1) - at(0, 1)) * fx);
+    a + (b - a) * fy
+}
+
 /// Without lakes.
 fn dry_height(d: DVec3, spacing: f64) -> f64 {
-    crate::wonders::shape(d, biome::raise(d, base_height(d.x, d.y, d.z, spacing), spacing), spacing)
+    crate::wonders::shape(d, crate::coasts::shape(d, biome::raise(d, base_height(d.x, d.y, d.z, spacing), spacing), spacing), spacing)
 }
 
 /// Continents, mountains, valleys and rivers, before anything special is put there.
 pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
-    let (draped, dry) = land_height(x, y, z, spacing);
+    let (mut draped, mut dry) = land_height(x, y, z, spacing);
+    if let Some(b) = crate::basin::near(DVec3::new(x, y, z)).filter(|_| spacing < 6000.0) {
+        let d = DVec3::new(x, y, z);
+        let (w, plain) = (b.hold(d), b.ground(d, spacing));
+        draped += (plain - draped) * w;
+        dry += (plain - dry) * w;
+    }
     if draped < -400.0 || draped > 1400.0 || spacing > 400.0 {
         return draped;
     }
@@ -305,7 +345,12 @@ pub fn river_mouth(x: f64, y: f64, z: f64, h: f64) -> f64 {
     // Thins out over the deepening channel, so the river never ends at a line
     let share = crate::rivers::share(DVec3::new(x, y, z));
     let water = river_surface(rc.river, h, 0.0) * (1.0 - share) + crate::rivers::water(DVec3::new(x, y, z)) * share;
-    water * (1.0 - smoothstep(30.0, 70.0, -h))
+    water * (1.0 - smoothstep(30.0, 70.0, -h)) * (1.0 - crate::coasts::hold(DVec3::new(x, y, z)))
+}
+
+/// Water, bare rock and how little is left of the usual rivers where the land has a shape of its own.
+fn own_cover(d: DVec3) -> Option<(f64, f64, f64)> {
+    crate::wonders::cover(d).or_else(|| Some(crate::coasts::hold(d)).filter(|h| *h > 0.0).map(|h| (0.0, 0.0, h)))
 }
 
 pub fn terrain_features(
@@ -329,7 +374,7 @@ pub fn terrain_features(
         water += (levelled - water) * share;
         rc.river += (levelled - rc.river) * share;
     }
-    let own = crate::wonders::cover(DVec3::new(x, y, z));
+    let own = own_cover(DVec3::new(x, y, z));
     if let Some((_, rock, hold)) = own {
         water *= 1.0 - hold;
         rc.river *= 1.0 - hold;
@@ -337,14 +382,19 @@ pub fn terrain_features(
         rc.canyon = (rc.canyon * (1.0 - hold)).max(rock);
     }
 
+    // Nothing but jungle and its river
+    let basin = crate::basin::hold(DVec3::new(x, y, z));
+    rc.canyon *= 1.0 - basin;
+
     let lat_rad = y.clamp(-1.0, 1.0).asin();
     let lat_norm = lat_rad.abs() / (std::f64::consts::PI * 0.5);
     let temp = lat_norm.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moisture * 0.06;
     let snow_h = 3400.0 - temp * 3000.0;
     let spot = DVec3::new(x, y, z);
-    let ground = biome::ground(spot, h, slope, moisture);
+    let level = biome::ground_if_level(spot, h, moisture);
+    let ground = biome::on_slope(level, slope);
     let lake = biome::lake_at(spot, |c| dry_height(c, 60.0), |c| terrain_moisture(c.x, c.y, c.z));
-    let still = lake.map_or(0.0, |l| l.2).max(if ground[1] > 0.3 { biome::pools(x, y, z) * smoothstep(0.3, 0.6, ground[1]) } else { 0.0 });
+    let still = lake.map_or(0.0, |l| l.2).max(marsh_water(spot, &level));
     let still = own.map_or(still, |o| (still * (1.0 - o.2)).max(o.0));
 
     let mut urban = 0.0;
@@ -363,16 +413,18 @@ pub fn terrain_features(
         let reg_pop = grad_fbm3(x * 22.0, y * 22.0, z * 22.0, SEED + 911, 3, 0.0, 0.0);
         let city_blob = grad_fbm3(x * 175.0, y * 175.0, z * 175.0, SEED + 929, 3, 0.0, 0.0);
         let raw_metro = (reg_pop * 0.45 + city_blob * 0.55) + coast_bonus + river_bonus;
-        urban = smoothstep(0.16, 0.50, raw_metro) * hab_lat * hab_slope * hab_elev * hab_moist;
+        urban = smoothstep(0.16, 0.50, raw_metro) * hab_lat * hab_slope * hab_elev * hab_moist * (1.0 - basin);
     }
 
     let mut forest = 0.0;
     if h >= 4.0 && h < snow_h * 0.72 && slope < 0.46 && rc.river.max(still) < 0.25 && rc.canyon < 0.30 && urban < 0.24 && ground[2] < 0.5 {
         let f_patch = grad_fbm3(x * 360.0, y * 360.0, z * 360.0, SEED + 777, 3, 0.0, 0.0);
         let f_glade = grad_fbm3(x * 1350.0, y * 1350.0, z * 1350.0, SEED + 787, 2, 0.0, 0.0);
-        let woodland = smoothstep(-0.02, 0.22, f_patch * 0.72 + f_glade * 0.28);
-        let moist_gate = smoothstep(-0.06, 0.22, moisture + rc.river_prox * 0.16);
-        let slope_gate = 1.0 - smoothstep(0.30, 0.46, slope);
+        // Steep shores were never cleared
+        let wild = 0.24 * crate::coasts::hold(spot);
+        let woodland = smoothstep(-0.02, 0.22, f_patch * 0.72 + f_glade * 0.28 + wild + 0.75 * basin);
+        let moist_gate = smoothstep(-0.06, 0.22, moisture + rc.river_prox * 0.16 + 0.25 * basin);
+        let slope_gate = 1.0 - smoothstep(0.30 + 0.4 * wild, 0.46, slope);
         let alt_gate = smoothstep(4.0, 12.0, h) * (1.0 - smoothstep(snow_h * 0.52, snow_h * 0.70, h));
         let clear_city = 1.0 - smoothstep(0.10, 0.22, urban);
         let clear_river = 1.0 - smoothstep(0.08, 0.25, rc.river);
@@ -387,6 +439,14 @@ pub fn terrain_features(
         ground,
         lake: lake.map(|l| l.0),
     }
+}
+
+/// Water that stands at a place, of lakes, pools and the great wonders, 0..1: from about 0.4 on it is drawn.
+pub fn still_water(d: DVec3, h: f64) -> f64 {
+    let moist = |c: DVec3| terrain_moisture(c.x, c.y, c.z);
+    let lake = biome::lake_at(d, |c| dry_height(c, 60.0), moist).map_or(0.0, |l| l.2);
+    let still = lake.max(marsh_water(d, &biome::ground_if_level(d, h, moist(d))));
+    own_cover(d).map_or(still, |o| (still * (1.0 - o.2)).max(o.0))
 }
 
 /// Height at which half of the ground is under snow.
@@ -405,13 +465,14 @@ pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) 
     let t_grass = smoothstep(-0.35, 0.0, moisture);
     let t_forest = smoothstep(0.0, 0.35, moisture);
     let warm = biome::warmth(y, h);
-    let mut col = lerp3([0.72, 0.62, 0.36], [0.50, 0.50, 0.28], t_grass);
+    let mut col = lerp3([0.72, 0.62, 0.36], [0.42, 0.46, 0.20], t_grass);
     // Red rock in the hot deserts, gold in the savanna, deep green in the rainforest
     col = lerp3(col, [0.62, 0.36, 0.22], smoothstep(0.42, 0.60, warm) * smoothstep(-0.12, -0.24, moisture) * 0.8);
-    col = lerp3(col, [0.56, 0.46, 0.20], smoothstep(0.62, 0.74, warm) * t_grass * (1.0 - t_forest) * 0.7);
+    let gold = smoothstep(0.57, 0.68, warm) * t_grass * (1.0 - t_forest);
+    col = lerp3(col, [0.56, 0.46, 0.20], gold * 0.7);
     col = lerp3(col, lerp3([0.16, 0.36, 0.14], [0.08, 0.25, 0.07], smoothstep(0.66, 0.78, warm)), t_forest);
     col = lerp3(col, [0.34, 0.31, 0.19], smoothstep(0.24, 0.12, warm) * 0.75);
-    col = lerp3(col, [0.38, 0.43, 0.22], smoothstep(400.0, 1000.0, h));
+    col = lerp3(col, [0.38, 0.43, 0.22], smoothstep(400.0, 1000.0, h) * (1.0 - gold));
     col = lerp3(col, [0.44, 0.46, 0.32], smoothstep(snow_h * 0.35, snow_h * 0.62, h));
 
     let rock_w = smoothstep(0.45, 0.65, slope).max(smoothstep(snow_h * 0.7, snow_h * 0.9, h));
@@ -422,4 +483,40 @@ pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) 
     col = lerp3(col, [0.23, 0.28, 0.13], g[1] * 0.8);
     col = lerp3(lerp3([0.76, 0.70, 0.50], col, smoothstep(2.0, 40.0, h)), [0.89, 0.88, 0.85], g[3]);
     lerp3(col, [0.10, 0.092, 0.09], g[2].min(1.0) * (1.0 - 0.8 * smoothstep(snow_h - 250.0, snow_h + 250.0, h)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pools of the marshes are there whatever mesh asks, never on a hillside, and there are some.
+    #[test]
+    fn pools_do_not_depend_on_the_mesh() {
+        let mut wet = 0;
+        for i in 0..1_500_000 {
+            let k = i as f64;
+            let (y, a) = (1.0 - 2.0 * ((k * 0.754877666246693) % 1.0), k * 0.569840290998053 * std::f64::consts::TAU);
+            let r = (1.0 - y * y).sqrt();
+            let d = DVec3::new(r * a.cos(), y, r * a.sin());
+            let m = terrain_moisture(d.x, d.y, d.z);
+            if biome::regions(d.x, d.y, d.z, m, 0.0).1 < 0.6 || biome::pools(d.x, d.y, d.z, 0.0) < 0.8 {
+                continue;
+            }
+            let h = terrain_height(d.x, d.y, d.z, 5.45);
+            if h < 4.0 || crate::rivers::near(d).iter().any(|s| s.is_some()) || crate::wonders::near(d).is_some() || biome::lake(d).is_some() {
+                continue;
+            }
+            let (e, n) = crate::settlement::hub_frame(d);
+            let up = |v: DVec3| (dry_height(d.add(v.scale(100.0 / R_EARTH)).normalize(), 60.0) - dry_height(d.add(v.scale(-100.0 / R_EARTH)).normalize(), 60.0)) / 200.0;
+            let still = still_water(d, h);
+            assert!(still < 0.4 || up(e).hypot(up(n)) < 0.12, "water on a slope of {}", up(e).hypot(up(n)));
+            let near = terrain_features(d.x, d.y, d.z, h, 0.0, m).river;
+            for slope in [0.03, 0.08, 0.2] {
+                let far = terrain_features(d.x, d.y, d.z, h, slope, m).river;
+                assert!(near < 0.4 || far >= near - 1e-9, "{near} close by, {far} from afar");
+            }
+            wet += (still > 0.5) as u32;
+        }
+        assert!(wet > 500, "only {wet} pools");
+    }
 }

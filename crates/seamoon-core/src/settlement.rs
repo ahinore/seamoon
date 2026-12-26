@@ -153,7 +153,7 @@ fn site(id: TileId) -> Option<Site> {
 
 fn survey(id: TileId) -> Option<Site> {
     let (dir, live) = best_probe(11, id.0, id.1, id.2)?;
-    if crate::wonders::keep_clear(dir) {
+    if crate::wonders::keep_clear(dir) || crate::coasts::near(dir).is_some() || crate::basin::near(dir).is_some() {
         return None;
     }
     let (east, north) = hub_frame(dir);

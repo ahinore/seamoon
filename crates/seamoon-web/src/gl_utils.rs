@@ -55,7 +55,12 @@ pub fn link_program(gl: &GL, vs_src: &str, fs_src: &str, label: &str) -> Result<
                 gl.uniform1i(Some(&at), unit);
             }
         }
-        Ok(prog)
+        // The fine map of leaves that WebGPU draws has a unit to itself
+    if let Some(at) = gl.get_uniform_location(&prog, "uLeafShade") {
+        gl.use_program(Some(&prog));
+        gl.uniform1i(Some(&at), crate::gpu_splats::LEAF_SHADE_UNIT);
+    }
+    Ok(prog)
     } else {
         let log = gl.get_program_info_log(&prog).unwrap_or_default();
         gl.delete_program(Some(&prog));

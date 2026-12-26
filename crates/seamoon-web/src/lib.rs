@@ -8,6 +8,7 @@ mod finds;
 mod gl_utils;
 mod gpu_items;
 mod gpu_scatter;
+mod gpu_splats;
 mod gpu_sea;
 mod gpu_space;
 mod gpu_structures;
@@ -89,7 +90,8 @@ impl SeamoonEngine {
         let gl = canvas
             .get_context_with_context_options("webgl2", &opts)?
             .ok_or_else(|| JsValue::from_str("WebGL2 is not supported on this device/browser"))?
-            .dyn_into::<GL>()?;
+            // Not checked: `web/gpu/gl.ts` may have put its own in place, which answers the same calls with WebGPU
+            .unchecked_into::<GL>();
 
         let w = canvas.width().max(1) as i32;
         let h = canvas.height().max(1) as i32;
@@ -310,6 +312,7 @@ impl SeamoonEngine {
     pub fn simple_rivers(&mut self) { self.renderer.simple_rivers(); }
 
     /// Trees as they were before they grew, to compare.
+    pub fn without_splats(&mut self) { self.renderer.without_splats(); }
     pub fn simple_trees(&mut self) -> Result<(), JsValue> { self.renderer.simple_trees().map_err(|e| JsValue::from_str(&e)) }
 
     /// Clouds made of noise, as they were before air was simulated.
@@ -332,6 +335,10 @@ impl SeamoonEngine {
 
     pub fn teleport_earth(&mut self, lat_deg: f64, lon_deg: f64, alt_m: f64, hdg_deg: f64, pitch_deg: f64) {
         self.sim.teleport_earth(lat_deg, lon_deg, alt_m, hdg_deg, pitch_deg);
+    }
+
+    pub fn teleport_moon(&mut self, lat_deg: f64, lon_deg: f64, agl_m: f64, hdg_deg: f64, pitch_deg: f64) {
+        self.sim.teleport_moon(lat_deg, lon_deg, agl_m, hdg_deg, pitch_deg);
     }
 
     pub fn spawn_moon(&mut self) {
@@ -623,14 +630,14 @@ impl SeamoonEngine {
                 &|p, alt| if on_foot { renderer.query_earth_foothold(p, alt) } else { renderer.query_earth_surface(p, alt) },
                 &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br).or_else(|| renderer.wild.push_out(p, rad)),
             );
-        } else if self.sim.mode == FlightMode::Walk {
+        } else if matches!(self.sim.mode, FlightMode::Walk | FlightMode::Buggy) {
             let mc = self.sim.moon_center;
-            let life = &self.renderer.structures.life;
+            let (life, wild) = (&self.renderer.structures.life, &self.renderer.wild);
             self.sim.step_with_surface(
                 dt_sec,
                 &self.input,
                 &|p, _| FlightSim::default_surface_hit(p, true, mc),
-                &|p, _, rad, _| if (0.2..0.6).contains(&rad) { life.push_out(p, mc, rad) } else { None },
+                &|p, _, rad, _| if (0.2..0.6).contains(&rad) { life.push_out(p, mc, rad) } else { None }.or_else(|| wild.push_out(p.sub(mc), rad)),
             );
         } else {
             self.sim.gale = self.renderer.nature.gale();

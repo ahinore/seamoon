@@ -30,9 +30,6 @@ struct Town {
 
 pub struct Towns {
     texture: WebGlTexture,
-    u_pos: Option<WebGlUniformLocation>,
-    u_east: Option<WebGlUniformLocation>,
-    u_north: Option<WebGlUniformLocation>,
     list: Vec<Town>,
     /// The last to go when there is no room.
     keep: Vec<CityHubInfo>,
@@ -61,7 +58,7 @@ impl Towns {
         self.list.iter().any(|t| t.hub.id == hub.id)
     }
 
-    pub fn new(gl: &GL, earth_prog: &WebGlProgram, mobile: bool) -> Result<Self, String> {
+    pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
         let texture = gl.create_texture().ok_or("create town map texture failed")?;
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&texture));
         let levels = PICTURE.ilog2() as i32 + 1;
@@ -75,11 +72,7 @@ impl Towns {
             gl.tex_parameteri(GL::TEXTURE_2D_ARRAY, k, v as i32);
         }
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, None);
-        let at = |n: &str| gl.get_uniform_location(earth_prog, n);
         Ok(Self {
-            u_pos: at("uTownPos"),
-            u_east: at("uTownEast"),
-            u_north: at("uTownNorth"),
             texture,
             list: Vec::new(),
             keep: Vec::new(),
@@ -165,7 +158,8 @@ impl Towns {
     }
 
     /// Hand the maps to the terrain shader, which must be in use.
-    pub fn bind(&self, gl: &GL, origin: DVec3) {
+    /// `at`: where a program for the ground wants `uTownPos`, `uTownEast` and `uTownNorth`.
+    pub fn bind(&self, gl: &GL, at: &[Option<WebGlUniformLocation>; 3], origin: DVec3) {
         gl.active_texture(GL::TEXTURE13);
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&self.texture));
         let (mut pos, mut east, mut north) = ([0.0f32; 4 * TOWNS], [0.0f32; 4 * TOWNS], [0.0f32; 4 * TOWNS]);
@@ -177,9 +171,9 @@ impl Towns {
             east[k..k + 4].copy_from_slice(&[e[0], e[1], e[2], t.fade]);
             north[k..k + 4].copy_from_slice(&[n[0], n[1], n[2], 0.0]);
         }
-        gl.uniform4fv_with_f32_array(self.u_pos.as_ref(), &pos);
-        gl.uniform4fv_with_f32_array(self.u_east.as_ref(), &east);
-        gl.uniform4fv_with_f32_array(self.u_north.as_ref(), &north);
+        gl.uniform4fv_with_f32_array(at[0].as_ref(), &pos);
+        gl.uniform4fv_with_f32_array(at[1].as_ref(), &east);
+        gl.uniform4fv_with_f32_array(at[2].as_ref(), &north);
     }
 
     /// Is the spot built over? Parks and open country are not.
@@ -194,6 +188,16 @@ impl Towns {
             let (i, j) = (at(x), at(z));
             i < PICTURE && j < PICTURE && t.picture[(j * PICTURE + i) * 4 + 3] > 64
         })
+    }
+
+    /// Is this a green spot between houses, a park or a garden, that somebody mows?
+    pub fn tended(&self, d: DVec3) -> bool {
+        let Some(t) = self.list.iter().find(|t| t.hub.dir.dist(d) * R_EARTH < t.sheet.extent * 1.45) else { return false };
+        let around = (0..12).filter(|i| {
+            let (s, c) = (*i as f64 * std::f64::consts::TAU / 12.0).sin_cos();
+            [35.0, 75.0, 120.0].iter().any(|r| self.built(d.add(t.hub.east.scale(c * r / R_EARTH)).add(t.hub.north.scale(s * r / R_EARTH)).normalize()))
+        });
+        around.count() >= 7
     }
 
     /// Maps on hand, one row of 8 numbers each: town number, half edge (km), then centre, east and north
