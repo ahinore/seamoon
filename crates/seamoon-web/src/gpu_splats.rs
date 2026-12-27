@@ -175,6 +175,11 @@ impl Splats {
         self.drawn && scatter.trees.iter().zip(&self.ready).all(|(t, r)| *r || t.inst_count == 0)
     }
 
+    /// Whether Gaussians are in the picture, which only many frames together show as they are.
+    pub fn soft(&self) -> bool {
+        self.drawn
+    }
+
     /// Whether undergrowth is drawn here and tufts of grass keep away.
     pub fn low(&self) -> bool {
         self.drawn && self.ready[TREES..TREES + LOW].iter().all(|r| *r)

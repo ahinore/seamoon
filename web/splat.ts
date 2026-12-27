@@ -261,7 +261,8 @@ async function main() {
     ff.set([...eye, clock, ...right, w / 2 + jx, ...up, h / 2 + jy, ...ahead, focal, ...shade]);
     ff.set([0.8412, 0, 0.5407, +slide('wind').value, ...sunCol, fresh ? 0 : 0.9, ...skyCol, +slide('grain').value], 28);
     ff.set(fresh ? now : was, 40);
-    fu.set([w, h, list.length, num('split', 400), ...size, 0, 0], 56);
+    fu.set([w, h, list.length, num('split', 400), ...size, count, 0], 56);
+    ff[63] = num('gauss', 2.1);
     was.set(now);
     device.queue.writeBuffer(frame, 0, frameData);
     sets.forEach((s, k) => { if (k === 0 || shadowed) device.queue.writeBuffer(s.args, 0, new Uint32Array([0, 1, 1, 0])); });

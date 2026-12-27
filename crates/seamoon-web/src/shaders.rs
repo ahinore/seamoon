@@ -7719,7 +7719,8 @@ pub fn taa_fs() -> String {
          uniform mat4 uPrevViewProj;\n\
          uniform vec3 uDeltaOrigin;\n\
          uniform vec2 uJitterUv;\n\
-         uniform vec4 uTaaParams; // x = reset(0/1), y = baseAlpha, z = mobile, w = unused\n\
+         uniform vec4 uTaaParams; // x = reset(0/1), y = baseAlpha, z = mobile, w = 1 where Gaussian splats are drawn\n\
+         #ifdef SPLATS\nuniform highp sampler2D uSplatNear;\n#endif\n\
          in vec2 vUv;\nout vec4 fragColor;\n{}",
         r#"
 vec3 rgbToYcocg(vec3 c) {
@@ -7765,6 +7766,16 @@ void main() {
 
   bool isSky;
   float distM = readSceneDistM(vUv, rd, isSky);
+  // Nearness of the nearest Gaussian around: at their soft edges the pixel moves with them, not with what is behind
+  float lots = 0.0;
+#ifdef SPLATS
+  if (uTaaParams.w > 0.5) {
+    ivec2 top = textureSize(uSplatNear, 0) - 1;
+    for (int k = 0; k < 9; k++) lots = max(lots, texelFetch(uSplatNear, clamp(ivec2(gl_FragCoord.xy) + ivec2(k % 3, k / 3) - 1, ivec2(0), top), 0).r);
+    float d = 1.0 / (max(lots, 1e-9) * max(dot(rd, uCamFwdFov.xyz), 1e-4));
+    if (lots > 0.0 && d < distM) { distM = d; isSky = false; }
+  }
+#endif
   vec3 prevPos = isSky
     ? (uCamPosAlt.xyz + rd * 50000.0 + uDeltaOrigin)
     : (uCamPosAlt.xyz + rd * distM + uDeltaOrigin);
@@ -7798,6 +7809,12 @@ void main() {
   float sigmaK = mix(1.48, 1.05, motionT);
   vec3 boxMin = max(cMin, m1 - sigma * sigmaK);
   vec3 boxMax = min(cMax, m1 + sigma * sigmaK);
+  // Gaussians draw lots for their pixels: one frame says little, so more of the frames before must count, or edges stay ragged
+  if (lots > 0.0) {
+    float wide = mix(1.9, 1.25, motionT);
+    boxMin = max(cMin, m1 - sigma * wide);
+    boxMax = min(cMax, m1 + sigma * wide);
+  }
 
   vec3 histY = rgbToYcocg(texture(uHistTex, prevUv).rgb);
   vec3 histClamped = ycocgToRgb(clamp(histY, boxMin, boxMax));

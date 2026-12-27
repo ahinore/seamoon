@@ -4,7 +4,7 @@
 
 🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1630 KB to load)
 
-✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (trees, grass, stones and corals close by are drawn with Gaussian splatting; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
+✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks, stones and corals with solid elliptical splats; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -40,7 +40,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1630 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1630 KB` gzipped / ~`4443.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1630 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1630 KB` gzipped / ~`4770.6 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -93,11 +93,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.71 KB` | `16.68 KB` |
-| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.38 KB` | `105.05 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.45 KB` | `105.30 KB` |
 | `assets/worker-*.js` (background world building) | `5.99 KB` | `19.18 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1577.73 KB` | `4604.80 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1630 KB` (`1.60 MB`)** | **`~4769.4 KB` (`4.66 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1578.02 KB` | `4605.72 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1630 KB` (`1.60 MB`)** | **`~4770.6 KB` (`4.66 MB`)** |
 
 ---
 
@@ -156,7 +156,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
 | `?quality=high` | Open with this picture quality (`low`, `standard` or `high`) |
-| `?gpu=1` | Render with WebGPU (on trial): trees, grass, stones and corals close by become Gaussian splats, except at `low`. Can be combined, as in `?gpu=1&quality=high` |
+| `?gpu=1` | Render with WebGPU (on trial): leaves, grass, flowers and seaweed close by become Gaussian splats (made from our own shapes, not trained), trunks, stones and corals solid elliptical ones, except at `low`. `&splat=hard` gives leaves and grass hard edges again. Can be combined, as in `?gpu=1&quality=high` |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
 | `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`51`; add `&mode=cruise` to fly the aircraft) |
 | `?mooncity=0` | Start above a Moon city (`0`–`25`) |
@@ -185,7 +185,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | Courses, currents and boulders of rivers / shallow water worked out around the camera, for rivers and beaches |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | How trees grow / how they answer the wind / pictures of leaves and bark, and drawing trees |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | Trial forest of splats: making them out of trees / the WebGPU page and its shaders (apart from the simulator) |
-| `gpu_splats.rs` / `web/gpu/forest.ts` / `web/gpu/forest.wgsl` | The forest of splats with WebGPU: choosing trees, undergrowth and shrubs / handing them to the card / drawing them and the dappled light (`?gpu=1&tree=mesh` goes back to triangles) |
+| `gpu_splats.rs` / `web/gpu/forest.ts` / `web/gpu/forest.wgsl` | The forest of splats with WebGPU: choosing trees, undergrowth and shrubs / handing them to the card / drawing them and the dappled light; leaves and grass fade as Gaussians, take pixels with the chance of their opacity and become translucent over a few frames (`?gpu=1&tree=mesh` goes back to triangles) |
 | `web/gpu/gl.ts` / `web/gpu/translate.ts` | Rendering with WebGPU (`?gpu=1`, on trial): the WebGL2 calls of the renderer carried out with WebGPU / a translator from GLSL to WGSL |
 | `web/start.ts` | The bar shown while loading, and compiling shaders side by side (`?ahead=0` turns that off) |
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | Convection of the air that clouds come from / drawing the clouds / their shaders |
@@ -305,6 +305,7 @@ cargo test -p seamoon-core --release
 | [Habel et al. 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | Search summary (paper not read) | Response to wind worked out beforehand; trunk, limbs and twigs bent in that order | `sway.rs`, `shaders.rs` |
 | Kaimal spectrum of turbulent wind | Commonly known formula (no particular text recorded) | Gusts that move the trees | `sway.rs` |
 | [mote](https://github.com/3merillon/mote) (MIT) | README, design notes, some shaders, the running demo | The nearest splat wins by a 64-bit atomic; pages of 256; far away only a first part, drawn larger (the code is our own) | `splats.rs`, `web/splat.wgsl`, `web/gpu/forest.wgsl` |
+| [StochasticSplats](https://arxiv.org/abs/2503.24366) | The idea only (paper not read) | Translucent splats without sorting: pixels are dropped by chance according to opacity and frames averaged (the code is our own) | `web/splat.wgsl`, `web/gpu/forest.wgsl` |
 | Duff et al. 2017 (axes from a normal) | Commonly known formula (paper not read) | Fitting the way of a splat into four bytes | `splats.rs`, `web/splat.wgsl`, `web/gpu/forest.wgsl` |
 | [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/) (Charles Grassi) | Whole article | Only the light that reaches each point of a cloud comes from a small 13→16→16→3 network, taught by a path tracer. The choice of inputs, the code and the weights are our own | `cloud_light.rs`, `cloud_net.rs`, `cloud_shaders.rs` |
 | [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | Search summary (paper not read) | The idea of growing clouds from convection on a coarse grid | `convection.rs` |
@@ -333,6 +334,7 @@ How much of each was read, and what it was used for, is under [References and Wh
 
 - **Gaussian splatting**
   - mote: <https://github.com/3merillon/mote>
+  - StochasticSplats: <https://arxiv.org/abs/2503.24366>
 - **Waves**
   - web-ocean: <https://github.com/noniv/web-ocean>
   - GodotOceanWaves: <https://github.com/sebbasim/GodotOceanWaves>
@@ -356,7 +358,6 @@ How much of each was read, and what it was used for, is under [References and Wh
 ### Found while researching, not used
 
 - **Gaussian splatting**
-  - StochasticSplats: <https://arxiv.org/abs/2503.24366>
   - Mesh2Splat: <https://radiancefields.com/mesh2splat-instant-3d-mesh-conversion-to-3d-gaussian-splatting>
   - WebSplatter: <https://websplatter.github.io/>
   - Gaussian-Splat-Lite: <https://github.com/WilliamLiu-1997/Gaussian-Splat-Lite>

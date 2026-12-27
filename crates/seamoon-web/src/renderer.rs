@@ -511,7 +511,7 @@ impl WebGlRenderer {
             ("uCloudTex", 5),
             ("uBloomTex", 8),
         ]);
-        set_samplers(&taa_prog, &[("uCurrTex", 3), ("uDepthTex", 4), ("uHistTex", 7)]);
+        set_samplers(&taa_prog, &[("uCurrTex", 3), ("uDepthTex", 4), ("uHistTex", 7), ("uSplatNear", 35)]);
         set_samplers(&present_prog, &[("uResolvedTex", 7)]);
 
         let earth = earth_progs.map(|prog| {
@@ -1659,7 +1659,7 @@ impl WebGlRenderer {
                 if do_reset { 1.0 } else { 0.0 },
                 if in_voyage || hopping { 0.34 } else { 0.14 },
                 if self.mobile { 1.0 } else { 0.0 },
-                0.0,
+                splats.is_some_and(|s| s.soft()) as u8 as f32,
             );
             gl.draw_arrays(GL::TRIANGLES, 0, 3);
             draw_calls += 1;

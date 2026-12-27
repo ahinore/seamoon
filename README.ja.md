@@ -4,7 +4,7 @@
 
 🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 1630 KB）
 
-✨ **[高画質モードで遊ぶ → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)**（近くの木・草・石・サンゴをガウシアンスプラッティングで描きます。WebGPU対応のブラウザと、性能の高いPC向け。WebGPUが使えない場合は通常の描画になります）
+✨ **[高画質モードで遊ぶ → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)**（近くの葉・草・花をガウシアンスプラッティングで、幹・石・サンゴを不透明な楕円スプラットで描きます。WebGPU対応のブラウザと、性能の高いPC向け。WebGPUが使えない場合は通常の描画になります）
 
 [![SEAMOON 紹介動画（音なし・早回し）](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -40,7 +40,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1630 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1630 KB`／展開後 約 `4443.1 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1630 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1630 KB`／展開後 約 `4770.6 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
 - **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップ（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
@@ -93,11 +93,11 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
 | `index.html`（HTML + CSS） | `4.71 KB` | `16.68 KB` |
-| `assets/index-*.js` + `seamoon_web-*.js`（UI・入力・2Dマップ） | `36.38 KB` | `105.05 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js`（UI・入力・2Dマップ） | `36.45 KB` | `105.30 KB` |
 | `assets/worker-*.js`（バックグラウンド生成） | `5.99 KB` | `19.18 KB` |
 | `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1577.73 KB` | `4604.80 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1630 KB`（`1.60 MB`）** | **約 `4769.4 KB`（`4.66 MB`）** |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1578.02 KB` | `4605.72 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1630 KB`（`1.60 MB`）** | **約 `4770.6 KB`（`4.66 MB`）** |
 
 ---
 
@@ -156,7 +156,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `?mode=walk` | 徒歩モードで開始（空中なら落下して着地） |
 | `?details=1` | 詳しい数値を表示して開始 |
 | `?quality=high` | 画質を指定して開く（`low` 軽い・`standard` 標準・`high` 高い） |
-| `?gpu=1` | WebGPUで描く（試験中）。近くの木・草・石・サンゴなどがガウシアンスプラッティングになります（画質「軽い」を除く）。`?gpu=1&quality=high` のように組み合わせられます |
+| `?gpu=1` | WebGPUで描く（試験中）。近くの葉・草・花・海藻がガウシアンスプラッティング（学習なし、自前の形状から生成）に、幹・石・サンゴが不透明な楕円スプラットになります（画質「軽い」を除く）。`&splat=hard` で、葉や草も縁の硬い楕円に戻せます。`?gpu=1&quality=high` のように組み合わせられます |
 | `?moon=1` | 明るい月面（地球が正面中央に見える位置）から直接スタート |
 | `?station=0` | 宇宙ステーションの手前から開始（`0` は軌道ターミナル、`0`〜`51`。`&mode=cruise` で飛行機に搭乗） |
 | `?mooncity=0` | 月面都市の上空から開始（`0`〜`25`） |
@@ -186,7 +186,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | 川筋・流れの向きと速さ・岩／カメラの周りの川と岸の浅水計算 |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | 木の育ち方／風への揺れ方／葉と樹皮の絵と木の描画 |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | スプラットの森の試作：木から粒を作る／WebGPUのページと描画（本編とは別） |
-| `gpu_splats.rs` / `web/gpu/forest.ts` / `web/gpu/forest.wgsl` | WebGPU版の粒の森：並べる木・下草・低木を選ぶ／GPUへ渡す／粒と木もれ日を描く（`?gpu=1&tree=mesh` で三角形に戻す） |
+| `gpu_splats.rs` / `web/gpu/forest.ts` / `web/gpu/forest.wgsl` | WebGPU版の粒の森：並べる木・下草・低木を選ぶ／GPUへ渡す／粒と木もれ日を描く。葉や草の粒は濃さがガウス関数で薄れ、濃さに応じた確率で画素を取り、数フレームを重ねて半透明になる（`?gpu=1&tree=mesh` で三角形に戻す） |
 | `web/gpu/gl.ts` / `web/gpu/translate.ts` | WebGPU版の描画（`?gpu=1`、試験中）：描画コードが使うWebGL2の命令をWebGPUで実行する層／GLSLをWGSLへ変える変換器 |
 | `web/start.ts` | 読み込みの進み具合の表示、シェーダーの同時コンパイル（`?ahead=0` で切る） |
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | 雲を作る空気の対流／雲の描画の手順／雲のシェーダー |
@@ -304,6 +304,7 @@ cargo test -p seamoon-core --release
 | [Habel ら 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | 検索結果の要約（本文は未読） | 風への応答を先に計算し、幹・枝・小枝の順に曲げる | `sway.rs`、`shaders.rs` |
 | Kaimalの風の乱れのスペクトル | 一般に知られた式（特定の文献は未記録） | 木を揺らす風の強弱 | `sway.rs` |
 | [mote](https://github.com/3merillon/mote)（MIT） | READMEと設計書、シェーダーの一部、公開デモの動作 | 最も手前の粒が勝つ64ビットの原子操作、256個ずつのまとまり、遠いほど先頭の一部だけを大きく描く間引き（コードは自作） | `splats.rs`、`web/splat.wgsl`、`web/gpu/forest.wgsl` |
+| [StochasticSplats](https://arxiv.org/abs/2503.24366) | 考え方だけ（本文は未読） | 半透明の粒を並べ替えず、濃さに応じた確率で画素を捨てて数フレームを平均する（コードは自作） | `web/splat.wgsl`、`web/gpu/forest.wgsl` |
 | Duff ら 2017（法線から2つの軸を作る式） | 一般に知られた式（本文は未読） | 粒の向きを4バイトに収める | `splats.rs`、`web/splat.wgsl`、`web/gpu/forest.wgsl` |
 | [Neural Shaders, Explained With Clouds](https://charlesgrassi.dev/blog/neural-volumetric-clouds/)（Charles Grassi） | 全文 | 雲の各点に届く光だけを、パストレーサーで学ばせた13→16→16→3の小さなネットに置き換える。入力の中身・コード・重みは独自 | `cloud_light.rs`、`cloud_net.rs`、`cloud_shaders.rs` |
 | [Stormscapes 2020](https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/) | 検索結果の要約（本文は未読） | 粗い格子で対流を計算して雲を育てる考え方 | `convection.rs` |
@@ -332,6 +333,7 @@ cargo test -p seamoon-core --release
 
 - **ガウシアンスプラッティング**
   - mote: <https://github.com/3merillon/mote>
+  - StochasticSplats: <https://arxiv.org/abs/2503.24366>
 - **波**
   - web-ocean: <https://github.com/noniv/web-ocean>
   - GodotOceanWaves: <https://github.com/sebbasim/GodotOceanWaves>
@@ -355,7 +357,6 @@ cargo test -p seamoon-core --release
 ### 調査で見つけたが、実装には使っていないもの
 
 - **ガウシアンスプラッティング**
-  - StochasticSplats: <https://arxiv.org/abs/2503.24366>
   - Mesh2Splat: <https://radiancefields.com/mesh2splat-instant-3d-mesh-conversion-to-3d-gaussian-splatting>
   - WebSplatter: <https://websplatter.github.io/>
   - Gaussian-Splat-Lite: <https://github.com/WilliamLiu-1997/Gaussian-Splat-Lite>
