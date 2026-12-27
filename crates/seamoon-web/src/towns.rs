@@ -190,6 +190,11 @@ impl Towns {
         })
     }
 
+    /// Is this within a town, where the ground is paved between the houses?
+    pub fn within(&self, d: DVec3) -> bool {
+        self.list.iter().any(|t| t.hub.dir.dist(d) * R_EARTH < t.hub.radius * 1.12)
+    }
+
     /// Is this a green spot between houses, a park or a garden, that somebody mows?
     pub fn tended(&self, d: DVec3) -> bool {
         let Some(t) = self.list.iter().find(|t| t.hub.dir.dist(d) * R_EARTH < t.sheet.extent * 1.45) else { return false };

@@ -108,6 +108,7 @@ async function boot() {
   if (params.get('stars') === 'old') engine.simple_stars();
   if (params.get('tree') === 'old') engine.simple_trees();
   if (params.get('tree') === 'old' || params.get('tree') === 'mesh') engine.without_splats();
+  if (params.get('grass') === 'near') engine.near_grass();
   if (params.get('cloud') === 'sum') engine.plain_clouds();
   if (params.get('cloud') === 'old' || params.get('workers') === '0') engine.simple_clouds();
   // One worker for terrain tiles, one for the much slower city cells and town plans, and where there are cores to spare

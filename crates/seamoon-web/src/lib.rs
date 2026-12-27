@@ -20,6 +20,7 @@ mod gpu_clouds;
 mod gpu_trees;
 mod gpu_wild;
 mod grass;
+mod grass_far;
 mod nature;
 mod jobs;
 mod renderer;
@@ -323,6 +324,7 @@ impl SeamoonEngine {
     pub fn simple_clouds(&mut self) -> Result<(), JsValue> { self.renderer.simple_clouds().map_err(|e| JsValue::from_str(&e)) }
 
     /// Light in clouds by the quick sum instead of the network.
+    pub fn near_grass(&mut self) { self.renderer.no_far_grass = true; }
     pub fn plain_clouds(&mut self) { self.renderer.plain_clouds = true; }
 
     pub fn on_moon(&self) -> bool {

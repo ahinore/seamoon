@@ -23,6 +23,7 @@ pub struct Nature {
     u_kind: Option<WebGlUniformLocation>,
     u_plume: Option<WebGlUniformLocation>,
     u_size: Option<WebGlUniformLocation>,
+    u_sea: [Option<WebGlUniformLocation>; 2],
     site: Option<(DVec3, Site, Biome)>,
     clock: f64,
     pub wish: Wish,
@@ -41,7 +42,12 @@ pub struct Nature {
 impl Nature {
     pub fn new(gl: &GL) -> Result<Self, String> {
         let prog = link_program(gl, &nature_vs(), &nature_fs(), "nature")?;
+        gl.use_program(Some(&prog));
+        for (n, unit) in [("uSeaWay", crate::gpu_sea::WAY_UNIT), ("uSeaSlope", crate::gpu_sea::SLOPE_UNIT)] {
+            gl.uniform1i(gl.get_uniform_location(&prog, n).as_ref(), unit);
+        }
         Ok(Self {
+            u_sea: ["uSeaPlane", "uSeaAt"].map(|n| gl.get_uniform_location(&prog, n)),
             u_kind: gl.get_uniform_location(&prog, "uKind"),
             u_plume: gl.get_uniform_location(&prog, "uPlume"),
             u_size: gl.get_uniform_location(&prog, "uViewSize"),
@@ -195,7 +201,7 @@ impl Nature {
     /// Everything see-through, back to front as far as that matters, over the finished picture (small moving things
     /// would not survive temporal smoothing). `vents` as in `Wild`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&self, gl: &GL, size: (i32, i32), empty: &WebGlVertexArrayObject, sim: &FlightSim, vents: &[(DVec3, f64, bool)], surf: &[(DVec3, f64)], spray: &[DVec3], under_roof: bool, mobile: bool) -> usize {
+    pub fn draw(&self, gl: &GL, size: (i32, i32), empty: &WebGlVertexArrayObject, sim: &FlightSim, vents: &[(DVec3, f64, bool)], surf: &[(DVec3, f64)], spray: &[DVec3], under_roof: bool, mobile: bool, waves: bool) -> usize {
         if sim.on_moon || sim.altitude_m > 30_000.0 {
             return 0;
         }
@@ -206,6 +212,20 @@ impl Nature {
         gl.bind_vertex_array(Some(empty));
         gl.enable(GL::BLEND);
         gl.blend_func(GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
+        let gale = self.now[0].max(self.now[1]);
+        // Only over deep water, and not from far above it
+        let blown = if waves && !wet && sim.altitude_m < 260.0 {
+            let d = sim.cam_abs.normalize();
+            let deep = -seamoon_core::terrain::terrain_height(d.x, d.y, d.z, 60.0);
+            smoothstep(8.0, 40.0, deep) * smoothstep(13.0, 21.0, sim.sea.blows()) * smoothstep(260.0, 120.0, sim.altitude_m)
+        } else {
+            0.0
+        };
+        if blown > 0.02 {
+            let (plane, at) = crate::gpu_sea::GpuSea::planes(sim);
+            gl.uniform4fv_with_f32_array(self.u_sea[0].as_ref(), &plane);
+            gl.uniform2fv_with_f32_array(self.u_sea[1].as_ref(), &at);
+        }
         let mut calls = 0;
         let mut plume = |kind: i32, at: DVec3, size: f64, n: i32, k: f64| {
             let r = at.sub(sim.origin).to_f32();
@@ -229,8 +249,11 @@ impl Nature {
         }
         if !wet && !mobile {
             for (p, wide) in surf.iter().rev() {
-                plume(25, *p, *wide, if p.dist(sim.cam_abs) < 90.0 { 420 } else { 200 }, 1.0);
+                plume(25, *p, *wide, if p.dist(sim.cam_abs) < 90.0 { 420 } else { 200 }, 1.0 + 0.7 * gale);
             }
+        }
+        if blown > 0.02 {
+            plume(26, sim.origin, 1.0, if mobile { 6_000 } else { 40_000 }, blown);
         }
         for (p, size, smoker) in vents.iter().rev() {
             if *smoker {

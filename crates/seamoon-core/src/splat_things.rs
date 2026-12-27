@@ -8,12 +8,13 @@ use crate::splats::{add, cross, dot, len, mul, order, sub, unit, Rng, Splat, LON
 use crate::wild_mesh::Flora;
 
 /// Kinds that have models here, each in `KINDS` versions.
-pub const THINGS: [Flora; 33] = [
+pub const THINGS: [Flora; 34] = [
     Flora::Boulder, Flora::Pebbles, Flora::Log, Flora::Stump, Flora::Driftwood, Flora::Mushrooms, Flora::Shell, Flora::Starfish,
     Flora::SeaRock, Flora::Bommie, Flora::BrainCoral, Flora::StagCoral, Flora::TableCoral, Flora::FanCoral, Flora::TubeSponge, Flora::Anemone,
     Flora::GiantClam, Flora::Urchin, Flora::SoftCoral, Flora::SeaGrass, Flora::Kelp, Flora::SeaPen, Flora::GlowCoral, Flora::TubeWorms,
     Flora::SeaStack, Flora::Skerry, Flora::Litter, Flora::Wrack, Flora::TermiteMound,
     Flora::MoonRock, Flora::MoonSlab, Flora::MoonRubble, Flora::MoonStones,
+    Flora::Shingle,
 ];
 pub const KINDS: usize = 2;
 
@@ -346,6 +347,41 @@ pub fn moon_blocks(kind: Flora, version: usize) -> Vec<Block> {
     all
 }
 
+/// Stones of the bed of a river, thrown on to a round of one unit until hardly any more fits: large ones first, small ones
+/// between them.
+pub fn shingle(version: usize) -> Vec<Block> {
+    let mut rng = Rng(9_173 + version as u32 * 311);
+    let mut all: Vec<Block> = Vec::new();
+    for i in 0..2_600u32 {
+        let q = 0.085 * (1.0 - i as f32 / 2_600.0).powf(1.7) * (0.75 + 0.5 * rng.f()) + 0.013;
+        let (a, far) = (rng.f() * TAU, 0.56 * rng.f().sqrt());
+        let at = [a.cos() * far, 0.0, a.sin() * far];
+        // They lean on each other: a little may overlap
+        if all.iter().any(|b| (b.c[0] - at[0]).hypot(b.c[2] - at[2]) < (b.r[0].max(b.r[2]) + q) * 0.88) {
+            continue;
+        }
+        let flat = 0.50 + 0.32 * rng.f();
+        let r = [q * (0.95 + 0.30 * rng.f()), q * flat, q * (0.70 + 0.25 * rng.f())];
+        all.push(Block { c: [at[0], r[1] * (0.30 + 0.45 * rng.f()), at[2]], r, seed: 400 + i + version as u32 * 5_000, tone: 0.55 + 0.80 * rng.f() });
+    }
+    all
+}
+
+/// About the distance to a stone that the water has worn round.
+fn cobble(p: V3, b: &Block) -> f32 {
+    let (s, c) = (b.seed as f32 * 1.7).sin_cos();
+    let v = sub(p, b.c);
+    let q = [(v[0] * c + v[2] * s) / b.r[0], v[1] / b.r[1], (v[2] * c - v[0] * s) / b.r[2]];
+    let small = b.r[1].min(b.r[2]);
+    let l = len(q);
+    if l > 2.0 {
+        return (l - 1.0) * small;
+    }
+    // Between a ball and a box, uneven, with a dent or two
+    let box_ = (q[0].abs().powi(3) + q[1].abs().powi(3) + q[2].abs().powi(3)).cbrt();
+    (0.55 * l + 0.45 * box_ * 1.10 - 1.0) * small + small * (0.11 * noise(add(mul(q, 1.3), [b.seed as f32 * 0.37, 0.0, 0.0]), b.seed) + 0.010 * noise(mul(q, 5.0), b.seed + 1))
+}
+
 /// About the distance to such a piece: it has been broken, and only dust and tiny strikes have worn it since.
 pub fn crag(p: V3, b: &Block) -> f32 {
     let q = [0, 1, 2].map(|k| (p[k] - b.c[k]) / b.r[k]);
@@ -415,6 +451,24 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
             // Behind a dark side lies bright ground, that would shine through the least gap
             for s in &mut out {
                 (s.long, s.short) = ((s.long * 1.32).min(LONGEST), (s.short * 1.32).min(LONGEST));
+            }
+        }
+        Shingle => {
+            for b in shingle(version) {
+                let small = b.r[1];
+                let kind = hash(b.seed as i32, 3, 7, 1);
+                // Grey, buff, dark, reddish and white ones, as rivers bring them from everywhere
+                let (lo, hi) = if kind < 0.42 { ([0.185, 0.180, 0.170], [0.385, 0.375, 0.350]) } else if kind < 0.68 { ([0.235, 0.195, 0.145], [0.450, 0.390, 0.300]) } else if kind < 0.86 { ([0.085, 0.088, 0.092], [0.200, 0.205, 0.210]) } else if kind < 0.94 { ([0.200, 0.115, 0.080], [0.400, 0.255, 0.185]) } else { ([0.430, 0.415, 0.385], [0.680, 0.665, 0.625]) };
+                let vein = hash(b.seed as i32, 5, 1, 2) > 0.72;
+                skin(&mut out, &mut rng, (small * 0.14).clamp(0.0036, 0.0075), 60, -0.004, &|p| cobble(p, &b), &about(b.c, b.r), &|p, n| {
+                    let q = mul(p, 1.0 / small);
+                    let speck = noise(mul(p, 260.0), b.seed + 4);
+                    let t = 0.46 + 0.30 * fbm(mul(q, 1.4), b.seed + 2, 3) + 0.16 * speck + 0.10 * n[1];
+                    let line = if vein { ease(0.10, 0.0, noise(add(mul(q, 0.8), [3.1, 0.0, b.seed as f32]), b.seed + 8).abs()) } else { 0.0 };
+                    let c = mix(mul(mix(lo, hi, t), 0.75 + 0.35 * b.tone), [0.66, 0.64, 0.60], line * 0.75);
+                    // Silt and damp round the foot, where they lie on each other
+                    paint(mul(c, 0.42 + 0.58 * ease(-0.2, 0.75, p[1] / b.r[1] * 0.6)), STONE, STIFF)
+                });
             }
         }
         Pebbles => {

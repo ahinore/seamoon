@@ -363,7 +363,7 @@ impl GpuSea {
             plane[i * 8..i * 8 + 3].copy_from_slice(&p.along.to_f32());
             plane[i * 8 + 3] = share as f32;
             plane[i * 8 + 4..i * 8 + 7].copy_from_slice(&p.right.to_f32());
-            plane[i * 8 + 7] = [sea.wind, sim.gale][i] as f32;
+            plane[i * 8 + 7] = [sea.blows(), sim.gale][i] as f32;
             let (x, z) = p.spot(sim.origin);
             for (c, m) in TILE_M.iter().enumerate() {
                 at[(i * CASCADES + c) * 2] = (x / m).rem_euclid(1.0) as f32;

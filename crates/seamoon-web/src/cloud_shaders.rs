@@ -103,6 +103,22 @@ vec3 aerial(float slice, float row) {
   return textureLod(uAerialTex, uv, 0.0).rgb;
 }
 
+// Light of a cloud `dist` km away after the air between
+vec3 through(vec3 light, float alpha, float dist) {
+  float z = 16.0 * pow(clamp(dist / 500.0, 0.0, 1.0), 1.0 / 3.0) - 1.0;
+  vec3 veil, thru;
+  if (z < 0.0) {
+    float f = (z + 1.0) * (z + 1.0) * (z + 1.0);
+    veil = aerial(0.0, 0.0) * f;
+    thru = mix(vec3(1.0), aerial(0.0, 1.0), f);
+  } else {
+    float k = min(floor(z), 14.0);
+    veil = mix(aerial(k, 0.0), aerial(k + 1.0, 0.0), z - k);
+    thru = mix(aerial(k, 1.0), aerial(k + 1.0, 1.0), z - k);
+  }
+  return light * thru + veil * alpha;
+}
+
 // Turned by whole numbers, so that the patterns still repeat within the box, but not in line with it
 const float FINE_MEAN = 0.551;
 const mat3 GRAIN_TURN = mat3(3.0, -4.0, 0.0, 4.0, 3.0, 0.0, 0.0, 0.0, 5.0);
@@ -156,7 +172,9 @@ void main() {
               + mix(vec3(0.020, 0.040, 0.075), vec3(0.060, 0.018, 0.070), 0.5) * uCity.x * smoothstep(0.10, -0.08, sunH);
 
   float altFade = 1.0 - smoothstep(65.0, 108.0, camAltKm);
-  vec4 cirrus = evalCirrusLayer(ro, rd, tScene, sunDir, camUp, uPlanetUpTime.w, sun * 1.04, sky * 0.88, cloudPhase3(cosT));
+  float tCirrus;
+  vec4 cirrus = evalCirrusLayer(ro, rd, tScene, sunDir, camUp, uPlanetUpTime.w, sun * 1.04, sky * 0.88, cloudPhase3(cosT), tCirrus);
+  cirrus.rgb = through(cirrus.rgb, cirrus.a, tCirrus);
 
   vec2 top = atmoRaySphere(ro, rd, ATMO_RE + CLOUD_TOP), low = atmoRaySphere(ro, rd, ATMO_RE + CLOUD_LOW);
   float t0 = -1.0, t1 = -1.0;
@@ -215,22 +233,10 @@ void main() {
       t += dt;
     }
   }
-  float dist = weight > 1e-4 ? far / weight : max(t0, 0.0) + 4.0;
+  float dist = weight > 1e-4 ? far / weight : cirrus.a > 0.0 ? tCirrus : max(t0, 0.0) + 4.0;
   float alpha = 1.0 - trans;
   if (alpha > 1e-3) {
-    // The air between
-    float z = 16.0 * pow(clamp(dist / 500.0, 0.0, 1.0), 1.0 / 3.0) - 1.0;
-    vec3 veil, thru;
-    if (z < 0.0) {
-      float f = (z + 1.0) * (z + 1.0) * (z + 1.0);
-      veil = aerial(0.0, 0.0) * f;
-      thru = mix(vec3(1.0), aerial(0.0, 1.0), f);
-    } else {
-      float k = min(floor(z), 14.0);
-      veil = mix(aerial(k, 0.0), aerial(k + 1.0, 0.0), z - k);
-      thru = mix(aerial(k, 1.0), aerial(k + 1.0, 1.0), z - k);
-    }
-    light = light * thru + veil * alpha;
+    light = through(light, alpha, dist);
   }
   float keep = cloudsKept(dist, camAltKm);
   light *= keep;

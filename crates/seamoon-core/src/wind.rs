@@ -79,6 +79,11 @@ pub fn speed(d: DVec3, gale: f64) -> f64 {
     (belt + 5.0 * grad_fbm3(d.x * k, d.y * k, d.z * k, 4409, 3, 0.0, 0.0) + 8.0 * gale).clamp(3.0, 18.0)
 }
 
+/// The same over the open sea, where nothing holds a storm up: up to a full gale.
+pub fn over_sea(d: DVec3, gale: f64) -> f64 {
+    (speed(d, 0.0) + (8.0 + 11.0 * gale) * gale).min(26.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

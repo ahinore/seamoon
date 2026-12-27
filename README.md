@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1670 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1700 KB to load)
 
 ✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
@@ -40,7 +40,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1670 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1670 KB` gzipped / ~`4872.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1700 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1670 KB` gzipped / ~`4872.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -100,7 +100,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `assets/worker-*.js` (background world building) | `6.00 KB` | `19.25 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
 | `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1614.54 KB` | `4706.94 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1670 KB` (`1.63 MB`)** | **`~4872.1 KB` (`4.76 MB`)** |
+| **Total (zero external textures/models/CDNs)** | **`~1700 KB` (`1.63 MB`)** | **`~4872.1 KB` (`4.76 MB`)** |
 
 ---
 
@@ -159,6 +159,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
 | `?quality=high` | Open with this picture quality (`low`, `standard` or `high`) |
+| `?grass=near` | Draw grass close by only (to make high quality with `?gpu=1` lighter) |
 | `?gpu=1` | Render with WebGPU (on trial): leaves, grass, flowers and seaweed close by become Gaussian splats (made from our own shapes, not trained), trunks solid elliptical ones, stones, driftwood and corals splats that melt into each other, except at `low`. `&splat=hard` gives all of them hard edges again. Can be combined, as in `?gpu=1&quality=high` |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
 | `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`51`; add `&mode=cruise` to fly the aircraft) |
@@ -202,7 +203,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/splat_things.rs` | Stones, driftwood, corals, sea plants and rocks of the Moon as splats (used with WebGPU) |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | Calling, boarding, leaving and changing vehicles / how ship, submarine and spaceship move |
 | `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | Shapes of ship, submarine and spaceship / the swell they ride, the same as drawn |
-| `crates/seamoon-web/src/gpu_wild.rs` / `nature.rs` | Drawing wildlife / weather, aurora, rainbows and smoke |
+| `crates/seamoon-web/src/gpu_wild.rs` / `grass_far.rs` / `nature.rs` | Drawing wildlife / distant grass / weather, aurora, rainbows, smoke and sea spray |
 | `crates/seamoon-core/src/terrain.rs` | Earth elevation, biomes, canyons, slope-aware rivers, forests & urban zones |
 | `crates/seamoon-core/src/moon.rs` & `moon_orbit.rs` | Lunar heightfield, multi-scale craters, regolith albedo & 5.14° inclined orbit |
 | `crates/seamoon-core/src/tiles.rs` & `lod.rs` | Cube-sphere quadtree LOD (`L0..L16`), CDLOD morphing, vertical skirts, look-ahead & cache protection |

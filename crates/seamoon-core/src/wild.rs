@@ -157,6 +157,9 @@ fn local(rule: &'static Rule, b: Biome, s: &Site, luck: f64) -> Option<&'static 
 
 /// How far a plant or rock of this height is drawn (m).
 pub fn reach(kind: Flora, size: f32) -> f32 {
+    if kind == Flora::Shingle {
+        return 19.0 * size;
+    }
     let low = matches!(kind, Flora::Lotus | Flora::Log | Flora::Driftwood | Flora::GardenEels | Flora::Litter | Flora::Wrack) as u32 as f32;
     (size * (130.0 - 70.0 * low)).clamp(22.0, if size > 1.8 { 1_500.0 } else { 150.0 })
 }
@@ -445,13 +448,63 @@ fn hue(hues: &[[f64; 3]], pick: f64, shade: f64) -> [f64; 3] {
 #[allow(clippy::too_many_arguments)]
 fn push(out: &mut Patch, kind: Flora, d: DVec3, y: f64, size: f64, yaw: f64, hue: [f64; 3], phase: f64, grad: [f64; 2], east: DVec3, north: DVec3) {
     // Low things lie on the slope, tall ones stand upright
-    let lean = if matches!(kind, Flora::Log | Flora::Driftwood | Flora::Starfish | Flora::Shell | Flora::Pebbles | Flora::Litter | Flora::Wrack | Flora::Steam | Flora::Wreck | Flora::WhaleBones | Flora::Skull) { 1.0 } else { 0.25 };
+    let lean = if matches!(kind, Flora::Log | Flora::Driftwood | Flora::Starfish | Flora::Shell | Flora::Pebbles | Flora::Shingle | Flora::Litter | Flora::Wrack | Flora::Steam | Flora::Wreck | Flora::WhaleBones | Flora::Skull) { 1.0 } else { 0.25 };
     let up = d.sub(east.scale(grad[0] * lean)).sub(north.scale(grad[1] * lean)).normalize();
     let a = east.scale(yaw.cos()).add(north.scale(yaw.sin()));
     let fwd = a.sub(up.scale(a.dot(up))).normalize();
     let p = d.scale(R_EARTH + y).sub(out.center);
     out.items.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, size as f32, fwd.x as f32, fwd.y as f32, fwd.z as f32, tint(hue), up.x as f32, up.y as f32, up.z as f32, phase as f32]);
     out.kinds.push(kind);
+}
+
+/// Where a river has left its stones: on the bars of the brooks, and along the waterline of the great ones.
+fn stony(d: DVec3) -> f64 {
+    crate::rivers::gravel(d).max(crate::math::smoothstep(0.08, 0.20, crate::rivers::water(d)) * crate::rivers::share(d))
+}
+
+/// Beds of rolled stones, side by side wherever a river has left its gravel.
+fn beds(out: &mut Patch, land: &dyn Land, east: DVec3, north: DVec3) {
+    let key = out.key;
+    // Is there any here at all?
+    const LOOK: usize = 9;
+    if (0..LOOK * LOOK).all(|k| stony(sample(key, (k % LOOK) as f64 + 0.5, (k / LOOK) as f64 + 0.5, LOOK as f64)) < 0.05) {
+        return;
+    }
+    let salt = SEED + 5_407 + key.face as i32 * 23;
+    let across = |a: DVec3, b: DVec3| a.dist(b) * R_EARTH;
+    let n = (across(sample(key, 0.0, 0.5, 1.0), sample(key, 1.0, 0.5, 1.0)) / 1.75).round().max(2.0) as usize;
+    let mut known: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+    for j in 0..n {
+        for i in 0..n {
+            let r = |s: i32| hash3a((key.ix * 64) as i32 + i as i32, (key.iy * 64) as i32 + j as i32, s, salt);
+            let d = sample(key, i as f64 + 0.25 + 0.5 * r(0), j as f64 + 0.25 + 0.5 * r(1), n as f64);
+            let g = stony(d);
+            // The water sorts them: bars of large ones, and sand and fine gravel in between
+            let k = R_EARTH / 17.0;
+            let bar = 0.5 + 0.9 * crate::noise::grad_fbm3(d.x * k, d.y * k, d.z * k, SEED + 5_411, 2, 0.0, 0.0);
+            // Thinner towards the meadow, but none out in the stream
+            if bar < 0.36 + 0.10 * r(8) || g < 0.22 + 0.45 * r(2) || crate::rivers::running(d) || land.built(d) {
+                continue;
+            }
+            let mut high = |i: usize, j: usize| *known.entry((i, j)).or_insert_with(|| drawn_height(sample(key, i as f64, j as f64, n as f64)));
+            let (a, b, c) = (high(i, j), high(i + 1, j), high(i, j + 1));
+            let h = drawn_height(d);
+            // The slope along the edges of the cell, as one towards the east and the north
+            let (o, x, z) = (sample(key, i as f64, j as f64, n as f64), sample(key, i as f64 + 1.0, j as f64, n as f64), sample(key, i as f64, j as f64 + 1.0, n as f64));
+            let flat = |v: DVec3| (v.sub(o).dot(east) * R_EARTH, v.sub(o).dot(north) * R_EARTH);
+            let ((xe, xn), (ze, zn)) = (flat(x), flat(z));
+            let det = xe * zn - xn * ze;
+            if h < 0.3 || det.abs() < 1e-6 {
+                continue;
+            }
+            let grad = [((b - a) * zn - (c - a) * xn) / det, ((c - a) * xe - (b - a) * ze) / det];
+            if grad[0].hypot(grad[1]) > 0.7 {
+                continue;
+            }
+            let size = 1.55 + 1.5 * ((bar - 0.36) * 1.5).clamp(0.0, 1.0) * (0.4 + 0.6 * r(3));
+            push(out, Flora::Shingle, d, h - 0.012 * size, size, r(4) * 6.3, hue(&[[1.0, 1.0, 1.0], [1.06, 1.0, 0.92], [0.94, 0.98, 1.02]], r(5), 0.3 + 0.4 * r(6)), r(7), grad, east, north);
+        }
+    }
 }
 
 /// What does not follow from the country alone: lotus on pools, rocks and ice in the sea.
@@ -463,6 +516,7 @@ fn extras(out: &mut Patch, sites: &[(Biome, Site)], coarse: usize, land: &dyn La
     let r = |k: i32, n: i32| hash3a((key.ix as i32) * 31 + k, key.iy as i32, n, salt);
     let warm = warmth(mid.y, 0.0);
     if key.level == SMALL {
+        beds(out, land, east, north);
         // Old arms of the great rivers of the jungle lie full of lilies, larger than elsewhere
         let arms = crate::basin::hold(mid) > 0.9;
         for (c, (b, s)) in sites.iter().enumerate() {

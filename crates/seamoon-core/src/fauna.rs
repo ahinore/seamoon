@@ -195,6 +195,8 @@ struct Member {
     /// Seconds until it thinks of something else.
     rest: f64,
     speed: f64,
+    /// How fast it is by now, on the way to `speed`.
+    going: f64,
     /// Of the legs or wings.
     phase: f64,
     pitch: f64,
@@ -225,6 +227,8 @@ pub struct Fauna {
     /// Instances relative to the origin given to `step`, by kind.
     pub lists: Vec<Vec<f32>>,
     pub count: usize,
+    /// Somebody whom the animals notice, and how much they mind (1 is usual).
+    pub threat: Option<(DVec3, f64)>,
     rng: u32,
 }
 
@@ -309,7 +313,7 @@ impl Band {
                 // A shoal is of one colour
                 let hue = if matches!(sp.life, Life::Shoal(..)) && !sp.hues.is_empty() { sp.hues[(r(6) * sp.hues.len() as f64) as usize % sp.hues.len()] } else { hue };
                 let p = [a.cos() * d, a.sin() * d];
-                Member { p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
+                Member { p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, going: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
             })
             .collect();
         if matches!(sp.life, Life::Drift(_)) {
@@ -349,22 +353,27 @@ impl Band {
     }
 
     /// Walkers: choose, turn, step, keep the feet on the ground.
-    fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], land: &dyn Land, dice: &mut impl FnMut() -> f64) {
+    fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], fear: Option<([f64; 3], f64)>, land: &dyn Land, dice: &mut impl FnMut() -> f64) {
         let sp = self.sp;
         for i in 0..self.members.len() {
             let m = &self.members[i];
             let (dx, dz) = (m.p[0] - me[0], m.p[1] - me[1]);
             let away = dx.hypot(dz);
-            let scared = away < sp.shy && me[2] < m.h + 30.0;
+            // They go out of the way at a walk first and only run from what comes very near, each when it has had enough
+            let (threat, bold) = fear.map_or((f64::INFINITY, 1.0), |(f, daunt)| ((m.p[0] - f[0]).hypot(m.p[1] - f[1]) / if f[2] < m.h + 30.0 { 1.0 } else { 0.0 }, daunt));
+            let shy = sp.shy * bold * (0.75 + 0.5 * m.rnd[3]);
+            let (uneasy, scared) = (threat < shy, threat < shy * 0.45);
             let (mut goal, mut rest, mut speed) = (m.goal, m.rest - dt, m.speed);
-            if scared && speed < sp.pace[1] * 0.9 {
-                let a = dz.atan2(dx) + (m.rnd[0] - 0.5) * 1.1;
-                let far = 25.0 + 30.0 * m.rnd[1];
+            let haste = if scared { sp.pace[1] * (0.7 + 0.4 * m.rnd[2]) } else { (sp.pace[0] * 1.5).min(sp.pace[1]) };
+            if uneasy && speed < haste * 0.95 {
+                let f = fear.unwrap().0;
+                let a = (m.p[1] - f[1]).atan2(m.p[0] - f[0]) + (m.rnd[0] - 0.5) * 1.1;
+                let far = if scared { 25.0 + 30.0 * m.rnd[1] } else { 9.0 + 9.0 * m.rnd[1] };
                 let g = [m.p[0] + a.cos() * far, m.p[1] + a.sin() * far];
                 let home = g[0].hypot(g[1]);
                 let lim = self.range * 2.2 + 30.0;
                 goal = if home > lim { [g[0] * lim / home, g[1] * lim / home] } else { g };
-                speed = sp.pace[1] * (0.85 + 0.3 * m.rnd[2]);
+                speed = haste;
                 rest = 6.0;
             } else if rest <= 0.0 {
                 if dice() < 0.5 {
@@ -393,11 +402,14 @@ impl Band {
             }
             let (mut p, mut yaw, mut phase, mut h, mut pitch) = (m.p, m.yaw, m.phase, m.h, m.pitch);
             let size = m.size;
-            if speed > 0.0 {
+            // Legs need a moment to bring a body up to speed, and to halt it
+            let gain = (sp.pace[1] * if speed > m.going { 0.45 } else { 0.7 }).max(0.8) * dt;
+            let going = m.going + (speed - m.going).clamp(-gain, gain);
+            if going > 0.0 {
                 let mut turn = gz.atan2(gx) - yaw;
                 turn -= (turn / std::f64::consts::TAU).round() * std::f64::consts::TAU;
-                yaw += turn.clamp(-2.6 * dt, 2.6 * dt) * if speed > sp.pace[0] * 1.5 { 1.6 } else { 1.0 };
-                let v = speed * (1.0 - 0.75 * (turn.abs() / 2.0).min(1.0)) * dt;
+                yaw += turn.clamp(-2.6 * dt, 2.6 * dt) * (1.0 - 0.55 * (going / sp.pace[1].max(0.1)).min(1.0));
+                let v = going * (1.0 - 0.75 * (turn.abs() / 2.0).min(1.0)) * dt;
                 let q = [p[0] + yaw.cos() * v, p[1] + yaw.sin() * v];
                 // Neighbours keep apart
                 let near = self.members.iter().enumerate().any(|(j, o)| j != i && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < size * 0.9 && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < (o.p[0] - p[0]).hypot(o.p[1] - p[1]));
@@ -408,7 +420,7 @@ impl Band {
                     yaw += 1.5 * dt;
                 }
             }
-            if h.is_nan() || (speed > 0.0 && (away < 160.0 || (frame + i as u32) % 5 == 0)) {
+            if h.is_nan() || (going > 0.0 && (away < 160.0 || (frame + i as u32) % 5 == 0)) {
                 let d = self.dir(p[0], p[1]);
                 // They keep out of a river as they keep out of the sea
                 let raw = if crate::rivers::running(d) { height(d).min(-2.0) } else { height(d) };
@@ -430,7 +442,7 @@ impl Band {
                 }
             }
             let m = &mut self.members[i];
-            (m.p, m.yaw, m.phase, m.h, m.pitch, m.goal, m.rest, m.speed) = (p, yaw, phase, h, pitch, goal, rest, speed);
+            (m.p, m.yaw, m.phase, m.h, m.pitch, m.goal, m.rest, m.speed, m.going) = (p, yaw, phase, h, pitch, goal, rest, speed, going);
         }
     }
 
@@ -585,9 +597,13 @@ impl Fauna {
             }
             let rel = eye.sub(b.home.scale(R_EARTH));
             let me = [rel.dot(b.east), rel.dot(b.north), alt];
+            let fear = self.threat.map(|(p, daunt)| {
+                let v = p.sub(b.home.scale(R_EARTH));
+                ([v.dot(b.east), v.dot(b.north), p.len() - R_EARTH], daunt)
+            });
             let walks = matches!(b.sp.life, Life::Land | Life::Shore | Life::Floor);
             if walks {
-                b.walk(dt, frame, me, land, &mut dice);
+                b.walk(dt, frame, me, fear, land, &mut dice);
             }
             for i in 0..b.members.len() {
                 let m = &b.members[i];
@@ -598,7 +614,7 @@ impl Fauna {
                     // Crabs go sideways
                     let yaw = m.yaw + if b.sp.beast == Beast::Crab { 1.57 } else { 0.0 };
                     ahead = [yaw.cos(), yaw.sin(), if b.sp.beast == Beast::Crab { 0.0 } else { m.pitch.tan() }];
-                    act = (m.speed / b.sp.pace[0].max(0.1)).min(3.0) * 5.0;
+                    act = (m.going / b.sp.pace[0].max(0.1)).min(3.0) * 5.0;
                     tilt = 0.0;
                 } else {
                     if (b.home.scale(R_EARTH + b.h).dist(eye) - b.range * 1.6 - 60.0) > see && !matches!(b.sp.life, Life::Shoal(..) | Life::Breathe | Life::Drift(_)) {
@@ -621,7 +637,8 @@ impl Fauna {
                     // Shoals part before a diver
                     let mut push = m.push;
                     if b.sp.shy > 0.0 {
-                        let d = [p[0] - me[0], p[1] - me[1], p[2] - me[2]];
+                        let from = fear.map_or([1e6; 3], |f| f.0);
+                        let d = [p[0] - from[0], p[1] - from[1], p[2] - from[2]];
                         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(0.05);
                         let k = ((b.sp.shy - l) / l).max(0.0);
                         let ease = (dt * 4.0).min(1.0);

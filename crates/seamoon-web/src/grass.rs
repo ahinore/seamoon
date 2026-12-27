@@ -7,14 +7,14 @@
 //!   with guaranteed non-truncating capacity so ZERO bands or directions ever drop out!
 
 use seamoon_core::math::{smoothstep, DVec3};
-use seamoon_core::biome::{site, Biome};
+use seamoon_core::biome::{site, Biome, Site};
 use seamoon_core::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, R_EARTH};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
 use crate::towns::Towns;
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
 
 #[inline]
-fn g_hash2(ix: i32, iz: i32, salt: u32) -> f64 {
+pub(crate) fn g_hash2(ix: i32, iz: i32, salt: u32) -> f64 {
     let mut h = (ix as u32).wrapping_mul(374761393)
         ^ (iz as u32).wrapping_mul(668265263)
         ^ salt.wrapping_mul(2246822519);
@@ -28,7 +28,7 @@ fn g_hash2(ix: i32, iz: i32, salt: u32) -> f64 {
 /// - `y`: `t` height fraction `[0..1]`
 /// - `z`: `bladeAngle` offset in radians
 /// - `w`: `signedHeightMul` (`< 0` marks center wildflower-capable stalk with magnitude `|w|`)
-fn build_grass_tuft_mesh() -> (Vec<f32>, Vec<u16>) {
+pub(crate) fn build_grass_tuft_mesh() -> (Vec<f32>, Vec<u16>) {
     let segs = 3usize;
     let blades: [(f32, f32); 3] = [
         (0.00, -1.14),
@@ -127,7 +127,7 @@ pub const PATCH_BAND: [f32; 2] = [46.0, 72.0];
 
 /// What a patch of undergrowth is like in a country: the share of it that grows, height, dryness (0 is dry), colour of leaves or of
 /// what has fallen (as `lowLight` numbers them), whether that covers the ground, and the share of patches in bloom.
-fn undergrowth(b: Biome, wood: f64) -> Option<(f64, f64, f64, u32, f64, f64)> {
+pub(crate) fn undergrowth(b: Biome, wood: f64) -> Option<(f64, f64, f64, u32, f64, f64)> {
     let deep = smoothstep(0.15, 0.55, wood);
     Some(match b {
         Biome::Rainforest => (0.95, 1.25, 1.0, 1, 0.45 + 0.4 * deep, 0.0),
@@ -152,6 +152,16 @@ fn undergrowth(b: Biome, wood: f64) -> Option<(f64, f64, f64, u32, f64, f64)> {
 /// Do herbs grow right down to the water here?
 fn wet_feet(b: Biome) -> bool {
     matches!(b, Biome::Marsh | Biome::LakeShore | Biome::Oasis)
+}
+
+/// How much of the ground undergrowth covers at a place.
+pub(crate) fn cover_of(s: &Site, d: DVec3, h: f64, slope: f64, moist: f64) -> f64 {
+    let snow = seamoon_core::terrain::snow_line(d.y, h, moist);
+    (1.0 - smoothstep(0.38, 0.60, slope))
+        * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 })
+        * (1.0 - smoothstep(0.1, 0.2, s.canyon))
+        * (1.0 - smoothstep(0.1, 0.5, seamoon_core::rivers::gravel(d)))
+        * (1.0 - smoothstep(snow - 460.0, snow - 210.0, h))
 }
 
 impl GpuGrassField {
@@ -493,13 +503,12 @@ impl GpuGrassField {
                         let d = dirs[idx];
                         if slope < 0.6 && !towns.built(d) && !towns.tended(d) {
                             let s = site(d, h, slope);
-                            let snow = seamoon_core::terrain::snow_line(d.y, h, moist);
                             let cell = &mut self.eco_grid[idx];
                             cell.known |= 4;
                             cell.biome = Some(s.biome());
                             cell.wood = s.forest as f32;
                             cell.river = s.river as f32;
-                            cell.cover = ((1.0 - smoothstep(0.38, 0.60, slope)) * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 }) * (1.0 - smoothstep(0.1, 0.2, s.canyon)) * (1.0 - smoothstep(0.1, 0.5, seamoon_core::rivers::gravel(d))) * (1.0 - smoothstep(snow - 460.0, snow - 210.0, h))) as f32;
+                            cell.cover = cover_of(&s, d, h, slope, moist) as f32;
                         }
                     }
                     if self.eco_grid[idx].known & 2 != 0 {

@@ -1681,6 +1681,17 @@ fn iso_road_base_h_world(d: DVec3) -> (f64, f64, DVec3) {
     (gh, base_h, nrm)
 }
 
+/// End of a road that is there already: the middle of its deck, the way up, and where the road goes on from there.
+#[derive(Clone, Copy)]
+struct Socket {
+    x: f64,
+    z: f64,
+    d: DVec3,
+    h: f64,
+    dx: f64,
+    dz: f64,
+}
+
 #[derive(Clone, Copy)]
 struct JunctionArm {
     angle: f64,
@@ -1757,14 +1768,34 @@ fn emit_filleted_junction_prefab(
     jx: f64,
     jz: f64,
     arms: &[JunctionArm],
+    given: Option<(&[Socket], f64)>,
 ) {
     let k = arms.len();
     let east = net.east;
     let north = net.north;
     let up = net.up;
     let deck_lift = 0.015;
+    // Between roads that are there already the deck lies as high as they do, elsewhere on the ground
+    let place = |cache: &CellTerrainCache, cell_center: DVec3, cell_dir: DVec3, east: DVec3, north: DVec3, x: f64, z: f64, lift: f64| match given {
+        None => road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, x, z, lift),
+        Some((ends, middle)) => {
+            let near = |px: f64, pz: f64| {
+                let (mut s, mut w) = (0.0, 0.0);
+                for (ex, ez, h) in ends.iter().map(|e| (e.x, e.z, e.h)).chain([(jx, jz, middle)]) {
+                    let q = 1.0 / ((ex - px).powi(2) + (ez - pz).powi(2) + 1e-6);
+                    s += h * q;
+                    w += q;
+                }
+                s / w
+            };
+            let d = tangent_to_dir(cell_dir, east, north, x, z);
+            let h = near(x, z);
+            let g = ((near(x + 2.0, z) - near(x - 2.0, z)) / 4.0, (near(x, z + 2.0) - near(x, z - 2.0)) / 4.0);
+            (d.scale(R_EARTH + h).sub(cell_center), d.sub(east.scale(g.0)).sub(north.scale(g.1)).normalize(), h)
+        }
+    };
 
-    let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift);
+    let (c_pos, c_nrm, c_h) = place(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift);
     let mut max_r = 8.0f64;
 
     struct ArmGeom {
@@ -1784,18 +1815,17 @@ fn emit_filleted_junction_prefab(
     }
 
     let mut geoms: Vec<ArmGeom> = Vec::with_capacity(k);
-    for a in arms {
-        let dx = a.angle.cos();
-        let dz = a.angle.sin();
+    for (i, a) in arms.iter().enumerate() {
+        let end = given.map(|(e, _)| e[i]);
+        let (dx, dz) = end.map_or((a.angle.cos(), a.angle.sin()), |e| (e.dx, e.dz));
         // Right vector `D x up` in `(east, north)` tangent plane = `(dz, -dx)`!
         let rx = dz;
         let rz = -dx;
         let hw = a.kind.half_width();
         let aw = hw * a.kind.asphalt_frac();
-        let sx = jx + dx * a.setback;
-        let sz = jz + dz * a.setback;
+        let (sx, sz) = end.map_or((jx + dx * a.setback, jz + dz * a.setback), |e| (e.x, e.z));
         max_r = max_r.max(a.setback + hw * 0.5);
-        if k >= 3 {
+        if k >= 3 && given.is_none() {
             net.prop_junctions.push(PropJunctionArm {
                 sx,
                 sz,
@@ -1810,8 +1840,8 @@ fn emit_filleted_junction_prefab(
         }
 
         // Compute exact flat cross-section at socket center `(sx, sz)` matching `emit_road_polyline` to 0.000mm!
-        let (cs, s_nrm, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, sx, sz, deck_lift);
-        let ds = tangent_to_dir(cell_dir, east, north, sx, sz);
+        let (cs, s_nrm, _) = place(cache, cell_center, cell_dir, east, north, sx, sz, deck_lift);
+        let (cs, ds) = end.map_or_else(|| (cs, tangent_to_dir(cell_dir, east, north, sx, sz)), |e| (e.d.scale(R_EARTH + e.h).sub(cell_center), e.d));
         let dir3 = east.scale(dx).add(north.scale(dz)).normalize();
         let right3 = dir3.cross(ds).normalize();
 
@@ -1830,7 +1860,9 @@ fn emit_filleted_junction_prefab(
             s_nrm,
         });
     }
-    net.junction_pads.push([jx, jz, max_r, c_h]);
+    if given.is_none() {
+        net.junction_pads.push([jx, jz, max_r, c_h]);
+    }
 
     // Build CCW inner asphalt perimeter loop (with exact 3D vertices!) + curved concrete sidewalks + outer curb skirts!
     let mut inner_loop: Vec<(DVec3, DVec3)> = Vec::with_capacity(k * 10);
@@ -1847,7 +1879,7 @@ fn emit_filleted_junction_prefab(
         let cw_len = 3.0f64.min(gi.setback * 0.38);
         let cw_in_cx = (gi.ar.0 + gi.al.0) * 0.5 - gi.dx * cw_len;
         let cw_in_cz = (gi.ar.1 + gi.al.1) * 0.5 - gi.dz * cw_len;
-        let (c_cw, n_cw, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, cw_in_cx, cw_in_cz, deck_lift);
+        let (c_cw, n_cw, _) = place(cache, cell_center, cell_dir, east, north, cw_in_cx, cw_in_cz, deck_lift);
         let d_cw = tangent_to_dir(cell_dir, east, north, cw_in_cx, cw_in_cz);
         let dir3_i = east.scale(gi.dx).add(north.scale(gi.dz)).normalize();
         let right3_i = dir3_i.cross(d_cw).normalize();
@@ -1855,10 +1887,12 @@ fn emit_filleted_junction_prefab(
         let p_ir = c_cw.add(right3_i.scale(aw_i));
         let p_il = c_cw.sub(right3_i.scale(aw_i));
 
-        let v0 = push_road_vert(&mut net.verts, gi.p_ar, gi.s_nrm, 1.0, 0.0, 5.0);
-        let v1 = push_road_vert(&mut net.verts, gi.p_al, gi.s_nrm, -1.0, 0.0, 5.0);
-        let v2 = push_road_vert(&mut net.verts, p_il, n_cw, -1.0, 1.0, 5.0);
-        let v3 = push_road_vert(&mut net.verts, p_ir, n_cw, 1.0, 1.0, 5.0);
+        // Where a side road joins, nobody on the through road stops
+        let paint = if given.is_some() { 4.0 } else { 5.0 };
+        let v0 = push_road_vert(&mut net.verts, gi.p_ar, gi.s_nrm, 1.0, 0.0, paint);
+        let v1 = push_road_vert(&mut net.verts, gi.p_al, gi.s_nrm, -1.0, 0.0, paint);
+        let v2 = push_road_vert(&mut net.verts, p_il, n_cw, -1.0, 1.0, paint);
+        let v3 = push_road_vert(&mut net.verts, p_ir, n_cw, 1.0, 1.0, paint);
         net.indices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 
         // Inner asphalt perimeter joins `p_ir -> p_il` cleanly (zero overlap with crosswalk!)
@@ -1924,8 +1958,8 @@ fn emit_filleted_junction_prefab(
             let iz = omt * omt * gi.al.1 + 2.0 * omt * t * c_in.1 + t * t * gj.ar.1;
             let ox = omt * omt * gi.sl.0 + 2.0 * omt * t * c_out.0 + t * t * gj.sr.0;
             let oz = omt * omt * gi.sl.1 + 2.0 * omt * t * c_out.1 + t * t * gj.sr.1;
-            let (pi, ni, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, ix, iz, deck_lift);
-            let (po, no, _) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, ox, oz, deck_lift);
+            let (pi, ni, _) = place(cache, cell_center, cell_dir, east, north, ix, iz, deck_lift);
+            let (po, no, _) = place(cache, cell_center, cell_dir, east, north, ox, oz, deck_lift);
             inner_loop.push((pi, ni));
             arc_in.push((pi, ni));
             arc_out.push((po, no));
@@ -2434,16 +2468,18 @@ fn emit_road_polyline(
         }
     }
     raise_bridges(&mut line, kind);
-    emit_ribbon(net, cell_center, &line, kind, &|d| dir_to_tangent(cell_dir, east, north, d), &|_| true);
+    emit_ribbon(net, cell_center, &line, kind, &[], &|d| dir_to_tangent(cell_dir, east, north, d), &|_| true);
 }
 
 /// Build the stretches of a road whose midpoints satisfy `mine` as one watertight mitred ribbon, with rails
-/// and piers on bridges. Bends share their vertices, also across cells. `here` maps into the cell's plane.
+/// and piers on bridges. Bends share their vertices, also across cells. `here` maps into the cell's plane. What lies in
+/// `open`, from and to along the road, is left to the junction there.
 fn emit_ribbon(
     net: &mut CellRoadNetwork,
     cell_center: DVec3,
     line: &[RoadPt],
     kind: RoadKind,
+    open: &[(f64, f64)],
     here: &dyn Fn(DVec3) -> (f64, f64),
     mine: &dyn Fn(DVec3) -> bool,
 ) {
@@ -2599,7 +2635,7 @@ fn emit_ribbon(
         if pier {
             next_pier_s = s1.s_along + 36.0;
         }
-        if !own[i] {
+        if !own[i] || open.iter().any(|o| s0.s_along > o.0 - 1e-6 && s1.s_along < o.1 + 1e-6) {
             continue;
         }
         let l0 = left_pts[i];
@@ -2677,6 +2713,125 @@ fn emit_ribbon(
     }
 }
 
+/// A street or side road of a town, and where along it junctions take its place.
+pub(crate) struct Laid<'a> {
+    pub kind: RoadKind,
+    pub line: std::borrow::Cow<'a, [RoadPt]>,
+    pub open: Vec<(f64, f64)>,
+    pub spur: bool,
+}
+
+/// Where a side road leaves another road: the point on that road, and of each arm its kind, its end and the next point
+/// of the road beyond.
+pub(crate) struct Mouth {
+    pub at: RoadPt,
+    pub arms: [(RoadKind, RoadPt, RoadPt); 3],
+}
+
+/// The point `s` along a road.
+fn along(l: &[RoadPt], s: f64) -> RoadPt {
+    let i = l.partition_point(|p| p.s_along <= s).clamp(1, l.len() - 1);
+    let (a, b) = (&l[i - 1], &l[i]);
+    let t = ((s - a.s_along) / (b.s_along - a.s_along).max(1e-9)).clamp(0.0, 1.0);
+    let mix = |p: f64, q: f64| p + (q - p) * t;
+    RoadPt {
+        x: mix(a.x, b.x), z: mix(a.z, b.z), d: a.d.scale(1.0 - t).add(b.d.scale(t)).normalize(), ground_h: mix(a.ground_h, b.ground_h), deck_h: mix(a.deck_h, b.deck_h),
+        river: mix(a.river, b.river), is_bridge: a.is_bridge || b.is_bridge, s_along: s,
+    }
+}
+
+/// Makes `s` a point of the road, unless there is one within a hand's breadth, and tells where it is now.
+fn split(l: &mut Vec<RoadPt>, s: f64) -> usize {
+    let i = l.partition_point(|p| p.s_along < s - 0.1);
+    if i < l.len() && (l[i].s_along - s).abs() <= 0.1 {
+        return i;
+    }
+    let p = along(l, s);
+    l.insert(i, p);
+    i
+}
+
+/// All streets and side roads of a town but the expressways. Side roads begin at the kerb of another road: there both are
+/// opened for a proper junction, if there is room for it.
+pub(crate) fn branches(plan: &CityPlan) -> (Vec<Laid<'_>>, Vec<Mouth>) {
+    let mut roads: Vec<Laid> = plan
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|e| e.1.kind != RoadKind::Highway)
+        .map(|(i, e)| Laid { kind: e.kind, line: std::borrow::Cow::Borrowed(plan.profile(i)), open: vec![], spur: false })
+        .filter(|r| r.line.len() > 1)
+        .collect();
+    let streets = roads.len();
+    roads.extend(plan.spurs.iter().map(|s| Laid { kind: s.kind, line: std::borrow::Cow::Owned(plan.spur_deck(s)), open: vec![], spur: true }).filter(|r| r.line.len() > 1));
+    let mut mouths = Vec::new();
+    for me in streets..roads.len() {
+        let foot = roads[me].line[0];
+        // The road it starts from: closest stretch and how far along
+        let mut host: Option<(f64, usize, f64)> = None;
+        for (i, r) in roads.iter().enumerate().filter(|(i, _)| *i != me) {
+            for w in r.line.windows(2) {
+                let (vx, vz) = (w[1].x - w[0].x, w[1].z - w[0].z);
+                let t = (((foot.x - w[0].x) * vx + (foot.z - w[0].z) * vz) / (vx * vx + vz * vz).max(1e-9)).clamp(0.0, 1.0);
+                let d = (w[0].x + vx * t - foot.x).hypot(w[0].z + vz * t - foot.z);
+                if d < r.kind.half_width() + 1.0 && host.is_none_or(|h| d < h.0) {
+                    host = Some((d, i, w[0].s_along + (w[1].s_along - w[0].s_along) * t));
+                }
+            }
+        }
+        let Some((_, i, s)) = host else { continue };
+        let (hw, mw) = (roads[i].kind.half_width(), roads[me].kind.half_width());
+        let end = roads[i].line[roads[i].line.len() - 1].s_along;
+        let mine = roads[me].line[roads[me].line.len() - 1].s_along;
+        if end < 2.0 * mw + 12.0 || mine < hw + 24.0 {
+            continue;
+        }
+        let j = along(&roads[i].line, s);
+        // The angle at which they meet, with corners as wide as it needs
+        let (p, q, o) = (along(&roads[i].line, (s - 8.0).max(0.0)), along(&roads[i].line, (s + 8.0).min(end)), along(&roads[me].line, hw + 8.0));
+        let unit = |x: f64, z: f64| { let l = x.hypot(z).max(1e-9); (x / l, z / l) };
+        let (h, m) = (unit(q.x - p.x, q.z - p.z), unit(o.x - j.x, o.z - j.z));
+        let sin = (h.0 * m.1 - h.1 * m.0).abs().max(0.42);
+        let cos = h.0 * m.0 + h.1 * m.1;
+        let lean = |c: f64, w: f64| w * (c / sin).max(0.0);
+        let (back, on) = (((mw + 4.0) / sin + lean(-cos, hw)).min(34.0), ((mw + 4.0) / sin + lean(cos, hw)).min(34.0));
+        let (from, to) = ((s - back).max(0.0), (s + on).min(end));
+        // Short arms at the ends of a street would leave no junction at all
+        if s - from < 3.0 || to - s < 3.0 || roads[i].open.iter().any(|o| from < o.1 + 0.5 && to > o.0 - 0.5) {
+            continue;
+        }
+        // Out along the side road until it is clear of the corners
+        let want = (hw + 4.0) / sin + lean(cos.abs(), mw);
+        let l = &roads[me].line;
+        let mut out = 1.0;
+        while out < mine - 6.0 && { let p = along(l, out); (p.x - j.x).hypot(p.z - j.z) < want } {
+            out += 0.5;
+        }
+        if out >= mine - 6.0 || roads[me].open.iter().any(|o| out > o.0) {
+            continue;
+        }
+        if [from, s, to].iter().any(|s| along(&roads[i].line, *s).is_bridge) || along(l, out).is_bridge {
+            continue;
+        }
+        let (a, b) = { let l = roads[i].line.to_mut(); let a = split(l, from); (a, split(l, to)) };
+        let c = split(roads[me].line.to_mut(), out);
+        let (h, l) = (&roads[i].line, &roads[me].line);
+        // At its very end a road goes on as it came
+        let beyond = |l: &[RoadPt], i: usize, back: bool| match (back, i) {
+            (true, 0) => RoadPt { d: l[0].d.scale(2.0).sub(l[1].d).normalize(), ..l[0] },
+            (true, _) => l[i - 1],
+            (false, _) if i + 1 == l.len() => RoadPt { d: l[i].d.scale(2.0).sub(l[i - 1].d).normalize(), ..l[i] },
+            _ => l[i + 1],
+        };
+        let kinds = (roads[i].kind, roads[me].kind);
+        mouths.push(Mouth { at: j, arms: [(kinds.0, h[a], beyond(h, a, true)), (kinds.0, h[b], beyond(h, b, false)), (kinds.1, l[c], beyond(l, c, false))] });
+        let (from, to, out) = (h[a].s_along, h[b].s_along, l[c].s_along);
+        roads[i].open.push((from, to));
+        roads[me].open.push((0.0, out));
+    }
+    (roads, mouths)
+}
+
 /// Everything needed to draw the roads of one cell: the plans of the towns it touches and the highways between.
 ///
 /// Towns are planned as a whole (`city_plan`); a cell only builds the junctions standing on its ground and the
@@ -2722,26 +2877,40 @@ pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3
             if n.roundabout {
                 emit_roundabout_prefab(&mut net, &cache, cell_center, cell_dir, jx, jz, &arms, arms[0].setback);
             } else {
-                emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, jx, jz, &arms);
+                emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, jx, jz, &arms, None);
             }
         }
         let (cx, cz) = plan.local(cell_dir);
-        // Expressways have a mesh of their own
-        for (ei, e) in plan.edges.iter().enumerate().filter(|e| e.1.kind != RoadKind::Highway) {
-            let near = |i: usize| (e.pts[i][0] - cx).hypot(e.pts[i][1] - cz) < reach + 30.0;
-            if near(0) || near(e.pts.len() / 2) || near(e.pts.len() - 1) {
-                emit_ribbon(&mut net, cell_center, plan.profile(ei), e.kind, &here, &mine);
-            }
+        // Roads with the openings where others branch off them. Expressways have a mesh of their own
+        let (roads, mouths) = branches(&plan);
+        for m in mouths.iter().filter(|m| mine(m.at.d)) {
+            let (jx, jz) = here(m.at.d);
+            let mut ends: Vec<(f64, RoadKind, Socket)> = m
+                .arms
+                .iter()
+                .map(|(kind, p, on)| {
+                    let ((x, z), (ox, oz)) = (here(p.d), here(on.d));
+                    let l = (ox - x).hypot(oz - z).max(1e-6);
+                    ((z - jz).atan2(x - jx).rem_euclid(std::f64::consts::TAU), *kind, Socket { x, z, d: p.d, h: p.deck_h, dx: (ox - x) / l, dz: (oz - z) / l })
+                })
+                .collect();
+            ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let arms: Vec<JunctionArm> = ends.iter().map(|(angle, kind, e)| JunctionArm { angle: *angle, kind: *kind, setback: (e.x - jx).hypot(e.z - jz), signal: None }).collect();
+            let sockets: Vec<Socket> = ends.iter().map(|e| e.2).collect();
+            emit_filleted_junction_prefab(&mut net, &cache, cell_center, cell_dir, jx, jz, &arms, Some((&sockets, m.at.deck_h)));
         }
-        for s in &plan.spurs {
-            if s.pts.iter().any(|p| (p.0 - cx).hypot(p.1 - cz) < reach + 30.0) {
-                emit_ribbon(&mut net, cell_center, &plan.spur_deck(s), s.kind, &here, &mine);
+        let (cx, cz) = plan.local(cell_dir);
+        for r in &roads {
+            let near = |p: &RoadPt| (p.x - cx).hypot(p.z - cz) < reach + 30.0;
+            let l = &r.line;
+            if if r.spur { l.iter().any(near) } else { near(&l[0]) || near(&l[l.len() / 2]) || near(&l[l.len() - 1]) } {
+                emit_ribbon(&mut net, cell_center, l, r.kind, &r.open, &here, &mine);
             }
         }
         cache.plans.swap(0, pi);
     }
     for t in trunks_near(cell_dir, reach) {
-        emit_ribbon(&mut net, cell_center, &t.pts, t.kind, &here, &mine);
+        emit_ribbon(&mut net, cell_center, &t.pts, t.kind, &[], &here, &mine);
     }
     (net, cache)
 }
@@ -2749,6 +2918,31 @@ pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_roads_join_at_proper_junctions() {
+        let (mut spurs, mut made) = (0, 0);
+        for n in [8226255u32, 21725295, 16415569, 18582417, 6653135, 12356592, 5082352, 20479504, 9861360, 21006992, 16286832, 17465232] {
+            let Some(hub) = crate::settlement::settlement_by_number(n) else { continue };
+            let plan = crate::city_plan::plan_of(&hub);
+            let (roads, mouths) = branches(&plan);
+            spurs += plan.spurs.len();
+            made += mouths.len();
+            for r in &roads {
+                assert!(r.line.windows(2).all(|w| w[1].s_along > w[0].s_along), "points of a road out of order");
+            }
+            for m in &mouths {
+                for (_, p, on) in &m.arms {
+                    let away = p.d.dist(m.at.d) * R_EARTH;
+                    assert!((2.5..60.0).contains(&away), "arm {away:.1} m from its junction");
+                    assert!((p.deck_h - m.at.deck_h).abs() < 1.0 + 0.2 * away, "step of {:.1} m", p.deck_h - m.at.deck_h);
+                    assert!(on.d.dist(m.at.d) > p.d.dist(m.at.d), "an arm leads back into the junction");
+                }
+            }
+        }
+        println!("{made} of {spurs} side roads have a junction");
+        assert!(made * 10 >= spurs * 7);
+    }
 
     #[test]
     fn test_five_six_way_and_highway_interchange_prefabs() {
@@ -2767,7 +2961,7 @@ mod tests {
                 arms.push(JunctionArm { angle: ang, kind, setback: 18.0, signal: Some(0) });
             }
             let before = net.prop_junctions.len();
-            emit_filleted_junction_prefab(&mut net, &cache, center, dir, 0.0, 0.0, &arms);
+            emit_filleted_junction_prefab(&mut net, &cache, center, dir, 0.0, 0.0, &arms, None);
             assert_eq!(net.prop_junctions.len() - before, m, "filleted {m}-way");
             let before = net.prop_junctions.len();
             emit_roundabout_prefab(&mut net, &cache, center, dir, 90.0, 0.0, &arms, roundabout_dims(m, false).3);

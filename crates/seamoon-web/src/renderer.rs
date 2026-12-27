@@ -36,6 +36,7 @@ use seamoon_core::jobs::{decode_cell, decode_tile};
 use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart, ViewCull};
 use crate::gpu_tiles::GpuTileLayer;
 use crate::grass::GpuGrassField;
+use crate::grass_far::FarGrass;
 use crate::towns::Towns;
 use crate::shaders::{
     aerial_fs,
@@ -196,7 +197,7 @@ pub struct WebGlRenderer {
     atmo_luts: AtmosphereLuts,
     empty_vao: WebGlVertexArrayObject,
     frame_ubo: WebGlBuffer,
-    ubo_data: [f32; 68],
+    ubo_data: [f32; 72],
     /// Aerial-perspective froxel atlas: 16 depth slices of 64x48, in-scatter below / transmittance above.
     ap_rt: RgbaRenderTarget,
     ap_prog: WebGlProgram,
@@ -253,6 +254,8 @@ pub struct WebGlRenderer {
     clouds: crate::gpu_clouds::Clouds,
     /// Light in clouds without the network.
     pub plain_clouds: bool,
+    /// Grass only near by, as it was.
+    pub no_far_grass: bool,
     u_bldg_lod: Option<WebGlUniformLocation>,
     u_bldg_far: Option<WebGlUniformLocation>,
     u_bldg_hero_fade: Option<WebGlUniformLocation>,
@@ -262,6 +265,7 @@ pub struct WebGlRenderer {
     u_prop_fade: Option<WebGlUniformLocation>,
     u_grass_max_dist: Option<WebGlUniformLocation>,
     u_grass_near: Option<WebGlUniformLocation>,
+    u_grass_shift: Option<WebGlUniformLocation>,
     u_bloom_mode: Option<WebGlUniformLocation>,
     u_taa_prev_vp: Option<WebGlUniformLocation>,
     u_taa_delta_org: Option<WebGlUniformLocation>,
@@ -280,6 +284,7 @@ pub struct WebGlRenderer {
     scatter: GpuScatterSystem,
     pub jobs: JobQueue,
     grass: GpuGrassField,
+    far_grass: FarGrass,
     pub towns: Towns,
     dust: DustParticleSystem,
 
@@ -544,6 +549,7 @@ impl WebGlRenderer {
         let (u_mist, u_sky_show) = (gl.get_uniform_location(&composite_prog, "uMist"), gl.get_uniform_location(&composite_prog, "uSkyShow"));
         let u_grass_max_dist = gl.get_uniform_location(&grass_prog, "uGrassMaxDist");
         let u_grass_near = gl.get_uniform_location(&grass_prog, "uGrassNear");
+        let u_grass_shift = gl.get_uniform_location(&grass_prog, "uGrassShift");
         let u_bloom_mode = gl.get_uniform_location(&bloom_down_prog, "uMode");
         let u_taa_prev_vp = gl.get_uniform_location(&taa_prog, "uPrevViewProj");
         let u_taa_delta_org = gl.get_uniform_location(&taa_prog, "uDeltaOrigin");
@@ -558,7 +564,7 @@ impl WebGlRenderer {
         let stars = crate::gpu_stars::GpuStars::new(&gl, probe_float_caps(&gl))?;
         set_samplers(&sky_prog, &[("uGlow", 3)]);
         let u_sky_glow = gl.get_uniform_location(&sky_prog, "uGlowOn");
-        let ubo_data = [0.0f32; 68];
+        let ubo_data = [0.0f32; 72];
         upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &frame_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 0, Some(&frame_ubo));
 
@@ -612,6 +618,7 @@ impl WebGlRenderer {
         let splats = if mobile { None } else { crate::gpu_splats::Splats::new(&gl)? };
         let clouds = crate::gpu_clouds::Clouds::new(&gl, &caps)?;
         let grass = GpuGrassField::new(&gl, mobile)?;
+        let far_grass = FarGrass::new(&gl)?;
         let towns = Towns::new(&gl, mobile)?;
         let dust = DustParticleSystem::new(&gl, mobile)?;
 
@@ -716,6 +723,7 @@ impl WebGlRenderer {
             splats,
             clouds,
             plain_clouds: false,
+            no_far_grass: false,
             u_bldg_lod,
             u_bldg_far,
             u_bldg_hero_fade,
@@ -725,6 +733,7 @@ impl WebGlRenderer {
             u_prop_fade,
             u_grass_max_dist,
             u_grass_near,
+            u_grass_shift,
             u_bloom_mode,
             u_taa_prev_vp,
             u_taa_delta_org,
@@ -741,6 +750,7 @@ impl WebGlRenderer {
             scatter,
             jobs: JobQueue::default(),
             grass,
+            far_grass,
             towns,
             dust,
             moon_fb_vao,
@@ -1047,6 +1057,9 @@ impl WebGlRenderer {
             self.grass.patches = self.splats.is_some().then(Vec::new);
         }
         self.grass.update(gl, sim.cam_abs, sim.origin, sim.agl_m, sim.on_moon, self.quality, &self.towns, &self.scatter);
+        // Phones and Fast do without
+        let meadow = if sim.on_moon || self.mobile || self.no_far_grass { 0.0 } else { [0.0, 300.0, 430.0][self.quality.min(2) as usize] };
+        self.far_grass.update(gl, sim.cam_abs, sim.agl_m, meadow, &self.towns, &self.scatter);
         let crafts = sim.crafts_shown(&|p, alt| {
             if sim.on_moon { FlightSim::default_surface_hit(p, true, sim.moon_center) } else { self.scatter.query_earth_surface(p, alt) }
         });
@@ -1137,6 +1150,8 @@ impl WebGlRenderer {
         // Rain falls from thick clouds, and a clear sky was asked for with few
         let damp = self.nature.damp();
         self.ubo_data[56..68].copy_from_slice(&self.clouds.update(gl, sim, damp));
+        let to_moon = sim.moon_center.sub(sim.cam_abs).normalize().to_f32();
+        self.ubo_data[68..71].copy_from_slice(&to_moon);
         if self.clouds_enabled && !sim.on_moon && earth_alt_km < 110.0 && self.jobs.is_async() && self.clouds.wants_air() {
             self.jobs.request(JobKind::Air, TileKey { face: 0, level: 0, ix: 0, iy: 0 }, 0);
         }
@@ -1313,21 +1328,25 @@ impl WebGlRenderer {
         }
 
         // 4c2. Single-Draw-Call 3D Wind-Animated Instanced Grass Field (buggy & low-flight meadows!)
-        if self.grass.inst_count > 0 {
+        if self.grass.inst_count > 0 || !self.far_grass.is_empty() {
             gl.disable(GL::CULL_FACE);
             gl.use_program(Some(&self.grass_prog));
-            gl.uniform1f(self.u_grass_max_dist.as_ref(), self.grass.max_dist_m);
+            gl.uniform1f(self.u_grass_max_dist.as_ref(), self.grass.max_dist_m.max(self.far_grass.max_m as f32));
             let near = if splatted && self.splats.as_ref().is_some_and(|s| s.low()) { crate::grass::PATCH_BAND } else { [0.0; 2] };
             gl.uniform2f(self.u_grass_near.as_ref(), near[0], near[1]);
-            gl.bind_vertex_array(Some(&self.grass.vao));
-            gl.draw_elements_instanced_with_i32(
-                GL::TRIANGLES,
-                self.grass.index_count,
-                GL::UNSIGNED_SHORT,
-                0,
-                self.grass.inst_count,
-            );
-            draw_calls += 1;
+            gl.uniform3f(self.u_grass_shift.as_ref(), 0.0, 0.0, 0.0);
+            if self.grass.inst_count > 0 {
+                gl.bind_vertex_array(Some(&self.grass.vao));
+                gl.draw_elements_instanced_with_i32(
+                    GL::TRIANGLES,
+                    self.grass.index_count,
+                    GL::UNSIGNED_SHORT,
+                    0,
+                    self.grass.inst_count,
+                );
+                draw_calls += 1;
+            }
+            draw_calls += self.far_grass.draw(gl, sim.cam_abs, sim.origin, &view, self.u_grass_shift.as_ref());
             gl.enable(GL::CULL_FACE);
         }
 
@@ -1708,7 +1727,7 @@ impl WebGlRenderer {
         }
 
         // 9. Weather, smoke and what drifts in air and water
-        draw_calls += self.nature.draw(gl, (w, h), &self.empty_vao, sim, &self.wild.vents, &self.wild.surf, &self.falls.spray, under_roof, self.mobile);
+        draw_calls += self.nature.draw(gl, (w, h), &self.empty_vao, sim, &self.wild.vents, &self.wild.surf, &self.falls.spray, under_roof, self.mobile, self.sea.waves.as_ref().is_some_and(|w| !w.untouched()));
 
         self.prev_vp = vp_unjittered;
         self.prev_origin = sim.origin;

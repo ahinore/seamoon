@@ -287,7 +287,7 @@ kinds!(
         Saguaro, Boulder, Hoodoo, Arch, TermiteMound, Basalt, Steam, IceBlock, SeaStack, Iceberg, DeadTree, Crystal,
         BrainCoral, StagCoral, TableCoral, FanCoral, TubeSponge, Anemone, GiantClam, Urchin, Starfish, SeaGrass,
         SoftCoral, SeaRock, GlowCoral, TubeWorms, SeaPen, GardenEels, Bommie, Kelp, Smoker, Wreck, WhaleBones, Skerry, Litter, Wrack,
-        MoonRock, MoonSlab, MoonRubble, MoonStones,
+        MoonRock, MoonSlab, MoonRubble, MoonStones, Shingle,
     }
 );
 
@@ -481,6 +481,13 @@ fn plant(s: &mut Shapes, k: Flora) {
                 let (a, r) = (i as f32 * 2.4, 0.42 * (i as f32 / 7.0).sqrt());
                 let q = 0.10 + 0.16 * rnd(i + 3);
                 s.rock([a.cos() * r, q * 0.4, a.sin() * r], [q * 1.2, q, q * 1.1], 0.24, i + 1, ROCK, ROCK_HI);
+            }
+        }
+        // A bed of stones that the water has rolled, one unit across
+        Shingle => {
+            for (i, b) in crate::splat_things::shingle(0).iter().filter(|b| b.r[0] > 0.036).enumerate() {
+                let t = b.tone;
+                s.rock(b.c, b.r, 0.10, i as u32 + 1, ROCK.map(|v| v * t), ROCK_HI.map(|v| v * t));
             }
         }
         Saguaro => {
