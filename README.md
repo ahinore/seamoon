@@ -40,8 +40,8 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1670 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1670 KB` gzipped / ~`4835.6 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
-- **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1670 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1670 KB` gzipped / ~`4872.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
   - **2D town plan (`city_plan.rs`)**: Before anything is built, one map fitted to the terrain lays out the built-up area, the commercial, residential, industrial and park districts, streets, railways, stations and plots. Buildings go up until the population has homes and jobs, and the same map serves the distant view, the night lights and the surface map.
@@ -57,18 +57,20 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **3-Tier Seamless Procedural Architecture (`voxel_city.rs` + `hero_building.rs`)**: 12 architectural archetypes across 6 regional/climate styles seamlessly IGN-crossfading into **full-height enterable 3D Hero Buildings** with grounded slope-conforming stone entrance ramps/stairs, interior lobbies, staircases, furniture, and see-through glass.
   - **Street Furniture & Real-Time Night Lighting (`furniture.rs` + `gpu_items.rs` + `CityLightUBO`)**: About 40 kinds of objects placed to suit the land use: traffic lights, streetlamps, road signs, guardrails, utility poles with wires, bus stops, vending machines, postboxes, bicycles, planters, hedges, fences, sheds, air conditioners, water tanks and solar panels on roofs, playgrounds and gazebos in parks. Each kind has one mesh and takes one instanced draw call; up to 16 nearest 3D streetlamp & neon light sources dynamically illuminate roads, sidewalks, walls, and terrain at dusk/night (zero cost in daylight).
 - **Cyberpunk Megacities (`neon_city.rs`).** Large city cores grow into dense tower districts with signs that match what each building is used for (neon tubes, light boxes, painted boards, cloth, bulb letters and more, `signs.rs`), giant screens, skybridges, sagging cables, back alleys and wet streets that mirror the neon. Each city is a compact ~2.5 km island whose skyline peaks at the centre and at three high-rise districts along the ring expressway, stacked in layers: drivable elevated expressways (`skyway.rs`: a ring plus two diameters crossing at different heights), raised pedestrian decks with footbridges, and garden terraces up the towers.
-- **A Different Wild in Every Place (`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`).** Warmth, moisture, height and landform decide between 28 environments, each with its own plants, animals, ground and weather.
+- **A Different Wild in Every Place (`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`).** Warmth, moisture, height and landform decide between 28 environments, each with its own plants, animals, ground and weather. Mountains change with height, from woods to stunted trees, dwarf shrubs, flowering mats, bare stone and snow, and four parts of the world have plants and animals of their own (zebras and baobabs, cacti and bison, pandas and yaks, running birds).
   - **Environments**: dunes, red badlands, salt flats and oases; rainforest, savanna, meadow, steppe, woods, bamboo, cherry blossom, autumn colours and taiga; marsh, mangrove, lakes and beaches; alpine heights, volcanoes, glaciers, tundra and pack ice; coral reefs, sea grass, kelp forests, sandy floors, the abyss and hot vents.
   - **Living things**: 63 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
   - **Weather and sky**: rain, snow, sandstorms, mist, lightning, rainbows, aurora, petals, falling leaves, fireflies, and volcanoes with smoke and lava. It follows the environment, or your choice under Weather in the menu. The clouds seen from space are still there on the way down, and rain or snow falls where they are thick.
-  - **Sights (`sights.rs`)**: 40 natural places in the list of destinations. At those in the sea the flight ends with a dive.
+  - **Sights (`sights.rs`)**: 46 natural places in the list of destinations. At those in the sea the flight ends with a dive.
   - **Great canyons and falls (`wonders.rs`)**: Stepped canyons about 40 km long, and horseshoe falls 1 km wide and 95 m high, with a broad river above and a gorge below.
+  - **Rocky mountains and snow (`crest.rs` / `tread.rs`)**: High mountains are cut by branching valleys, and their walls show beds and joints of rock. Snow lies according to height, latitude and slope. Feet leave prints and wheels leave ruts in snow and on beaches.
   - **Rivers down the valleys (`rivers.rs`)**: Rivers seek the low ground at the foot of the ridges and run from their springs to the sea, between banks of gravel with boulders and driftwood.
   - **Rugged coasts (`coasts.rs`)**: Rias, fjords and bays full of limestone islands, 36 in all.
   - **Jungles of the great rivers (`basin.rs`)**: Flat basins under a closed canopy, where a brown river about 1 km wide winds and has left old arms behind as crescent lakes.
 - **Living Shorelines.** Offshore swell steepens in the shallows and breaks, with foam and swash wetting the beach.
 - **Landable Space Stations & Moon Cities (`sky_harbour.rs` / `structures.rs` / `moon_city.rs`).** 52 procedural stations circle Earth, the Moon and the space between as harbours of a sea of stars: a runway between canals, moored boats and town houses under a glass roof. They come in twelve forms, among them a jellyfish, a nautilus, a lighthouse with its anchor, a junk under sail, a coral, a floating island, a water lily, a water wheel and a crescent moon. Follow the buoys in to land and take off again. The Moon has 26 cities of five kinds: crater, dome, shaft and mining cities and spaceports.
 - **People and Passenger Ships in Space (`habitat.rs` / `space_life.rs` / `spaceport.rs`).** Moon cities and stations have shops, canteens, clinics, gyms and homes to walk into, and people who stroll, work, rest on benches and go in and out. Where there is no air they wear space suits. Sixteen spaceports stand on the coasts of Earth, and passenger ships come and go to a timetable between Earth, the Moon and the stations. Press `O` at the foot of a ramp to go along, and walk off at the port of arrival.
+- **A Milky Way with Depth (`galaxy.rs` / `gpu_stars.rs`).** The arms, the bulge, red nebulae and dark dust are drawn from about 50,000 Gaussians (about 17,000 on phones and at low quality). The bright stars have their real places and colours.
 - **Asteroid Belt, Comets & Shooting Stars (`bodies.rs` / `gpu_space.rs`).** A belt of asteroids circles outside the orbit of the Moon; inside it countless rocks slowly turn. Five asteroids with names and three comets with tails can be visited from the list. The comets also show in the night sky of Earth, along with a shooting star now and then. The real belt lies beyond Mars; here it is close enough to reach.
 - **Rich Procedural Nature, Atmosphere, Clouds & Oceans.** Hillaire 2020 multi-scattering atmosphere LUTs, cumulus clouds grown by simulated convection and lit by a small neural network, high-altitude wind-streaked cirrus, animated ocean waves with Beer–Lambert underwater optics, 2-tier multi-species branching forests (Conifers & Broadleafs + distant quads textured at start-up with photographs of the same 3D trees, up to `19 km`) with PROSPECT backlit foliage transmission, and single-draw-call 3D wind-animated grass meadows.
 - **Five vehicles that change into each other (`craft.rs` / `hull.rs`).** Car, aircraft, ship, submarine and spaceship, each with controls of its own; change from one into another on the move.
@@ -95,10 +97,10 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.71 KB` | `16.68 KB` |
 | `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.49 KB` | `105.48 KB` |
-| `assets/worker-*.js` (background world building) | `6.01 KB` | `19.25 KB` |
+| `assets/worker-*.js` (background world building) | `6.00 KB` | `19.25 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1610.34 KB` | `4689.03 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1670 KB` (`1.63 MB`)** | **`~4854.2 KB` (`4.74 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1614.54 KB` | `4706.94 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1670 KB` (`1.63 MB`)** | **`~4872.1 KB` (`4.76 MB`)** |
 
 ---
 
@@ -182,7 +184,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/biome.rs` / `trees.rs` | The 28 environments, and the trees of each |
 | `crates/seamoon-core/src/wild_mesh.rs` | Shapes of 63 plants, rocks and corals and 60 animals |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | Where plants and rocks stand / groups of animals and how they move |
-| `crates/seamoon-core/src/sights.rs` | The 40 natural sights |
+| `crates/seamoon-core/src/sights.rs` | The 46 natural sights |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | Courses, currents and boulders of rivers / shallow water worked out around the camera, for rivers and beaches |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | How trees grow / how they answer the wind / pictures of leaves and bark, and drawing trees |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | Trial forest of splats: making them out of trees / the WebGPU page and its shaders (apart from the simulator) |
@@ -192,6 +194,9 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | Convection of the air that clouds come from / drawing the clouds / their shaders |
 | `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | Tool that finds the true light in clouds and teaches it to a small network / its weights |
 | `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | Strength and direction of the wind / the FFT on the GPU that adds up the waves |
+| `crates/seamoon-core/src/crest.rs` | Ridges and branching valleys of high mountains |
+| `crates/seamoon-core/src/tread.rs` / `crates/seamoon-web/src/gpu_tread.rs` | Memory of footprints and ruts in snow and sand / handing them to the ground shader |
+| `crates/seamoon-core/src/galaxy.rs` / `crates/seamoon-web/src/gpu_stars.rs` | The Gaussians of the Milky Way / drawing the night sky |
 | `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | Land of the great canyons and falls / the falling water |
 | `crates/seamoon-core/src/coasts.rs` / `basin.rs` | Land of rias, fjords and island bays / of the jungles of the great rivers |
 | `crates/seamoon-core/src/splat_things.rs` | Stones, driftwood, corals, sea plants and rocks of the Moon as splats (used with WebGPU) |
@@ -236,16 +241,19 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-web/src/gpu_items.rs` | Instanced drawing and shadows of the furniture, kind by kind |
 | `crates/seamoon-core/src/scatter.rs` | Canonical L13-anchored forest groves, 2D-map-driven cities, roads, props & wide-area 2D surface map sampler |
 | `crates/seamoon-core/src/vehicle.rs` | Pacejka tire & suspension Buggy physics, the lunar rover, 5-speed transmission, handbrake drifting & viaduct collision |
+| `crates/seamoon-core/src/aero.rs` / `boids.rs` | Forces of the air on the aircraft / flocks of birds on the move |
+| `crates/seamoon-core/src/landmarks.rs` / `living_city.rs` | Large facilities such as ports and industry / shapes of cars, trains, people and the player's vehicles |
 | `crates/seamoon-core/src/flight.rs` | Free 6-DOF, Cruise, Buggy integration & 4-stage Apollo Bézier Earth ⇄ Moon Voyage |
 | `crates/seamoon-web/src/shaders.rs` | All GLSL ES 3.00 shaders (Earth, Ocean, Moon, Sky, Clouds, Forests, Grass, Roads, Buildings, Props, City Lights, Bloom, TAA, AgX, RCAS) |
 | `crates/seamoon-web/src/atmosphere.rs` | Hillaire 2020 Transmittance, Multi-Scattering & Sky-View LUT passes |
-| `crates/seamoon-web/src/shadows.rs` | 3-cascade body-anchored Cascaded Shadow Map renderer & `ShadowUBO` |
+| `crates/seamoon-web/src/shadows.rs` | 3-cascade body-anchored Cascaded Shadow Maps, one more for far trees, & `ShadowUBO` |
 | `crates/seamoon-web/src/gpu_tiles.rs` | Cube-sphere GPU tile VAO/VBO cache & eviction |
 | `docs/` | Trailer, and the pictures in this README |
 | `crates/seamoon-web/src/gpu_scatter.rs` | Multi-tier instanced forest/building/road/prop/hero batching & nearest-16 `CityLightUBO` collector |
 | `crates/seamoon-web/src/gpu_structures.rs` | GPU mesh management & drawing for stations and Moon cities |
 | `crates/seamoon-web/src/gpu_space.rs` | Drawing of asteroids, comet tails, planets and shooting stars |
 | `crates/seamoon-web/src/towns.rs` | Plan textures & resident simulations of nearby towns |
+| `crates/seamoon-web/src/tree_impostors.rs` / `dust.rs` | Pictures taken of the trees for use far away / dust and smoke of the tyres |
 | `crates/seamoon-web/src/grass.rs` | Single-draw-call 3D wind-animated instanced grass ring |
 | `crates/seamoon-web/src/renderer.rs` | Raw WebGL2 `FrameUBO`/`ShadowUBO`/`CityLightUBO` HDR renderer, adaptive governor, Bloom, TAA & RCAS pipeline |
 | `web/ui.ts` | Menu, mode buttons, list of destinations & travel banner |
@@ -316,6 +324,7 @@ cargo test -p seamoon-core --release
 | [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf), atmosphere | No record of the parts consulted | Transmittance, multiple scattering and sky-view tables; aerial perspective | `atmosphere.rs`, `shaders.rs` |
 | [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR), FSR2 | No record of the parts consulted | RCAS-style sharpening; temporal anti-aliasing | `shaders.rs`, `renderer.rs` |
 | Jimenez bloom, Karis weighting, AgX | No record of the parts consulted | Bloom and tone mapping | `shaders.rs` |
+| Photographs on Wikimedia Commons ([Grimming 13](https://commons.wikimedia.org/wiki/File:Grimming_13.jpg), [Cairn on Piz Forbesch](https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg), [Screes](https://commons.wikimedia.org/wiki/Category:Screes), [Alpine tundras](https://commons.wikimedia.org/wiki/Category:Alpine_tundras)) | Looked at only; no image is included | Thin beds and joints of rock, ground of broken stone, colours of lichen, the height at which plants end | `shaders.rs`, `wild.rs` |
 | `lightweightvk_ai` (origin and license not confirmed) | Code comments name `codeGrassFS`, `codeCloudCompute` and `codeBloomCompute` | Grass shader (marked as ported), approximation of multiple scattering in clouds, bloom, wind over meadows | `shaders.rs` |
 
 The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) (Japanese).
@@ -350,6 +359,11 @@ How much of each was read, and what it was used for, is under [References and Wh
 - **Clouds**
   - Neural Shaders, Explained With Clouds: <https://charlesgrassi.dev/blog/neural-volumetric-clouds/>
   - Stormscapes 2020: <https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/>
+- **Rock faces and high mountains**
+  - Grimming 13: <https://commons.wikimedia.org/wiki/File:Grimming_13.jpg>
+  - Cairn on Piz Forbesch: <https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg>
+  - Category:Screes: <https://commons.wikimedia.org/wiki/Category:Screes>
+  - Category:Alpine tundras: <https://commons.wikimedia.org/wiki/Category:Alpine_tundras>
 - **Atmosphere**
   - Hillaire 2020: <https://sebh.github.io/publications/egsr2020.pdf>
 - **Post-processing**

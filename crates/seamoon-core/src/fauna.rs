@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::biome::{warmth, Biome};
+use crate::biome::{realm, warmth, Biome, Realm, Site};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_bed::FINE_M;
@@ -67,7 +67,7 @@ fn large(b: Biome) -> &'static [Species] {
     match b {
         Biome::Savanna => const { &[
             sp(Zebra, [0.9, 1.05], [6, 13], [1.0, 11.0], 28.0, Land), sp(Giraffe, [0.85, 1.05], [2, 5], [1.1, 9.0], 24.0, Land), sp(Elephant, [0.6, 1.08], [4, 8], [1.0, 5.0], 14.0, Land), sp(Antelope, [0.85, 1.05], [8, 18], [1.0, 15.0], 40.0, Land),
-            sp(Lion, [0.85, 1.05], [2, 5], [0.9, 8.0], 0.0, Land), sp(Rhino, [0.9, 1.05], [1, 2], [0.8, 7.0], 0.0, Land), sp(Ostrich, [0.85, 1.05], [3, 7], [1.3, 13.0], 35.0, Land), hs(Eagle, [1.8, 2.3], [2, 5], [9.0, 9.0], 0.0, Soar(95.0), &[[0.7, 0.65, 0.6]]),
+            sp(Lion, [0.85, 1.05], [2, 5], [0.9, 8.0], 0.0, Land), sp(Rhino, [0.9, 1.05], [1, 2], [0.8, 7.0], 0.0, Land), sp(Deer, [0.8, 1.0], [3, 8], [1.0, 12.0], 34.0, Land), sp(Capybara, [0.85, 1.05], [4, 9], [0.7, 5.0], 14.0, Land), hs(Wolf, [0.9, 1.0], [1, 2], [1.4, 9.0], 26.0, Land, &[[1.9, 1.1, 0.6]]), sp(Ostrich, [0.85, 1.05], [3, 7], [1.3, 13.0], 35.0, Land), hs(Eagle, [1.8, 2.3], [2, 5], [9.0, 9.0], 0.0, Soar(95.0), &[[0.7, 0.65, 0.6]]),
         ] },
         Biome::Dunes => const { &[sp(Camel, [0.9, 1.05], [3, 9], [1.1, 7.0], 12.0, Land), hs(Eagle, [1.7, 2.2], [1, 3], [9.0, 9.0], 0.0, Soar(110.0), &[[0.7, 0.65, 0.6]])] },
         Biome::Badlands => const { &[sp(Eagle, [1.7, 2.3], [1, 2], [10.0, 10.0], 0.0, Soar(120.0)), sp(Ibex, [0.85, 1.05], [3, 8], [1.0, 10.0], 32.0, Land), sp(Horse, [0.9, 1.05], [3, 7], [1.2, 13.0], 30.0, Land)] },
@@ -76,13 +76,15 @@ fn large(b: Biome) -> &'static [Species] {
         Biome::Woods | Biome::Autumn => const { &[sp(Deer, [0.8, 1.05], [2, 6], [1.0, 12.0], 30.0, Land), sp(Bear, [0.85, 1.1], [1, 2], [0.9, 7.0], 0.0, Land), sp(Boar, [0.8, 1.1], [3, 7], [0.9, 8.0], 20.0, Land), sp(Wolf, [0.9, 1.05], [2, 5], [1.5, 10.0], 24.0, Land)] },
         Biome::Bamboo => const { &[hs(Bear, [0.75, 0.9], [1, 3], [0.6, 3.0], 0.0, Land, &[[1.9, 1.9, 1.9]]), sp(Deer, [0.75, 0.95], [2, 5], [1.0, 11.0], 28.0, Land)] },
         Biome::Rainforest => const { &[hs(Parrot, [0.9, 1.1], [5, 12], [8.0, 8.0], 0.0, Soar(38.0), PLUMES), sp(Capybara, [0.85, 1.05], [3, 8], [0.7, 5.0], 14.0, Land), sp(Monkey, [0.9, 1.1], [4, 9], [1.2, 6.0], 16.0, Land), sp(Elephant, [0.5, 0.85], [2, 5], [1.0, 5.0], 12.0, Land)] },
-        Biome::Taiga => const { &[sp(Moose, [0.9, 1.05], [1, 3], [1.0, 9.0], 24.0, Land), sp(Wolf, [0.95, 1.1], [3, 7], [1.6, 10.0], 20.0, Land), sp(Bear, [0.95, 1.15], [1, 2], [0.9, 7.0], 0.0, Land), sp(Reindeer, [0.9, 1.0], [4, 10], [1.1, 10.0], 26.0, Land)] },
-        Biome::Tundra => const { &[sp(Reindeer, [0.9, 1.05], [8, 20], [1.1, 10.0], 28.0, Land), hs(Fox, [0.95, 1.1], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.6, 3.0, 5.0]]), hs(Bison, [0.75, 0.9], [4, 9], [0.8, 7.0], 14.0, Land, &[[0.9, 0.95, 1.0]]), hs(Wolf, [0.95, 1.1], [2, 5], [1.6, 10.0], 20.0, Land, &[[1.8, 1.85, 1.95]])] },
-        Biome::IceCap => const { &[sp(PolarBear, [0.95, 1.2], [1, 2], [1.0, 7.0], 0.0, Land), sp(Penguin, [0.9, 1.1], [14, 34], [0.4, 1.4], 4.0, Land), sp(Seal, [0.9, 1.1], [4, 10], [0.25, 1.2], 6.0, Land)] },
+        Biome::Taiga => const { &[sp(Moose, [0.9, 1.05], [1, 3], [1.0, 9.0], 24.0, Land), sp(Wolf, [0.95, 1.1], [3, 7], [1.6, 10.0], 20.0, Land), sp(Bear, [0.95, 1.15], [1, 2], [0.9, 7.0], 0.0, Land), sp(Reindeer, [0.9, 1.0], [4, 10], [1.1, 10.0], 26.0, Land), sp(Deer, [0.85, 1.05], [2, 6], [1.0, 12.0], 30.0, Land)] },
+        Biome::Tundra => const { &[sp(Reindeer, [0.9, 1.05], [8, 20], [1.1, 10.0], 28.0, Land), hs(Fox, [0.95, 1.1], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.6, 3.0, 5.0]]), hs(Bison, [0.75, 0.9], [4, 9], [0.8, 7.0], 14.0, Land, &[[0.9, 0.95, 1.0]]), hs(Wolf, [0.95, 1.1], [2, 5], [1.6, 10.0], 20.0, Land, &[[1.8, 1.85, 1.95]]), sp(Penguin, [0.9, 1.1], [10, 24], [0.4, 1.4], 4.0, Land)] },
+        Biome::IceCap => const { &[sp(PolarBear, [0.95, 1.2], [1, 2], [1.0, 7.0], 0.0, Land), hs(Fox, [0.95, 1.1], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.6, 3.0, 5.0]]), sp(Penguin, [0.9, 1.1], [14, 34], [0.4, 1.4], 4.0, Land), sp(Seal, [0.9, 1.1], [4, 10], [0.25, 1.2], 6.0, Land)] },
         Biome::Marsh => const { &[sp(Heron, [0.9, 1.1], [2, 6], [0.6, 3.0], 16.0, Shore), sp(Crocodile, [0.7, 1.1], [1, 4], [0.4, 3.0], 0.0, Shore), sp(Hippo, [0.85, 1.05], [2, 6], [0.6, 5.0], 0.0, Shore), sp(Capybara, [0.85, 1.05], [4, 9], [0.7, 5.0], 14.0, Shore), sp(Flamingo, [0.9, 1.1], [12, 30], [0.6, 3.0], 14.0, Shore)] },
         Biome::Mangrove => const { &[sp(Crocodile, [0.7, 1.15], [1, 4], [0.4, 3.0], 0.0, Shore), sp(Heron, [0.9, 1.1], [2, 6], [0.6, 3.0], 16.0, Shore), sp(Monkey, [0.9, 1.1], [3, 8], [1.2, 6.0], 14.0, Land)] },
-        Biome::Alpine => const { &[sp(Ibex, [0.85, 1.1], [4, 10], [1.0, 9.0], 30.0, Land), sp(Eagle, [1.9, 2.4], [1, 3], [11.0, 11.0], 0.0, Soar(120.0))] },
-        Biome::Beach => const { &[sp(Tortoise, [0.9, 1.5], [1, 4], [0.15, 0.2], 0.0, Land), sp(Seal, [0.8, 1.05], [3, 9], [0.25, 1.2], 7.0, Shore), sp(Heron, [0.8, 1.0], [2, 5], [0.7, 3.0], 16.0, Shore)] },
+        Biome::Alpine => const { &[
+            sp(Ibex, [0.85, 1.1], [4, 10], [1.0, 9.0], 30.0, Land), hs(Ibex, [0.9, 1.1], [2, 7], [0.9, 8.0], 26.0, Land, &[[2.2, 2.4, 2.8]]), hs(Bison, [0.8, 0.95], [4, 10], [0.7, 6.0], 14.0, Land, &[[0.45, 0.42, 0.42], [0.9, 0.9, 0.95]]),
+            sp(Bear, [0.85, 1.05], [1, 2], [0.9, 7.0], 0.0, Land), sp(Deer, [0.85, 1.05], [3, 8], [1.0, 12.0], 34.0, Land), hs(Fox, [0.9, 1.05], [1, 2], [1.4, 8.0], 20.0, Land, COATS), sp(Eagle, [1.9, 2.4], [1, 3], [11.0, 11.0], 0.0, Soar(120.0))] },
+        Biome::Beach => const { &[sp(Tortoise, [0.9, 1.5], [1, 4], [0.15, 0.2], 0.0, Land), sp(Penguin, [0.9, 1.1], [10, 26], [0.4, 1.4], 4.0, Land), sp(Seal, [0.8, 1.05], [3, 9], [0.25, 1.2], 7.0, Shore), sp(Heron, [0.8, 1.0], [2, 5], [0.7, 3.0], 16.0, Shore)] },
         Biome::Oasis => const { &[sp(Camel, [0.9, 1.05], [4, 9], [0.9, 7.0], 8.0, Shore), sp(Flamingo, [0.9, 1.1], [8, 20], [0.6, 3.0], 12.0, Shore), sp(Antelope, [0.85, 1.0], [4, 10], [1.0, 14.0], 30.0, Land)] },
         Biome::SaltPan => const { &[sp(Flamingo, [0.9, 1.1], [16, 34], [0.6, 3.0], 16.0, Shore), hs(Fox, [0.8, 0.95], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.25, 1.9, 2.8]])] },
         Biome::LakeShore => const { &[sp(Heron, [0.9, 1.1], [2, 6], [0.6, 3.0], 16.0, Shore), sp(Deer, [0.8, 1.05], [3, 7], [1.0, 12.0], 30.0, Land), sp(Moose, [0.9, 1.0], [1, 2], [0.9, 8.0], 20.0, Shore), sp(Flamingo, [0.9, 1.1], [0, 14], [0.6, 3.0], 14.0, Shore)] },
@@ -100,7 +102,9 @@ fn small(b: Biome) -> &'static [Species] {
     use Beast::*;
     use Life::*;
     match b {
-        Biome::Meadow | Biome::Blossom | Biome::Alpine => const { &[hs(Butterfly, [0.07, 0.11], [3, 8], [1.4, 1.4], 0.0, Flit(0.9), WINGS), hs(Rabbit, [0.9, 1.1], [1, 4], [1.2, 6.0], 12.0, Land, COATS), hs(Butterfly, [0.07, 0.11], [4, 9], [1.4, 1.4], 0.0, Flit(0.8), WINGS)] },
+        // Marmots, and hares that are white near the snow
+        Biome::Alpine => const { &[hs(Capybara, [0.34, 0.46], [2, 6], [0.6, 4.0], 14.0, Land, &[[1.1, 1.0, 0.9], [0.8, 0.75, 0.75]]), hs(Rabbit, [0.95, 1.15], [1, 3], [1.2, 7.0], 14.0, Land, &[[1.9, 1.9, 1.9], [1.0, 1.0, 1.0]]), hs(Butterfly, [0.05, 0.08], [2, 6], [1.4, 1.4], 0.0, Flit(0.5), WINGS)] },
+        Biome::Meadow | Biome::Blossom => const { &[hs(Butterfly, [0.07, 0.11], [3, 8], [1.4, 1.4], 0.0, Flit(0.9), WINGS), hs(Rabbit, [0.9, 1.1], [1, 4], [1.2, 6.0], 12.0, Land, COATS), hs(Butterfly, [0.07, 0.11], [4, 9], [1.4, 1.4], 0.0, Flit(0.8), WINGS)] },
         Biome::Woods | Biome::Autumn | Biome::Bamboo => const { &[hs(Rabbit, [0.9, 1.1], [1, 3], [1.2, 6.0], 12.0, Land, COATS), sp(Fox, [0.9, 1.05], [1, 1], [1.3, 7.0], 16.0, Land), hs(Butterfly, [0.06, 0.10], [2, 5], [1.4, 1.4], 0.0, Flit(1.0), WINGS)] },
         Biome::Rainforest => const { &[hs(Butterfly, [0.10, 0.17], [4, 9], [1.6, 1.6], 0.0, Flit(1.6), WINGS), hs(Frog, [0.08, 0.13], [2, 5], [0.4, 1.5], 3.0, Land, &[[1.0, 1.0, 1.0], [6.0, 0.4, 0.5], [0.5, 0.9, 6.0]]), sp(Lizard, [0.10, 0.22], [1, 3], [0.5, 3.0], 5.0, Land), sp(Bat, [0.5, 0.9], [4, 10], [4.0, 4.0], 0.0, Flit(9.0))] },
         Biome::Badlands | Biome::Dunes | Biome::Volcanic => const { &[sp(Lizard, [0.08, 0.20], [1, 4], [0.6, 3.5], 5.0, Land)] },
@@ -118,6 +122,55 @@ fn small(b: Biome) -> &'static [Species] {
         Biome::Abyss => const { &[sp(GlowJelly, [0.5, 1.6], [3, 9], [0.1, 0.1], 0.0, Drift(0.0)), sp(Angler, [0.5, 1.1], [1, 3], [0.25, 1.0], 0.0, Shoal(0.0, 5.0)), sp(Squid, [2.5, 8.0], [1, 2], [1.0, 3.0], 0.0, Shoal(0.0, 7.0)), sp(Oarfish, [5.0, 9.0], [1, 1], [0.6, 1.0], 0.0, Shoal(0.0, 3.0)), hs(Octopus, [0.4, 0.8], [1, 2], [0.2, 0.8], 0.0, Floor, &[[1.7, 1.3, 1.6]]), hs(Crab, [0.4, 1.4], [1, 4], [0.25, 0.9], 0.0, Floor, &[])] },
         Biome::Vents => const { &[hs(Crab, [0.2, 0.5], [6, 16], [0.3, 1.0], 0.0, Floor, &[[1.3, 3.2, 6.0]]), hs(Lobster, [0.3, 0.5], [3, 8], [0.2, 0.8], 0.0, Floor, &[[2.6, 6.0, 8.0]]), sp(GlowJelly, [0.4, 1.0], [2, 6], [0.1, 0.1], 0.0, Drift(0.0))] },
         _ => &[],
+    }
+}
+
+/// Is this one at home here: in this climate, this high up, in this part of the world?
+fn at_home(sp: &Species, b: Biome, s: &Site) -> bool {
+    use Beast::*;
+    if s.h < 0.0 {
+        return true;
+    }
+    let (warm, r, snow) = (warmth(s.d.y, s.h), realm(s.d), s.over_snow());
+    let north = s.d.y > 0.0;
+    // On high mountains few go up to the snow, and only birds pass over it
+    if s.h > 700.0 && snow > -120.0 {
+        return match sp.beast {
+            Ibex => snow < 260.0 && (sp.hues.is_empty() || r == Realm::New),
+            Rabbit => snow < 60.0,
+            Eagle => snow < 900.0,
+            _ => false,
+        };
+    }
+    match sp.beast {
+        Zebra | Giraffe | Rhino | Lion | Hippo => r == Realm::Old && warm > 0.58,
+        Elephant => matches!(r, Realm::Old | Realm::East) && warm > 0.58,
+        Ostrich => matches!(r, Realm::Old | Realm::South),
+        Antelope => r != Realm::South,
+        Camel => matches!(r, Realm::Old | Realm::East),
+        Capybara if b != Biome::Alpine => matches!(r, Realm::New | Realm::South) && warm > 0.50,
+        Monkey | Parrot => warm > 0.62,
+        Crocodile => warm > 0.58,
+        Flamingo => warm > 0.40,
+        Tortoise => warm > 0.60,
+        Seal => warm < 0.42,
+        Penguin => !north && warm < 0.42 && s.h < 160.0,
+        PolarBear => north,
+        Reindeer | Moose => north,
+        Bison => matches!(r, Realm::New | Realm::East) && (b != Biome::Alpine || r == Realm::East),
+        // Those of the mountains are white in one part of the world
+        Ibex => sp.hues.is_empty() || r == Realm::New,
+        Bear if b == Biome::Bamboo => r == Realm::East,
+        Bear => matches!(r, Realm::New | Realm::East),
+        Boar => matches!(r, Realm::Old | Realm::East),
+        Wolf if b == Biome::Savanna => matches!(r, Realm::New | Realm::South),
+        Wolf => r != Realm::South,
+        Deer if b == Biome::Savanna => matches!(r, Realm::New | Realm::East),
+        Frog => warm > 0.26,
+        Lizard => warm > 0.40,
+        Butterfly | Dragonfly => warm > 0.18,
+        Bat => warm > 0.30,
+        _ => true,
     }
 }
 
@@ -179,7 +232,7 @@ const BIG_REACH: f64 = 1_000.0;
 const SMALL_REACH: f64 = 120.0;
 
 fn height(d: DVec3) -> f64 {
-    terrain_height(d.x, d.y, d.z, FINE_M)
+    crate::tiles::drawn_height(d)
 }
 
 fn terrain_height_of(k: &TileKey) -> f64 {
@@ -223,7 +276,8 @@ impl Band {
             return None;
         }
         let list = if big { large(b) } else { small(b) };
-        let sp = list.get((r(3) * list.len() as f64) as usize)?;
+        let n = list.iter().filter(|sp| at_home(sp, b, &s)).count();
+        let sp = list.iter().filter(|sp| at_home(sp, b, &s)).nth((r(3) * n as f64) as usize)?;
         let depth = -s.h;
         let fits = match sp.life {
             Life::Breathe => depth > 24.0,
@@ -674,6 +728,38 @@ mod tests {
         }
         let homeless: Vec<_> = Beast::ALL.iter().filter(|b| !seen[**b as usize]).collect();
         assert!(homeless.is_empty(), "{homeless:?}");
+    }
+
+    /// Every climate, height and part of the world gets animals that belong there.
+    #[test]
+    fn animals_live_where_they_belong() {
+        let (mut bands, mut empty) = (HashMap::<(Realm, Biome), std::collections::HashSet<Beast>>::new(), 0);
+        for k in 0..9000 {
+            let (y, a) = (1.0 - 2.0 * (k as f64 * 0.7548776662466927).fract(), (k as f64 * 0.5698402909980532).fract() * std::f64::consts::TAU);
+            let c = (1.0 - y * y).sqrt();
+            let d = DVec3::new(c * a.cos(), y, c * a.sin());
+            if terrain_height(d.x, d.y, d.z, 3000.0) < 20.0 {
+                continue;
+            }
+            let s = site_at(d);
+            let mut b = s.biome();
+            if b == Biome::IceCap && (y.abs() < 0.80 || s.h > 160.0) {
+                b = Biome::Alpine;
+            }
+            let here: Vec<_> = large(b).iter().chain(small(b)).filter(|sp| at_home(sp, b, &s)).map(|sp| sp.beast).collect();
+            if s.over_snow() < -300.0 && !matches!(b, Biome::Volcanic | Biome::SaltPan) {
+                empty += here.is_empty() as i32;
+            }
+            assert!(!(y > 0.0 && here.contains(&Beast::Penguin)) && !(y < 0.0 && here.contains(&Beast::PolarBear)));
+            assert!(s.over_snow() < 900.0 || s.h < 700.0 || here.is_empty(), "{here:?} at {} m", s.h);
+            bands.entry((realm(d), b)).or_default().extend(here);
+        }
+        assert_eq!(empty, 0);
+        let mut list: Vec<_> = bands.iter().map(|(k, v)| format!("{k:?} {v:?}")).collect();
+        list.sort();
+        println!("{}", list.join("\n"));
+        let of = |r| bands.get(&(r, Biome::Savanna)).cloned().unwrap_or_default();
+        assert!(of(Realm::Old).contains(&Beast::Zebra) && !of(Realm::New).contains(&Beast::Zebra));
     }
 
     #[test]

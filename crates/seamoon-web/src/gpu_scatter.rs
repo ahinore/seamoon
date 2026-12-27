@@ -926,7 +926,7 @@ impl GpuScatterSystem {
     /// driving ON TOP of a viaduct vs driving UNDERNEATH a viaduct!
     pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {
         let dir = pos_abs.normalize();
-        let ground_raw = self.ground_by_road(dir, terrain_height(dir.x, dir.y, dir.z, FINE_M)).0;
+        let ground_raw = self.ground_by_road(dir, seamoon_core::tiles::drawn_height(dir)).0;
         let ground_h = ground_raw.max(0.0);
 
         let mut best_deck: Option<(f64, bool, f64)> = None;

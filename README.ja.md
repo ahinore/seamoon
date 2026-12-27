@@ -40,8 +40,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1670 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1670 KB`／展開後 約 `4835.6 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
-- **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップ（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1670 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1670 KB`／展開後 約 `4872.1 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップと遠くの木専用の影地図（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
   - **2次元都市計画（`city_plan.rs`）**：建物より先に、地形に沿って市街地の広がり、商業・住宅・工業・公園の区分け、道路、鉄道と駅、敷地を1枚の地図に描きます。建物は人口分の住居と職場がそろうまで建ち、同じ地図を遠景の街並み・夜景・地表マップにも使います。
@@ -58,17 +58,19 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
   - **街の小物＆夜間動的ライティング（`furniture.rs` / `gpu_items.rs` / `CityLightUBO`）**：信号機・街灯・標識・ガードレール・電柱と電線・バス停・自販機・ポスト・自転車・花壇・生垣・柵・物置・室外機・屋上の給水塔やソーラーパネル・公園の遊具や東屋など約40種類を、土地の使い方に合わせて置きます。形は1種類につき1つだけ持ち、種類ごとに1回のインスタンス描画でまとめて描きます。夕方〜夜間はカメラ近傍の街灯・ネオン光源を合わせて最大 16 灯 `CityLightUBO` へ動的転送し、道路・歩道・建物低層壁・地表をリアルタイムに照らします（昼間は負荷ゼロ）。
 - **サイバーパンクな巨大都市（`neon_city.rs`）。** 大都市の中心部には高層塔が密集し、建物の用途に合わせた看板（ネオン管・電飾箱・木の板・のれん・電球文字など。`signs.rs`）・大型ビジョン・空中回廊・垂れ下がるケーブル・裏路地・ネオンを映す濡れた路面が生成されます。都市は直径約2.5 kmの島状にまとまり、都心と、環状高架沿いの3つの副都心に高層群がそびえます。走行できる多層の高架道路（`skyway.rs`：環状線＋高さの違う2本の横断線）、歩行者デッキと歩道橋、塔の空中庭園が上下に重なります。
 - **波打ち際のある海。** 沖のうねりが浅瀬で立ち上がって砕け、泡と寄せ波が砂浜を濡らします。
-- **場所ごとに違う地球の自然（`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`）。** 気温・湿り気・標高・地形から28種類の環境が決まり、植物・動物・地面・天気が変わります。
+- **場所ごとに違う地球の自然（`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`）。** 気温・湿り気・標高・地形から28種類の環境が決まり、植物・動物・地面・天気が変わります。山では森・背の低い木・低木・花の草地・石だけの地面・雪と、高さで植生が移ります。世界は4つの地域に分かれ、シマウマとバオバブ、サボテンとバイソン、パンダとヤク、走る鳥など、すむ生き物が違います。
   - **環境**：砂丘・赤い荒野・塩の平原・オアシス、熱帯雨林・サバンナ・草原・ステップ・温帯林・竹林・桜・紅葉・タイガ、湿地・マングローブ・湖・海岸、高山・火山・氷河・ツンドラ・流氷、サンゴ礁・海草・ケルプの森・砂底・深海・熱水噴出孔。
   - **生き物**：植物・岩・サンゴなど63種類と、動物60種類（ゾウやペンギンから、魚の群れ、ザトウクジラ、深海のアンコウまで）。群れで歩き、泳ぎ、飛びます。
   - **天気と空**：雨・雪・砂嵐・霧・雷・虹・オーロラ・花びら・落ち葉・ホタル、火山の噴煙と溶岩。環境に合わせて変わり、メニューの「天気」で選ぶこともできます。宇宙から見える雲の下では、近づいても同じ雲が広がり、厚い所では雨や雪が降ります。
-  - **自然の名所（`sights.rs`）**：行き先の「自然」から40か所へ飛べます。海の中の名所では、着いたあとそのまま潜ります。
+  - **自然の名所（`sights.rs`）**：行き先の「自然」から46か所へ飛べます。海の中の名所では、着いたあとそのまま潜ります。
   - **大渓谷と大瀑布（`wonders.rs`）**：長さ約40 kmの段々の大渓谷と、幅1 km・落差95 mの馬蹄形の滝が各地にあります。滝の上には広い川、滝つぼの先には峡谷が続きます。
+  - **岩山と雪（`crest.rs` / `tread.rs`）**：高い山には枝分かれした谷が刻まれ、岩壁には地層と割れ目が見えます。雪は高さ・緯度・傾きに合わせて積もり、歩けば足跡、車なら轍が、雪や砂浜に残ります。
   - **谷を下る川（`rivers.rs`）**：川は尾根のすその低い所を選んで、湧き口から海へ下ります。両岸には石と流木の転がる河原が広がります。
   - **入り組んだ海岸（`coasts.rs`）**：リアス海岸、フィヨルド、石灰岩の島が並ぶ多島海が、合わせて36か所にあります。
   - **大河の密林（`basin.rs`）**：幅約1 kmの茶色い大河がうねる平らな盆地に、すき間のない密林が広がり、昔の川筋が三日月湖として残っています。
 - **離着陸できる宇宙ステーションと月面都市（`sky_harbour.rs` / `structures.rs` / `moon_city.rs`）。** 地球軌道・月への途中・月軌道に 52 基をプロシージャル配置。どれも「星の海の港」で、ガラス屋根の下に滑走路・運河・係留された船・家並みが続きます。くらげ・オウムガイ・灯台と錨・帆船・珊瑚・浮島・睡蓮・水車・三日月など 12 種類の形があり、航路ブイに沿って飛び込み、着陸・再離陸できます。月面には 26 の都市があり、クレーター都市・ドーム都市・縦穴都市・採掘都市・宇宙港の 5 種類です。
 - **宇宙で暮らす人々と旅客船（`habitat.rs` / `space_life.rs` / `spaceport.rs`）。** 月面都市と宇宙ステーションの中には、店・食堂・診療所・ジムなどの建物があり、人々が歩き、働き、ベンチで休み、店を出入りします。空気のない場所では宇宙服を着ます。地球の海沿いの16か所には宇宙港があり、旅客船が時刻どおりに発着して、地球・月・ステーションの間で人を運びます。タラップの前で `O` を押せば自分も乗れて、着いた先の港で歩いて降ります。
+- **奥行きのある天の川（`galaxy.rs` / `gpu_stars.rs`）。** 銀河の腕・中心の膨らみ・赤い星雲・暗い塵を、約5万個（スマホと軽い画質では約1万7千個）のガウシアンの粒で描きます。明るい星は実際の位置と色です。
 - **小惑星帯・彗星・流れ星（`bodies.rs` / `gpu_space.rs`）。** 月の軌道の外側を小惑星帯が囲み、中へ入ると無数の岩がゆっくり回っています。名前のある小惑星が5つ、尾を引く彗星が3つあり、一覧から選んで訪ねられます。彗星は地球の夜空にも見え、ときどき流れ星も流れます。本物の小惑星帯は火星の外側にありますが、この世界では行ける距離に置いています。
 - **物理ベース大気・ボリューム雲・海・森林＆揺れる3D草地。** Hillaire 2020 多重散乱大気 LUT、対流の計算で育ち小さなニューラルネットで照らす積雲と高層巻雲、多オクターブ海洋波＆海中 Beer–Lambert 光学、針葉樹／広葉樹の 2 階層ブランチ森林（遠景は起動時に立体の木を撮影した画像で最大 `19 km` 先まで連続描画・PROSPECT 葉透過光対応）、1 ドローコールで風になびく 3D 草地を実装しています。
 - **5種類の乗り物と変形（`craft.rs` / `hull.rs`）。** 車・飛行機・船・潜水艦・宇宙船があり、乗ったまま別の乗り物へ変形できます。
@@ -95,10 +97,10 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 |---|---:|---:|
 | `index.html`（HTML + CSS） | `4.71 KB` | `16.68 KB` |
 | `assets/index-*.js` + `seamoon_web-*.js`（UI・入力・2Dマップ） | `36.49 KB` | `105.48 KB` |
-| `assets/worker-*.js`（バックグラウンド生成） | `6.01 KB` | `19.25 KB` |
+| `assets/worker-*.js`（バックグラウンド生成） | `6.00 KB` | `19.25 KB` |
 | `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1610.34 KB` | `4689.03 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1670 KB`（`1.63 MB`）** | **約 `4854.2 KB`（`4.74 MB`）** |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1614.54 KB` | `4706.94 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1670 KB`（`1.63 MB`）** | **約 `4872.1 KB`（`4.76 MB`）** |
 
 ---
 
@@ -183,7 +185,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/biome.rs` / `trees.rs` | 28種類の環境の決め方と、環境ごとの木 |
 | `crates/seamoon-core/src/wild_mesh.rs` | 植物・岩・サンゴ63種類と動物60種類の形 |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | 植物や岩の置き場所／動物の群れと動き |
-| `crates/seamoon-core/src/sights.rs` | 自然の名所40か所 |
+| `crates/seamoon-core/src/sights.rs` | 自然の名所46か所 |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | 川筋・流れの向きと速さ・岩／カメラの周りの川と岸の浅水計算 |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | 木の育ち方／風への揺れ方／葉と樹皮の絵と木の描画 |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | スプラットの森の試作：木から粒を作る／WebGPUのページと描画（本編とは別） |
@@ -193,6 +195,9 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | 雲を作る空気の対流／雲の描画の手順／雲のシェーダー |
 | `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | 雲の光の正解を求めて小さなネットに学ばせる道具／その重み |
 | `crates/seamoon-core/src/wind.rs` / `crates/seamoon-web/src/gpu_sea.rs` | 風の強さと向き／波を合成するGPUのFFT |
+| `crates/seamoon-core/src/crest.rs` | 高い山の尾根と、枝分かれする谷 |
+| `crates/seamoon-core/src/tread.rs` / `crates/seamoon-web/src/gpu_tread.rs` | 雪と砂に残る足跡と轍の記録／地面のシェーダーへの受け渡し |
+| `crates/seamoon-core/src/galaxy.rs` / `crates/seamoon-web/src/gpu_stars.rs` | 天の川を作る粒の配置／夜空の描画 |
 | `crates/seamoon-core/src/wonders.rs` / `crates/seamoon-web/src/falls.rs` | 大渓谷と大瀑布の地形／落ちる水の描画 |
 | `crates/seamoon-core/src/coasts.rs` / `basin.rs` | リアス海岸・フィヨルド・多島海／大河の密林の地形 |
 | `crates/seamoon-core/src/splat_things.rs` | 石・流木・サンゴ・海藻・月の岩などを粒（スプラット）で作る（WebGPU版で使用） |
@@ -235,16 +240,19 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-web/src/gpu_items.rs` | 小物の種類ごとのインスタンス描画と影 |
 | `crates/seamoon-core/src/scatter.rs` | 基準 L13 セル固定の森林・2D マップ連動都市・道路・小物生成＋広域 2D 地表マップサンプラー |
 | `crates/seamoon-core/src/vehicle.rs` | Pacejka タイヤ＆サスペンション自動車物理・5 速 AT・ドリフト・高架橋／建物当たり判定 |
+| `crates/seamoon-core/src/aero.rs` / `boids.rs` | 飛行機にはたらく空気の力／空を渡る鳥の群れ |
+| `crates/seamoon-core/src/landmarks.rs` / `living_city.rs` | 港や工業地帯などの大きな施設の形／車・電車・人・自機の形 |
 | `crates/seamoon-core/src/flight.rs` | フリー 6-DOF・クルーズ・バギー連携・4 段階アポロ式ベジェ自動飛行 |
 | `crates/seamoon-web/src/shaders.rs` | 全 GLSL ES 3.00 シェーダー（地球・海・月・星空・雲・森林・草地・道路・建物・小物・夜間光源・Bloom・TAA・AgX・RCAS） |
 | `crates/seamoon-web/src/atmosphere.rs` | Hillaire 2020 透過率・多重散乱・スカイビュー LUT パス |
-| `crates/seamoon-web/src/shadows.rs` | 天体固定 3 カスケード・シャドウマップ描画＆`ShadowUBO` |
+| `crates/seamoon-web/src/shadows.rs` | 天体固定 3 カスケードと遠くの木の影地図の描画＆`ShadowUBO` |
 | `crates/seamoon-web/src/gpu_tiles.rs` | キューブスフィア GPU タイル VAO/VBO キャッシュ＆退避管理 |
 | `docs/` | 紹介動画と、この README の画像 |
 | `crates/seamoon-web/src/gpu_scatter.rs` | 多階層インスタンシング森林・建物・道路・小物・ヒーロー統合バッチ＆近傍 16 灯 `CityLightUBO` 収集 |
 | `crates/seamoon-web/src/gpu_structures.rs` | 宇宙ステーション・月面都市の GPU メッシュ管理と描画 |
 | `crates/seamoon-web/src/gpu_space.rs` | 小惑星・彗星の尾・惑星・流れ星の描画 |
 | `crates/seamoon-web/src/towns.rs` | 近くの町の都市計画テクスチャと住民シミュレーションの管理 |
+| `crates/seamoon-web/src/tree_impostors.rs` / `dust.rs` | 遠くの木に使う絵の撮影／タイヤの砂ぼこりと煙 |
 | `crates/seamoon-web/src/grass.rs` | 1 ドローコール 3D 風揺れ草地リング描画 |
 | `crates/seamoon-web/src/renderer.rs` | Raw WebGL2 `FrameUBO`/`ShadowUBO`/`CityLightUBO` HDR レンダラー・ガバナー・Bloom・TAA・RCAS パイプライン |
 | `web/ui.ts` | メニュー・モード切替ボタン・行き先の一覧・移動中の表示 |
@@ -315,6 +323,7 @@ cargo test -p seamoon-core --release
 | [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf) の大気 | 参照した箇所の記録なし | 透過率・多重散乱・空の色の3つの表と、遠景のかすみ | `atmosphere.rs`、`shaders.rs` |
 | [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR)、FSR2 | 参照した箇所の記録なし | RCAS方式の鮮鋭化、過去のコマを使うアンチエイリアス | `shaders.rs`、`renderer.rs` |
 | Jimenez のブルーム、Karis の重み付け、AgX | 参照した箇所の記録なし | 光のにじみと色調の変換 | `shaders.rs` |
+| Wikimedia Commonsの写真（[Grimming 13](https://commons.wikimedia.org/wiki/File:Grimming_13.jpg)、[Cairn on Piz Forbesch](https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg)、[Screes](https://commons.wikimedia.org/wiki/Category:Screes)、[Alpine tundras](https://commons.wikimedia.org/wiki/Category:Alpine_tundras)） | 画面で見ただけ（画像は取り込んでいない） | 岩の薄い層と割れ目、砕けた石の地面、地衣類の色、植物が消える高さ | `shaders.rs`、`wild.rs` |
 | `lightweightvk_ai`（入手先とライセンスは未確認） | コード中のコメントに `codeGrassFS`、`codeCloudCompute`、`codeBloomCompute` の名前あり | 草のシェーダー（移植と記載）、雲の多重散乱の近似、ブルーム、草原の風 | `shaders.rs` |
 
 詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) にあります。
@@ -349,6 +358,11 @@ cargo test -p seamoon-core --release
 - **雲**
   - Neural Shaders, Explained With Clouds: <https://charlesgrassi.dev/blog/neural-volumetric-clouds/>
   - Stormscapes 2020: <https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/>
+- **岩肌と高山の見た目**
+  - Grimming 13: <https://commons.wikimedia.org/wiki/File:Grimming_13.jpg>
+  - Cairn on Piz Forbesch: <https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg>
+  - Category:Screes: <https://commons.wikimedia.org/wiki/Category:Screes>
+  - Category:Alpine tundras: <https://commons.wikimedia.org/wiki/Category:Alpine_tundras>
 - **大気**
   - Hillaire 2020: <https://sebh.github.io/publications/egsr2020.pdf>
 - **後処理**

@@ -305,6 +305,11 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let (x, z) = dir_to_tangent(cd, r_east, r_north, d);
         bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
     };
+    // Trees stand on the ground as it is drawn
+    let drawn = |d: DVec3| {
+        let (x, z) = dir_to_tangent(cd, r_east, r_north, d);
+        bed.grade(x, z, crate::tiles::drawn_height(d), FINE_M).0
+    };
     let in_cell = |d: DVec3| sphere_dir_to_tile_key(d, SCATTER_LEVEL) == key;
     let plans = terrain_cache.plans.clone();
     let mut neon_lots = LotGrid::default();
@@ -692,16 +697,13 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     let t_rot = hash3a(gx as i32, gy as i32, ti as i32, t_seed + 97) * std::f64::consts::TAU;
 
                     // Natural species distribution by latitude & elevation (mixed conifer + broadleaf woodland!)
-                    let conifer_prob = if lat > 0.56 || th > 720.0 {
-                        0.76
-                    } else if lat > 0.40 || th > 420.0 {
-                        0.50
-                    } else {
-                        0.26
-                    };
+                    let moist = crate::terrain::terrain_moisture(td.x, td.y, td.z);
+                    // Needles where it is cold, and up to the last trees, which are small
+                    let line = crate::biome::tree_line(td.y, th, moist);
+                    let conifer_prob = (0.12 + 0.80 * crate::math::smoothstep(0.62, 0.30, crate::biome::warmth(td.y, th))).max(0.96 * line.min(1.0));
                     let is_conifer = sp_rnd < conifer_prob;
                     // Woods of other climates
-                    let foreign = crate::trees::forest_tree(td, th, crate::terrain::terrain_moisture(td.x, td.y, td.z), ti == 0, [sp_rnd, sz_rnd, t_rot]);
+                    let foreign = crate::trees::forest_tree(td, th, moist, ti == 0, [sp_rnd, sz_rnd, t_rot]);
                     let is_conifer = is_conifer && foreign.is_none();
 
                     // Multi-age canopy stratification: tall dominant giants + medium trees + understory saplings
@@ -712,7 +714,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     } else {
                         0.42 + 0.36 * sz_rnd
                     };
-                    let trunk_h = (12.0 + 16.5 * age_scale) * if is_conifer { 1.12 } else { 0.90 };
+                    let trunk_h = (1.0 - 0.60 * line) * (12.0 + 16.5 * age_scale) * if is_conifer { 1.12 } else { 0.90 };
                     let crown_w = if is_conifer {
                         trunk_h * (0.50 + 0.16 * sz_rnd)
                     } else {
@@ -722,7 +724,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                         Some((k, height, width)) => (k, trunk_h * height, trunk_h * height * width * (0.88 + 0.24 * sz_rnd)),
                         None => (if is_conifer { 1.0 } else { 0.0 }, trunk_h, crown_w),
                     };
-                    let twp = td.scale(R_EARTH + th - 0.35);
+                    let twp = td.scale(R_EARTH + drawn(td) - 0.35);
                     let trel = twp.sub(cell_center);
                     // Those that make it thick are of the classes that leave first with distance (`treeReach`)
                     let sz_rnd = if thick && gx % 2 + gy % 2 > 0 { ((sz_rnd * 13.0).floor() + 1.0 - 0.13 + 0.02 + 0.46 * (sz_rnd * 13.0).fract()) / 17.31 } else { sz_rnd };
@@ -772,7 +774,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         if h < 0.6 && biome != crate::biome::Biome::Mangrove || site.river > 0.14 && biome != crate::biome::Biome::Marsh || site.canyon > 0.3 {
             continue;
         }
-        let Some((kind, tall, crown)) = crate::trees::lone_tree(biome, h, site.moist, [r(2), r(3), r(4)]) else { continue };
+        let Some((kind, tall, crown)) = crate::trees::lone_tree(biome, d, h, site.moist, [r(2), r(3), r(4)]) else { continue };
         // In a marsh those on stilts stand in the shallows, the others on dry ground
         if site.river > if crate::trees::shape_index(kind) == crate::trees::Shape::Mangrove as usize { 0.6 } else { 0.25 } {
             continue;
@@ -784,7 +786,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         {
             continue;
         }
-        let p = d.scale(R_EARTH + h - 0.3).sub(cell_center);
+        let p = d.scale(R_EARTH + drawn(d) - 0.3).sub(cell_center);
         out.trees.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, crown as f32, tall as f32, (r(5) * std::f64::consts::TAU) as f32, r(6) as f32, kind]);
         out.tree_count += 1;
         cyl_colliders.push(CylinderCollider { x: x as f32, z: z as f32, radius: (crown * 0.07).clamp(0.3, 2.4) as f32, base_h: (h - 1.5) as f32, top_h: (h + tall) as f32 });

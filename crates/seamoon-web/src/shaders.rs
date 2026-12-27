@@ -1049,28 +1049,35 @@ vec4 broken(vec3 p, uint wrap, out vec3 away, out float tone) {
   return vec4(vec3(own & 255u, (own >> 8) & 255u, (own >> 16) & 255u) / 255.0 - 0.5, dot(0.5 * (r1 + r2), away));
 }
 
-// Bare rock in space, so that no wall draws it out: how high it stands (0..1) and its slope. Blocks of blocks with clefts between
-// them. `w`: how much of each size is seen; `bend`: keeps the clefts from being straight
-vec4 cragged(vec3 p, vec3 bend, vec3 w) {
-  vec3 away; float tone, h = 0.0, seen = 1.0;
-  vec3 g = vec3(0.0);
-  vec4 b = broken(ASKEW_A * (p + bend * 0.5) * (1.0 / 16.0), 255u, away, tone);
-  float cleft = 1.0 - smoothstep(0.0, 0.09, b.w);
-  g += b.xyz * ASKEW_A * (1.10 / 3.0) + away * ASKEW_A * (0.9 / 3.0) * -cleft;
-  h += 0.50 * tone - 0.34 * cleft;
-  if (w.x > 0.01) {
-    b = broken(ASKEW_B * (p + bend * 0.12) * (1.0 / 4.0), 1023u, away, tone);
-    cleft = 1.0 - smoothstep(0.0, 0.11, b.w);
-    g += (b.xyz * ASKEW_B * (1.05 / 3.0) + away * ASKEW_B * (0.8 / 3.0) * -cleft) * w.x;
-    h += (0.30 * (tone - 0.5) - 0.26 * cleft + 0.15) * w.x;
-  }
+// Bare rock as it is seen on high walls: thin beds one over the other, each standing out a little over the one below, cut by
+// joints along which they are shifted. In space, so that no wall draws it out. How high it stands (0..1) and its slope.
+// `lie` is the height along the beds (m) and `rise` its slope; `w`: how much of the beds of 5 m, 1.2 m and 0.3 m is seen
+vec4 cragged(vec3 p, vec3 bend, float lie, vec3 rise, vec3 w) {
+  vec3 away; float tone;
+  vec4 b = broken(ASKEW_A * (p + bend * 1.5) * (1.0 / 16.0), 255u, away, tone);
+  float cleft = 1.0 - smoothstep(0.0, 0.045, b.w), shift = tone, h = 0.52 + 0.10 * (tone - 0.5) - 0.24 * cleft;
+  vec3 g = (b.xyz * 0.42 - away * (0.55 * cleft)) * ASKEW_A * (1.0 / 3.0);
   if (w.y > 0.01) {
-    b = broken(ASKEW_A * p + bend.zxy * 0.3, 4095u, away, tone);
-    cleft = 1.0 - smoothstep(0.0, 0.14, b.w);
-    g += (b.xyz * ASKEW_A * (0.80 / 3.0) + away * ASKEW_A * (0.5 / 3.0) * -cleft) * w.y;
-    h += (0.16 * (tone - 0.5) - 0.12 * cleft) * w.y;
+    b = broken(ASKEW_B * (p + bend * 0.5) * (1.0 / 4.0), 1023u, away, tone);
+    // Only some of the joints are open, and none along its whole length
+    cleft = (1.0 - smoothstep(0.0, 0.07, b.w)) * smoothstep(0.42, 0.62, tone) * smoothstep(-0.25, 0.2, bend.x + bend.y);
+    g += (b.xyz * mix(0.10, 0.26, smoothstep(0.42, 0.62, tone)) - away * (0.45 * cleft)) * ASKEW_B * (w.y / 3.0);
+    h += (0.04 * (tone - 0.5) - 0.17 * cleft) * w.y;
   }
-  return vec4(clamp(h + 0.30, 0.0, 1.0), g);
+  for (int i = 0; i < 3; i++) {
+    float seen = i == 0 ? w.x : i == 1 ? w.y : w.z;
+    if (seen < 0.01) continue;
+    float thick = i == 0 ? 5.3 : i == 1 ? 1.27 : 0.31;
+    float s = lie / thick + shift * (i == 0 ? 0.6 : 2.3), id = floor(s), f = s - id;
+    float own = fract(sin(id * 12.9898 + float(i) * 4.1) * 43758.5453);
+    // Not every bed stands out, and none of them as far as the next
+    float out_ = (0.35 + 0.65 * own) * seen * (i == 2 ? 0.55 : 1.0);
+    // From below: the dark gap under the ledge, its face, and the top that slopes back
+    float gap = 1.0 - smoothstep(0.0, 0.16, f), back = smoothstep(0.62, 1.0, f);
+    h += (0.10 * (own - 0.5) - 0.30 * gap + 0.05 * back) * out_;
+    g += rise * ((0.55 * gap - 0.95 * back) * out_);
+  }
+  return vec4(clamp(h, 0.0, 1.0), g);
 }
 
 vec2 groundCells(vec2 p) {
@@ -1087,7 +1094,8 @@ vec2 groundCells(vec2 p) {
 
 // Rounded stones strewn over the ground, seen from above: how high one stands here (0 between them), its tint, and how it
 // faces along `p`. `many`: the share of places that have one
-vec4 cobbles(vec2 p, float many) {
+// `edge`: broken pieces with flat faces and corners
+vec4 cobbles(vec2 p, float many, bool edge) {
   vec2 c = floor(p), f = p - c;
   vec4 best = vec4(0.0);
   // As often as cannot be known beforehand: some compilers would write all 27 rounds out and take seconds longer
@@ -1102,7 +1110,13 @@ vec4 cobbles(vec2 p, float many) {
     vec2 e = vec2(d.x * cos(a) + d.y * sin(a), (d.y * cos(a) - d.x * sin(a)) * (1.15 + 0.6 * j.x)) / r;
     // Between an ellipse and a box, as water wears them
     float h = 1.0 - pow(pow(abs(e.x), 2.5) + pow(abs(e.y), 2.5), 0.8);
-    if (h * r > best.x) best = vec4(h * r, fract(j.y * 31.7 + j.x), -d / r);
+    vec2 lean = -d / r;
+    if (edge) {
+      vec2 q = abs(e);
+      h = 1.0 - max(max(q.x * 0.92 + q.y * 0.42, q.y), dot(e, vec2(cos(a * 3.0), sin(a * 3.0))) * 1.25);
+      lean = (vec2(fract(j.x * 17.3), fract(j.y * 23.9)) - 0.5) * 2.6;
+    }
+    if (h * r > best.x) best = vec4(h * r, fract(j.y * 31.7 + j.x), lean);
   }
   return best;
 }
@@ -1111,7 +1125,8 @@ vec4 cobbles(vec2 p, float many) {
 // `ground * w + rgb` is ground strewn with them. `drift` says where they gather, `fine` is a small noise, `px` the size
 // of a pixel (m), `glow` the level part of the way to the sun. Call it from one place only: each further one slows the
 // whole ground down by a fifth, even where there are no stones
-vec4 gravel(vec2 p, float many, float drift, float fine, float px, vec2 glow, float mossy) {
+// `look` is another colour for them and how far they take it: splinters of the rock above, or fallen leaves
+vec4 gravel(vec2 p, float many, float drift, float fine, float px, vec2 glow, float mossy, vec4 look) {
   vec4 all = vec4(0.0, 0.0, 0.0, 1.0);
   int layers = px < 0.42 && many > 0.0 ? 3 : 0;
   for (int i = 0; i < layers; i++) {
@@ -1119,11 +1134,14 @@ vec4 gravel(vec2 p, float many, float drift, float fine, float px, vec2 glow, fl
     float seen = 1.0 - smoothstep(0.25, 0.8, px * size);
     if (seen <= 0.0) continue;
     float share = i == 0 ? 0.85 : i == 1 ? 0.15 + 0.85 * smoothstep(0.38, 0.62, drift) : 0.06 + 0.45 * smoothstep(0.52, 0.72, drift);
-    vec4 s = cobbles(p * size + float(i) * 7.3 + 0.18 * sin(p.yx * size * 0.7), share * many);
+    vec4 s = cobbles(p * size + float(i) * 7.3 + 0.18 * sin(p.yx * size * 0.7), share * many, look.a > 0.8 && look.r > 0.28);
     if (s.x <= 0.0) continue;
     vec3 stone = s.y < 0.45 ? vec3(0.255, 0.245, 0.225) : s.y < 0.70 ? vec3(0.360, 0.310, 0.235) : s.y < 0.88 ? vec3(0.150, 0.155, 0.155) : s.y < 0.96 ? vec3(0.300, 0.205, 0.150) : vec3(0.520, 0.500, 0.460);
+    stone = mix(stone, look.rgb * (0.55 + 0.9 * fract(s.y * 7.3)), look.a);
     stone *= (0.80 + 0.35 * fract(s.y * 37.0)) * (0.88 + 0.24 * fine) * (1.0 + dot(s.zw, glow));
     if (i == 2) stone = mix(stone, vec3(0.105, 0.120, 0.050), mossy * smoothstep(0.45, 0.65, fine));
+    // Dark round its foot, where it lies on the others
+    stone *= mix(0.45, 1.0, smoothstep(0.0, 0.13, s.x));
     float on = smoothstep(0.0, 0.07, s.x);
     all = all * mix(mix(0.55, 1.0, 1.0 - seen), 1.0 - seen, on) + vec4(stone * (seen * on), 0.0);
   }
@@ -1267,6 +1285,21 @@ void main() {
   // Gravel beside rivers, torn at its edge, with tongues of green in it
   float bankW = elev > 0.3 && vFeature.y < 0.0 ? smoothstep(0.24, 0.50, -vFeature.y * featDistW + (n16.x - 0.5) * 0.55 * w16 + (n4.x - 0.5) * 0.35 * w4) : 0.0;
   strand = max(strand, bankW * w4);
+  // How well things grow, from 1 in the valleys to 0 below the lasting snow: up there the ground is bare rock and splinters
+  float overSnow = aboveSnowLine(elev, absLat, moist);
+  float grows = elev > 0.0 ? 1.0 - smoothstep(-430.0, -90.0, overSnow + (n64.x - 0.5) * 260.0 * w64 + (n16.x - 0.5) * 160.0 * w16 + slope * 130.0) : 1.0;
+  float arid = max(1.0 - smoothstep(-0.22, 0.0, moist), clamp(cover.z + cover.w, 0.0, 1.0)) * (1.0 - cover.x);
+  float strewn = 0.0;
+  vec4 look = vec4(0.0);
+  if (elev > 9.0 && w4 > 0.05 && mobile < 0.5) {
+    float open = (1.0 - vFeature.z) * (1.0 - bankW);
+    strewn = max(max((1.0 - grows), 0.42 * arid), max(0.62 * forestW * (1.0 - cover.y), 0.10 + 0.14 * (1.0 - smoothstep(0.14, 0.30, warm)))) * open * w1 * smoothstep(0.02, 0.30, w025);
+    // On walls only the clefts hold any, and those far off are not seen
+    strewn *= 1.0 - smoothstep(0.55, 0.85, slope) * (1.0 - w025 * w006);
+    if (strewn < 0.04) strewn = 0.0;
+    look = mix(vec4(0.44, 0.30, 0.19, 0.6 * arid), vec4(0.215, 0.130, 0.060, 0.93), forestW * grows);
+    look = mix(look, vec4(0.265, 0.257, 0.240, 0.88), 1.0 - grows);
+  }
   vec4 stones = vec4(0.0, 0.0, 0.0, 1.0);
 #ifndef FAR_GROUND
   vec3 stoneP = detailP;
@@ -1279,9 +1312,9 @@ void main() {
     drift = askew(ASKEW_A, stoneP * (1.0 / 16.0), 256.0).x;
     fine = askew(ASKEW_A, stoneP, 4096.0).x;
   }
-  if (w4 > 0.05 && pxM < 0.42 && elev > -4.0 && max(max(bedW, banked), strand) > 0.01) {
-    stones = gravel(vec2(dot(stoneP, east), dot(stoneP, north)), max(banked, smoothstep(0.0, 0.7, strand)), drift, fine, pxM,
-      vec2(dot(sunDir, east), dot(sunDir, north)) * 0.55, 0.45 * banked);
+  if (w4 > 0.05 && pxM < 0.42 && elev > -4.0 && max(max(bedW, banked), max(strand, strewn)) > 0.01) {
+    stones = gravel(vec2(dot(stoneP, east), dot(stoneP, north)), max(max(banked, smoothstep(0.0, 0.7, strand)), strewn), drift, fine, pxM,
+      vec2(dot(sunDir, east), dot(sunDir, north)) * 0.55, 0.45 * banked, look * step(max(max(bedW, banked), strand), 0.01));
   }
 #endif
 
@@ -1390,7 +1423,7 @@ void main() {
                    + (n025.x - 0.5) * 0.24 * w025 + (n006.x - 0.5) * 0.34 * w006 + g002 * 0.42;
 
     // 2. Grasslands / Meadows: multi-scale vegetation patches, wildflowers, shrubs & Ghost-of-Tsushima wind waves!
-    float grassMask = (1.0 - bankW) * (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
+    float grassMask = grows * (1.0 - bankW) * (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
     vegW = grassMask * detailBiomeW;
     meadowW = grassMask * (1.0 - forestW) * detailBiomeW;
     surfAo = mix(1.0, 0.56, forestW) * mix(1.0, 0.78, smoothstep(0.24, 0.65, slope));
@@ -1467,7 +1500,9 @@ void main() {
       vec3 moss = vec3(0.065, 0.165, 0.055);
       vec3 humus = vec3(0.11, 0.085, 0.050);
       float dapple = smoothstep(0.28, 0.76, n16.x * 0.5 + n4.x * 0.5);
-      vec3 floorCol = mix(humus, moss, dapple) * clamp(1.0 + microVar * 1.15, 0.58, 1.45);
+      vec3 floorCol = mix(humus, moss, dapple * 0.75) * clamp(1.0 + microVar * 1.15, 0.58, 1.45);
+      // Fallen leaves and needles
+      floorCol = floorCol * mix(1.0, stones.w, w4) + stones.rgb;
       albedo = mix(albedo, floorCol, forestW * 0.78);
 
       // Aerial canopy carpet beyond ~1.4 km: textured dark conifer/broadleaf crown clusters so far impostors
@@ -1594,23 +1629,58 @@ void main() {
       albedo = mix(albedo, vec3(0.055, 0.075, 0.050), crackT * 0.55 * w4 * tundraPolygons(warm, snowW, slope) * (1.0 - urbanW) * (1.0 - forestW));
     }
 
+#ifndef FAR_GROUND
+    // Dead stalks and roots over crumbs of earth: the ground between the living plants
+    float litter = w025 * smoothstep(0.0, 0.25, w006) * (1.0 - snowW) * (1.0 - beachW) * (1.0 - bankW) * (1.0 - urbanW) * (1.0 - clamp(cover.x + cover.z + cover.w, 0.0, 1.0)) * grows * (1.0 - cliffW) * step(mobile, 0.5);
+    if (litter > 0.02) {
+      vec3 bent = n1.yzw * 0.5;
+      float a = pNoise3Grad(vec3(dot(detailP, vec3(31.0, -17.0, 9.0)), dot(detailP, vec3(3.0, 4.0, -2.0)), dot(detailP, vec3(-2.0, 3.0, 5.0))) + bent, 4096.0).x;
+      float b = pNoise3Grad(vec3(dot(detailP, vec3(11.0, 23.0, 27.0)), dot(detailP, vec3(4.0, -3.0, 1.0)), dot(detailP, vec3(2.0, 3.0, -4.0))) - bent, 4096.0).x;
+      float stalk = smoothstep(0.60, 0.74, max(a, b)), gap = 1.0 - smoothstep(0.30, 0.46, max(a, b));
+      vec3 straw = mix(albedo * 1.25, mix(vec3(0.37, 0.30, 0.17), vec3(0.24, 0.17, 0.09), smoothstep(0.0, 0.2, moist)), 0.55);
+      albedo = mix(albedo, straw, stalk * 0.62 * litter);
+      albedo *= 1.0 - 0.42 * gap * litter;
+      albedo *= 1.0 + (n006.x - 0.5) * 0.55 * w006 + g002 * 0.7;
+      normalGain *= 1.0 - 0.45 * litter;
+    }
+#endif
+    // Below the snow, where nothing grows: rubble and splinters of the rock over coarse grit
+    float barren = (1.0 - grows) * (1.0 - urbanW) * (1.0 - snowW) * detailBiomeW;
+    if (barren > 0.01) {
+      vec3 grit = mix(vec3(0.205, 0.195, 0.178), vec3(0.300, 0.282, 0.250), clamp(0.5 + (n16.x - 0.5) * 1.1 * w16 + (n4.x - 0.5) * 0.9 * w4, 0.0, 1.0));
+      grit *= clamp(1.0 + (n1.x - 0.5) * 0.35 * w1 + (n025.x - 0.5) * 0.45 * w025 + (n006.x - 0.5) * 0.5 * w006, 0.5, 1.5);
+      albedo = mix(albedo, grit * mix(1.0, stones.w, w4) + stones.rgb, barren * 0.94);
+      rough = mix(rough, 0.92, barren);
+      normalGain = mix(normalGain, 0.85, barren);
+    } else if (strewn > 0.0 && forestW < 0.5) {
+      // A few stones lie everywhere
+      albedo = albedo * stones.w + stones.rgb * (1.0 - snowW);
+    }
+
     // 7. Cliffs, canyons & alpine rock: tilted geological strata + iron-oxide veins + mossy ledges + fractured crevices
     if (cliffW > 0.02) {
       float tiltElev = elev * 0.24 + (surfXY.x * 0.018 - surfXY.y * 0.012);
       float strataA = 0.5 + 0.5 * sin(tiltElev + n64.x * 5.2 + n16.x * 2.6 + n4.x * 0.95);
       float strataB = 0.5 + 0.5 * sin(tiltElev * 2.7 + n16.x * 3.8);
       float strata = strataA * 0.68 + strataB * 0.32;
-      crag = w4 * cliffW > 0.03 ? cragged(detailP, n4.yzw + n1.yzw * 0.35, vec3(w1, w025, 0.0)) : crag;
+      // The beds lie tilted and folded, elsewhere otherwise
+      float lie = elev + (n64.x - 0.5) * 30.0 + (n16.x - 0.5) * 5.0 + (n4.x - 0.5) * 0.9 * w4 + (n1.x - 0.5) * 0.16 * w1;
+      vec3 rise = up + n64.yzw * (30.0 / 64.0) + n16.yzw * (5.0 / 16.0);
+      crag = w16 * cliffW > 0.03 ? cragged(detailP, n4.yzw + n1.yzw * 0.35, lie, rise / max(length(rise), 0.5), vec3(w4, w1, w025)) : crag;
+      // Broken, not smooth
+      crag.yzw += (n1.yzw * 0.16 * w1 + n025.yzw * 0.10 * w025) * cliffW;
+      crag.x = clamp(crag.x + (n1.x - 0.5) * 0.22 * w1 + (n025.x - 0.5) * 0.16 * w025, 0.0, 1.0);
       // Earth and turf keep in the hollows and on ledges, the less the steeper it is
       float hold = 1.0 - smoothstep(0.24, 0.58, slope + (n16.x - 0.5) * 0.34 * w16 + (n64.x - 0.5) * 0.16 * w64);
-      float bare = smoothstep(-0.07, 0.07, crag.x - mix(0.30, 0.92, hold) + (n1.x - 0.5) * 0.30 * w1 + (n025.x - 0.5) * 0.14 * w025);
-      cragW = cliffW * w4 * (1.0 - snowW) * mix(0.12, 1.0, bare);
+      hold *= mix(0.35, 1.0, grows);
+      float bare = smoothstep(-0.07, 0.07, crag.x - mix(0.22, 0.82, hold) + (n1.x - 0.5) * 0.30 * w1 + (n025.x - 0.5) * 0.14 * w025);
+      cragW = cliffW * w16 * (1.0 - snowW) * mix(0.12, 1.0, bare);
       vec3 redRock = mix(vec3(0.44, 0.20, 0.12), vec3(0.70, 0.44, 0.26), strata);
-      vec3 slateDark = vec3(0.150, 0.160, 0.175);
-      vec3 graniteLit = vec3(0.345, 0.335, 0.310);
+      vec3 slateDark = vec3(0.232, 0.232, 0.230);
+      vec3 graniteLit = vec3(0.345, 0.337, 0.315);
       vec3 ironOchre = vec3(0.44, 0.28, 0.17);
       vec3 alpineRock = mix(slateDark, graniteLit, strata);
-      alpineRock = mix(alpineRock, ironOchre, smoothstep(0.68, 0.90, n64.x * 0.6 + strataB * 0.4) * 0.36);
+      alpineRock = mix(alpineRock, ironOchre, smoothstep(0.68, 0.90, n64.x * 0.6 + strataB * 0.4) * 0.26);
       if (canyonW > 0.02) {
         // Thick beds of different stone, level all along the canyon
         float bed = elev * 0.0125 + (n64.x - 0.5) * 0.22;
@@ -1621,23 +1691,25 @@ void main() {
       }
       vec3 rockCol = mix(alpineRock, redRock, canyonW);
       // Moss & lichen clinging to flatter horizontal rock ledges below snowline
-      float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist);
+      float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist) * grows * grows;
       rockCol = mix(rockCol, vec3(0.13, 0.21, 0.085), ledgeMoss * 0.48 * w16);
-      rockCol *= mix(0.80, clamp(0.22 + 1.05 * crag.x, 0.30, 1.15), w4) * (1.0 + (n025.x - 0.5) * 0.50 * w025) * (1.0 + (n006.x - 0.5) * 0.70 * w006 + g002 * 0.5);
+      rockCol *= mix(0.88, clamp(0.38 + 1.05 * crag.x, 0.34, 1.12), w16) * (1.0 + (n1.x - 0.5) * 0.18 * w1 + (n025.x - 0.5) * 0.30 * w025) * (1.0 + (n006.x - 0.5) * 0.45 * w006 + g002 * 0.5);
       // Dark stains and black lichen in blotches
-      rockCol *= 1.0 - 0.42 * smoothstep(0.54, 0.70, n4.x * 0.45 + n1.x * 0.35 + n025.x * 0.20) * w1;
+      rockCol *= 1.0 - 0.24 * smoothstep(0.54, 0.74, n4.x * 0.45 + n1.x * 0.35 + n025.x * 0.20) * w1;
       // Pale crusts of lichen, rust where water runs
-      rockCol = mix(rockCol, vec3(0.42, 0.43, 0.33), smoothstep(0.62, 0.70, n1.x * 0.5 + n025.x * 0.5) * 0.45 * w1 * (1.0 - canyonW));
+      float crust = n1.x * 0.45 + n025.x * 0.55;
+      rockCol = mix(rockCol, vec3(0.36, 0.38, 0.27), smoothstep(0.63, 0.70, crust) * 0.42 * w025 * (1.0 - canyonW));
+      rockCol = mix(rockCol, vec3(0.46, 0.19, 0.06), smoothstep(0.66, 0.72, n025.x) * smoothstep(0.56, 0.66, n006.x) * 0.26 * w006 * (1.0 - canyonW));
       vec3 earth = mix(vec3(0.135, 0.112, 0.080), vec3(0.205, 0.178, 0.130), n1.x) * mix(1.0, 0.72 + 0.56 * n025.x, w025);
       vec3 turf = mix(vec3(0.225, 0.225, 0.095), vec3(0.090, 0.165, 0.048), clamp(moist * 1.3 + 0.45 + (n16.x - 0.5) * 0.7, 0.0, 1.0)) * (0.70 + 0.60 * mix(n025.x, n006.x, 0.5 * w006));
-      earth = mix(earth, turf, smoothstep(0.28, 0.50, n4.x * 0.55 + n1.x * 0.45) * smoothstep(-0.18, 0.05, moist) * (1.0 - snowW));
-      earth = mix(earth, redRock * 0.72, canyonW);
+      earth = mix(earth, turf, smoothstep(0.28, 0.50, n4.x * 0.55 + n1.x * 0.45) * smoothstep(-0.18, 0.05, moist) * (1.0 - snowW) * grows);
+      earth = mix(earth * stones.w + stones.rgb, redRock * 0.72, canyonW);
       // From afar the two are one mean colour
       rockCol = mix(rockCol, earth, (1.0 - bare) * mix(0.55, 1.0, w4));
       albedo = mix(albedo, rockCol, cliffW * 0.90);
       rough = mix(rough, 0.92, cliffW);
       normalGain = mix(normalGain, mix(1.35, mix(0.75, 0.40, bare), w4), cliffW);
-      surfAo *= mix(1.0, 0.45 + 0.75 * min(crag.x, 0.73), cliffW * w4);
+      surfAo *= mix(1.0, 0.55 + 0.75 * min(crag.x, 0.60), cliffW * w16);
     }
 
     // 8. Alpine snow & polar ice: wind-carved sastrugi + sunlit ice crystal micro-sparkle

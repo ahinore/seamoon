@@ -568,13 +568,14 @@ impl WebGlRenderer {
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 2, Some(&city_light_ubo));
 
         let (e_res, s_res, m_res) = if mobile { (21, 15, 21) } else { (29, 19, 25) };
+        seamoon_core::tiles::set_corners(e_res);
         let earth_lod = QuadTreeLod::new(LodConfig {
             radius: R_EARTH,
             max_elev: MAX_ELEV,
             res: e_res,
             tau_px: if mobile { 10.5 } else { 4.6 },
             cap_px: if mobile { 1150.0 } else { 660.0 },
-            max_level: 16,
+            max_level: seamoon_core::tiles::FINEST,
             cache_limit: if mobile { 380 } else { 720 },
             build_budget_per_frame: if mobile { 8 } else { 14 },
             min_split_k: if mobile { 2.48 } else { 2.68 },

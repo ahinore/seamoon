@@ -306,6 +306,43 @@ pub struct Site {
     pub lake: Option<Lake>,
 }
 
+/// Parts of the world whose plants and animals have a history of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Realm {
+    /// Cacti, bison, capybaras, mountain goats.
+    New,
+    /// Baobabs, zebras, giraffes, lions.
+    Old,
+    /// Bamboo and pandas, yaks, camels.
+    East,
+    /// Termite mounds, running birds, capybaras; no bears, wolves or bison.
+    South,
+}
+
+/// Latitude and longitude they spread from.
+const CRADLES: [(f64, f64, Realm); 23] = [
+    (40.0, 118.0, Realm::New), (10.0, 60.0, Realm::New), (-35.0, -60.0, Realm::New), (5.0, -110.0, Realm::New), (45.0, -60.0, Realm::New), (-20.0, 100.0, Realm::New),
+    (22.0, 150.0, Realm::Old), (30.0, -172.0, Realm::Old), (0.0, 0.0, Realm::Old), (-15.0, -30.0, Realm::Old), (15.0, -40.0, Realm::Old), (-30.0, 170.0, Realm::Old), (-5.0, -150.0, Realm::Old),
+    (45.0, 68.0, Realm::East), (55.0, -5.0, Realm::East), (30.0, 20.0, Realm::East), (60.0, -120.0, Realm::East), (-45.0, 30.0, Realm::East), (60.0, 160.0, Realm::East),
+    (-50.0, -120.0, Realm::South), (-60.0, 120.0, Realm::South), (-20.0, 60.0, Realm::South), (-10.0, -80.0, Realm::South),
+];
+
+pub fn realm(d: DVec3) -> Realm {
+    static AT: std::sync::OnceLock<[(DVec3, Realm); 23]> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| CRADLES.map(|(lat, lon, r)| {
+        let (a, b) = (lat.to_radians(), lon.to_radians());
+        (DVec3::new(a.cos() * b.cos(), a.sin(), a.cos() * b.sin()), r)
+    }));
+    at.iter().max_by(|a, b| d.dot(a.0).total_cmp(&d.dot(b.0))).unwrap().1
+}
+
+/// 0 where trees grow tall, 1 at the line above which none stands.
+pub fn tree_line(y: f64, h: f64, moist: f64) -> f64 {
+    let snow = crate::terrain::snow_line(y, h, moist);
+    if snow < 40.0 { 1.0 } else { smoothstep(snow * 0.50, snow * 0.74, h) }
+}
+
 /// A wood is of one kind over several kilometres.
 fn grove(d: DVec3) -> f64 {
     grad_fbm3(d.x * 610.0, d.y * 610.0, d.z * 610.0, SEED + 1701, 2, 0.0, 0.0)
@@ -321,7 +358,7 @@ pub fn wood_of(d: DVec3, h: f64, moist: f64) -> Biome {
         return Biome::Taiga;
     }
     match grove(d) {
-        g if g > 0.21 && w > 0.5 => Biome::Bamboo,
+        g if g > 0.21 && w > 0.5 && matches!(realm(d), Realm::East | Realm::South) => Biome::Bamboo,
         g if (0.11..0.17).contains(&g) => Biome::Blossom,
         g if g < -0.12 => Biome::Autumn,
         _ => Biome::Woods,
@@ -329,6 +366,11 @@ pub fn wood_of(d: DVec3, h: f64, moist: f64) -> Biome {
 }
 
 impl Site {
+    /// Height over the line of lasting snow (m); below zero under it.
+    pub fn over_snow(&self) -> f64 {
+        self.h - crate::terrain::snow_line(self.d.y, self.h, self.moist)
+    }
+
     pub fn biome(&self) -> Biome {
         use Biome::*;
         let (w, m, g) = (warmth(self.d.y, self.h), self.moist, self.ground);
@@ -366,7 +408,7 @@ impl Site {
         if g[0] > 0.4 {
             return Dunes;
         }
-        if self.h > 1100.0 && w < 0.52 {
+        if self.h > 1100.0 && w < 0.52 || self.h > 900.0 && self.over_snow() > -520.0 {
             return if w < 0.16 { Tundra } else { Alpine };
         }
         if w < 0.17 {

@@ -434,7 +434,7 @@ pub fn terrain_features(
         let woodland = smoothstep(-0.02, 0.22, f_patch * 0.72 + f_glade * 0.28 + wild + 0.75 * basin);
         let moist_gate = smoothstep(-0.06, 0.22, moisture + rc.river_prox * 0.16 + 0.25 * basin);
         let slope_gate = 1.0 - smoothstep(0.30 + 0.4 * wild, 0.46, slope);
-        let alt_gate = smoothstep(4.0, 12.0, h) * (1.0 - smoothstep(snow_h * 0.52, snow_h * 0.70, h));
+        let alt_gate = smoothstep(4.0, 12.0, h) * (1.0 - smoothstep(snow_h * 0.52, snow_h * 0.70, h)) * smoothstep(0.14, 0.22, biome::warmth(y, h));
         let clear_city = 1.0 - smoothstep(0.10, 0.22, urban);
         let clear_river = 1.0 - smoothstep(0.08, 0.25, rc.river);
         forest = clamp01(woodland * moist_gate * slope_gate * alt_gate * clear_city * clear_river);

@@ -465,7 +465,7 @@ impl GpuGrassField {
                         dirs.push(d);
                         continue;
                     }
-                    let raw = terrain_height(d.x, d.y, d.z, seamoon_core::road_bed::FINE_M);
+                    let raw = seamoon_core::tiles::drawn_height(d);
                     let (h, kerb) = scatter.ground_by_road(d, raw);
                     let moist = if h >= 3.0 && !seamoon_core::ruins::covered_if_known(d) { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
                     self.eco_grid[gz * g_dim + gx] = EcoCell { h, raw, moist, biome: None, cover: 0.0, river: 0.0, wood: 0.0, lush: 0.0, flower_ok: 0.0, by_road: kerb < 30.0, known: 1 };
@@ -499,7 +499,7 @@ impl GpuGrassField {
                             cell.biome = Some(s.biome());
                             cell.wood = s.forest as f32;
                             cell.river = s.river as f32;
-                            cell.cover = ((1.0 - smoothstep(0.38, 0.60, slope)) * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 }) * (1.0 - smoothstep(0.1, 0.2, s.canyon)) * (1.0 - smoothstep(0.1, 0.5, seamoon_core::rivers::gravel(d))) * (1.0 - smoothstep(snow - 230.0, snow - 60.0, h))) as f32;
+                            cell.cover = ((1.0 - smoothstep(0.38, 0.60, slope)) * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 }) * (1.0 - smoothstep(0.1, 0.2, s.canyon)) * (1.0 - smoothstep(0.1, 0.5, seamoon_core::rivers::gravel(d))) * (1.0 - smoothstep(snow - 460.0, snow - 210.0, h))) as f32;
                         }
                     }
                     if self.eco_grid[idx].known & 2 != 0 {
@@ -511,7 +511,8 @@ impl GpuGrassField {
                         continue;
                     }
                     let d = dirs[idx];
-                    if h > seamoon_core::terrain::snow_line(d.y, h, moist) - 240.0 {
+                    let over_snow = h - seamoon_core::terrain::snow_line(d.y, h, moist);
+                    if over_snow > -240.0 {
                         continue;
                     }
 
@@ -544,6 +545,7 @@ impl GpuGrassField {
                     }
 
                     let lush = green_biome
+                        * (1.0 - smoothstep(-500.0, -240.0, over_snow))
                         * green_chroma
                         * (0.52 + 0.48 * smoothstep(-0.10, 0.24, moist))
                         * (1.0 - 0.34 * tf.forest);
