@@ -8,7 +8,7 @@
 
 [![SEAMOON 紹介動画（音なし・早回し）](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
-**[▶ 紹介動画を見る（1分6秒・1080p・音楽つき）](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** ・ [月への全自動飛行の動画（40秒）](docs/seamoon-demo.mp4) ・ [English README](README.md)
+**[▶ 紹介動画を見る（1分12秒・1080p・音楽つき）](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** ・ [月への全自動飛行の動画（40秒）](docs/seamoon-demo.mp4) ・ [English README](README.md)
 
 SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで、ひとつながりの実物大の空間です。途中に読み込み画面も場面の切り替えもありません。町も、人も、森も、海も、宇宙ステーションも、すべてプログラムがその場で作り出しています。画像や3Dモデルのファイルは1つも使っていません。
 
@@ -19,6 +19,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | 大渓谷 | 大瀑布と宇宙船 | サンゴ礁 |
 | ![](docs/shot-terminal.jpg) | ![](docs/shot-hall.jpg) | ![](docs/shot-moon.jpg) |
 | 軌道ターミナル | ガラス屋根の港 | 月面都市と地球 |
+| ![](docs/shot-river.jpg) | ![](docs/shot-storm.jpg) | ![](docs/shot-snow.jpg) |
+| 丸石の河原 | 嵐の海 | 雪の峰 |
 
 ### できること
 

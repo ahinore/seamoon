@@ -8,7 +8,7 @@
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
-**[▶ Watch the trailer (1:06, 1080p, with music)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** · [Automatic voyage to the Moon (0:40)](docs/seamoon-demo.mp4) · [日本語版 README](README.ja.md)
+**[▶ Watch the trailer (1:12, 1080p, with music)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)** · [Automatic voyage to the Moon (0:40)](docs/seamoon-demo.mp4) · [日本語版 README](README.ja.md)
 
 From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is one continuous world at real size, with no loading screens and no scene changes on the way. Towns, people, forests, seas and space stations are all made by the program as you go. There is not a single image or 3D model file in it.
 
@@ -19,6 +19,8 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 | Great canyons | Falls, and the spaceship | Coral reefs |
 | ![](docs/shot-terminal.jpg) | ![](docs/shot-hall.jpg) | ![](docs/shot-moon.jpg) |
 | The orbital terminal | A harbour under glass | A Moon city and the Earth |
+| ![](docs/shot-river.jpg) | ![](docs/shot-storm.jpg) | ![](docs/shot-snow.jpg) |
+| A bank of river stones | A sea in storm | A snowy peak |
 
 ### What you can do
 
