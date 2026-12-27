@@ -276,14 +276,14 @@ fn combOf(p: Plant, m: Mark) -> f32 {
 // opacity there, the nearest that does so wins, and the frames gathered give what blending in order would
 // (after StochasticSplats, arXiv 2503.24366; the code is our own).
 
-// Where a splat stands in a sequence that fills 0..1 evenly over the frames. There are four paces, so that few neighbours keep step;
-// all are roots, which come near no short cycle.
+// Where a splat stands in a sequence that fills 0..1 evenly over the frames. There are sixteen paces, so that few neighbours keep step
+// (those that do hide too much or too little of each other); none comes near a short cycle.
 fn chanceOf(id: u32) -> f32 {
   var h = (id ^ (id >> 16u)) * 0x45d9f3bu;
   h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
   h ^= h >> 13u;
-  let pace = array<f32, 4>(0.618034, 0.414214, 0.732051, 0.302776);
-  return fract(f32(h & 0xffffu) / 65536.0 + F.wasEye.w * pace[(h >> 16u) & 3u]);
+  let pace = array<f32, 16>(0.732233, 0.577472, 0.378808, 0.215391, 0.552053, 0.591937, 0.584863, 0.297894, 0.433683, 0.632955, 0.690085, 0.774646, 0.355793, 0.390569, 0.790822, 0.558262);
+  return fract(f32(h & 0xffffu) / 65536.0 + F.wasEye.w * pace[(h >> 16u) & 15u]);
 }
 
 const OPACITY = 0.98;
@@ -397,6 +397,9 @@ fn dab(h: Shape, x: i32, y: i32, number: u32, wide: i32) {
   atomicStoreMax(&pixels[y * wide + x], vec2u(number, bitcast<u32>(max(z, 1e-6))));
 }
 
+// The thinnest twigs, told by how slender they are, show close by only: drawn larger for many they would colour the crown
+fn isTwig(s: Splat, scale: f32, i: u32) -> bool { return s.kind == 0u && s.long > 8.0 * s.short && scale > 1.02 + 0.5 * fract(f32(i) * 0.6180339); }
+
 @compute @workgroup_size(256)
 fn raster(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) i: u32) {
   let item = items[wid.x];
@@ -405,6 +408,7 @@ fn raster(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) i:
   let s = unpackSplat(splats[item.first + i]);
   if (p.model >= LOW && p.bloom == 0u && s.kind == 2u && s.shade > 0.5) { return; }
   let thing = p.model >= THINGS;
+  if (p.model < LOW && isTwig(s, item.scale, i)) { return; }
   let ax = axesOf(p, s, item.scale);
   let q = place(p, s, item.scale);
   let m = mark(q, ax);
@@ -419,7 +423,9 @@ fn raster(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) i:
   let span = h.hi - h.lo + 1;
   let near = max(m.z + abs(m.za) + abs(m.zb), 1e-6);
   if (hidden(q, m.c, vec2f(h.lo), vec2f(h.hi) + 1.0, near)) { return; }
-  if (span.x * span.y > select(SPLIT, SPLIT_THING, thing)) {
+  // One that has drawn its lot is an ellipse now, which `fill` would not know: it would draw again for every pixel
+  let settled = h.veil == 0u && isSoft(p, s);
+  if (!settled && span.x * span.y > select(SPLIT, SPLIT_THING, thing)) {
     let at = atomicAdd(&largeDraw.count, 1u);
     if (at < LARGE) { large[at] = number; }
     return;
@@ -633,7 +639,8 @@ fn tell(@builtin(position) at: vec4f) -> Told {
     o.surface = vec4f(sqrt(clamp(g.colour, vec3f(0.0), vec3f(1.0))), s.open * g.open);
     o.faces = vec4f(fold(turned(p, g.n)), f32(made | (s.kind << 4u)) / 255.0, clamp(s.p.y, 0.0, 1.0));
     o.more = vec4f(0.0);
-    o.nearness = -near;
+    // The last bit tells Gaussians from what is solid, for the gathering of the frames
+    o.nearness = -bitcast<f32>((hit.y & 0xfffffffeu) | u32(s.kind == 3u));
     return o;
   }
   let low = p.model >= LOW;

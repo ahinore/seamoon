@@ -7,7 +7,7 @@ type Any = any;
 const U = { storage: 0x80, copyDst: 0x8, copySrc: 0x4, uniform: 0x40, indirect: 0x100 };
 const MODELS = 128, FRAME = 68, MAP = 1024;
 /** Leaves and grass are Gaussians; `?splat=hard` goes back to ellipses with an edge. */
-const SOFT = new URLSearchParams(globalThis.location?.search ?? '').get('splat') !== 'hard';
+export const SOFT = new URLSearchParams(globalThis.location?.search ?? '').get('splat') !== 'hard';
 export const FEATURE = 'atomic-vec2u-min-max', BUFFERS = 10;
 
 /** Pipelines: made once for a card, while the simulator rehearses. */

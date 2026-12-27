@@ -72,7 +72,9 @@ float sampleCascadePcf(int layer, vec3 wPos, vec3 N, vec3 sunDir, float radius) 
   float graze = sqrt(max(0.0, 1.0 - ndl * ndl));
   float texelM = (2.0 * radius) * uShadowParams.y;
   // Normal + sun-direction lift (prevents self-shadowing acne on steep slopes & grazing sun)
-  vec3 lifted = wPos + N * (texelM * (1.25 + 1.85 * graze)) + sunDir * (texelM * 0.70);
+  // In the middle map a texel is as wide as a small tree is high: with the full lift those would throw no shadow
+  float lift = layer == 1 ? 0.30 : 1.0;
+  vec3 lifted = wPos + (N * (texelM * (1.25 + 1.85 * graze)) + sunDir * (texelM * 0.70)) * lift;
   vec3 sc = (uShadowVP[layer] * vec4(lifted, 1.0)).xyz;
   if (sc.z <= 0.0 || sc.z >= 0.999) return 1.0;
 
@@ -96,9 +98,9 @@ float sunShadowMaps(vec3 wPos, vec3 N, vec3 sunDir) {
   float m0 = max(e0.x, e0.y);
   if (m0 < 0.97 && sc0.z > 0.0 && sc0.z < 1.0) {
     float s0 = sampleCascadePcf(0, wPos, N, sunDir, uShadowRadii.x);
-    if (m0 > 0.80) {
+    if (m0 > 0.66) {
       float s1 = sampleCascadePcf(1, wPos, N, sunDir, uShadowRadii.y);
-      s0 = mix(s0, s1, smoothstep(0.80, 0.97, m0));
+      s0 = mix(s0, s1, smoothstep(0.66, 0.97, m0));
     }
     return mix(1.0, s0, uShadowRadii.w);
   }
@@ -7771,7 +7773,12 @@ void main() {
 #ifdef SPLATS
   if (uTaaParams.w > 0.5) {
     ivec2 top = textureSize(uSplatNear, 0) - 1;
-    for (int k = 0; k < 9; k++) lots = max(lots, texelFetch(uSplatNear, clamp(ivec2(gl_FragCoord.xy) + ivec2(k % 3, k / 3) - 1, ivec2(0), top), 0).r);
+    for (int k = 0; k < 9; k++) {
+      float n = texelFetch(uSplatNear, clamp(ivec2(gl_FragCoord.xy) + ivec2(k % 3, k / 3) - 1, ivec2(0), top), 0).r;
+      // Things are below zero; of these, thin sea plants are Gaussians and have the last bit set
+      if (n < 0.0 && (floatBitsToUint(n) & 1u) == 1u) n = -n;
+      lots = max(lots, n);
+    }
     float d = 1.0 / (max(lots, 1e-9) * max(dot(rd, uCamFwdFov.xyz), 1e-4));
     if (lots > 0.0 && d < distM) { distM = d; isSky = false; }
   }

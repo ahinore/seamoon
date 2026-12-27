@@ -228,14 +228,14 @@ fn hidden(q: vec3f, c: vec2f, lo: vec2f, hi: vec2f, z: f32) -> bool {
 // opacity there, the nearest that does so wins, and the frames gathered give what blending in order would
 // (after StochasticSplats, arXiv 2503.24366; the code is our own).
 
-// Where a splat stands in a sequence that fills 0..1 evenly over the frames. There are four paces, so that few neighbours keep step;
-// all are roots, which come near no short cycle.
+// Where a splat stands in a sequence that fills 0..1 evenly over the frames. There are sixteen paces, so that few neighbours keep step
+// (those that do hide too much or too little of each other); none comes near a short cycle.
 fn chanceOf(id: u32) -> f32 {
   var h = (id ^ (id >> 16u)) * 0x45d9f3bu;
   h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
   h ^= h >> 13u;
-  let pace = array<f32, 4>(0.618034, 0.414214, 0.732051, 0.302776);
-  return fract(f32(h & 0xffffu) / 65536.0 + f32(F.screen.z & 1023u) * pace[(h >> 16u) & 3u]);
+  let pace = array<f32, 16>(0.732233, 0.577472, 0.378808, 0.215391, 0.552053, 0.591937, 0.584863, 0.297894, 0.433683, 0.632955, 0.690085, 0.774646, 0.355793, 0.390569, 0.790822, 0.558262);
+  return fract(f32(h & 0xffffu) / 65536.0 + f32(F.screen.z & 1023u) * pace[(h >> 16u) & 15u]);
 }
 fn grid(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))); }
 
@@ -365,7 +365,9 @@ fn raster(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) i:
   if (F.size.w == 5u && span.x * span.y <= 100) { return; }
   let near = max(m.z + abs(m.za) + abs(m.zb), 1e-6);
   if (hidden(q, m.c, vec2f(h.lo), vec2f(h.hi) + 1.0, near)) { return; }
-  if (span.x * span.y > i32(F.size.w)) {
+  // One that has drawn its lot is an ellipse now, which `fill` would not know: it would draw again for every pixel
+  let settled = h.veil == 0u && isSoft(s);
+  if (!settled && span.x * span.y > i32(F.size.w)) {
     let at = atomicAdd(&largeDraw.count, 1u);
     if (at < LARGE) { large[at] = number; }
     return;

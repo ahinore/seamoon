@@ -180,23 +180,28 @@ pub fn tree(shape: Shape, variant: usize) -> Vec<Splat> {
         let face = unit(cross(x, y));
         let face = if dot(face, [v[0][3], v[0][4], v[0][5]]) < 0.0 { mul(face, -1.0) } else { face };
         let size = len(x);
-        let mut leaf = |rng: &mut Rng, base: [f32; 2], ang: f32, l: f32, wide: f32, lift: f32, shade: f32| {
-            if base[0] < lo - 0.001 || base[0] > hi {
-                return;
-            }
+        // How far the card gives way to the wind at its stem and at its end
+        let (g0, g1) = if uv[2][0] > uv[0][0] { (v[0][10], v[2][10]) } else { (v[2][10], v[0][10]) };
+        let give = |u: f32| (g0 + (g1 - g0) * (u - lo) / (hi - lo).max(1e-3)).max(0.0);
+        // A leaf that sits with its foot on `base`, moved by `off` with the twig that bears it
+        let leaf = |out: &mut Vec<Splat>, rng: &mut Rng, base: [f32; 2], off: V3, ang: f32, l: f32, wide: f32, lift: f32, shade: f32| {
             let (s, c) = ang.sin_cos();
             let way = add(mul(x, c * l), mul(y, s * l));
             let long = len(way) * 0.5;
             let hang = unit(add(unit(way), mul(face, lift + 0.35 * rng.s())));
             let n = unit(add(face, add(mul(unit(x), 0.55 * rng.s()), mul(unit(y), 0.55 * rng.s()))));
             let n = unit(sub(n, mul(hang, dot(n, hang))));
-            // Leaves fill the room around the card
-            let stand = mul(face, size * 0.16 * rng.s() * (0.3 + base[0]));
-            let q = add(add(on(base), mul(hang, long)), stand);
+            let q = add(add(on(base), mul(hang, long * 0.96)), off);
             out.push(Splat {
                 p: q, n, t: hang, long, short: long * 2.0 * wide, shade: (0.24 + 0.52 * rng.f() + shade).clamp(0.05, 1.0),
-                open: v[0][8], kind: 1, phase: v[0][9], give: v[0][10].max(v[2][10]),
+                open: v[0][8], kind: 1, phase: v[0][9], give: give(base[0]),
             });
+        };
+        // The twig itself, from one place to another
+        let twig = |out: &mut Vec<Splat>, a: V3, b: V3, thick: f32, u: f32| {
+            let t = unit(sub(b, a));
+            let n = unit(sub(face, mul(t, dot(face, t))));
+            out.push(Splat { p: mul(add(a, b), 0.5), n, t, long: len(sub(b, a)) * 0.60, short: thick, shade: 0.35, open: 0.75, kind: 0, phase: v[0][9], give: give(u) });
         };
         if shape.look() == Shape::Palm {
             // Leaflets off both sides of the rib, bent down at half their length
@@ -233,23 +238,68 @@ pub fn tree(shape: Shape, variant: usize) -> Vec<Splat> {
             continue;
         }
         if shape.look() == Shape::Conifer {
+            // Twigs leave the branch on both sides, shorter towards its end. They are tufts of needles foot to tip, and bear
+            // shoots; all bend off the card together, so that nothing hangs in the air.
+            let branch = shape == Shape::Conifer;
             for k in 0..10 {
                 for side in [-1.0f32, 1.0] {
                     let a0 = 0.02 + 0.093 * k as f32 + if side > 0.0 { 0.0 } else { 0.046 };
+                    if a0 < lo - 0.001 || a0 >= hi {
+                        continue;
+                    }
                     let l = 0.50 * (1.0 - a0).max(0.0).powf(0.85) * (0.80 + 0.30 * rng.f()) + 0.04;
-                    let steps = (l / 0.105).ceil() as usize;
+                    let steps = (l / 0.125).ceil() as usize;
+                    let step = l / steps as f32;
+                    let bend = mul(face, size * 0.30 * l * rng.s());
+                    let off = |s: f32| mul(bend, (s / l).powf(1.5));
+                    let at = |s: f32| [a0 + 0.70 * s, 0.5 + side * 0.714 * s];
+                    let on = |s: f32| add(on(at(s)), off(s));
+                    twig(&mut out, on(0.0), on(l * 0.5), 0.00045, a0);
                     for j in 0..steps {
-                        let s = l * (j as f32 + rng.f()) / steps as f32;
-                        let base = [a0 + 0.70 * s, 0.5 + side * 0.714 * s];
-                        // A tuft of needles, combed forwards
-                        let turn = side * 0.795 + 0.5 * rng.s();
-                        leaf(&mut rng, base, turn, 0.115, 0.10, 0.10, 0.25 * s / l - 0.05);
+                        let s = step * j as f32;
+                        let tone = 0.25 * s / l - 0.05;
+                        let (p, q) = (on(s), on(s + step * 1.12));
+                        let t = unit(sub(q, p));
+                        let n = unit(add(face, add(mul(unit(x), 0.5 * rng.s()), mul(unit(y), 0.5 * rng.s()))));
+                        let n = unit(sub(n, mul(t, dot(n, t))));
+                        let long = len(sub(q, p)) * 0.5;
+                        out.push(Splat {
+                            p: mul(add(p, q), 0.5), n, t, long, short: size * 0.0125, shade: (0.24 + 0.40 * rng.f() + tone).clamp(0.05, 1.0),
+                            open: v[0][8], kind: 1, phase: v[0][9], give: give(a0),
+                        });
+                        let u = s + step * (0.3 + 0.5 * rng.f());
+                        let way = if j & 1 == 0 { 1.0 } else { -1.0 };
+                        let long = 0.115 * (0.75 + 0.35 * rng.f()) * (1.15 - 0.4 * u / l);
+                        let turn = side * 0.795 + way * (0.55 + 0.2 * rng.f());
+                        leaf(&mut out, &mut rng, at(u), off(u), turn, long, 0.11, 0.05, tone + 0.04);
                     }
                 }
+            }
+            // The branch is clothed as well, down to its foot where it is but a twig
+            let from = if branch { 0.42 } else { 0.0 };
+            for j in 0..11 {
+                let u = 0.96 * (j as f32 + 0.5) / 11.0;
+                if u < from || u < lo || u >= hi {
+                    continue;
+                }
+                let way = if j & 1 == 0 { 1.0 } else { -1.0 };
+                let turn = way * (0.30 + 0.25 * rng.f()) * (1.0 - u * u * 0.7);
+                leaf(&mut out, &mut rng, [u, 0.5], [0.0; 3], turn, 0.13, 0.10, 0.10, 0.12 * u);
+            }
+            if !branch {
+                twig(&mut out, on([0.0, 0.5]), on([0.5, 0.5]), 0.0009, 0.0);
+                twig(&mut out, on([0.5, 0.5]), on([0.97, 0.5]), 0.0006, 0.5);
             }
             continue;
         }
         let (twigs, leaves, reach, l, wide, spread) = sprig(shape);
+        // The stem of the sprig bends a little to one side, and each of its twigs too
+        let bow = mul(face, size * 0.14 * rng.s());
+        let stem = |u: f32| mul(bow, u * u);
+        for j in 0..3 {
+            let (a, b) = (j as f32 * 0.29, (j + 1) as f32 * 0.29);
+            twig(&mut out, add(on([a, 0.5]), stem(a)), add(on([b, 0.5]), stem(b)), 0.0009 - 0.0002 * j as f32, a);
+        }
         for k in 0..twigs {
             let t = (k as f32 + 0.5) / twigs as f32;
             let side = if k & 1 == 0 { 1.0 } else { -1.0 };
@@ -257,15 +307,18 @@ pub fn tree(shape: Shape, variant: usize) -> Vec<Splat> {
             let r = reach * (1.0 - 0.62 * t) * (0.55 + 0.45 * (t * 4.0).min(1.0));
             let (s, c) = a.sin_cos();
             let b = [0.03 + 0.80 * t, 0.5];
+            let bend = mul(face, size * 0.15 * rng.s());
+            let off = |u: f32| add(stem(b[0]), mul(bend, (u / r).powf(1.4)));
+            twig(&mut out, add(on(b), off(0.0)), add(on([b[0] + c * r, b[1] + s * r]), off(r)), 0.0005, b[0]);
             for j in 0..leaves {
                 let u = (j as f32 + 0.8) / leaves as f32 * r;
                 for q in [-1.0f32, 1.0] {
                     let turn = a + q * spread + 0.25 * rng.s();
                     let l = l * (0.75 + 0.4 * rng.f());
-                    leaf(&mut rng, [b[0] + c * u, b[1] + s * u], turn, l, wide, 0.0, 0.0);
+                    leaf(&mut out, &mut rng, [b[0] + c * u, b[1] + s * u], off(u), turn, l, wide, 0.0, 0.0);
                 }
             }
-            leaf(&mut rng, [b[0] + c * r, b[1] + s * r], a, l, wide, 0.0, 0.08);
+            leaf(&mut out, &mut rng, [b[0] + c * r, b[1] + s * r], off(r), a, l, wide, 0.0, 0.08);
         }
     }
     order(out)
@@ -669,7 +722,8 @@ pub fn photographs(all: &[Splat]) -> Vec<u8> {
                 [x, v[1] * ce - z * se, v[1] * se + z * ce]
             };
             let mut found = vec![(f32::MIN, u32::MAX); n * n];
-            for (i, s) in all.iter().enumerate() {
+            // Twigs are too thin for a photograph, and would only pale the leaves (`isTwig` in forest.wgsl)
+            for (i, s) in all.iter().enumerate().filter(|(_, s)| s.kind != 0 || s.long <= 8.0 * s.short) {
                 let q = seen(sub(s.p, [0.0, 0.5, 0.0]));
                 let (c, a, b) = ([q[0] * k + n as f32 * 0.5, q[1] * k + n as f32 * 0.5], mul(seen(s.t), s.long * k), mul(seen(cross(s.n, s.t)), s.short * k));
                 let (xx, yy, xy) = (a[0] * a[0] + b[0] * b[0] + 0.12, a[1] * a[1] + b[1] * b[1] + 0.12, a[0] * a[1] + b[0] * b[1]);

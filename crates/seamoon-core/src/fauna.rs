@@ -198,6 +198,11 @@ fn sight(sp: &Species, size: f64) -> f64 {
     (long * 330.0).clamp(24.0, BIG_REACH)
 }
 
+/// Water that a jellyfish needs to hang in with all its height, below the troughs of the waves (m).
+fn afloat(size: f64) -> f64 {
+    size * 1.1 + 0.9
+}
+
 impl Band {
     fn new(key: TileKey, slot: i32, land: &dyn Land) -> Option<Band> {
         let big = key.level == LARGE;
@@ -224,6 +229,7 @@ impl Band {
             Life::Breathe => depth > 24.0,
             Life::Leap => depth > 7.0,
             Life::Shoal(..) => depth > 1.2 + sp.size[1] * 1.5,
+            Life::Drift(_) => depth > afloat(sp.size[0]),
             _ => true,
         };
         if !fits {
@@ -241,7 +247,7 @@ impl Band {
             Life::Leap => 110.0,
             Life::Drift(_) => 22.0,
         };
-        let members = (0..n as i32)
+        let mut members: Vec<Member> = (0..n as i32)
             .map(|m| {
                 let q = |k: i32| r(20 + m * 9 + k);
                 let (a, d) = (q(0) * std::f64::consts::TAU, range * 0.6 * q(1).sqrt());
@@ -252,6 +258,27 @@ impl Band {
                 Member { p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
             })
             .collect();
+        if matches!(sp.life, Life::Drift(_)) {
+            // The sea may be deep enough in their middle and end a few steps away: those by the shore move in, or are not there
+            let deep = |p: [f64; 2], size: f64| {
+                [[0.0, 0.0], [2.2, 0.0], [-2.2, 0.0], [0.0, 2.2], [0.0, -2.2]].iter().all(|o| {
+                    let d = home.add(east.scale((p[0] + o[0]) / R_EARTH)).add(north.scale((p[1] + o[1]) / R_EARTH)).normalize();
+                    -height(d) > afloat(size)
+                })
+            };
+            members.retain_mut(|m| {
+                (0..5).any(|_| {
+                    let ok = deep(m.p, m.size);
+                    if !ok {
+                        m.p = m.p.map(|v| v * 0.6);
+                    }
+                    ok
+                })
+            });
+        }
+        if members.is_empty() {
+            return None;
+        }
         Some(Band { sp, home, east, north, h: s.h, range, rnd: [r(7), r(8), r(9), r(10)], members })
     }
 
@@ -533,7 +560,7 @@ impl Fauna {
                         Life::Drift(share) => {
                             let g = height(b.dir(p[0], p[1]));
                             let base = if share == 0.0 { g + 3.0 + 9.0 * m.rnd[3] } else { g * (1.0 - share) };
-                            p[2] = (p[2] + base).clamp(g + 0.1, (-m.size * 1.1).max(g + 0.11));
+                            p[2] = (p[2] + base).clamp(g + 0.1, (-m.size - 0.6).max(g + 0.11));
                         }
                         _ => {}
                     }
@@ -546,6 +573,17 @@ impl Fauna {
                         let ease = (dt * 4.0).min(1.0);
                         push = [0, 1, 2].map(|c| push[c] + (d[c] * k * if c == 2 { 0.4 } else { 1.0 } - push[c]) * ease);
                         p = [p[0] + push[0], p[1] + push[1], (p[2] + push[2]).clamp(b.h.min(p[2]), p[2].max(-m.size * 0.5))];
+                    }
+                    // Their round may lead over a beach: nobody swims there
+                    if b.h < 0.0 && b.h > -40.0 && matches!(b.sp.life, Life::Shoal(..) | Life::Drift(_) | Life::Leap) {
+                        let g = height(b.dir(p[0], p[1]));
+                        if g > -(m.size * 0.7 + 0.3) {
+                            continue;
+                        }
+                        // A shoal is as deep as its middle needs, which may lie in other water
+                        if matches!(b.sp.life, Life::Shoal(..)) {
+                            p[2] = p[2].clamp(g + m.size * 0.25, -m.size * 0.45 - 0.1);
+                        }
                     }
                     (x, z, y) = (p[0], p[1], p[2]);
                     ahead = if matches!(b.sp.life, Life::Drift(_)) { [m.yaw.cos(), m.yaw.sin(), 0.0] } else { f };
@@ -639,6 +677,45 @@ mod tests {
     }
 
     #[test]
+    fn swimmers_keep_off_the_beach() {
+        let (mut places, mut jellies, mut fish) = (0, 0, 0);
+        let mut k = 0u32;
+        while places < 260 {
+            k += 1;
+            let (la, lo) = ((-70.0 + (k as f64 * 0.7548776).fract() * 140.0).to_radians(), (k as f64 * 0.5698403).fract() * std::f64::consts::TAU);
+            let d = DVec3::new(la.cos() * lo.sin(), la.sin(), la.cos() * lo.cos());
+            if !(-9.0..2.0).contains(&height(d)) {
+                continue;
+            }
+            places += 1;
+            let eye = d.scale(R_EARTH + 1.6);
+            let mut f = Fauna::default();
+            for frame in 0..60 {
+                f.step(eye, eye, 2.0, 0.5, frame, 1.0, &Open);
+                if frame < 40 {
+                    continue;
+                }
+                for (kind, list) in Beast::ALL.iter().zip(&f.lists) {
+                    let jelly = matches!(kind, Beast::Jellyfish | Beast::GlowJelly);
+                    if !jelly && *kind != Beast::Sardine && *kind != Beast::Squid {
+                        continue;
+                    }
+                    for i in list.chunks_exact(WILD_STRIDE) {
+                        let p = eye.add(DVec3::new(i[0] as f64, i[1] as f64, i[2] as f64));
+                        let (y, g) = (p.len() - R_EARTH, height(p.normalize()));
+                        // The bell reaches as high as the animal is long
+                        let top = y + i[3] as f64 * if jelly { 1.0 } else { 0.0 };
+                        assert!(top < -0.05 && y > g - 0.2, "{kind:?} reaches {top} m over {g}");
+                        if jelly { jellies += 1 } else { fish += 1 }
+                    }
+                }
+            }
+        }
+        println!("{jellies} jellyfish and {fish} fish seen off {places} shores");
+        assert!(jellies > 100);
+    }
+
+    #[test]
     fn animals_stay_in_their_element() {
         let mut met = std::collections::HashSet::new();
         for k in 0..90 {
@@ -663,6 +740,9 @@ mod tests {
                     assert!(y > g - 1.5 - i[3] as f64, "{kind:?} {} m under the ground", g - y);
                     if (Beast::Sardine as u8..=Beast::Swordfish as u8).contains(&(*kind as u8)) {
                         assert!(y < 4.0 && g < 0.5, "{kind:?} out of the water: {y} over {g}");
+                        if matches!(kind, Beast::Jellyfish | Beast::GlowJelly) {
+                            assert!(y < -(i[3] as f64) - 0.5 && y > g, "{kind:?} shows above the water: {y} over {g}");
+                        }
                     }
                 }
             }

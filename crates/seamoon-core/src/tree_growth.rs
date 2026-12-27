@@ -552,7 +552,7 @@ fn spruce(seed: u32, close: bool, v: f32) -> Mesh {
             let gv = give(l) * 0.5;
             let ph = phase(k * 7 + j);
             if close && l > 0.05 {
-                m.tube(&[(at(0.0), 0.0035 + 0.012 * l, ph, 0.0), (at(0.5), 0.0022 + 0.005 * l, ph, gv * 0.4), (at(0.95), 0.001, ph, gv)], 3);
+                m.tube(&[(at(0.0), 0.0028 + 0.008 * l, ph, 0.0), (at(0.5), 0.0016 + 0.0035 * l, ph, gv * 0.4), (at(0.95), 0.0006, ph, gv)], 3);
             }
             let open = (0.42 + 0.35 * t + 0.2 * rng.f()).min(1.0);
             let wide0 = l * (0.40 + 0.10 * rng.f()) + 0.012;

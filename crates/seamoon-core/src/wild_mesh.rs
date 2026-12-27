@@ -1306,7 +1306,9 @@ fn beast(s: &mut Shapes, k: Beast) {
             for j in 0..4 {
                 for i in 0..n {
                     let p = |i: usize, j: usize| { let (sy, cy) = (j as f32 / 4.0 * 1.6).sin_cos(); let a = i as f32 / n as f32 * TAU; [a.cos() * sy * 0.34, 0.70 + cy * 0.28, a.sin() * sy * 0.34] };
-                    s.flat(&[p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)], mix(hi, lo, j as f32 / 4.0 + 0.2 * (i % 2) as f32), if glow && i % 2 == 0 && j == 3 { Move::Glow(1.0) } else { Move::Pulse });
+                    // At the very top a quad has no width, and so no face
+                    let quad = [p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)];
+                    s.flat(if j == 0 { &quad[1..] } else { &quad }, mix(hi, lo, j as f32 / 4.0 + 0.2 * (i % 2) as f32), if glow && i % 2 == 0 && j == 3 { Move::Glow(1.0) } else { Move::Pulse });
                 }
             }
             for i in 0..9 {

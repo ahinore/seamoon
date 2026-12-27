@@ -31,6 +31,8 @@ extern "C" {
     fn is_gpu(this: &Card) -> Option<bool>;
     #[wasm_bindgen(method, js_name = canSplat)]
     fn can_splat(this: &Card) -> bool;
+    #[wasm_bindgen(method, js_name = softSplats)]
+    fn soft_splats(this: &Card) -> bool;
     #[wasm_bindgen(method, js_name = splatSway)]
     fn splat_sway(this: &Card, table: &[f32]);
     #[wasm_bindgen(method, js_name = splatModel)]
@@ -104,6 +106,7 @@ pub struct Splats {
     was: Option<(DVec3, [f32; 16])>,
     packed: (u32, u32, u32),
     drawn: bool,
+    soft: bool,
 }
 
 fn card(gl: &GL) -> &Card {
@@ -148,6 +151,7 @@ impl Splats {
             was: None,
             packed: (u32::MAX, u32::MAX, u32::MAX),
             drawn: false,
+            soft: card(gl).soft_splats(),
         }))
     }
 
@@ -177,7 +181,7 @@ impl Splats {
 
     /// Whether Gaussians are in the picture, which only many frames together show as they are.
     pub fn soft(&self) -> bool {
-        self.drawn
+        self.drawn && self.soft
     }
 
     /// Whether undergrowth is drawn here and tufts of grass keep away.

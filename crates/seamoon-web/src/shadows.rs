@@ -2,7 +2,7 @@
 //! with rolling per-frame updates (inspired by `mote`'s `charts.ts` / `sun.wgsl`).
 //!
 //! - Cascade 0 (`±280 m`): crisp skyscraper, tree & close-up crater shadows (updated every frame)
-//! - Cascade 1 (`±1,600 m`): mid-range hills, downtown skyline & valleys (even frames)
+//! - Cascade 1 (`±1,200 m`): mid-range hills, downtown skyline & valleys (even frames)
 //! - Cascade 2 (`±10,000 m`): sweeping mountain ranges, canyons & large crater rims (odd frames)
 //! - World-anchored `f64` texel snapping eliminates shadow-edge crawling/swimming while moving!
 //! - Total VRAM: ~6 MB desktop (`1024² × 3` `DEPTH16`), ~1.5 MB mobile (`512² × 3` `DEPTH16`).
@@ -22,7 +22,7 @@ use crate::gpu_tiles::GpuTileLayer;
 use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_tree_fs, shadow_tree_vs, shadow_item_vs, shadow_wild_vs, shadow_terrain_vs};
 
 pub const CASCADE_COUNT: usize = 3;
-pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_600.0, 10_000.0];
+pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_200.0, 10_000.0];
 const CASCADE_Z_HALF: [f64; CASCADE_COUNT] = [500.0, 4_500.0, 20_000.0];
 
 pub struct ShadowCascades {
@@ -519,8 +519,8 @@ impl ShadowCascades {
                             let at = self.leaf.as_ref().filter(|_| c == 0).map_or([0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 9.0], |l| { let a = l.axes(sim.origin); std::array::from_fn(|k| a[k]) });
                             gl.uniform4fv_with_f32_array(u_leaf.as_ref(), &at);
                             gl.uniform4fv_with_f32_array(u_wind.as_ref(), &scatter.wind);
-                            // The finest cascade lies below the camera: from high up it holds far trees too
-                            if (c == 1 || sim.agl_m > 200.0 || near_out < 300.0) && scatter.impostor_shadow_count > 0 {
+                            // Low trees are photographs from much nearer on than high ones, so the first map holds some of them too
+                            if scatter.impostor_shadow_count > 0 {
                                 gl.uniform2f(u_band.as_ref(), outlines, 1e9);
                                 gl.uniform1f(u_solid.as_ref(), 1.0);
                                 gl.bind_vertex_array(Some(&scatter.impostors.vao));
@@ -533,7 +533,7 @@ impl ShadowCascades {
                                 );
                                 draw_calls += 1;
                             }
-                            gl.uniform2f(u_band.as_ref(), 0.0, near_out.min(radii[0] as f32 + 60.0));
+                            gl.uniform2f(u_band.as_ref(), 0.0, near_out);
                             gl.uniform1f(u_solid.as_ref(), scatter.close_trees.is_empty() as u8 as f32);
                             for t in scatter.trees.iter().filter(|t| t.inst_count > 0 && (c == 0 || near_in > 280.0)) {
                                 gl.bind_vertex_array(Some(&t.vao));
