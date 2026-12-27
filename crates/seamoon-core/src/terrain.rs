@@ -197,7 +197,7 @@ pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
         draped += (plain - draped) * w;
         dry += (plain - dry) * w;
     }
-    if draped < -400.0 || draped > 1400.0 || spacing > 400.0 {
+    if draped < -400.0 || draped > 1400.0 || spacing > 400.0 || crate::rivers::unseen() {
         return draped;
     }
     let d = DVec3::new(x, y, z);
@@ -276,12 +276,21 @@ pub(crate) fn land_height(x: f64, y: f64, z: f64, spacing: f64) -> (f64, f64) {
         0.0
     };
 
-    let base_elev = 75.0 * land
+    let mut base_elev = 75.0 * land
         + 8600.0 * mountain_mask * m
         + 3600.0 * coastal_alpine
         + 520.0 * (d * 0.5 + 0.5) * land
         + 280.0 * (g * 0.5 + 0.5) * land
         + talus_elev;
+    let high = crate::crest::share(base_elev);
+    if high > 0.0 {
+        let old = base_elev;
+        base_elev += high * (crate::crest::relief(DVec3::new(x, y, z), spacing) - 2000.0 * land * (0.25 + 0.75 * tectonic) * (fjord_ridge - 0.17));
+        // Valleys are cut into the mountains, not below their foot
+        let floor = 700.0 + 0.30 * (old - 1000.0);
+        let t = (base_elev - floor) / 260.0;
+        base_elev = floor + 260.0 * if t > 1.0 { t } else if t < -1.0 { 0.0 } else { (t + 1.0) * (t + 1.0) * 0.25 };
+    }
 
     let crag_boost = 0.3 + 0.7 * smoothstep(200.0, 2500.0, base_elev);
     let crags = 45.0 * f * land * erosion * crag_boost;
@@ -455,7 +464,15 @@ pub fn snow_line(y: f64, h: f64, moisture: f64) -> f64 {
     3400.0 - (lat.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moisture * 0.06) * 3000.0
 }
 
+/// Colour of the ground, snow and all.
 pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) -> [f32; 3] {
+    let snow_h = snow_line(y, h, moisture);
+    let snow = if h > 0.0 { smoothstep(snow_h - 250.0, snow_h + 250.0, h) * (1.0 - smoothstep(0.7, 1.1, slope)) } else { 0.0 };
+    lerp3(bare_color(x, y, z, h, slope, moisture), [0.93, 0.94, 0.96], snow)
+}
+
+/// Colour of the ground under the snow, which the shader lays over it.
+pub fn bare_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) -> [f32; 3] {
     if h < 0.0 {
         let t = smoothstep(0.0, 3000.0, -h);
         return lerp3([0.12, 0.32, 0.42], [0.015, 0.06, 0.15], t);
@@ -477,12 +494,11 @@ pub fn terrain_color(x: f64, y: f64, z: f64, h: f64, slope: f64, moisture: f64) 
 
     let rock_w = smoothstep(0.45, 0.65, slope).max(smoothstep(snow_h * 0.7, snow_h * 0.9, h));
     col = lerp3(col, [0.45, 0.42, 0.40], rock_w);
-    col = lerp3(col, [0.93, 0.94, 0.96], smoothstep(snow_h - 250.0, snow_h + 250.0, h));
     let g = biome::ground(DVec3::new(x, y, z), h, slope, moisture);
     col = lerp3(col, [0.80, 0.56, 0.32], g[0]);
     col = lerp3(col, [0.23, 0.28, 0.13], g[1] * 0.8);
     col = lerp3(lerp3([0.76, 0.70, 0.50], col, smoothstep(2.0, 40.0, h)), [0.89, 0.88, 0.85], g[3]);
-    lerp3(col, [0.10, 0.092, 0.09], g[2].min(1.0) * (1.0 - 0.8 * smoothstep(snow_h - 250.0, snow_h + 250.0, h)))
+    lerp3(col, [0.10, 0.092, 0.09], g[2].min(1.0))
 }
 
 #[cfg(test)]

@@ -1153,7 +1153,7 @@ impl GpuScatterSystem {
             let buf = &mut self.actor_scratch[ActorKind::Pedestrian as usize];
             self.player_ped = Some(buf.len() / ACTOR_INSTANCE_STRIDE);
             let up = sim.local_up();
-            let sink = if seat { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else { 0.0 };
+            let sink = if seat { SITTING.1 * l.height as f64 - SITTING.0 } else if w.swimming { 0.15 } else if !sim.on_moon && !roofed && w.grounded && w.alt > 1.0 { seamoon_core::tread::sinks(up, w.alt) } else { 0.0 };
             push_actor_instance_full(
                 buf, w.pos_abs.sub(up.scale(sink)).sub(sim.origin), l.height, w.face, w.stride as f32, up, l.code + wear, l.top, if seat { 2.0 } else { -2.0 - w.swing as f32 },
             );
@@ -1780,8 +1780,8 @@ impl GpuScatterSystem {
                                 }
                             }
                         }
-                        // Cells come nearest first, and shadows end with the middle cascade
-                        if cell_dist < 3_000.0 {
+                        // Cells come nearest first, and beyond this no tree throws a shadow (`WOODS_END`)
+                        if cell_dist < 3_600.0 {
                             self.impostor_shadow_count = self.impostors.inst_count;
                         }
                     }

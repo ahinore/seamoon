@@ -2,9 +2,9 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1640 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1670 KB to load)
 
-✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks, stones and corals with solid elliptical splats; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
+✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -40,7 +40,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1640 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1640 KB` gzipped / ~`4778.9 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1670 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1670 KB` gzipped / ~`4835.6 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -60,9 +60,10 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 - **A Different Wild in Every Place (`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`).** Warmth, moisture, height and landform decide between 28 environments, each with its own plants, animals, ground and weather.
   - **Environments**: dunes, red badlands, salt flats and oases; rainforest, savanna, meadow, steppe, woods, bamboo, cherry blossom, autumn colours and taiga; marsh, mangrove, lakes and beaches; alpine heights, volcanoes, glaciers, tundra and pack ice; coral reefs, sea grass, kelp forests, sandy floors, the abyss and hot vents.
   - **Living things**: 63 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
-  - **Weather and sky**: rain, snow, sandstorms, mist, lightning, rainbows, aurora, petals, falling leaves, fireflies, and volcanoes with smoke and lava. It follows the environment, or your choice under Weather in the menu.
+  - **Weather and sky**: rain, snow, sandstorms, mist, lightning, rainbows, aurora, petals, falling leaves, fireflies, and volcanoes with smoke and lava. It follows the environment, or your choice under Weather in the menu. The clouds seen from space are still there on the way down, and rain or snow falls where they are thick.
   - **Sights (`sights.rs`)**: 40 natural places in the list of destinations. At those in the sea the flight ends with a dive.
   - **Great canyons and falls (`wonders.rs`)**: Stepped canyons about 40 km long, and horseshoe falls 1 km wide and 95 m high, with a broad river above and a gorge below.
+  - **Rivers down the valleys (`rivers.rs`)**: Rivers seek the low ground at the foot of the ridges and run from their springs to the sea, between banks of gravel with boulders and driftwood.
   - **Rugged coasts (`coasts.rs`)**: Rias, fjords and bays full of limestone islands, 36 in all.
   - **Jungles of the great rivers (`basin.rs`)**: Flat basins under a closed canopy, where a brown river about 1 km wide winds and has left old arms behind as crescent lakes.
 - **Living Shorelines.** Offshore swell steepens in the shallows and breaks, with foam and swash wetting the beach.
@@ -93,11 +94,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.71 KB` | `16.68 KB` |
-| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.46 KB` | `105.38 KB` |
-| `assets/worker-*.js` (background world building) | `6.00 KB` | `19.25 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.49 KB` | `105.48 KB` |
+| `assets/worker-*.js` (background world building) | `6.01 KB` | `19.25 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1581.48 KB` | `4613.83 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1640 KB` (`1.60 MB`)** | **`~4778.9 KB` (`4.67 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1610.34 KB` | `4689.03 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~1670 KB` (`1.63 MB`)** | **`~4854.2 KB` (`4.74 MB`)** |
 
 ---
 
@@ -156,7 +157,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?details=1` | Start with detailed numbers shown |
 | `?quality=high` | Open with this picture quality (`low`, `standard` or `high`) |
-| `?gpu=1` | Render with WebGPU (on trial): leaves, grass, flowers and seaweed close by become Gaussian splats (made from our own shapes, not trained), trunks, stones and corals solid elliptical ones, except at `low`. `&splat=hard` gives leaves and grass hard edges again. Can be combined, as in `?gpu=1&quality=high` |
+| `?gpu=1` | Render with WebGPU (on trial): leaves, grass, flowers and seaweed close by become Gaussian splats (made from our own shapes, not trained), trunks solid elliptical ones, stones, driftwood and corals splats that melt into each other, except at `low`. `&splat=hard` gives all of them hard edges again. Can be combined, as in `?gpu=1&quality=high` |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
 | `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`51`; add `&mode=cruise` to fly the aircraft) |
 | `?mooncity=0` | Start above a Moon city (`0`–`25`) |
@@ -164,7 +165,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?lat=44.365&lon=-120.595&alt=350` | Teleport to specific Earth latitude/longitude/altitude (m), optional `&hdg=` & `&pitch=` (deg) |
 | `?wx=2` | Choose the weather (`0` automatic, `1` clear, `2` rain, `3` snow, `4` sandstorm, `5` mist) |
 | `?sunElev=-16` | Set initial solar elevation angle (degrees; negative for night cities) |
-| `?sea=old` / `?river=old` / `?tree=old` / `?cloud=old` | Turn off the new waves / the simulated water of rivers, falls and beaches / the grown trees / the clouds grown by convection, to compare looks and cost |
+| `?sea=old` / `?river=old` / `?tree=old` / `?cloud=old` / `?stars=old` | Turn off the new waves / the simulated water of rivers, falls and beaches / the grown trees / the clouds grown by convection / the Milky Way made of Gaussians, to compare looks and cost |
 | `?cloud=sum` | Light clouds with the ordinary formula instead of the neural network |
 | `?touch=1` / `?touch=0` | Force mobile touch UI on / off |
 | `?revz=0` | Force Forward-Z depth path (for testing iOS Safari fallback) |
@@ -301,6 +302,7 @@ cargo test -p seamoon-core --release
 | [Chentanez & Müller 2010](https://matthias-research.github.io/pages/publications/hfFluid.pdf) | Search summary (paper not read) | The idea of joining shallow water with particles: rivers and beaches use the shallow water equations, falls use particles | `gpu_river.rs`, `falls.rs` |
 | [Yu et al. 2009](https://artis.inrialpes.fr/Publications/2009/YNBH09/) | Search summary (paper not read) | The idea of carrying ripples along a river's flow field | `rivers.rs`, `shaders.rs` |
 | [Runions et al. 2007](https://algorithmicbotany.org/papers/colonization.egwnp2007.html) | Search summary (paper not read) | Branching by letting twigs grow towards points of light strewn over the crown | `tree_growth.rs` |
+| Rune Skovbo Johansen's erosion filter | The idea only (no code used) | Mountain gullies that follow the slope and branch | `crest.rs` |
 | Leonardo da Vinci's rule of branches | Commonly known rule (no particular text recorded) | Thickness of a limb from what grows on it | `tree_growth.rs` |
 | [Habel et al. 2009](https://www.cg.tuwien.ac.at/research/publications/2009/Habel_09_PGT/) | Search summary (paper not read) | Response to wind worked out beforehand; trunk, limbs and twigs bent in that order | `sway.rs`, `shaders.rs` |
 | Kaimal spectrum of turbulent wind | Commonly known formula (no particular text recorded) | Gusts that move the trees | `sway.rs` |

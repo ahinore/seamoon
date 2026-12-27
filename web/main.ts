@@ -105,6 +105,7 @@ async function boot() {
   if (level >= 0) engine.set_quality(quality);
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
+  if (params.get('stars') === 'old') engine.simple_stars();
   if (params.get('tree') === 'old') engine.simple_trees();
   if (params.get('tree') === 'old' || params.get('tree') === 'mesh') engine.without_splats();
   if (params.get('cloud') === 'sum') engine.plain_clouds();

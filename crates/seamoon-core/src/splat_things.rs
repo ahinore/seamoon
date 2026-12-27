@@ -100,43 +100,94 @@ fn across(n: V3) -> V3 {
     unit(if n[1].abs() < 0.9 { cross(n, [0.0, 1.0, 0.0]) } else { cross(n, [1.0, 0.0, 0.0]) })
 }
 
-/// Covers the surface where `f` (about the distance to it) is zero with splats `gap` apart, none closer, so that few cover
-/// it whole. `start` gives points near the surface. `lowest`: nothing below it is ever seen.
-fn skin(out: &mut Vec<Splat>, rng: &mut Rng, gap: f32, count: usize, lowest: f32, f: &dyn Fn(V3) -> f32, start: &dyn Fn(&mut Rng) -> V3, colour: &dyn Fn(V3, V3) -> Paint) {
+/// Covers the surface where `f` (about the distance to it) is zero with splats `gap` apart, none closer. From a few points that
+/// `start` gives near the surface it spreads over all that hangs together, so that no hole is left. `lowest`: nothing below it is ever seen.
+fn skin(out: &mut Vec<Splat>, rng: &mut Rng, gap: f32, seeds: usize, lowest: f32, f: &dyn Fn(V3) -> f32, start: &dyn Fn(&mut Rng) -> V3, colour: &dyn Fn(V3, V3) -> Paint) {
+    const MOST: usize = 120_000;
     let cell = |p: V3| p.map(|v| (v / gap).floor() as i32);
     let mut taken: std::collections::HashMap<[i32; 3], Vec<V3>> = std::collections::HashMap::new();
-    let e = gap * 0.6;
-    let slope = |p: V3| {
+    let room = |taken: &std::collections::HashMap<[i32; 3], Vec<V3>>, p: V3, far: f32| {
+        let c = cell(p);
+        !(-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [c[0] + x, c[1] + y, c[2] + z]))).filter_map(|k| taken.get(&k)).flatten().any(|q| len(sub(*q, p)) < far)
+    };
+    let slope = |p: V3, e: f32| {
         let (a, b, c, d) = (f([p[0] + e, p[1] - e, p[2] - e]), f([p[0] - e, p[1] - e, p[2] + e]), f([p[0] - e, p[1] + e, p[2] - e]), f([p[0] + e, p[1] + e, p[2] + e]));
         mul([a - b - c + d, -a - b + c + d, -a + b - c + d], 0.25 / e)
     };
-    for _ in 0..count {
-        let mut p = start(rng);
-        let mut n = [0.0, 1.0, 0.0];
-        let mut left = f32::MAX;
+    // Moves a point on to the surface
+    let settle = |mut p: V3, e: f32| {
         for _ in 0..5 {
-            let g = slope(p);
-            let l = len(g).max(0.25);
-            left = f(p);
-            n = unit(g);
+            let g = slope(p, e);
+            let left = f(p);
             if left.abs() < gap * 0.06 {
-                break;
+                return Some((p, unit(g)));
             }
-            p = sub(p, mul(n, (left / l).clamp(-0.12, 0.12)));
+            p = sub(p, mul(unit(g), (left / len(g).max(0.25)).clamp(-0.12, 0.12)));
         }
-        if left.abs() > gap * 0.5 || p[1] < lowest {
+        (f(p).abs() < gap * 0.5).then(|| (p, unit(slope(p, e))))
+    };
+    let mut found: Vec<(V3, V3)> = Vec::new();
+    let mut next = 0;
+    let mut tried = 0;
+    while found.len() < MOST {
+        let p = if tried < seeds {
+            tried += 1;
+            start(rng)
+        } else if next < found.len() * 8 {
+            // Around one that is there already
+            let (p, n) = found[next / 8];
+            let (s, c) = (((next % 8) as f32 + rng.f()) / 8.0 * TAU).sin_cos();
+            next += 1;
+            let x = across(n);
+            add(p, mul(add(mul(x, c), mul(cross(n, x), s)), gap * (1.03 + 0.30 * rng.f())))
+        } else {
+            break;
+        };
+        if tried == seeds && !room(&taken, p, gap * 0.93) {
             continue;
         }
-        let c = cell(p);
-        let near = (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [c[0] + x, c[1] + y, c[2] + z])));
-        if near.filter_map(|k| taken.get(&k)).flatten().any(|q| len(sub(*q, p)) < gap) {
+        let Some((p, n)) = settle(p, gap * 0.6) else { continue };
+        if p[1] < lowest || len(sub(p, [0.0, 0.5, 0.0])) > REACH * 0.94 || !room(&taken, p, gap) {
             continue;
         }
-        taken.entry(c).or_default().push(p);
+        taken.entry(cell(p)).or_default().push(p);
+        found.push((p, n));
+    }
+    // How far the rim of a splat stands off the body
+    let off = |p: V3, n: V3, r: f32| {
+        let (x, y) = (across(n), cross(n, across(n)));
+        (0..6).map(|i| { let (s, c) = (i as f32 / 6.0 * TAU).sin_cos(); f(add(p, mul(add(mul(x, c), mul(y, s)), r))) }).fold(0.0, f32::max)
+    };
+    let mut all: Vec<(V3, V3, f32)> = Vec::with_capacity(found.len());
+    for (p, n) in found {
+        let high = off(p, n, gap * 1.25);
+        if high < gap * 0.42 {
+            all.push((p, n, 1.0));
+            continue;
+        }
+        // One that would stand off lies deeper, and closes what is left between the small ones. In the wall of a crack it would
+        // look out of the rock even so: there it is smaller, or there is none
+        let deep = sub(p, mul(n, high));
+        if let Some(k) = [1.0, 0.6, 0.36].into_iter().find(|k| off(deep, n, gap * 1.5 * k) < gap * 0.10) {
+            all.push((deep, n, k));
+        }
+        // At an edge small ones follow it round
+        let (x, y) = (across(n), cross(n, across(n)));
+        for i in 0..7 {
+            let (s, c) = (i as f32 / 6.0 * TAU).sin_cos();
+            let q = if i == 6 { p } else { add(p, mul(add(mul(x, c), mul(y, s)), gap * 0.62)) };
+            if let Some((q, n)) = settle(q, gap * 0.25) {
+                if let Some(k) = [0.48, 0.27, 0.17].into_iter().find(|k| off(q, n, gap * 1.4 * k) < gap * 0.16) {
+                    all.push((q, n, k));
+                }
+            }
+        }
+    }
+    for (p, n, k) in all {
         // How much of the sky the hollows leave
         let open = [0.04f32, 0.10, 0.22].iter().map(|d| (f(add(p, mul(n, *d))) / d).clamp(0.0, 1.0)).sum::<f32>() / 3.0;
         let t = add(across(n), mul(cross(n, across(n)), rng.s()));
-        put(out, p, n, t, gap * 1.38, gap * 1.22, open, colour(p, n));
+        put(out, p, n, t, gap * 1.38 * k, gap * 1.22 * k, open, colour(p, n));
     }
 }
 
@@ -235,7 +286,7 @@ fn stone(p: V3, c: V3, r: V3, seed: u32, sharp: f32) -> f32 {
     }
     let g = mul(p, 1.0 / small);
     let crack = noise(add(mul(g, 1.7), [0.0, 0.8 * noise(mul(g, 3.0), seed), 0.0]), seed + 5).abs();
-    d * small + small * (0.075 * sharp * fbm(mul(g, 3.1), seed + 1, 3) - 0.045 * sharp * fbm(mul(g, 9.0), seed + 9, 2).abs() + 0.055 * sharp * (1.0 - ease(0.0, 0.055, crack)))
+    d * small + small * (0.075 * sharp * fbm(mul(g, 3.1), seed + 1, 3) - 0.045 * sharp * fbm(mul(g, 9.0), seed + 9, 2).abs() + 0.050 * sharp * (1.0 - ease(0.0, 0.11, crack)))
 }
 fn stone_colour(p: V3, n: V3, open: f32, lo: V3, hi: V3, seed: u32) -> V3 {
     // Beds of the rock, stains, and light tops where the weather has been
@@ -338,8 +389,8 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
             for (i, (c, r)) in parts.iter().enumerate() {
                 let seed = 31 + v * 50 + i as u32 * 7;
                 let f = |p: V3| stone(p, *c, *r, seed, 1.0);
-                let gap = if i == 0 { 0.021 } else { 0.017 };
-                skin(&mut out, &mut rng, gap, if i == 0 { 46_000 } else { 9_000 }, -0.10, &f, &about(*c, *r), &|p, n| {
+                let gap = if i == 0 { 0.0095 } else { 0.0085 };
+                skin(&mut out, &mut rng, gap, 400, -0.10, &f, &about(*c, *r), &|p, n| {
                     let open = (f(add(p, mul(n, 0.07))) / 0.07).clamp(0.0, 1.0);
                     paint(stone_colour(p, n, open, ROCK, ROCK_HI, seed), STONE, STIFF)
                 });
@@ -348,9 +399,9 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
         MoonRock | MoonSlab | MoonRubble | MoonStones => {
             for b in moon_blocks(kind, version) {
                 let small = b.r[0].min(b.r[1]).min(b.r[2]);
-                let gap = if small > 0.4 { 0.0155 } else if small > 0.2 { 0.0145 } else { (small * 0.12).clamp(0.0075, 0.015) };
+                let gap = if small > 0.4 { 0.0092 } else if small > 0.2 { 0.0085 } else { (small * 0.10).clamp(0.0050, 0.0085) };
                 let f = |p: V3| crag(p, &b);
-                skin(&mut out, &mut rng, gap, if small > 0.4 { 46_000 } else if small > 0.2 { 24_000 } else { 5_000 }, -0.06, &f, &about(b.c, mul(b.r, 0.92)), &|p, n| {
+                skin(&mut out, &mut rng, gap, 300, -0.06, &f, &about(b.c, mul(b.r, 0.92)), &|p, n| {
                     let (lo, hi) = ([0.205, 0.200, 0.190], [0.470, 0.460, 0.435]);
                     let t = 0.46 + 0.42 * fbm(mul(p, 5.0 / small.max(0.2)), b.seed + 4, 3) + 0.12 * n[1];
                     // Clasts, light and dark, baked together
@@ -376,7 +427,7 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
                 let warm = rng.f();
                 let seed = 211 + i + v * 40;
                 let f = |p: V3| stone(p, c, e, seed, 0.45);
-                skin(&mut out, &mut rng, (q * 0.13).max(0.011), 5_000, -0.03, &f, &about(c, e), &|p, n| {
+                skin(&mut out, &mut rng, (q * 0.08).max(0.006), 200, -0.03, &f, &about(c, e), &|p, n| {
                     let vein = ease(0.05, 0.0, noise(mul(p, 11.0), seed + 8).abs()) * (warm > 0.6) as u32 as f32;
                     let c = stone_colour(mul(p, 3.0), n, 0.9, ROCK, ROCK_HI, seed);
                     paint(mix(mul([c[0] * (1.0 + 0.16 * warm), c[1], c[2] * (1.06 - 0.20 * warm)], tone), [0.62, 0.60, 0.56], vein * 0.7), STONE, STIFF)
@@ -577,7 +628,7 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
                 }
                 d * 0.85 + 0.020 * fbm(mul(p, 8.0), 850 + v, 3) + 0.012 * noise(mul(p, 30.0), 853 + v)
             };
-            skin(&mut out, &mut rng, 0.0155, 30_000, -0.04, &f, &|rng| { let (a, y) = (rng.f() * TAU, rng.f() * 1.02); let r = 0.03 + 0.32 * (1.0 - y); [a.cos() * r, y, a.sin() * r] }, &|p, n| {
+            skin(&mut out, &mut rng, 0.0085, 600, -0.04, &f, &|rng| { let (a, y) = (rng.f() * TAU, rng.f() * 1.02); let r = 0.03 + 0.32 * (1.0 - y); [a.cos() * r, y, a.sin() * r] }, &|p, n| {
                 let open = (f(add(p, mul(n, 0.05))) / 0.05).clamp(0.0, 1.0);
                 let t = 0.45 + 0.35 * fbm(mul(p, 7.0), 856 + v, 3) + 0.15 * n[1] + 0.12 * p[1];
                 paint(mul(mix([0.235, 0.115, 0.060], [0.560, 0.330, 0.190], t), 0.60 + 0.45 * open), STONE, STIFF)
@@ -587,7 +638,7 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
             let (c, r) = ([0.0, 0.24, 0.0], [0.70, 0.60, 0.62]);
             let seed = 801 + v * 30;
             let f = |p: V3| cavernous(stone(p, c, r, seed, 1.5), p, 2.6, 0.13, seed);
-            skin(&mut out, &mut rng, 0.021, 62_000, -0.08, &f, &|rng| { let q = about(c, r)(rng); let k = 1.0 - 0.45 * rng.f() * rng.f(); [q[0] * k, (q[1] - 0.24) * k + 0.24, q[2] * k] }, &|p, n| grown(p, n, &f, seed));
+            skin(&mut out, &mut rng, 0.0150, 1_500, -0.08, &f, &|rng| { let q = about(c, r)(rng); let k = 1.0 - 0.45 * rng.f() * rng.f(); [q[0] * k, (q[1] - 0.24) * k + 0.24, q[2] * k] }, &|p, n| grown(p, n, &f, seed));
             let sponge = thing(TubeSponge, v as usize);
             let few: Vec<Splat> = sponge.into_iter().step_by(4).map(|mut s| { s.long = (s.long * 1.9).min(LONGEST); s.short *= 1.9; s }).collect();
             on(&mut out, &mut rng, 3, &f, c, r, |out, _, p, n, rng| set(out, &few, p, unit(add(n, [0.0, 0.6, 0.0])), 0.16 + 0.10 * rng.f(), rng.f() * TAU, [0.9, 0.45, 0.35]));
@@ -597,10 +648,10 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
             let seed = 861 + v * 30;
             // A reef head: ledges, and caves right through it
             let f = |p: V3| cavernous(stone(p, c, r, seed, 1.7) + 0.045 * (p[1] * 17.0 + 3.0 * noise(mul(p, 2.0), seed)).sin(), p, 2.1, 0.17, seed);
-            skin(&mut out, &mut rng, 0.021, 84_000, -0.06, &f, &|rng| { let q = about(c, r)(rng); let k = 1.0 - 0.5 * rng.f() * rng.f(); [q[0] * k, (q[1] - 0.28) * k + 0.28, q[2] * k] }, &|p, n| grown(p, n, &f, seed));
+            skin(&mut out, &mut rng, 0.0175, 2_000, -0.06, &f, &|rng| { let q = about(c, r)(rng); let k = 1.0 - 0.5 * rng.f() * rng.f(); [q[0] * k, (q[1] - 0.28) * k + 0.28, q[2] * k] }, &|p, n| grown(p, n, &f, seed));
             // Whole colonies on it, each made of fewer splats than one that stands alone
             let thin = |k: Flora, by: usize| fewer(k, version, by);
-            let guests = [thin(StagCoral, 5), thin(BrainCoral, 7), thin(TableCoral, 5), thin(SoftCoral, 4), thin(FanCoral, 4), thin(TubeSponge, 5)];
+            let guests = [thin(StagCoral, 5), thin(BrainCoral, 23), thin(TableCoral, 5), thin(SoftCoral, 4), thin(FanCoral, 4), thin(TubeSponge, 5)];
             let hues = [[1.0, 1.0, 1.0], [1.25, 0.60, 0.70], [1.15, 0.85, 0.35], [0.65, 0.55, 1.30], [0.60, 1.05, 0.75], [1.35, 0.70, 0.35]];
             on(&mut out, &mut rng, 19, &f, c, r, |out, i, p, n, rng| {
                 let k = [0usize, 1, 0, 2, 3, 4, 1, 5][i % 8];
@@ -619,7 +670,7 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
                 let q = [p[0] / r[0], (p[1] - c[1]) / r[1], p[2] / r[2]];
                 (len(q) - 1.0) * 0.68 + 0.05 * noise(mul(p, 2.2), 907 + v) - 0.020 * ease(-0.35, 0.45, maze(p))
             };
-            skin(&mut out, &mut rng, 0.019, 46_000, -0.05, &f, &about(c, r), &|p, n| {
+            skin(&mut out, &mut rng, 0.0105, 400, -0.05, &f, &about(c, r), &|p, n| {
                 let ridge = ease(-0.35, 0.45, maze(p));
                 let low = ease(0.35, 0.0, p[1]);
                 paint(mul(mix(mix([0.17, 0.15, 0.055], [0.62, 0.46, 0.24], ridge), [0.30, 0.22, 0.19], low * 0.6), 0.78 + 0.22 * n[1].max(0.0)), CORAL, STIFF)
@@ -893,7 +944,7 @@ pub fn thing(kind: Flora, version: usize) -> Vec<Splat> {
                 }
             };
             let f = move |p: V3| cavernous(bulk(p), p, if stack { 2.6 } else { 3.4 }, if stack { -0.10 } else { 0.10 }, seed);
-            let (gap, count) = if stack { (0.0165, 60_000) } else { (0.0205, 74_000) };
+            let (gap, count) = if stack { (0.0085, 1_500) } else { (0.0165, 2_000) };
             skin(&mut out, &mut rng, gap, count, -0.30, &f, &|rng| {
                 let (a, r) = (rng.f() * TAU, rng.f().sqrt());
                 if stack { [a.cos() * 0.26, -0.30 + 1.3 * rng.f(), a.sin() * 0.22] } else { [a.cos() * r * 1.05, 0.9 * rng.f() - 0.1, a.sin() * r * 0.72] }
@@ -1061,7 +1112,7 @@ mod tests {
                 let all = thing(k, v);
                 let reach = all.iter().map(|s| len(sub(s.p, [0.0, 0.5, 0.0]))).fold(0.0, f32::max);
                 println!("{k:?} {v}: {} splats, reach {reach:.2}, grain {:.4}, {:?}", all.len(), crate::splats::grain(&all), t.elapsed());
-                assert!((400..60_000).contains(&all.len()), "{k:?} {v}: {}", all.len());
+                assert!((400..150_000).contains(&all.len()), "{k:?} {v}: {}", all.len());
                 assert!(reach < REACH && all.iter().all(|s| s.p.iter().chain(&s.n).chain(&s.t).all(|x| x.is_finite())), "{k:?} {v}: {reach}");
                 assert!(all.iter().all(|s| (len(s.n) - 1.0).abs() < 1e-3 && dot(s.n, s.t).abs() < 1e-3 && s.short <= s.long && s.long <= LONGEST));
                 sum += all.len();

@@ -159,6 +159,8 @@ pub struct RenderStats {
 
 /// A program for the ground, and where it wants what.
 struct EarthLook {
+    tread: Option<WebGlUniformLocation>,
+    mesh: Option<WebGlUniformLocation>,
     prog: WebGlProgram,
     patch: Option<WebGlUniformLocation>,
     center: Option<WebGlUniformLocation>,
@@ -222,6 +224,9 @@ pub struct WebGlRenderer {
     pub nature: crate::nature::Nature,
     falls: crate::falls::Falls,
     river: crate::gpu_river::GpuRiver,
+    tread: crate::gpu_tread::GpuTread,
+    pub stars: crate::gpu_stars::GpuStars,
+    u_sky_glow: Option<WebGlUniformLocation>,
     simple_rivers: bool,
     space: crate::gpu_space::GpuSpace,
     u_mist: Option<WebGlUniformLocation>,
@@ -480,7 +485,7 @@ impl WebGlRenderer {
             }
         };
         for p in &earth_progs {
-            set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6), ("uTownMap", 13)]);
+            set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uSkyViewLut", 2), ("uShadowMap", 6), ("uTownMap", 13), ("uTreads", crate::gpu_tread::TREAD_UNIT)]);
         }
         set_samplers(&moon_prog, &[("uShadowMap", 6)]);
         set_samplers(&structure_prog, &[("uShadowMap", 6), ("uSignAtlas", 9)]);
@@ -517,7 +522,7 @@ impl WebGlRenderer {
         let earth = earth_progs.map(|prog| {
             let at = |n: &str| gl.get_uniform_location(&prog, n);
             EarthLook {
-                patch: at("uPatch"), center: at("uTileRelCenter"), scale: at("uTileScale"), morph: at("uTileMorph"), towns: ["uTownPos", "uTownEast", "uTownNorth"].map(at),
+                patch: at("uPatch"), tread: at("uTread"), mesh: at("uMeshM"), center: at("uTileRelCenter"), scale: at("uTileScale"), morph: at("uTileMorph"), towns: ["uTownPos", "uTownEast", "uTownNorth"].map(at),
                 prog,
             }
         });
@@ -549,6 +554,10 @@ impl WebGlRenderer {
         let frame_ubo = gl.create_buffer().ok_or("create_buffer FrameUBO failed")?;
         let ap_rt = RgbaRenderTarget::new(&gl, 1024, 96, &caps)?;
         let sign_atlas = build_sign_atlas(&gl)?;
+        let tread = crate::gpu_tread::GpuTread::new(&gl)?;
+        let stars = crate::gpu_stars::GpuStars::new(&gl, probe_float_caps(&gl))?;
+        set_samplers(&sky_prog, &[("uGlow", 3)]);
+        let u_sky_glow = gl.get_uniform_location(&sky_prog, "uGlowOn");
         let ubo_data = [0.0f32; 68];
         upload_f32_buffer(&gl, GL::UNIFORM_BUFFER, &frame_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 0, Some(&frame_ubo));
@@ -682,6 +691,9 @@ impl WebGlRenderer {
             nature,
             falls,
             river,
+            tread,
+            stars,
+            u_sky_glow,
             simple_rivers: false,
             space,
             u_mist,
@@ -1256,6 +1268,9 @@ impl WebGlRenderer {
             s.find(gl, &eye, &self.scatter, &self.grass, &self.wild, &self.trees, &mut self.jobs, [a, b], (w, h), self.shadows.leaf.as_ref())?;
         }
 
+        let town = if sim.on_moon { 0.0 } else { self.scatter.city[0] as f64 };
+        let starry = self.stars.paint(gl, sim, (w, h), self.quality == 0 || self.mobile, town)?;
+
         // 4. Scene Pass -> R11F_G11F_B10F HDR + Depth32F FBO
         gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.scene_rt.fbo));
         gl.viewport(0, 0, w, h);
@@ -1269,8 +1284,15 @@ impl WebGlRenderer {
         gl.depth_mask(false);
         gl.disable(GL::CULL_FACE);
         gl.use_program(Some(&self.sky_prog));
+        gl.uniform1f(self.u_sky_glow.as_ref(), starry as u8 as f32);
+        gl.active_texture(GL::TEXTURE3);
+        gl.bind_texture(GL::TEXTURE_2D, self.stars.picture.as_ref().map(|p| &p.color_tex));
         gl.bind_vertex_array(Some(&self.empty_vao));
         gl.draw_arrays(GL::TRIANGLES, 0, 3);
+        gl.bind_texture(GL::TEXTURE_2D, None);
+        if starry {
+            draw_calls += self.stars.draw(gl, sim, town);
+        }
         draw_calls += 1 + self.space.draw_sky(gl, sim);
 
         gl.enable(GL::DEPTH_TEST);
@@ -1416,9 +1438,11 @@ impl WebGlRenderer {
         // Beyond this no pixel is finer than 0.42 m, and what only `earth_fs(false)` draws has faded out
         let far_ground = 0.44 * h as f64 / (2.0 * (fov_y * 0.5).tan());
         let river_patch = self.river.patch(sim);
+        let tread = self.tread.update(gl, sim)?;
         for (far, look) in self.earth.iter().enumerate() {
             gl.use_program(Some(&look.prog));
             gl.uniform4fv_with_f32_array(look.patch.as_ref(), &river_patch);
+            gl.uniform4fv_with_f32_array(look.tread.as_ref(), &tread);
             self.towns.bind(gl, &look.towns, sim.origin);
             gl.uniform1f(look.scale.as_ref(), earth_scale as f32);
             for (idx, &(key, _)) in earth_plan.draw_list.iter().enumerate() {
@@ -1430,6 +1454,7 @@ impl WebGlRenderer {
                     gl.uniform3f(look.center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                     let tm = earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0);
                     let mr = earth_plan.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
+                    gl.uniform1f(look.mesh.as_ref(), seamoon_core::tiles::mesh_spacing(key, self.earth_gpu.res) as f32);
                     let es = earth_scale as f32;
                     gl.uniform3f(look.morph.as_ref(), tm, mr[0] * es, mr[1] * es);
                     gl.bind_vertex_array(Some(&tile.vao));

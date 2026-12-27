@@ -664,7 +664,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     };
                     // Sample at L16 terrain spacing (5.45m) so trees sit flush on slopes with ZERO floating!
                     let th = ground(td);
-                    if th < 18.0 || th > 2800.0 || crate::ruins::covered(td) || crate::rivers::water(td) > 0.22 && crate::rivers::share(td) > 0.5 {
+                    if th < 18.0 || th > 2800.0 || crate::ruins::covered(td) || crate::rivers::water(td) > 0.22 && crate::rivers::share(td) > 0.5 || crate::rivers::gravel(td) > 0.25 {
                         continue;
                     }
                     // Keep inter-city expressways, sidewalks, railway tracks, landmarks & ALL placed buildings 100% clear of forest trees!
@@ -763,7 +763,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         let h = ground(d);
         let east = terrain_height_at(d, r_east, 9.0);
         let slope = (east - h).abs().max((terrain_height_at(d, r_north, 9.0) - h).abs()) / 9.0;
-        if h < -0.9 || slope > 0.5 || crate::ruins::covered(d) || crate::rivers::running(d) {
+        if h < -0.9 || slope > 0.5 || crate::ruins::covered(d) || crate::rivers::washed(d) {
             continue;
         }
         let site = crate::biome::site(d, h, slope);

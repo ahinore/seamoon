@@ -1,11 +1,12 @@
-//! 3-Cascade World-Anchored Sun Shadow Maps (`TEXTURE_2D_ARRAY` + Hardware PCF)
+//! World-Anchored Sun Shadow Maps (`TEXTURE_2D_ARRAY` + Hardware PCF)
 //! with rolling per-frame updates (inspired by `mote`'s `charts.ts` / `sun.wgsl`).
 //!
 //! - Cascade 0 (`±280 m`): crisp skyscraper, tree & close-up crater shadows (updated every frame)
 //! - Cascade 1 (`±1,200 m`): mid-range hills, downtown skyline & valleys (even frames)
 //! - Cascade 2 (`±10,000 m`): sweeping mountain ranges, canyons & large crater rims (odd frames)
+//! - Woods (`±3,600 m`, desktop only): far trees alone, so that their shadows keep their shape
 //! - World-anchored `f64` texel snapping eliminates shadow-edge crawling/swimming while moving!
-//! - Total VRAM: ~6 MB desktop (`1024² × 3` `DEPTH16`), ~1.5 MB mobile (`512² × 3` `DEPTH16`).
+//! - Total VRAM: ~32 MB desktop (`2048² × 4` `DEPTH16`), ~1.5 MB mobile (`512² × 3` `DEPTH16`).
 
 use seamoon_core::flight::FlightSim;
 use seamoon_core::math::{DVec3, Mat4};
@@ -21,16 +22,21 @@ use crate::gpu_scatter::{CellLayer, GpuScatterSystem, HeroPart};
 use crate::gpu_tiles::GpuTileLayer;
 use crate::shaders::{hero_shadow_vs, shadow_actor_vs, shadow_fs, shadow_inst_vs, shadow_tree_fs, shadow_tree_vs, shadow_item_vs, shadow_wild_vs, shadow_terrain_vs};
 
-pub const CASCADE_COUNT: usize = 3;
-pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_200.0, 10_000.0];
-const CASCADE_Z_HALF: [f64; CASCADE_COUNT] = [500.0, 4_500.0, 20_000.0];
+pub const CASCADE_COUNT: usize = 4;
+/// The map between the second and the widest one: far woods. It is the last layer, so that the others keep their numbers.
+const WOODS: usize = 3;
+/// Between these distances (m) the shadows of trees fade, each as a whole. Were they to end with a map, its edge would run over
+/// them when one flies or turns, and they would grow and shrink.
+const WOODS_END: [f32; 2] = [2_300.0, 3_000.0];
+pub const CASCADE_RADII: [f64; CASCADE_COUNT] = [280.0, 1_200.0, 10_000.0, 3_600.0];
+const CASCADE_Z_HALF: [f64; CASCADE_COUNT] = [500.0, 4_500.0, 20_000.0, 9_000.0];
 
 pub struct ShadowCascades {
     pub size: i32,
     pub depth_tex: WebGlTexture,
     fbos: [WebGlFramebuffer; CASCADE_COUNT],
     pub shadow_ubo: WebGlBuffer,
-    ubo_data: [f32; 72], // 3*mat4 (48) + uShadowParams (4) + uShadowRadii (4)
+    ubo_data: [f32; 88], // 3*mat4 (48) + uShadowParams (4) + uShadowRadii (4) + leaves (16) + mat4 of the woods
 
     terrain_prog: WebGlProgram,
     u_terrain_vp: Option<WebGlUniformLocation>,
@@ -38,7 +44,7 @@ pub struct ShadowCascades {
     u_terrain_morph: Option<WebGlUniformLocation>,
     inst_prog: WebGlProgram,
     tree_prog: WebGlProgram,
-    u_tree: [Option<WebGlUniformLocation>; 6],
+    u_tree: [Option<WebGlUniformLocation>; 7],
     /// Where leaves get a map of their own, if they do.
     pub leaf: Option<LeafBox>,
     had_leaf: bool,
@@ -94,7 +100,7 @@ impl LeafBox {
 
 impl ShadowCascades {
     pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
-        let size: i32 = if mobile { 512 } else { 1024 };
+        let size: i32 = if mobile { 512 } else { 2048 };
 
         let depth_tex = gl.create_texture().ok_or("create shadow array tex failed")?;
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, Some(&depth_tex));
@@ -145,7 +151,7 @@ impl ShadowCascades {
             fbo_vec.try_into().map_err(|_| "shadow fbo array")?;
 
         let shadow_ubo = gl.create_buffer().ok_or("create shadow UBO failed")?;
-        let ubo_data = [0.0f32; 72];
+        let ubo_data = [0.0f32; 88];
         upload_f32_buffer(gl, GL::UNIFORM_BUFFER, &shadow_ubo, &ubo_data, GL::DYNAMIC_DRAW);
         gl.bind_buffer_base(GL::UNIFORM_BUFFER, 1, Some(&shadow_ubo));
 
@@ -171,7 +177,7 @@ impl ShadowCascades {
         let tree_prog = link_program(gl, &shadow_tree_vs(), &shadow_tree_fs(), "shadow_trees")?;
         bind_ubo_block(gl, &tree_prog, "FrameUBO", 0);
         crate::gpu_trees::set_samplers(gl, &tree_prog);
-        let u_tree = ["uLightVP", "uTreeReach", "uBand", "uSolid", "uWind", "uLeafAt"].map(|n| gl.get_uniform_location(&tree_prog, n));
+        let u_tree = ["uLightVP", "uTreeReach", "uBand", "uSolid", "uWind", "uLeafAt", "uEnd"].map(|n| gl.get_uniform_location(&tree_prog, n));
         let u_hero_vp = gl.get_uniform_location(&hero_prog, "uLightVP");
         let u_hero_offset = gl.get_uniform_location(&hero_prog, "uCellOffset");
         let u_actor_vp = gl.get_uniform_location(&actor_prog, "uLightVP");
@@ -260,13 +266,14 @@ impl ShadowCascades {
         let sun_h = local_up.dot(sun_dir);
         let active = self.enabled && active_alt_km < 32.0 && sun_h > -0.02;
         let use_c2 = quality >= 1;
+        let woods = quality >= 1 && self.size >= 1024 && !sim.on_moon && sim.agl_m < 5_000.0;
         // On the Moon there are no trees and houses that throw long shadows, but stones that need fine ones
         let low = sim.on_moon && sim.agl_m < if self.low { 36.0 } else { 26.0 };
         if self.low != low {
             self.low = low;
             self.initialized = [false; CASCADE_COUNT];
         }
-        let radii = if low { [34.0, 230.0, CASCADE_RADII[2]] } else if sim.on_moon { [110.0, 620.0, CASCADE_RADII[2]] } else { CASCADE_RADII };
+        let radii = if low { [34.0, 230.0, CASCADE_RADII[2], CASCADE_RADII[3]] } else if sim.on_moon { [110.0, 620.0, CASCADE_RADII[2], CASCADE_RADII[3]] } else { CASCADE_RADII };
 
         if !active {
             self.leaf = None;
@@ -275,7 +282,7 @@ impl ShadowCascades {
             self.ubo_data[48] = 0.0;
             self.ubo_data[49] = 1.0 / (self.size as f32);
             self.ubo_data[50] = radii[0] as f32;
-            self.ubo_data[51] = radii[2] as f32;
+            self.ubo_data[51] = 0.0;
             self.ubo_data[52] = radii[0] as f32;
             self.ubo_data[53] = radii[1] as f32;
             self.ubo_data[54] = radii[2] as f32;
@@ -326,8 +333,8 @@ impl ShadowCascades {
 
         for c in 0..CASCADE_COUNT {
             // Skip distant C2 (10 km) shadow pass cleanly on Fast quality (`uShadowRadii.z = 0.0` disables C2 in shader!)
-            if c == 2 && !use_c2 {
-                self.initialized[2] = false;
+            if c == 2 && !use_c2 || c == WOODS && !woods {
+                self.initialized[c] = false;
                 continue;
             }
             let r = radii[c];
@@ -346,6 +353,7 @@ impl ShadowCascades {
             let should_update = match c {
                 0 => moving_craft || sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
                 1 => sun_changed || moved_dist > 60.0 || (self.frame % 5) == 2,
+                WOODS => sun_changed || moved_dist > 120.0 || (self.frame % 10) == 4,
                 _ => sun_changed || moved_dist > 280.0 || (self.frame % 12) == 7,
             };
 
@@ -464,7 +472,7 @@ impl ShadowCascades {
                     }
 
                     // 2. Cast shadows from Tier-0 Hero Buildings (C0) + Long-Range Iconic Landmarks (C0 & C1)!
-                    if c <= 1 {
+                    if c != 2 {
                         gl.use_program(Some(&self.hero_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
                         if c == 0 {
@@ -486,7 +494,7 @@ impl ShadowCascades {
                     }
                     let near_trees = scatter.total_tree_count() > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;
-                    if c <= 1 && (has_near_bldgs || (near_trees && (c == 0 || quality >= 1))) {
+                    if c != 2 && (has_near_bldgs || (near_trees && (c == 0 || quality >= 1))) {
                         gl.use_program(Some(&self.inst_prog));
                         gl.uniform_matrix4fv_with_f32_array(self.u_inst_vp.as_ref(), false, &l_vp_draw.0);
 
@@ -510,11 +518,13 @@ impl ShadowCascades {
                             let reach = GpuScatterSystem::max_scatter_dist(self.size < 1024, quality) as f32 * scatter.tree_reach;
                             let (near_in, near_out) = GpuScatterSystem::near_lod_dist(self.size < 1024, quality);
                             // Leaves are finer than the second map can hold: outlines do, but for what only the first one shows
-                            let outlines = if c == 1 { near_in - 10.0 } else { near_out };
-                            let [u_vp, u_reach, u_band, u_solid, u_wind, u_leaf] = &self.u_tree;
+                            let outlines = if c != 0 { near_in - 10.0 } else { near_out };
+                            let [u_vp, u_reach, u_band, u_solid, u_wind, u_leaf, u_end] = &self.u_tree;
                             gl.use_program(Some(&self.tree_prog));
                             gl.uniform_matrix4fv_with_f32_array(u_vp.as_ref(), false, &l_vp_draw.0);
                             gl.uniform1f(u_reach.as_ref(), reach);
+                            let end = if c == WOODS { WOODS_END } else { [1e8, 2e8] };
+                            gl.uniform2f(u_end.as_ref(), end[0], end[1]);
                             // Only the finest map is read where leaves have their own
                             let at = self.leaf.as_ref().filter(|_| c == 0).map_or([0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 9.0], |l| { let a = l.axes(sim.origin); std::array::from_fn(|k| a[k]) });
                             gl.uniform4fv_with_f32_array(u_leaf.as_ref(), &at);
@@ -535,7 +545,7 @@ impl ShadowCascades {
                             }
                             gl.uniform2f(u_band.as_ref(), 0.0, near_out);
                             gl.uniform1f(u_solid.as_ref(), scatter.close_trees.is_empty() as u8 as f32);
-                            for t in scatter.trees.iter().filter(|t| t.inst_count > 0 && (c == 0 || near_in > 280.0)) {
+                            for t in scatter.trees.iter().filter(|t| t.inst_count > 0 && (c == 0 || c == 1 && near_in > 280.0)) {
                                 gl.bind_vertex_array(Some(&t.vao));
                                 gl.draw_elements_instanced_with_i32(GL::TRIANGLES, t.index_count, GL::UNSIGNED_SHORT, 0, t.inst_count);
                                 draw_calls += 1;
@@ -577,7 +587,8 @@ impl ShadowCascades {
             let l_view = Mat4::view_from_basis(light_eye_rel, self.saved_l_right[c], self.saved_l_up[c], s_fwd);
             // Always use [-1, 1] ortho * shadow_bias -> exact [0, 1] UV & depth in BOTH Reversed-Z and Forward-Z!
             let l_tex_vp = bias.mul(Mat4::ortho(r, r, 0.0, z_half * 2.0, false)).mul(l_view);
-            self.ubo_data[c * 16..(c + 1) * 16].copy_from_slice(&l_tex_vp.0);
+            let at = if c == WOODS { 72 } else { c * 16 };
+            self.ubo_data[at..at + 16].copy_from_slice(&l_tex_vp.0);
         }
 
         // Restore GL state cleanly
@@ -590,7 +601,7 @@ impl ShadowCascades {
         self.ubo_data[48] = 1.0;
         self.ubo_data[49] = 1.0 / (self.size as f32);
         self.ubo_data[50] = radii[0] as f32;
-        self.ubo_data[51] = r2_eff;
+        self.ubo_data[51] = if woods { radii[WOODS] as f32 } else { 0.0 };
         self.ubo_data[52] = radii[0] as f32;
         self.ubo_data[53] = radii[1] as f32;
         self.ubo_data[54] = r2_eff;

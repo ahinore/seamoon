@@ -4,6 +4,8 @@ mod atmosphere;
 mod dust;
 mod falls;
 mod gpu_river;
+mod gpu_stars;
+mod gpu_tread;
 mod finds;
 mod gl_utils;
 mod gpu_items;
@@ -310,6 +312,8 @@ impl SeamoonEngine {
 
     /// Rivers, falls and beaches without the water worked out around the eye, to compare and for weak cards.
     pub fn simple_rivers(&mut self) { self.renderer.simple_rivers(); }
+    /// The scattered stars of old instead of the Milky Way.
+    pub fn simple_stars(&mut self) { self.renderer.stars.off = true; }
 
     /// Trees as they were before they grew, to compare.
     pub fn without_splats(&mut self) { self.renderer.without_splats(); }

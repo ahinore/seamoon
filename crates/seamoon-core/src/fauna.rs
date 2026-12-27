@@ -216,7 +216,7 @@ impl Band {
             b = Biome::Kelp;
         }
         // Snow on mountains far from the poles is for ibexes, not for penguins
-        if b == Biome::IceCap && home.y.abs() < 0.80 {
+        if b == Biome::IceCap && (home.y.abs() < 0.80 || s.h > 160.0) {
             b = Biome::Alpine;
         }
         if r(2) > crowd(b, big) || land.built(home) || s.slope > 0.6 || s.h > 0.0 && crate::rivers::running(home) {

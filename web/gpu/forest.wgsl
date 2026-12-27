@@ -149,7 +149,7 @@ fn cull(@builtin(global_invocation_id) id: vec3u) {
   // Grass moves and hides itself: fewer and larger ones do
   let big = max(1.0, F.zenith.w * select(1.0, 1.5, p.model >= LOW && p.model < SHRUBS) * d / (size * f));
   let all = max(select(u32(f32(m.count) * p.share), m.count, p.model >= SHRUBS), 1u);
-  let n = clamp(u32(ceil(f32(all) / (big * big))), min(all, 40u), all);
+  let n = clamp(u32(ceil(f32(all) / (big * big))), min(all, max(40u, all / 190u)), all);
   let scale = min(sqrt(f32(all) / f32(n)), 14.0);
   let pages = (n + PAGE - 1u) / PAGE;
   let at = atomicAdd(&args.x, pages);
@@ -312,9 +312,10 @@ fn needles(u: f32, w: f32, comb: f32) -> f32 {
   return fourfold(max(exp(-0.5 * d * d), exp(-0.5 * rib * rib)));
 }
 
-// `veil`: 0 a plain ellipse, 1 a Gaussian that draws lots for every pixel, 3 four of them, 2 a leaf.
+// `veil`: 0 a plain ellipse, 1 a Gaussian that draws lots for every pixel, 3 four of them, 2 a leaf, 4 one of a solid thing.
 // `lot`: the splat's place in its sequence, `far`: where it ends, of d^2 / 2.
-struct Shape { m: Mark, inv: vec3f, det: f32, leaf: bool, dome: f32, comb: f32, stay: f32, lo: vec2i, hi: vec2i, veil: u32, lot: f32, dense: f32, far: f32 };
+// `melt`: how far apart in nearness splats of a solid thing still flow into each other, `edge`: seen from the side, 0..1.
+struct Shape { m: Mark, inv: vec3f, det: f32, leaf: bool, dome: f32, comb: f32, stay: f32, lo: vec2i, hi: vec2i, veil: u32, lot: f32, dense: f32, far: f32, melt: f32, edge: f32 };
 
 // Pixels of a row that an ellipse covers: thin slanted ones leave most of their box empty
 fn rowOf(h: Shape, y: i32) -> vec2i {
@@ -326,20 +327,35 @@ fn rowOf(h: Shape, y: i32) -> vec2i {
   return vec2i(max(i32(ceil(mid - half_)), h.lo.x), min(i32(floor(mid + half_)), h.hi.x));
 }
 // Leaves, grass, petals, what has fallen and thin sea plants; wood, stone and coral stay solid
+// Rock, wood and coral close by: every pixel is drawn, so that nothing shines through, but which of the splats that overlap
+// there has it is drawn by lot, each as likely as its Gaussian weighs (the smallest of exponential numbers wins, and nearness
+// does the comparing). Over the frames their colours and slopes flow into each other, and no rim is left to be seen.
+const MELT = 1.5;
+fn melts(p: Plant, s: Splat, m: Mark) -> bool {
+  return F.wasEye.w > 0.0 && p.model >= THINGS && s.kind != 3u && dot(m.a, m.a) + dot(m.b, m.b) > 3.0;
+}
+fn setBack(r2: f32, lot: f32, edge: f32) -> f32 {
+  return min(-log(max(lot, 1e-3)) * exp(min(1.7 * r2, 4.0)), 5.0) + 2.5 * edge;
+}
+// Beyond the ellipse the splat thins out: only what lies in front of something else shows it, as a soft outline
+fn frays(r2: f32, lot: f32) -> bool { return r2 > 1.0 && fract(lot * 7.0 + 0.37) >= 1.0 - (sqrt(r2) - 1.0) / (MELT - 1.0); }
+
 fn isSoft(p: Plant, s: Splat) -> bool { return F.wasEye.w > 0.0 && select(s.kind != 0u, s.kind == 3u, p.model >= THINGS); }
 
 // The ellipse as a matrix, a third of a pixel fatter so that thin ones keep a trace
-fn shapeOf(p: Plant, m: Mark, s: Splat, scale: f32, stay: f32, size: vec2i) -> Shape {
+fn shapeOf(p: Plant, m: Mark, s: Splat, scale: f32, stay: f32, size: vec2i, id: u32, edge: f32) -> Shape {
   let xx = m.a.x * m.a.x + m.b.x * m.b.x + 0.11;
   let yy = m.a.y * m.a.y + m.b.y * m.b.y + 0.11;
   let xy = m.a.x * m.a.y + m.b.x * m.b.y;
-  let r = min(vec2f(sqrt(xx), sqrt(yy)), vec2f(400.0));
   let det = m.a.x * m.b.y - m.a.y * m.b.x;
+  let melt = abs(det) > 0.5 && melts(p, s, m);
+  let wide = select(1.0, MELT, melt);
+  let r = min(vec2f(sqrt(xx), sqrt(yy)) * wide, vec2f(400.0));
   // Close by a leaf has its pointed shape
   let leaf = s.kind == 1u && scale < 1.5 && abs(det) > 6.0 && p.model < THINGS;
   // Splats of stone and coral bulge, and where two meet their pixels mix: no scales
   let dome = select(0.0, m.z * m.z * s.short * p.at.w * scale, p.model >= THINGS && s.kind != 3u);
-  return Shape(m, vec3f(yy, xx, -xy) / (xx * yy - xy * xy), det, leaf, dome, combOf(p, m), stay, max(vec2i(ceil(m.c - r - 0.5)), vec2i(0)), min(vec2i(floor(m.c + r - 0.5)), size - 1), 0u, 0.0, 1.0, 1.0);
+  return Shape(m, vec3f(yy, xx, -xy) / (xx * yy - xy * xy), det, leaf, dome, combOf(p, m), stay, max(vec2i(ceil(m.c - r - 0.5)), vec2i(0)), min(vec2i(floor(m.c + r - 0.5)), size - 1), select(0u, 4u, melt), select(0.0, chanceOf(id), melt), 1.0, wide * wide, dome * 0.40, edge);
 }
 
 fn softShape(p: Plant, m: Mark, s: Splat, scale: f32, stay: f32, size: vec2i, id: u32) -> Shape {
@@ -392,7 +408,11 @@ fn dab(h: Shape, x: i32, y: i32, number: u32, wide: i32) {
     else if (h.leaf && F.wasEye.w == 0.0 && !inLeaf(u, w, h.comb)) { return; }
     let most = select(1.0, 1.5, h.veil != 0u);
     z += clamp(u, -most, most) * m.za + clamp(w, -most, most) * m.zb;
-    if (h.dome > 0.0) { z -= h.dome * (0.55 * (u * u + w * w) + 0.45 * fract(dither(x, y) + f32(number & 1023u) * 0.6180339)); }
+    if (h.veil == 4u) {
+      let r2 = u * u + w * w;
+      if (frays(r2, lot)) { return; }
+      z -= h.melt * setBack(r2, lot, h.edge);
+    } else if (h.dome > 0.0) { z -= h.dome * (0.55 * (u * u + w * w) + 0.45 * fract(dither(x, y) + f32(number & 1023u) * 0.6180339)); }
   }
   atomicStoreMax(&pixels[y * wide + x], vec2u(number, bitcast<u32>(max(z, 1e-6))));
 }
@@ -414,10 +434,11 @@ fn raster(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) i:
   let m = mark(q, ax);
   let size = vec2i(F.size.xy);
   if (!m.ok) { return; }
+  let away = dot(turned(p, s.n), normalize(q - F.eye.xyz));
   // The far side of a closed body
-  if (thing && (p.code & 0x8000u) != 0u && dot(turned(p, s.n), q - F.eye.xyz) > 0.15 * distance(q, F.eye.xyz)) { return; }
+  if (thing && (p.code & 0x8000u) != 0u && away > select(0.15, 0.04, F.wasEye.w > 0.0)) { return; }
   var h: Shape;
-  if (isSoft(p, s)) { h = softShape(p, m, s, item.scale, stays(p), size, item.first + i + item.plant * 7919u); } else { h = shapeOf(p, m, s, item.scale, stays(p), size); }
+  if (isSoft(p, s)) { h = softShape(p, m, s, item.scale, stays(p), size, item.first + i + item.plant * 7919u); } else { h = shapeOf(p, m, s, item.scale, stays(p), size, item.first + i + item.plant * 7919u, 1.0 - smoothstep(0.05, 0.35, abs(away))); }
   if (any(h.lo > h.hi)) { return; }
   let number = wid.x * PAGE + i + 1u;
   let span = h.hi - h.lo + 1;
@@ -469,7 +490,8 @@ fn capLarge() { atomicMin(&largeDraw.count, LARGE); }
 
 @group(1) @binding(1) var<storage, read> largeOnes: array<u32>;
 
-struct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) number: u32, @location(2) @interpolate(flat) leaf: u32, @location(3) @interpolate(flat) comb: f32, @location(4) @interpolate(flat) veil: u32, @location(5) @interpolate(flat) lot: f32 };
+struct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) number: u32, @location(2) @interpolate(flat) leaf: u32, @location(3) @interpolate(flat) comb: f32, @location(4) @interpolate(flat) veil: u32, @location(5) @interpolate(flat) lot: f32, @location(6) @interpolate(flat) melt: vec2f };
+struct Filled { @location(0) number: u32, @builtin(frag_depth) deep: f32 };
 
 const NEAR = 0.2;
 
@@ -479,12 +501,14 @@ fn cornerOf(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> C
   let item = items[(number - 1u) / PAGE];
   let p = plants[item.plant];
   let s = unpackSplat(splats[item.first + (number - 1u) % PAGE]);
-  let m = mark(place(p, s, item.scale), axesOf(p, s, item.scale));
+  let q = place(p, s, item.scale);
+  let m = mark(q, axesOf(p, s, item.scale));
+  let melt = melts(p, s, m);
   var uv = vec2f(f32(v & 1u), f32(v >> 1u)) * 2.0 - 1.0;
   let leaf = s.kind == 1u && item.scale < 1.5 && p.model < THINGS;
   let soft = isSoft(p, s);
   // As far as 2 in 100 are left
-  if (soft) { uv *= select(1.63, 1.2, leaf); }
+  if (soft) { uv *= select(1.63, 1.2, leaf); } else if (melt) { uv *= MELT; }
   // Seen from the side it stays as wide as a pixel
   var b = m.b;
   let along = normalize(m.a + vec2f(1e-5, 0.0));
@@ -499,20 +523,27 @@ fn cornerOf(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> C
   o.number = number;
   o.comb = combOf(p, m);
   o.leaf = u32(leaf);
-  o.veil = select(0u, select(1u, 2u, leaf), soft);
+  o.veil = select(select(0u, 4u, melt), select(1u, 2u, leaf), soft);
+  o.melt = vec2f(m.z * m.z * s.short * p.at.w * item.scale * 0.40 * NEAR, 1.0 - smoothstep(0.05, 0.35, abs(dot(turned(p, s.n), normalize(q - F.eye.xyz)))));
   o.lot = chanceOf(item.first + (number - 1u) % PAGE + item.plant * 7919u);
   return o;
 }
 
 @fragment
-fn fill(c: Corner) -> @location(0) u32 {
+fn fill(c: Corner) -> Filled {
+  if (c.veil == 4u) {
+    let r2 = dot(c.uv, c.uv);
+    let lot = fract(dither(i32(c.at.x), i32(c.at.y)) + c.lot);
+    if (r2 > MELT * MELT || frays(r2, lot)) { discard; }
+    return Filled(c.number, max(c.at.z - c.melt.x * setBack(r2, lot, c.melt.y), 1e-7));
+  }
   if (c.veil != 0u) {
     let a = select(fourfold(OPACITY * exp(-0.5 * dot(c.uv, c.uv) / (SIGMA4 * SIGMA4))), leafVeil(c.uv.x, c.uv.y) * needles(c.uv.x, c.uv.y, c.comb), c.veil == 2u);
     if (fract(dither(i32(c.at.x), i32(c.at.y)) + c.lot) >= a) { discard; }
-    return c.number;
+    return Filled(c.number, c.at.z);
   }
   if (dot(c.uv, c.uv) > 1.0 || (c.leaf == 1u && !inLeaf(c.uv.x, c.uv.y, c.comb))) { discard; }
-  return c.number;
+  return Filled(c.number, c.at.z);
 }
 
 // ---- what every pixel shows
@@ -614,7 +645,7 @@ fn tell(@builtin(position) at: vec4f) -> Told {
   let deep = textureLoad(largeDepth, id, 0) / NEAR;
   if (deep > bitcast<f32>(hit.y)) { hit = vec2u(textureLoad(largeSeen, id, 0).x, bitcast<u32>(deep)); }
   if (hit.y == 0u) { discard; }
-  let near = bitcast<f32>(hit.y);
+  var near = bitcast<f32>(hit.y);
   let item = items[(hit.x - 1u) / PAGE];
   let p = plants[item.plant];
   let s = unpackSplat(splats[item.first + (hit.x - 1u) % PAGE]);
@@ -623,6 +654,14 @@ fn tell(@builtin(position) at: vec4f) -> Told {
   let ray = F.ahead.xyz + F.right.xyz * x.x + F.up.xyz * x.y;
   if (dot(n, ray) > 0.0) { n = -n; }
   if (p.model >= THINGS) {
+    let melt = F.wasEye.w > 0.0 && s.kind != 3u;
+    if (melt) {
+      // Where the ray meets the splat, without what the lot has taken off
+      let q = place(p, s, item.scale);
+      let down = dot(n, ray);
+      let t = dot(q - F.eye.xyz, n) / min(down, -1e-4);
+      if (down < -0.12 * length(ray) && abs(t * near - 1.0) < 0.08) { near = 1.0 / t; }
+    }
     let point = F.eye.xyz + ray / near;
     let v = point - place(p, s, item.scale);
     let up = p.grow.xyz;
@@ -640,7 +679,7 @@ fn tell(@builtin(position) at: vec4f) -> Told {
     o.faces = vec4f(fold(turned(p, g.n)), f32(made | (s.kind << 4u)) / 255.0, clamp(s.p.y, 0.0, 1.0));
     o.more = vec4f(0.0);
     // The last bit tells Gaussians from what is solid, for the gathering of the frames
-    o.nearness = -bitcast<f32>((hit.y & 0xfffffffeu) | u32(s.kind == 3u));
+    o.nearness = -bitcast<f32>((bitcast<u32>(near) & 0xfffffffeu) | u32(s.kind == 3u || melt));
     return o;
   }
   let low = p.model >= LOW;

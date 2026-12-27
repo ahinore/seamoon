@@ -26,6 +26,8 @@ pub struct Nature {
     site: Option<(DVec3, Site, Biome)>,
     clock: f64,
     pub wish: Wish,
+    /// Water that the menu adds to the weather or takes from it, g/kg.
+    wished: f64,
     /// Eased strengths: rain, snow, sand, mist.
     now: [f64; 4],
     fine: [f64; 6],
@@ -47,6 +49,7 @@ impl Nature {
             site: None,
             clock: 0.0,
             wish: Wish::Auto,
+            wished: 0.0,
             now: [0.0; 4],
             fine: [0.0; 6],
             mist: [0.0; 4],
@@ -67,6 +70,8 @@ impl Nature {
     pub fn update(&mut self, sim: &FlightSim, sun_h: f64, under_roof: bool) {
         let dt = (sim.sim_time - self.clock).clamp(0.0, 0.5);
         self.clock = sim.sim_time;
+        let wished = match self.wish { Wish::Rain | Wish::Snow => 0.70, Wish::Clear => -0.60, _ => 0.0 };
+        self.wished += (wished - self.wished) * (dt * 0.6).min(1.0);
         if sim.on_moon || sim.altitude_m > 60_000.0 {
             self.mist[3] = 0.0;
             self.sky = [0.0; 4];
@@ -97,7 +102,8 @@ impl Nature {
             Wish::Sand => sand = 1.0,
             Wish::Mist => fog = 1.0,
             Wish::Auto => {
-                snow = bad.max(if b == Biome::IceCap { 0.25 } else { 0.0 }) * cold;
+                // Over the ice a little of it falls from thinner clouds, too
+                snow = bad.max(if b == Biome::IceCap { 0.25 * smoothstep(0.46, 0.53, seamoon_core::wind::systems(d, sim.sim_time)) } else { 0.0 }) * cold;
                 if matches!(b, Biome::Dunes | Biome::SaltPan) {
                     sand = bad;
                 } else if !dry {
@@ -139,7 +145,8 @@ impl Nature {
         let mix = |a: [f64; 3], b: [f64; 3], t: f64| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
         // Water drops are grey, sand is ochre
         let c = mix([0.50, 0.55, 0.60], [0.62, 0.42, 0.22], sand / (sand + rain + snow + fog + 1e-6));
-        let density = rain * 0.85 + snow * 1.6 + sand * 7.0 + fog * 2.4;
+        // From high up it is only one patch of the land
+        let density = (1.0 - smoothstep(6_000.0, 25_000.0, sim.altitude_m)) * (rain * 0.85 + snow * 1.6 + sand * 7.0 + fog * 2.4);
         self.mist = [c[0] as f32 * (0.010 + day), c[1] as f32 * (0.013 + day), c[2] as f32 * (0.020 + day), if wet { 0.0 } else { density as f32 }];
         let flash = {
             let k = (sim.sim_time * 0.13).floor();
@@ -160,10 +167,10 @@ impl Nature {
         self.site.as_ref().map(|s| s.2)
     }
 
-    /// How much more water than usual is in the air around the eye, g/kg.
+    /// Water that the menu adds to the weather or takes from it, g/kg. The weather itself has its own place on the globe
+    /// (`wind::systems`), wherever the eye is.
     pub fn damp(&self) -> f64 {
-        let [rain, snow, _, fog] = self.now;
-        0.85 * rain.max(snow) + 0.10 * fog - if matches!(self.wish, Wish::Clear) { 0.25 } else { 0.0 }
+        self.wished
     }
 
     /// Rain, snow, sand and mist, 0..1.

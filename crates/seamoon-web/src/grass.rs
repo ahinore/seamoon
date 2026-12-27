@@ -191,7 +191,7 @@ impl GpuGrassField {
                     continue;
                 }
                 let d = anchor_pt.add(self.anchor_east.scale(wx)).add(self.anchor_north.scale(wz)).normalize();
-                if *self.wet.entry((ix, iz)).or_insert_with(|| seamoon_core::rivers::running(d) || towns.built(d)) {
+                if *self.wet.entry((ix, iz)).or_insert_with(|| seamoon_core::rivers::washed(d) || towns.built(d)) {
                     continue;
                 }
                 let mut h = mix(&|c| c.h);
@@ -499,7 +499,7 @@ impl GpuGrassField {
                             cell.biome = Some(s.biome());
                             cell.wood = s.forest as f32;
                             cell.river = s.river as f32;
-                            cell.cover = ((1.0 - smoothstep(0.38, 0.60, slope)) * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 }) * (1.0 - smoothstep(0.1, 0.2, s.canyon)) * (1.0 - smoothstep(snow - 230.0, snow - 60.0, h))) as f32;
+                            cell.cover = ((1.0 - smoothstep(0.38, 0.60, slope)) * (1.0 - smoothstep(0.05, 0.16, s.river) * if wet_feet(s.biome()) { 0.35 } else { 1.0 }) * (1.0 - smoothstep(0.1, 0.2, s.canyon)) * (1.0 - smoothstep(0.1, 0.5, seamoon_core::rivers::gravel(d))) * (1.0 - smoothstep(snow - 230.0, snow - 60.0, h))) as f32;
                         }
                     }
                     if self.eco_grid[idx].known & 2 != 0 {
@@ -511,14 +511,7 @@ impl GpuGrassField {
                         continue;
                     }
                     let d = dirs[idx];
-                    let lat_rad = d.y.clamp(-1.0, 1.0).asin();
-                    let abs_lat = lat_rad.abs() / (std::f64::consts::PI * 0.5);
-
-                    let temp = abs_lat.powf(1.35) * (3400.0 / 3000.0) + (h / 6000.0) * 0.55 - moist * 0.06;
-                    let snow_h = 3400.0 - temp * 3000.0;
-                    let lat_t = smoothstep(0.55, 0.92, abs_lat);
-                    let shader_snow_line = 2750.0 * (1.0 - lat_t) + 320.0 * lat_t;
-                    if h > (snow_h - 240.0).min(shader_snow_line - 240.0) {
+                    if h > seamoon_core::terrain::snow_line(d.y, h, moist) - 240.0 {
                         continue;
                     }
 
@@ -530,7 +523,7 @@ impl GpuGrassField {
                     }
 
                     let tf = terrain_features(d.x, d.y, d.z, h, slope, moist);
-                    if tf.river > 0.14 || tf.canyon > 0.18 || towns.built(d) {
+                    if tf.river > 0.14 || seamoon_core::rivers::gravel(d) > 0.2 || tf.canyon > 0.18 || towns.built(d) {
                         continue;
                     }
 

@@ -54,6 +54,13 @@ const DRY_BUSH: &[[f64; 3]] = &[[1.5, 1.05, 0.9], [1.7, 1.15, 1.2], [1.2, 0.95, 
 const SAND_ROCK: &[[f64; 3]] = &[[1.55, 1.05, 0.72], [1.40, 0.90, 0.62]];
 const LAVA_ROCK: &[[f64; 3]] = &[[0.36, 0.33, 0.33], [0.55, 0.36, 0.30]];
 
+/// What lies on the gravel beside a river: near things, and large ones.
+const BANK: [&[Rule]; 2] = [
+    &[hued(Flora::Pebbles, 0.50, [0.35, 1.5], 3, 1.9, SHINGLE), hued(Flora::Boulder, 0.10, [0.35, 1.1], 2, 1.6, SHINGLE), one(Flora::Driftwood, 0.022, [1.0, 3.4]), clump(Flora::BeachGrass, 0.030, [0.4, 0.8], 3, 1.2), hued(Flora::Bush, 0.018, [0.5, 1.1], 1, 0.0, BUSHES)],
+    &[hued(Flora::Boulder, 0.16, [1.0, 3.6], 1, 0.0, SHINGLE), one(Flora::Driftwood, 0.02, [3.0, 6.0])],
+];
+const SNOWY: [&[Rule]; 2] = [&[one(Flora::Boulder, 0.07, [1.2, 6.0])], &[one(Flora::Boulder, 0.022, [0.5, 1.3])]];
+
 fn small(b: Biome) -> &'static [Rule] {
     use Flora::*;
     match b {
@@ -254,12 +261,16 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
         // Jitter the choice of country too, or its borders would show as squares
         let c = |v: usize, q: f64| (((v as f64 + 0.5 + (q - 0.5) * fine as f64 / coarse as f64 * 0.9) / fine as f64 * coarse as f64).max(0.0) as usize).min(coarse - 1);
         let (biome, s) = &sites[c(j, r(1)) * coarse + c(i, r(0))];
-        if s.river > 0.2 && *biome != Biome::Marsh || s.canyon > 0.5 {
+        let d = sample(key, i as f64 + 0.1 + 0.8 * r(3), j as f64 + 0.1 + 0.8 * r(4), fine as f64);
+        let bar = crate::rivers::gravel(d) > 0.15 + 0.5 * r(6);
+        if !bar && s.river > 0.2 && *biome != Biome::Marsh || s.canyon > 0.5 {
             continue;
         }
         let mut roll = r(2);
-        let Some(rule) = (if big { large(*biome) } else { small(*biome) }).iter().find(|q| { roll -= q.share; roll < 0.0 }) else { continue };
-        let d = sample(key, i as f64 + 0.1 + 0.8 * r(3), j as f64 + 0.1 + 0.8 * r(4), fine as f64);
+        // Stones look out of the snow of the mountains, no blocks of ice
+        let snowy = *biome == Biome::IceCap && s.h > 160.0;
+        let list = if bar { BANK[big as usize] } else { match (snowy, big) { (true, true) => SNOWY[0], (true, false) => SNOWY[1], (_, true) => large(*biome), _ => small(*biome) } };
+        let Some(rule) = list.iter().find(|q| { roll -= q.share; roll < 0.0 }) else { continue };
         if wonder && crate::wonders::cover(d).is_some_and(|c| c.0 > 0.1) {
             continue;
         }
@@ -277,7 +288,7 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
                 continue;
             }
         }
-        place(&mut out, rule, d, *biome, east, north, &r, land);
+        place(&mut out, rule, d, if snowy || bar { Biome::Alpine } else { *biome }, east, north, &r, land);
     }
     extras(&mut out, &sites, coarse, land);
     out
@@ -294,6 +305,9 @@ fn place(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, east: DVec3, north: D
     let (gx, gz) = ((height(d.add(east.scale(step)).normalize()) - raw) / 3.0, (height(d.add(north.scale(step)).normalize()) - raw) / 3.0);
     let steep = gx.hypot(gz);
     if steep > if matches!(rule.kind, Flora::Boulder | Flora::Pebbles | Flora::SeaRock | Flora::Bommie | Flora::Skerry | Flora::Basalt) { 0.9 } else { 0.55 } {
+        if !wet && steep < 1.7 && !matches!(b, Biome::IceCap | Biome::Dunes | Biome::SaltPan) {
+            crop_out(out, rule, d, raw, b, [gx, gz], east, north, r, land);
+        }
         return;
     }
     let (n, spread) = rule.clump;
@@ -302,7 +316,7 @@ fn place(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, east: DVec3, north: D
         let (a, dist) = (q(0) * std::f64::consts::TAU, if n > 1 { spread * q(1).sqrt() } else { 0.0 });
         let (dx, dz) = (a.cos() * dist, a.sin() * dist);
         let p = d.add(east.scale(dx / R_EARTH)).add(north.scale(dz / R_EARTH)).normalize();
-        let natural = if spread > 4.0 { height(p) } else { raw + gx * dx + gz * dz };
+        let natural = if spread > 4.0 || raw > 700.0 { height(p) } else { raw + gx * dx + gz * dz };
         let mut size = rule.size[0] + (rule.size[1] - rule.size[0]) * q(2) * q(3).max(0.35);
         let (h, kerb) = if wet { (natural, f64::MAX) } else { land.shaped(p, natural) };
         if kerb < size.min(8.0) * 0.6 + 0.8 {
@@ -331,6 +345,36 @@ fn place(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, east: DVec3, north: D
             if let Some(w) = girth(rule.kind) {
                 out.solids.push((p.scale(R_EARTH + h).sub(out.center), size * w));
             }
+        }
+    }
+}
+
+/// Where it is too steep for a plant the rock comes through: ribs of it deep in the ground, and pieces that have come off.
+#[allow(clippy::too_many_arguments)]
+fn crop_out(out: &mut Patch, rule: &Rule, d: DVec3, raw: f64, b: Biome, grad: [f64; 2], east: DVec3, north: DVec3, r: &dyn Fn(i32) -> f64, land: &dyn Land) {
+    let big = rule.size[1] > 3.0;
+    let hues: &[[f64; 3]] = match b {
+        Biome::Savanna | Biome::Badlands => SAND_ROCK,
+        Biome::Volcanic => LAVA_ROCK,
+        _ => &[[1.0, 1.0, 1.0], [0.82, 0.86, 0.90], [1.12, 1.04, 0.92]],
+    };
+    for m in 0..if big { 2 } else { 3 } {
+        let q = |k: i32| r(60 + m * 8 + k);
+        let (a, far) = (q(0) * std::f64::consts::TAU, if big { 6.0 } else { 2.2 } * q(1).sqrt());
+        let (dx, dz) = (a.cos() * far, a.sin() * far);
+        let p = d.add(east.scale(dx / R_EARTH)).add(north.scale(dz / R_EARTH)).normalize();
+        let natural = if big || raw > 700.0 { height(p) } else { raw + grad[0] * dx + grad[1] * dz };
+        let (h, kerb) = land.shaped(p, natural);
+        let rib = big || q(2) < 0.45;
+        let size = if big { 1.6 + 3.6 * q(3) * q(4) } else if rib { 0.5 + 1.1 * q(3) * q(4) } else { 0.6 + 1.0 * q(3) };
+        if kerb < size * 0.6 + 0.8 {
+            continue;
+        }
+        // Deep enough that its lower side does not hang over the slope
+        let sink = if rib { size * (0.16 + 0.20 * grad[0].hypot(grad[1])) } else { size * 0.03 };
+        push(out, if rib { Flora::Boulder } else { Flora::Pebbles }, p, h - sink, size, q(5) * std::f64::consts::TAU, hue(hues, q(6), q(7)), q(3), grad, east, north);
+        if size > 1.4 {
+            out.solids.push((p.scale(R_EARTH + h).sub(out.center), size * 0.52));
         }
     }
 }

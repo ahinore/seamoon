@@ -47,7 +47,7 @@ pub struct WalkerState {
     pub stride: f64,
     pub swing: f64,
     pub cam_dist: f64,
-    on_bridge: bool,
+    pub(crate) on_bridge: bool,
     jump_held: bool,
 }
 
