@@ -30,6 +30,14 @@ const G: f64 = 9.81;
 fn fetch(wind: f64) -> f64 {
     (22_500.0 * wind * wind / G).min(150_000.0)
 }
+/// In a gale the great waves are higher and steeper than the law has them: seen on a screen those look tame.
+fn wild(wind: f64) -> f64 {
+    1.0 + 1.6 * smoothstep(14.0, 25.0, wind)
+}
+/// Significant height that such a wind raises. As `seaHigh` in the shaders.
+pub fn high(wind: f64) -> f64 {
+    0.0016 * (fetch(wind) / G).sqrt() * wind * wild(wind)
+}
 /// Middle length that decides how a tile's waves feel the bottom. As in the shaders.
 const FEELS_M: [f64; CASCADES] = [60.0, 7.0, 1.0];
 
@@ -69,7 +77,7 @@ fn energy(kx: f64, kz: f64, wind: f64) -> f64 {
     let alpha = 1.6e-7 * fetch * wind * wind / G * 5.0 * peak.powi(4) / (G * G) * (1.0 - 0.287 * sharp.ln());
     let sigma = if w <= peak { 0.07 } else { 0.09 };
     let r = (-(w - peak).powi(2) / (2.0 * (sigma * peak).powi(2))).exp();
-    let sea = alpha * G * G / w.powi(5) * (-1.25 * (peak / w).powi(4)).exp() * sharp.powf(r);
+    let sea = alpha * G * G / w.powi(5) * (-1.25 * (peak / w).powi(4)).exp() * sharp.powf(r) * (1.0 + (wild(wind).powi(2) - 1.0) * smoothstep(3.0, 1.6, w / peak));
     let s = if w <= peak { 6.97 * (w / peak).powf(4.06) } else { 9.77 * (w / peak).powf(-2.33 - 1.45 * (wind * peak / G - 1.17)) };
     // Swell from a storm far away, 0.7 m high, across the wind
     let (ws, wide) = (TAU / 9.0, 0.07);
@@ -334,11 +342,13 @@ impl Plane {
 }
 
 /// How much waves of tile `c` grow or shrink over `depth` metres of water. As `shoal` in the shaders.
-pub fn shoal(c: usize, depth: f64) -> f64 {
+pub fn shoal(c: usize, depth: f64, wind: f64) -> f64 {
     let d = depth.max(0.0);
     // Shelter of the land
     let open = if c == 0 { 0.45 + 0.55 * smoothstep(5.0, 80.0, d) } else { 0.7 + 0.3 * smoothstep(3.0, 40.0, d) };
-    (open * (1.0 + 0.35 * (-d / (0.10 * FEELS_M[c])).exp())).min(d * 0.15)
+    // The great ones break before they come in
+    let most = if c == 0 { (1.0 + 0.24 * d) / high(wind) } else { 1.0 };
+    (open.min(most) * (1.0 + 0.35 * (-d / (0.10 * FEELS_M[c])).exp())).min(d * 0.15)
 }
 
 #[derive(Clone)]
@@ -361,7 +371,7 @@ pub struct Sea {
 
 /// Seconds until another plane, or the waves of another wind, have taken over.
 const TURN_S: f64 = 6.0;
-const WIND_S: f64 = 12.0;
+const WIND_S: f64 = 9.0;
 
 impl Sea {
     pub fn new(cam: DVec3) -> Self {
@@ -387,7 +397,7 @@ impl Sea {
         // From high up, or after a leap, nobody sees the waves change
         let seen = far < 60_000.0 && up < 6000.0;
         if self.wind_share >= 1.0 || !seen {
-            let wind = wind::speed(d, gale);
+            let wind = wind::over_sea(d, gale);
             if (wind - self.wind).abs() > 0.8 {
                 self.wind_was = self.wind;
                 self.wind = wind.round();
@@ -402,12 +412,18 @@ impl Sea {
         }
     }
 
+    /// Wind of the waves there are now, also while they change.
+    pub fn blows(&self) -> f64 {
+        self.wind_was + (self.wind - self.wind_was) * self.wind_share
+    }
+
     /// Height of the water above mean sea level at `p`, in water `depth` metres deep.
     pub fn lift(&self, p: DVec3, time: f64, depth: f64) -> f64 {
         if self.simple {
             return simple::lift(&simple::trains(self.here), p, time, depth);
         }
-        let grown = [shoal(0, depth), shoal(1, depth)];
+        let blows = self.blows();
+        let grown = [shoal(0, depth, blows), shoal(1, depth, blows)];
         if grown[0] <= 0.0 {
             return 0.0;
         }
@@ -472,11 +488,11 @@ mod tests {
             sea.lift(sea.now.at, f64::from(i) * 0.016, 900.0);
         }
         println!("working out the tiles: {:.2} ms", t.elapsed().as_secs_f64() * 10.0);
-        for wind in [4.0, 8.0, 12.0, 16.0] {
+        for wind in [4.0, 8.0, 12.0, 16.0, 20.0, 25.0] {
             let h = height(wind);
             println!("wind {wind} m/s: waves {h:.2} m");
             // Known growth law for a wind sea, and the swell on top of it
-            let law = 0.0016 * (G * fetch(wind) / (wind * wind)).sqrt() * wind * wind / G;
+            let law = high(wind);
             println!("  law {:.2}", law.hypot(0.7));
             assert!((h / law.hypot(0.7) - 1.0).abs() < 0.15, "{h} against {}", law.hypot(0.7));
             assert!(h > last);

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use seamoon_core::fauna::Fauna;
-use seamoon_core::flight::FlightSim;
+use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::DVec3;
 use seamoon_core::splat_things::THINGS;
 use seamoon_core::moon::R_MOON;
@@ -42,6 +42,7 @@ fn lasting(k: Flora) -> f32 {
         Flora::Boulder | Flora::MoonRock | Flora::MoonSlab | Flora::MoonRubble => 40.0,
         Flora::Bommie | Flora::SeaRock | Flora::SeaStack | Flora::Skerry => 14.0,
         Flora::Kelp => 4.0,
+        Flora::Shingle => 26.0,
         _ => 1.0,
     }
 }
@@ -236,6 +237,12 @@ impl Wild {
         }
         self.gather(gl, sim, view);
 
+        // A mere view from the air frightens nobody. Of people and what they steer the animals are aware
+        self.fauna.threat = match sim.mode {
+            FlightMode::Free | FlightMode::Voyage | FlightMode::Hop => None,
+            FlightMode::Walk => Some((sim.player_pos(), 0.6)),
+            _ => Some((sim.player_pos(), 1.0)),
+        };
         self.fauna.step(sim.cam_abs, sim.origin, sim.agl_m, dt, self.frame, scale, &land);
         if let Some(p) = scatter.parade.as_ref().filter(|p| !p.beasts.is_empty()) {
             let n = p.beasts.len() as u32;
@@ -325,6 +332,10 @@ impl Wild {
             for (i, kind) in p.items.chunks_exact(WILD_STRIDE).zip(&p.kinds) {
                 let q = [i[0] + rel[0], i[1] + rel[1], i[2] + rel[2]];
                 let d2 = (0..3).map(|k| (q[k] - cam[k]).powi(2)).sum::<f32>();
+                // Without splats the stones that the ground itself shows look better than a few corners
+                if *kind == Flora::Shingle && !self.fine {
+                    continue;
+                }
                 let far = reach(*kind, i[3]) * self.reach;
                 if d2 > far * far {
                     continue;

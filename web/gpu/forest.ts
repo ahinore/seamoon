@@ -6,6 +6,8 @@ type Any = any;
 
 const U = { storage: 0x80, copyDst: 0x8, copySrc: 0x4, uniform: 0x40, indirect: 0x100 };
 const MODELS = 128, FRAME = 68, MAP = 1024;
+/** Leaves and grass are Gaussians; `?splat=hard` goes back to ellipses with an edge. */
+export const SOFT = new URLSearchParams(globalThis.location?.search ?? '').get('splat') !== 'hard';
 export const FEATURE = 'atomic-vec2u-min-max', BUFFERS = 10;
 
 /** Pipelines: made once for a card, while the simulator rehearses. */
@@ -36,7 +38,7 @@ export class Forest {
   private models: Any; private table = new ArrayBuffer(MODELS * 16);
   private sway: Any = null; private plants: Any = null; private frame: Any; private args: Any; private items: Any; private largeArgs: Any; private large: Any;
   private sunArgs: Any; private sunItems: Any; private map: Any;
-  private big: Any = null; private groups: Any = null; private counts = [0, 0]; private gap = 2048; private fresh = true;
+  private big: Any = null; private groups: Any = null; private counts = [0, 0]; private gap = 2048; private fresh = true; private frames = 0;
   /** Splats drawn in the frame before the last. */
   drawn = 0; private back: Any;
 
@@ -152,6 +154,8 @@ export class Forest {
     if (this.fresh) data[23] = 0;
     new Uint32Array(data.buffer).set([w, h, tall, low], 64);
     data[47] = this.gap;
+    this.frames = (this.frames + 1) % 1024;
+    data[31] = SOFT ? this.frames + 1 : 0;
     q.writeBuffer(this.frame, 0, data);
     q.writeBuffer(this.args, 0, new Uint32Array([0, 1, 1, 0]));
     q.writeBuffer(this.largeArgs, 0, new Uint32Array([4, 0, 0, 0]));

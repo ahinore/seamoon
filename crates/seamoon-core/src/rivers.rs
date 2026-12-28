@@ -11,6 +11,8 @@ use crate::tiles::{cube_to_sphere_dir, face_spot};
 
 /// Relief finer than this does not move the water (m).
 const COARSE_M: f64 = 3000.0;
+/// How deep a river cuts through what stands in its way (m).
+const GORGE_M: f64 = 90.0;
 /// Grid that the lie of the country is kept on.
 const LATTICE: u8 = 14;
 
@@ -33,6 +35,8 @@ pub struct Stream {
     pub dig: f64,
     /// The ground is levelled this far beyond the bank (m).
     pub vale: f64,
+    /// Width of the gravel along either bank (m).
+    pub bar: f64,
 }
 
 impl Stream {
@@ -41,10 +45,18 @@ impl Stream {
         (1.0 - smoothstep(self.half * 0.55, self.half * 1.1, self.dist)) * self.hold
     }
 
+    /// Gravel that floods have left in the bed and beside it, 0..1.
+    pub fn gravel(&self) -> f64 {
+        if self.bar < 1.0 {
+            return 0.0;
+        }
+        (1.0 - smoothstep(self.half + self.bar * 0.65, self.half + self.bar, self.dist)) * self.hold
+    }
+
     /// The ground with the river in it, instead of `h`.
     fn shape(&self, h: f64) -> f64 {
         let t = smoothstep(self.half * 1.05, self.half + self.vale, self.dist);
-        let bank = self.level + 1.6 * smoothstep(self.half * 0.85, self.half + 14.0, self.dist);
+        let bank = self.level + 1.6 * smoothstep(self.half * 0.85, self.half + 14.0 + self.bar * 0.8, self.dist);
         let lies = bank + (h - bank) * t - self.dig * (1.0 - smoothstep(self.half * 0.55, self.half * 1.1, self.dist));
         // Out at sea it only digs
         let lies = lies + (lies.min(h) - lies) * smoothstep(2.0, -2.0, self.level);
@@ -73,10 +85,55 @@ pub(crate) fn course_way(d: DVec3) -> DVec3 {
 }
 
 fn courses(p: DVec3) -> [f64; 2] {
-    match crate::basin::near(p) {
-        Some(b) => lines(p.add(b.wander(p).scale(1.0 / R_EARTH))),
-        None => lines(p),
+    let v = lines(p);
+    let plain = crate::basin::near(p);
+    // Most of the land has no river within reach
+    if plain.is_none() && v[0].abs() > FAR[0] * 1.5 && v[1].abs() > FAR[1] * 1.9 {
+        return v;
     }
+    // Looked up further uphill, the course comes to lie further downhill: it seeks the foot of the ridges
+    let lean = uphill(p);
+    match plain {
+        Some(b) => lines(p.add(b.wander(p).scale(1.0 / R_EARTH)).add(lean.scale(1.0 - b.hold(p)))),
+        None => lines(p.add(lean)),
+    }
+}
+
+/// How far a course is drawn down a slope: metres for a slope of 1, and at most (m).
+const DRAWN: [f64; 2] = [9_000.0, 1_500.0];
+
+/// Uphill over the country, as long as rivers are to be drawn the other way (unit sphere).
+fn uphill(d: DVec3) -> DVec3 {
+    fn at(key: (u8, i32, i32)) -> [f32; 3] {
+        cached!(20_000, (u8, i32, i32), key, [f32; 3], {
+            // No rivers out at sea and up in the snow
+            if !(-300.0..1700.0).contains(&node(key)) {
+                return [0.0; 3];
+            }
+            let n = (1u32 << LATTICE) as f64;
+            let place = |a: i32, b: i32| cube_to_sphere_dir(key.0, (key.1 + a) as f64 / n * 2.0 - 1.0, (key.2 + b) as f64 / n * 2.0 - 1.0);
+            let mut g = DVec3::ZERO;
+            for (a, b) in [(2, 0), (0, 2)] {
+                let way = place(a, b).sub(place(-a, -b)).scale(R_EARTH);
+                let rise = (floor((key.0, key.1 + a, key.2 + b)) - floor((key.0, key.1 - a, key.2 - b))) as f64;
+                g = g.add(way.scale(rise / way.dot(way)));
+            }
+            let l = g.len() * DRAWN[0];
+            let g = g.scale(DRAWN[0] / (1.0 + (l / DRAWN[1]).powi(2)).sqrt() / R_EARTH);
+            [g.x as f32, g.y as f32, g.z as f32]
+        })
+    }
+    let (face, u, v) = face_spot(d);
+    let n = (1u32 << LATTICE) as f64;
+    let (x, y) = ((u + 1.0) * 0.5 * n, (v + 1.0) * 0.5 * n);
+    let (i, j) = (x.floor(), y.floor());
+    let mut sum = DVec3::ZERO;
+    for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let w = (if a == 1 { x - i } else { 1.0 - x + i }) * (if b == 1 { y - j } else { 1.0 - y + j });
+        let g = at((face, i as i32 + a, j as i32 + b));
+        sum = sum.add(DVec3::new(g[0] as f64, g[1] as f64, g[2] as f64).scale(w));
+    }
+    sum
 }
 
 /// The two noises whose zeros are the courses of great rivers and of their tributaries.
@@ -97,6 +154,39 @@ fn node(key: (u8, i32, i32)) -> f32 {
     })
 }
 
+/// Nodes on each side among which the lowest ground is sought: about 1.8 km.
+const AROUND: i32 = 3;
+
+/// The floor of the valley a river would have dug here: the lowest ground around, but no deeper below its own than a
+/// gorge may be; then smoothed.
+fn floor(key: (u8, i32, i32)) -> f32 {
+    fn lowest(key: (u8, i32, i32)) -> f32 {
+        cached!(20_000, (u8, i32, i32), key, f32, {
+            let own = node(key);
+            let mut low = own;
+            for a in -AROUND..=AROUND {
+                for b in -AROUND..=AROUND {
+                    if a * a + b * b <= AROUND * AROUND + 1 {
+                        low = low.min(node((key.0, key.1 + a, key.2 + b)));
+                    }
+                }
+            }
+            // Low country is flat enough, and the coast stays where it is
+            let deep = GORGE_M as f32 * smoothstep(20.0, 160.0, own as f64) as f32;
+            own - deep * (1.0 - (-(own - low) / deep.max(1.0)).exp())
+        })
+    }
+    cached!(20_000, (u8, i32, i32), key, f32, {
+        let mut sum = 0.0;
+        for (a, wa) in [(-1, 0.25), (0, 0.5), (1, 0.25)] {
+            for (b, wb) in [(-1, 0.25), (0, 0.5), (1, 0.25)] {
+                sum += wa * wb * lowest((key.0, key.1 + a, key.2 + b));
+            }
+        }
+        sum
+    })
+}
+
 /// The lie of the country without its hills.
 fn country(d: DVec3) -> f64 {
     let (face, u, v) = face_spot(d);
@@ -104,7 +194,7 @@ fn country(d: DVec3) -> f64 {
     let (x, y) = ((u + 1.0) * 0.5 * n, (v + 1.0) * 0.5 * n);
     let (i, j) = (x.floor(), y.floor());
     let (fx, fy) = (x - i, y - j);
-    let at = |a: i32, b: i32| node((face, i as i32 + a, j as i32 + b)) as f64;
+    let at = |a: i32, b: i32| floor((face, i as i32 + a, j as i32 + b)) as f64;
     let (a, b) = (at(0, 0) + (at(1, 0) - at(0, 0)) * fx, at(0, 1) + (at(1, 1) - at(0, 1)) * fx);
     a + (b - a) * fy
 }
@@ -137,16 +227,23 @@ fn stream(d: DVec3, which: usize, value: f64, here: DVec3) -> Option<Stream> {
     let steep = fall.abs();
     // The coast falls away steeply nearly everywhere: that keeps no river from the sea
     let tight = steep * smoothstep(8.0, 60.0, lie);
-    let mut hold = smoothstep(-90.0, -40.0, lie) * (1.0 - smoothstep(900.0, 1300.0, lie)) * (1.0 - smoothstep(0.10, 0.20, tight));
+    let mut hold = smoothstep(-90.0, -40.0, lie) * (1.0 - smoothstep(900.0, 1300.0, lie)) * (1.0 - smoothstep(0.24, 0.42, tight));
     if !main {
         hold *= smoothstep(-0.03, 0.09, terrain_moisture(c.x, c.y, c.z)).max(wide);
     }
+    // Water does not climb: where the land falls away both ways, two rivers spring, each going down its own side
+    let far = |m: f64| lie - country(c.add(along.scale(m / R_EARTH)).normalize());
+    let top = [900.0, 2200.0, 4000.0].into_iter().map(|m| far(m).min(far(-m)) - m * 0.0012).fold(f64::MIN, f64::max);
+    let spring = 1.0 - smoothstep(2.0, 9.0, top) * (1.0 - wide) * smoothstep(4.0, 20.0, lie);
+    hold *= smoothstep(0.0, 0.12, spring);
     if hold <= 0.0 {
         return None;
     }
     let low = 1.0 - smoothstep(8.0, 120.0, lie);
     let mouth = 1.0 - smoothstep(2.0, 24.0, lie);
-    let mut half = if main { 62.0 + 70.0 * low + 70.0 * mouth } else { 15.0 + 13.0 * low + 14.0 * mouth } * (1.0 - 0.45 * smoothstep(0.015, 0.09, tight));
+    let mut half = if main { 62.0 + 70.0 * low + 70.0 * mouth } else { 15.0 + 13.0 * low + 14.0 * mouth } * (1.0 - 0.45 * smoothstep(0.015, 0.09, tight)) * (1.0 - 0.60 * smoothstep(0.08, 0.26, tight));
+    // A trickle at the spring, and narrow where it dries up
+    half *= (0.12 + 0.88 * spring) * (0.25 + 0.75 * hold);
     let mut dist = dist;
     if let Some(b) = plain {
         let (broad, isle) = b.trunk(c, d);
@@ -182,6 +279,8 @@ fn stream(d: DVec3, which: usize, value: f64, here: DVec3) -> Option<Stream> {
         hold,
         dig: 9.0 * smoothstep(6.0, 1.0, lie),
         vale,
+        // Wide here, narrow there, as the bends go
+        bar: if main { 85.0 } else { 30.0 } * (0.30 + 1.4 * smoothstep(-0.30, 0.35, grad_fbm3(c.x * 9000.0, c.y * 9000.0, c.z * 9000.0, SEED + 837, 2, 0.0, 0.0))) * (1.0 - mouth) * (1.0 - wide),
     })
 }
 
@@ -193,16 +292,13 @@ pub fn near(d: DVec3) -> [Option<Stream>; 2] {
         static KNOWN: std::cell::RefCell<Known> = const { std::cell::RefCell::new(Vec::new()) };
     }
     const SLOTS: usize = 8192;
-    let v = courses(d);
-    if v[0].abs() > FAR[0] && v[1].abs() > FAR[1] && crate::basin::near(d).is_none() {
-        return [None; 2];
-    }
     let mix = (d.x.to_bits() ^ d.y.to_bits().rotate_left(21) ^ d.z.to_bits().rotate_left(42)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let slot = (mix >> 51) as usize % SLOTS;
     if let Some(hit) = KNOWN.with_borrow(|k| k.get(slot).filter(|k| k.0 == d).map(|k| k.1)) {
         return hit;
     }
-    let out = seek(d, v);
+    let v = courses(d);
+    let out = if v[0].abs() > FAR[0] && v[1].abs() > FAR[1] && crate::basin::near(d).is_none() { [None; 2] } else { seek(d, v) };
     KNOWN.with_borrow_mut(|k| {
         if k.is_empty() {
             k.resize(SLOTS, (DVec3::ZERO, [None; 2]));
@@ -232,7 +328,7 @@ fn seek(d: DVec3, v: [f64; 2]) -> [Option<Stream>; 2] {
     }
     if let Some((b, (dist, half))) = plain.and_then(|b| Some((b, b.arm(d)?))) {
         if out[1].is_none_or(|s| dist - half < s.dist - s.half) {
-            out[1] = Some(Stream { level: b.level, dist, half, way: e, speed: 0.05, white: 0.0, hold: 1.0, dig: 0.0, vale: 160.0 });
+            out[1] = Some(Stream { level: b.level, dist, half, way: e, speed: 0.05, white: 0.0, hold: 1.0, dig: 0.0, vale: 160.0, bar: 0.0 });
         }
     }
     if let [Some(a), Some(b)] = &mut out {
@@ -260,6 +356,11 @@ pub fn carve(d: DVec3, h: f64) -> f64 {
 
 thread_local! {
     static SITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is the land looked at as if there were no such rivers?
+pub fn unseen() -> bool {
+    SITING.get()
 }
 
 /// Towns are sited on the land as it is without these rivers, since the rivers leave the towns alone.
@@ -305,6 +406,22 @@ pub fn water(d: DVec3) -> f64 {
     1.0 - near(d).iter().flatten().map(|s| 1.0 - s.water()).product::<f64>()
 }
 
+/// Gravel along the rivers, 0..1.
+pub fn gravel(d: DVec3) -> f64 {
+    let g = near(d).iter().flatten().map(|s| s.gravel()).fold(0.0, f64::max);
+    if g > 0.0 { g * share(d) } else { 0.0 }
+}
+
+/// Share of water for points `spacing` metres apart: a brook narrower than that would show as a row of dots.
+pub fn water_seen(d: DVec3, spacing: f64) -> f64 {
+    let thin = 1.0 - smoothstep(90.0, 260.0, spacing);
+    if spacing < 14.0 || thin <= 0.0 {
+        return 0.0;
+    }
+    let most = near(d).iter().flatten().filter(|s| s.half < spacing * 1.2).map(|s| (1.0 - smoothstep(0.55, 1.1, s.dist / (spacing * 1.2))) * s.hold).fold(0.0, f64::max);
+    if most > 0.0 { most * thin * share(d) } else { 0.0 }
+}
+
 /// Way of the water (m/s) and rapids (0..1), of rivers and of the great wonders.
 pub fn flow(d: DVec3) -> (DVec3, f64) {
     if let Some(f) = crate::wonders::flow(d) {
@@ -322,6 +439,11 @@ pub fn flow(d: DVec3) -> (DVec3, f64) {
         }
     }
     out
+}
+
+/// Water or bare gravel: no meadow and no wood grows there.
+pub fn washed(d: DVec3) -> bool {
+    running(d) || gravel(d) > 0.40
 }
 
 /// Is this the water of a river, which nothing takes root in and nobody stands in?
@@ -420,11 +542,16 @@ mod tests {
     /// Points in mid-stream, spread over the globe.
     fn midstream(which: usize, most: usize) -> Vec<(DVec3, Stream)> {
         let mut out = Vec::new();
-        for i in 0..3_000_000 {
+        for i in 0..150_000 {
             let k = i as f64;
             let (y, a) = (1.0 - 2.0 * ((k * 0.754877666246693) % 1.0), k * 0.569840290998053 * std::f64::consts::TAU);
             let r = (1.0 - y * y).sqrt();
             let d = DVec3::new(r * a.cos(), y, r * a.sin());
+            // Most places are far from any
+            if lines(d)[which].abs() > 0.06 {
+                continue;
+            }
+            let d = super::climb::onto(d, which);
             if let Some(s) = near(d)[which].filter(|s| s.hold > 0.99 && s.dist < s.half * 0.4 && s.level > 6.0) {
                 if crate::wonders::near(d).is_none() && share(d) == 1.0 {
                     out.push((d, s));
@@ -449,11 +576,15 @@ mod tests {
     #[test]
     fn rivers_reach_the_sea() {
         let mut mouths = 0;
-        for i in 0..3_000_000 {
+        for i in 0..150_000 {
             let k = i as f64;
             let (y, a) = (1.0 - 2.0 * ((k * 0.754877666246693) % 1.0), k * 0.569840290998053 * std::f64::consts::TAU);
             let r = (1.0 - y * y).sqrt();
-            let mut p = DVec3::new(r * a.cos(), y, r * a.sin());
+            let p = DVec3::new(r * a.cos(), y, r * a.sin());
+            if lines(p)[0].abs() > 0.06 {
+                continue;
+            }
+            let mut p = super::climb::onto(p, 0);
             let Some(s) = near(p)[0].filter(|s| s.hold > 0.95 && s.dist < s.half * 0.5 && s.dig > 2.0) else { continue };
             if share(p) < 1.0 || !(-16.0..-1.0).contains(&ground(p)) {
                 continue;
@@ -513,5 +644,88 @@ mod tests {
             println!("{which}: {} rivers, {tilted} tilted, {up} run uphill, {bumps} bumps", all.len());
             assert!(tilted * 12 < all.len() && up * 8 < all.len() && bumps * 12 < all.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod climb {
+    use super::*;
+    /// The nearest point of course `i`.
+    pub fn onto(mut d: DVec3, i: usize) -> DVec3 {
+        for _ in 0..4 {
+            let (e, n) = crate::settlement::hub_frame(d);
+            let v = courses(d)[i];
+            let g = [e, n].map(|w| (courses(d.add(w.scale(30.0 / R_EARTH)))[i] - v) / 30.0);
+            let k = -v / (g[0] * g[0] + g[1] * g[1]).max(1e-18);
+            let k = k * (3000.0 / (k * g[0].hypot(g[1])).abs().max(3000.0));
+            d = d.add(e.scale(g[0] * k / R_EARTH)).add(n.scale(g[1] * k / R_EARTH)).normalize();
+        }
+        d
+    }
+    /// Follows rivers from all over the land and looks for places where the water would fall away on both sides.
+    #[test]
+    fn rivers_do_not_climb() {
+        const STEP_M: f64 = 250.0;
+        let (mut km, mut humps) = ([0.0; 2], [0.0; 2]);
+        for k in 0..700 {
+            let a = k as f64 * 2.399963;
+            let y = 0.94 * (1.0 - 2.0 * (k as f64 + 0.5) / 700.0);
+            let start = DVec3::new((1.0 - y * y).sqrt() * a.cos(), y, (1.0 - y * y).sqrt() * a.sin());
+            for i in 0..2 {
+                let mut d = onto(start, i);
+                let mut to = crate::settlement::hub_frame(d).0;
+                // Height of the water every so far, where there is any
+                let mut levels: Vec<Option<f64>> = Vec::new();
+                for _ in 0..80 {
+                    let s = near(d)[i].filter(|s| s.dist < s.half && s.hold > 0.5 && s.level > 3.0 && crate::basin::near(d).is_none());
+                    levels.push(s.map(|s| s.level));
+                    if let Some(s) = s {
+                        to = if s.way.dot(to) < 0.0 { s.way.scale(-1.0) } else { s.way };
+                    }
+                    let next = onto(d.add(to.scale(STEP_M / R_EARTH)).normalize(), i);
+                    if next.dist(d) * R_EARTH < 60.0 {
+                        break;
+                    }
+                    to = next.sub(d).normalize();
+                    d = next;
+                }
+                for (j, own) in levels.iter().enumerate().filter_map(|(j, l)| Some((j, (*l)?))) {
+                    km[i] += STEP_M * 0.001;
+                    let low = |way: &mut dyn Iterator<Item = &Option<f64>>| way.take(10).map_while(|l| *l).fold(own, f64::min);
+                    let (up, down) = (low(&mut levels[..j].iter().rev()), low(&mut levels[j + 1..].iter()));
+                    if own - up.max(down) > 12.0 {
+                        humps[i] += STEP_M;
+                    }
+                }
+            }
+        }
+        for i in 0..2 {
+            assert!(km[i] > 500.0, "hardly any rivers of kind {i}: {:.0} km", km[i]);
+            assert!(humps[i] / km[i] < 12.0, "{:.0} m of every km of rivers of kind {i} lie over a hump", humps[i] / km[i]);
+        }
+    }
+
+    #[test]
+    fn rivers_have_gravel_on_their_banks() {
+        let (mut banks, mut bare) = (0, 0);
+        for k in 0..6_000 {
+            let a = k as f64 * 2.399963;
+            let y = 1.0 - 2.0 * (k as f64 + 0.5) / 6_000.0;
+            let d = DVec3::new((1.0 - y * y).sqrt() * a.cos(), y, (1.0 - y * y).sqrt() * a.sin());
+            if lines(d)[0].abs() > 0.05 {
+                continue;
+            }
+            // From the middle of the river to its edge
+            let d = onto(d, 0);
+            let Some(s) = near(d)[0] else { continue };
+            let d = d.add(s.way.cross(d).normalize().scale(s.half * 1.07 / R_EARTH)).normalize();
+            let Some(s) = near(d)[0] else { continue };
+            if s.hold < 0.95 || s.level < 40.0 || share(d) < 0.99 || crate::basin::near(d).is_some() || !(s.half * 1.02..s.half * 1.14).contains(&s.dist) {
+                continue;
+            }
+            banks += 1;
+            bare += (gravel(d) > 0.6 && washed(d)) as i32;
+        }
+        assert!(banks > 20 && bare * 10 > banks * 9, "{bare} of {banks} banks are gravel");
     }
 }

@@ -2,7 +2,7 @@
 // The renderer in Rust stays as it is and does not know which of the two it talks to. Only what it uses is here.
 // Pictures are kept as WebGL keeps them, first row at the bottom: drawing into a texture turns y over (FLIP in the shaders).
 
-import { BUFFERS, FEATURE, Forest, ForestTools } from './forest';
+import { BUFFERS, FEATURE, Forest, ForestTools, SOFT } from './forest';
 import { translate, type Program as Shaders, type Uniform } from './translate';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -472,6 +472,7 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) @in
 
   private forest: Forest | null = null;
   /** Whether trees can be drawn as splats here. */
+  softSplats() { return SOFT; }
   canSplat() { return !!this.store.forest && (this.rehearsal || this.store.forest.ready); }
   private woods() { return (this.forest ??= new Forest(this.device, this.store.forest!.pipes, (n) => { this.stats.buffers += n; })); }
   splatSway(data: Float32Array) { if (!this.rehearsal) this.woods().setSway(data); }

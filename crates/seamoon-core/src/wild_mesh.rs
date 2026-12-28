@@ -287,7 +287,7 @@ kinds!(
         Saguaro, Boulder, Hoodoo, Arch, TermiteMound, Basalt, Steam, IceBlock, SeaStack, Iceberg, DeadTree, Crystal,
         BrainCoral, StagCoral, TableCoral, FanCoral, TubeSponge, Anemone, GiantClam, Urchin, Starfish, SeaGrass,
         SoftCoral, SeaRock, GlowCoral, TubeWorms, SeaPen, GardenEels, Bommie, Kelp, Smoker, Wreck, WhaleBones, Skerry, Litter, Wrack,
-        MoonRock, MoonSlab, MoonRubble, MoonStones,
+        MoonRock, MoonSlab, MoonRubble, MoonStones, Shingle,
     }
 );
 
@@ -481,6 +481,13 @@ fn plant(s: &mut Shapes, k: Flora) {
                 let (a, r) = (i as f32 * 2.4, 0.42 * (i as f32 / 7.0).sqrt());
                 let q = 0.10 + 0.16 * rnd(i + 3);
                 s.rock([a.cos() * r, q * 0.4, a.sin() * r], [q * 1.2, q, q * 1.1], 0.24, i + 1, ROCK, ROCK_HI);
+            }
+        }
+        // A bed of stones that the water has rolled, one unit across
+        Shingle => {
+            for (i, b) in crate::splat_things::shingle(0).iter().filter(|b| b.r[0] > 0.036).enumerate() {
+                let t = b.tone;
+                s.rock(b.c, b.r, 0.10, i as u32 + 1, ROCK.map(|v| v * t), ROCK_HI.map(|v| v * t));
             }
         }
         Saguaro => {
@@ -1306,7 +1313,9 @@ fn beast(s: &mut Shapes, k: Beast) {
             for j in 0..4 {
                 for i in 0..n {
                     let p = |i: usize, j: usize| { let (sy, cy) = (j as f32 / 4.0 * 1.6).sin_cos(); let a = i as f32 / n as f32 * TAU; [a.cos() * sy * 0.34, 0.70 + cy * 0.28, a.sin() * sy * 0.34] };
-                    s.flat(&[p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)], mix(hi, lo, j as f32 / 4.0 + 0.2 * (i % 2) as f32), if glow && i % 2 == 0 && j == 3 { Move::Glow(1.0) } else { Move::Pulse });
+                    // At the very top a quad has no width, and so no face
+                    let quad = [p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1)];
+                    s.flat(if j == 0 { &quad[1..] } else { &quad }, mix(hi, lo, j as f32 / 4.0 + 0.2 * (i % 2) as f32), if glow && i % 2 == 0 && j == 3 { Move::Glow(1.0) } else { Move::Pulse });
                 }
             }
             for i in 0..9 {

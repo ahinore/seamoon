@@ -211,12 +211,12 @@ impl Clouds {
         if !self.states[0].is_empty() {
             self.grown = (self.grown + dt / 3.0).min(1.0);
         }
-        let grow = -2.4 * (1.0 - self.grown).powi(2);
+        let grow = if self.old { 0.0 } else { -2.4 * (1.0 - self.grown).powi(2) };
         let (x, z) = (lie.x, lie.z);
         [
             x.x as f32, x.y as f32, x.z as f32, (lie.at.0 * 0.001) as f32,
             z.x as f32, z.y as f32, z.z as f32, (lie.at.1 * 0.001) as f32,
-            self.share as f32, (damp + grow) as f32, self.climb as f32, 0.0,
+            self.share as f32, (damp + grow) as f32, self.climb as f32, damp as f32,
         ]
     }
 

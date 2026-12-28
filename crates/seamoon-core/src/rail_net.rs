@@ -964,7 +964,7 @@ pub fn rail_neighbours(h: &CityHubInfo) -> Vec<CityHubInfo> {
                     && !towns.iter().any(|k| k.id != h.id && k.id != g.id && k.dir.dist(h.dir).max(k.dir.dist(g.dir)) < d)
                     && (1..12).all(|k| {
                         let p = a.lerp(b, k as f64 / 12.0).normalize();
-                        (-60.0..1900.0).contains(&terrain_height(p.x, p.y, p.z, 25.0))
+                        (-60.0..2350.0).contains(&terrain_height(p.x, p.y, p.z, 25.0))
                     })
             })
             .copied()

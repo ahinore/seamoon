@@ -4,6 +4,8 @@ mod atmosphere;
 mod dust;
 mod falls;
 mod gpu_river;
+mod gpu_stars;
+mod gpu_tread;
 mod finds;
 mod gl_utils;
 mod gpu_items;
@@ -20,6 +22,7 @@ mod gpu_wild;
 mod gpu_people;
 mod figure_shaders;
 mod grass;
+mod grass_far;
 mod nature;
 mod jobs;
 mod renderer;
@@ -312,6 +315,8 @@ impl SeamoonEngine {
 
     /// Rivers, falls and beaches without the water worked out around the eye, to compare and for weak cards.
     pub fn simple_rivers(&mut self) { self.renderer.simple_rivers(); }
+    /// The scattered stars of old instead of the Milky Way.
+    pub fn simple_stars(&mut self) { self.renderer.stars.off = true; }
 
     /// Trees as they were before they grew, to compare.
     pub fn without_splats(&mut self) { self.renderer.without_splats(); }
@@ -321,6 +326,7 @@ impl SeamoonEngine {
     pub fn simple_clouds(&mut self) -> Result<(), JsValue> { self.renderer.simple_clouds().map_err(|e| JsValue::from_str(&e)) }
 
     /// Light in clouds by the quick sum instead of the network.
+    pub fn near_grass(&mut self) { self.renderer.no_far_grass = true; }
     pub fn plain_clouds(&mut self) { self.renderer.plain_clouds = true; }
 
     /// People made of boxes, as they were before they had bodies.

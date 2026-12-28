@@ -543,7 +543,7 @@ pub fn road_neighbours(h: &CityHubInfo) -> Vec<CityHubInfo> {
                         // The same points from either end
                         let (a, b) = if h.id < g.id { (h, *g) } else { (*g, h) };
                         let p = a.dir.lerp(b.dir, i as f64 / 8.0).normalize();
-                        (-15.0..1900.0).contains(&terrain_height(p.x, p.y, p.z, 45.0))
+                        (-15.0..2350.0).contains(&terrain_height(p.x, p.y, p.z, 45.0))
                     })
             })
             .copied()

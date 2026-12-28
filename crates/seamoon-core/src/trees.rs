@@ -240,10 +240,25 @@ pub fn forest_tree(d: DVec3, h: f64, moist: f64, first: bool, r: [f64; 3]) -> Op
 }
 
 /// Trees that stand alone in open country: `(kind, height m, crown width m)`.
-pub fn lone_tree(b: Biome, h: f64, moist: f64, r: [f64; 3]) -> Option<(f32, f64, f64)> {
-    let pick = |p: f64, s: Shape, t: Tint, height: f64, w: f64| (r[0] < p).then_some((kind(s, t), height * (0.75 + 0.5 * r[1]), height * w * (0.75 + 0.5 * r[1])));
+pub fn lone_tree(b: Biome, d: DVec3, h: f64, moist: f64, r: [f64; 3]) -> Option<(f32, f64, f64)> {
+    use crate::biome::Realm;
+    let realm = crate::biome::realm(d);
+    // Fewer and stunted towards the tree line
+    let line = crate::biome::tree_line(d.y, h, moist);
+    if line > 0.98 || r[1] < line * 0.7 {
+        return None;
+    }
+    let (sort, tall, crown) = lone(b, realm, h, moist, r)?;
+    let small = 1.0 - 0.62 * line;
+    return Some((sort, tall * small, crown * small * (1.0 + 0.25 * line)));
+
+    fn lone(b: Biome, realm: Realm, h: f64, moist: f64, r: [f64; 3]) -> Option<(f32, f64, f64)> {
+    let pick = |p: f64, s: Shape, t: Tint, height: f64, w: f64| (r[0] < p).then_some((self::kind(s, t), height * (0.75 + 0.5 * r[1]), height * w * (0.75 + 0.5 * r[1])));
     match b {
-        Biome::Savanna if r[2] < 0.10 => pick(0.55, Shape::Baobab, Tint::Dry, 17.0, 0.85),
+        Biome::Badlands if realm != Realm::New && r[2] < 0.5 => pick(0.10, Shape::Acacia, Tint::Dry, 5.5, 1.35),
+        Biome::Savanna if realm == Realm::New && r[2] < 0.35 => pick(0.45, Shape::Palm, Tint::Olive, 10.0, 0.75),
+        Biome::Savanna if realm == Realm::New && r[2] < 0.70 => pick(0.45, Shape::Broadleaf, Tint::Olive, 7.5, 1.1),
+        Biome::Savanna if r[2] < 0.10 && matches!(realm, Realm::Old | Realm::South) => pick(0.55, Shape::Baobab, Tint::Dry, 17.0, 0.85),
         Biome::Savanna => pick(0.62, Shape::Acacia, Tint::Dry, 9.5, 1.45),
         Biome::Mangrove => pick(1.0, Shape::Mangrove, Tint::Jungle, 8.0, 1.05),
         Biome::Marsh if r[2] < 0.5 => pick(0.45, Shape::Mangrove, Tint::Olive, 11.0, 0.80),
@@ -260,5 +275,6 @@ pub fn lone_tree(b: Biome, h: f64, moist: f64, r: [f64; 3]) -> Option<(f32, f64,
         Biome::Steppe if r[2] < 0.4 => pick(0.05, Shape::Cypress, Tint::Olive, 11.0, 0.24),
         Biome::Steppe => pick(0.02, Shape::Broadleaf, Tint::Olive, 8.0, 1.0),
         _ => None,
+    }
     }
 }

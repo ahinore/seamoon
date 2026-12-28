@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::biome::{warmth, Biome};
+use crate::biome::{realm, warmth, Biome, Realm, Site};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_bed::FINE_M;
@@ -67,7 +67,7 @@ fn large(b: Biome) -> &'static [Species] {
     match b {
         Biome::Savanna => const { &[
             sp(Zebra, [0.9, 1.05], [6, 13], [1.0, 11.0], 28.0, Land), sp(Giraffe, [0.85, 1.05], [2, 5], [1.1, 9.0], 24.0, Land), sp(Elephant, [0.6, 1.08], [4, 8], [1.0, 5.0], 14.0, Land), sp(Antelope, [0.85, 1.05], [8, 18], [1.0, 15.0], 40.0, Land),
-            sp(Lion, [0.85, 1.05], [2, 5], [0.9, 8.0], 0.0, Land), sp(Rhino, [0.9, 1.05], [1, 2], [0.8, 7.0], 0.0, Land), sp(Ostrich, [0.85, 1.05], [3, 7], [1.3, 13.0], 35.0, Land), hs(Eagle, [1.8, 2.3], [2, 5], [9.0, 9.0], 0.0, Soar(95.0), &[[0.7, 0.65, 0.6]]),
+            sp(Lion, [0.85, 1.05], [2, 5], [0.9, 8.0], 0.0, Land), sp(Rhino, [0.9, 1.05], [1, 2], [0.8, 7.0], 0.0, Land), sp(Deer, [0.8, 1.0], [3, 8], [1.0, 12.0], 34.0, Land), sp(Capybara, [0.85, 1.05], [4, 9], [0.7, 5.0], 14.0, Land), hs(Wolf, [0.9, 1.0], [1, 2], [1.4, 9.0], 26.0, Land, &[[1.9, 1.1, 0.6]]), sp(Ostrich, [0.85, 1.05], [3, 7], [1.3, 13.0], 35.0, Land), hs(Eagle, [1.8, 2.3], [2, 5], [9.0, 9.0], 0.0, Soar(95.0), &[[0.7, 0.65, 0.6]]),
         ] },
         Biome::Dunes => const { &[sp(Camel, [0.9, 1.05], [3, 9], [1.1, 7.0], 12.0, Land), hs(Eagle, [1.7, 2.2], [1, 3], [9.0, 9.0], 0.0, Soar(110.0), &[[0.7, 0.65, 0.6]])] },
         Biome::Badlands => const { &[sp(Eagle, [1.7, 2.3], [1, 2], [10.0, 10.0], 0.0, Soar(120.0)), sp(Ibex, [0.85, 1.05], [3, 8], [1.0, 10.0], 32.0, Land), sp(Horse, [0.9, 1.05], [3, 7], [1.2, 13.0], 30.0, Land)] },
@@ -76,13 +76,15 @@ fn large(b: Biome) -> &'static [Species] {
         Biome::Woods | Biome::Autumn => const { &[sp(Deer, [0.8, 1.05], [2, 6], [1.0, 12.0], 30.0, Land), sp(Bear, [0.85, 1.1], [1, 2], [0.9, 7.0], 0.0, Land), sp(Boar, [0.8, 1.1], [3, 7], [0.9, 8.0], 20.0, Land), sp(Wolf, [0.9, 1.05], [2, 5], [1.5, 10.0], 24.0, Land)] },
         Biome::Bamboo => const { &[hs(Bear, [0.75, 0.9], [1, 3], [0.6, 3.0], 0.0, Land, &[[1.9, 1.9, 1.9]]), sp(Deer, [0.75, 0.95], [2, 5], [1.0, 11.0], 28.0, Land)] },
         Biome::Rainforest => const { &[hs(Parrot, [0.9, 1.1], [5, 12], [8.0, 8.0], 0.0, Soar(38.0), PLUMES), sp(Capybara, [0.85, 1.05], [3, 8], [0.7, 5.0], 14.0, Land), sp(Monkey, [0.9, 1.1], [4, 9], [1.2, 6.0], 16.0, Land), sp(Elephant, [0.5, 0.85], [2, 5], [1.0, 5.0], 12.0, Land)] },
-        Biome::Taiga => const { &[sp(Moose, [0.9, 1.05], [1, 3], [1.0, 9.0], 24.0, Land), sp(Wolf, [0.95, 1.1], [3, 7], [1.6, 10.0], 20.0, Land), sp(Bear, [0.95, 1.15], [1, 2], [0.9, 7.0], 0.0, Land), sp(Reindeer, [0.9, 1.0], [4, 10], [1.1, 10.0], 26.0, Land)] },
-        Biome::Tundra => const { &[sp(Reindeer, [0.9, 1.05], [8, 20], [1.1, 10.0], 28.0, Land), hs(Fox, [0.95, 1.1], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.6, 3.0, 5.0]]), hs(Bison, [0.75, 0.9], [4, 9], [0.8, 7.0], 14.0, Land, &[[0.9, 0.95, 1.0]]), hs(Wolf, [0.95, 1.1], [2, 5], [1.6, 10.0], 20.0, Land, &[[1.8, 1.85, 1.95]])] },
-        Biome::IceCap => const { &[sp(PolarBear, [0.95, 1.2], [1, 2], [1.0, 7.0], 0.0, Land), sp(Penguin, [0.9, 1.1], [14, 34], [0.4, 1.4], 4.0, Land), sp(Seal, [0.9, 1.1], [4, 10], [0.25, 1.2], 6.0, Land)] },
+        Biome::Taiga => const { &[sp(Moose, [0.9, 1.05], [1, 3], [1.0, 9.0], 24.0, Land), sp(Wolf, [0.95, 1.1], [3, 7], [1.6, 10.0], 20.0, Land), sp(Bear, [0.95, 1.15], [1, 2], [0.9, 7.0], 0.0, Land), sp(Reindeer, [0.9, 1.0], [4, 10], [1.1, 10.0], 26.0, Land), sp(Deer, [0.85, 1.05], [2, 6], [1.0, 12.0], 30.0, Land)] },
+        Biome::Tundra => const { &[sp(Reindeer, [0.9, 1.05], [8, 20], [1.1, 10.0], 28.0, Land), hs(Fox, [0.95, 1.1], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.6, 3.0, 5.0]]), hs(Bison, [0.75, 0.9], [4, 9], [0.8, 7.0], 14.0, Land, &[[0.9, 0.95, 1.0]]), hs(Wolf, [0.95, 1.1], [2, 5], [1.6, 10.0], 20.0, Land, &[[1.8, 1.85, 1.95]]), sp(Penguin, [0.9, 1.1], [10, 24], [0.4, 1.4], 4.0, Land)] },
+        Biome::IceCap => const { &[sp(PolarBear, [0.95, 1.2], [1, 2], [1.0, 7.0], 0.0, Land), hs(Fox, [0.95, 1.1], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.6, 3.0, 5.0]]), sp(Penguin, [0.9, 1.1], [14, 34], [0.4, 1.4], 4.0, Land), sp(Seal, [0.9, 1.1], [4, 10], [0.25, 1.2], 6.0, Land)] },
         Biome::Marsh => const { &[sp(Heron, [0.9, 1.1], [2, 6], [0.6, 3.0], 16.0, Shore), sp(Crocodile, [0.7, 1.1], [1, 4], [0.4, 3.0], 0.0, Shore), sp(Hippo, [0.85, 1.05], [2, 6], [0.6, 5.0], 0.0, Shore), sp(Capybara, [0.85, 1.05], [4, 9], [0.7, 5.0], 14.0, Shore), sp(Flamingo, [0.9, 1.1], [12, 30], [0.6, 3.0], 14.0, Shore)] },
         Biome::Mangrove => const { &[sp(Crocodile, [0.7, 1.15], [1, 4], [0.4, 3.0], 0.0, Shore), sp(Heron, [0.9, 1.1], [2, 6], [0.6, 3.0], 16.0, Shore), sp(Monkey, [0.9, 1.1], [3, 8], [1.2, 6.0], 14.0, Land)] },
-        Biome::Alpine => const { &[sp(Ibex, [0.85, 1.1], [4, 10], [1.0, 9.0], 30.0, Land), sp(Eagle, [1.9, 2.4], [1, 3], [11.0, 11.0], 0.0, Soar(120.0))] },
-        Biome::Beach => const { &[sp(Tortoise, [0.9, 1.5], [1, 4], [0.15, 0.2], 0.0, Land), sp(Seal, [0.8, 1.05], [3, 9], [0.25, 1.2], 7.0, Shore), sp(Heron, [0.8, 1.0], [2, 5], [0.7, 3.0], 16.0, Shore)] },
+        Biome::Alpine => const { &[
+            sp(Ibex, [0.85, 1.1], [4, 10], [1.0, 9.0], 30.0, Land), hs(Ibex, [0.9, 1.1], [2, 7], [0.9, 8.0], 26.0, Land, &[[2.2, 2.4, 2.8]]), hs(Bison, [0.8, 0.95], [4, 10], [0.7, 6.0], 14.0, Land, &[[0.45, 0.42, 0.42], [0.9, 0.9, 0.95]]),
+            sp(Bear, [0.85, 1.05], [1, 2], [0.9, 7.0], 0.0, Land), sp(Deer, [0.85, 1.05], [3, 8], [1.0, 12.0], 34.0, Land), hs(Fox, [0.9, 1.05], [1, 2], [1.4, 8.0], 20.0, Land, COATS), sp(Eagle, [1.9, 2.4], [1, 3], [11.0, 11.0], 0.0, Soar(120.0))] },
+        Biome::Beach => const { &[sp(Tortoise, [0.9, 1.5], [1, 4], [0.15, 0.2], 0.0, Land), sp(Penguin, [0.9, 1.1], [10, 26], [0.4, 1.4], 4.0, Land), sp(Seal, [0.8, 1.05], [3, 9], [0.25, 1.2], 7.0, Shore), sp(Heron, [0.8, 1.0], [2, 5], [0.7, 3.0], 16.0, Shore)] },
         Biome::Oasis => const { &[sp(Camel, [0.9, 1.05], [4, 9], [0.9, 7.0], 8.0, Shore), sp(Flamingo, [0.9, 1.1], [8, 20], [0.6, 3.0], 12.0, Shore), sp(Antelope, [0.85, 1.0], [4, 10], [1.0, 14.0], 30.0, Land)] },
         Biome::SaltPan => const { &[sp(Flamingo, [0.9, 1.1], [16, 34], [0.6, 3.0], 16.0, Shore), hs(Fox, [0.8, 0.95], [1, 2], [1.4, 8.0], 20.0, Land, &[[1.25, 1.9, 2.8]])] },
         Biome::LakeShore => const { &[sp(Heron, [0.9, 1.1], [2, 6], [0.6, 3.0], 16.0, Shore), sp(Deer, [0.8, 1.05], [3, 7], [1.0, 12.0], 30.0, Land), sp(Moose, [0.9, 1.0], [1, 2], [0.9, 8.0], 20.0, Shore), sp(Flamingo, [0.9, 1.1], [0, 14], [0.6, 3.0], 14.0, Shore)] },
@@ -100,7 +102,9 @@ fn small(b: Biome) -> &'static [Species] {
     use Beast::*;
     use Life::*;
     match b {
-        Biome::Meadow | Biome::Blossom | Biome::Alpine => const { &[hs(Butterfly, [0.07, 0.11], [3, 8], [1.4, 1.4], 0.0, Flit(0.9), WINGS), hs(Rabbit, [0.9, 1.1], [1, 4], [1.2, 6.0], 12.0, Land, COATS), hs(Butterfly, [0.07, 0.11], [4, 9], [1.4, 1.4], 0.0, Flit(0.8), WINGS)] },
+        // Marmots, and hares that are white near the snow
+        Biome::Alpine => const { &[hs(Capybara, [0.34, 0.46], [2, 6], [0.6, 4.0], 14.0, Land, &[[1.1, 1.0, 0.9], [0.8, 0.75, 0.75]]), hs(Rabbit, [0.95, 1.15], [1, 3], [1.2, 7.0], 14.0, Land, &[[1.9, 1.9, 1.9], [1.0, 1.0, 1.0]]), hs(Butterfly, [0.05, 0.08], [2, 6], [1.4, 1.4], 0.0, Flit(0.5), WINGS)] },
+        Biome::Meadow | Biome::Blossom => const { &[hs(Butterfly, [0.07, 0.11], [3, 8], [1.4, 1.4], 0.0, Flit(0.9), WINGS), hs(Rabbit, [0.9, 1.1], [1, 4], [1.2, 6.0], 12.0, Land, COATS), hs(Butterfly, [0.07, 0.11], [4, 9], [1.4, 1.4], 0.0, Flit(0.8), WINGS)] },
         Biome::Woods | Biome::Autumn | Biome::Bamboo => const { &[hs(Rabbit, [0.9, 1.1], [1, 3], [1.2, 6.0], 12.0, Land, COATS), sp(Fox, [0.9, 1.05], [1, 1], [1.3, 7.0], 16.0, Land), hs(Butterfly, [0.06, 0.10], [2, 5], [1.4, 1.4], 0.0, Flit(1.0), WINGS)] },
         Biome::Rainforest => const { &[hs(Butterfly, [0.10, 0.17], [4, 9], [1.6, 1.6], 0.0, Flit(1.6), WINGS), hs(Frog, [0.08, 0.13], [2, 5], [0.4, 1.5], 3.0, Land, &[[1.0, 1.0, 1.0], [6.0, 0.4, 0.5], [0.5, 0.9, 6.0]]), sp(Lizard, [0.10, 0.22], [1, 3], [0.5, 3.0], 5.0, Land), sp(Bat, [0.5, 0.9], [4, 10], [4.0, 4.0], 0.0, Flit(9.0))] },
         Biome::Badlands | Biome::Dunes | Biome::Volcanic => const { &[sp(Lizard, [0.08, 0.20], [1, 4], [0.6, 3.5], 5.0, Land)] },
@@ -118,6 +122,55 @@ fn small(b: Biome) -> &'static [Species] {
         Biome::Abyss => const { &[sp(GlowJelly, [0.5, 1.6], [3, 9], [0.1, 0.1], 0.0, Drift(0.0)), sp(Angler, [0.5, 1.1], [1, 3], [0.25, 1.0], 0.0, Shoal(0.0, 5.0)), sp(Squid, [2.5, 8.0], [1, 2], [1.0, 3.0], 0.0, Shoal(0.0, 7.0)), sp(Oarfish, [5.0, 9.0], [1, 1], [0.6, 1.0], 0.0, Shoal(0.0, 3.0)), hs(Octopus, [0.4, 0.8], [1, 2], [0.2, 0.8], 0.0, Floor, &[[1.7, 1.3, 1.6]]), hs(Crab, [0.4, 1.4], [1, 4], [0.25, 0.9], 0.0, Floor, &[])] },
         Biome::Vents => const { &[hs(Crab, [0.2, 0.5], [6, 16], [0.3, 1.0], 0.0, Floor, &[[1.3, 3.2, 6.0]]), hs(Lobster, [0.3, 0.5], [3, 8], [0.2, 0.8], 0.0, Floor, &[[2.6, 6.0, 8.0]]), sp(GlowJelly, [0.4, 1.0], [2, 6], [0.1, 0.1], 0.0, Drift(0.0))] },
         _ => &[],
+    }
+}
+
+/// Is this one at home here: in this climate, this high up, in this part of the world?
+fn at_home(sp: &Species, b: Biome, s: &Site) -> bool {
+    use Beast::*;
+    if s.h < 0.0 {
+        return true;
+    }
+    let (warm, r, snow) = (warmth(s.d.y, s.h), realm(s.d), s.over_snow());
+    let north = s.d.y > 0.0;
+    // On high mountains few go up to the snow, and only birds pass over it
+    if s.h > 700.0 && snow > -120.0 {
+        return match sp.beast {
+            Ibex => snow < 260.0 && (sp.hues.is_empty() || r == Realm::New),
+            Rabbit => snow < 60.0,
+            Eagle => snow < 900.0,
+            _ => false,
+        };
+    }
+    match sp.beast {
+        Zebra | Giraffe | Rhino | Lion | Hippo => r == Realm::Old && warm > 0.58,
+        Elephant => matches!(r, Realm::Old | Realm::East) && warm > 0.58,
+        Ostrich => matches!(r, Realm::Old | Realm::South),
+        Antelope => r != Realm::South,
+        Camel => matches!(r, Realm::Old | Realm::East),
+        Capybara if b != Biome::Alpine => matches!(r, Realm::New | Realm::South) && warm > 0.50,
+        Monkey | Parrot => warm > 0.62,
+        Crocodile => warm > 0.58,
+        Flamingo => warm > 0.40,
+        Tortoise => warm > 0.60,
+        Seal => warm < 0.42,
+        Penguin => !north && warm < 0.42 && s.h < 160.0,
+        PolarBear => north,
+        Reindeer | Moose => north,
+        Bison => matches!(r, Realm::New | Realm::East) && (b != Biome::Alpine || r == Realm::East),
+        // Those of the mountains are white in one part of the world
+        Ibex => sp.hues.is_empty() || r == Realm::New,
+        Bear if b == Biome::Bamboo => r == Realm::East,
+        Bear => matches!(r, Realm::New | Realm::East),
+        Boar => matches!(r, Realm::Old | Realm::East),
+        Wolf if b == Biome::Savanna => matches!(r, Realm::New | Realm::South),
+        Wolf => r != Realm::South,
+        Deer if b == Biome::Savanna => matches!(r, Realm::New | Realm::East),
+        Frog => warm > 0.26,
+        Lizard => warm > 0.40,
+        Butterfly | Dragonfly => warm > 0.18,
+        Bat => warm > 0.30,
+        _ => true,
     }
 }
 
@@ -142,6 +195,8 @@ struct Member {
     /// Seconds until it thinks of something else.
     rest: f64,
     speed: f64,
+    /// How fast it is by now, on the way to `speed`.
+    going: f64,
     /// Of the legs or wings.
     phase: f64,
     pitch: f64,
@@ -172,6 +227,8 @@ pub struct Fauna {
     /// Instances relative to the origin given to `step`, by kind.
     pub lists: Vec<Vec<f32>>,
     pub count: usize,
+    /// Somebody whom the animals notice, and how much they mind (1 is usual).
+    pub threat: Option<(DVec3, f64)>,
     rng: u32,
 }
 
@@ -179,7 +236,7 @@ const BIG_REACH: f64 = 1_000.0;
 const SMALL_REACH: f64 = 120.0;
 
 fn height(d: DVec3) -> f64 {
-    terrain_height(d.x, d.y, d.z, FINE_M)
+    crate::tiles::drawn_height(d)
 }
 
 fn terrain_height_of(k: &TileKey) -> f64 {
@@ -198,6 +255,11 @@ fn sight(sp: &Species, size: f64) -> f64 {
     (long * 330.0).clamp(24.0, BIG_REACH)
 }
 
+/// Water that a jellyfish needs to hang in with all its height, below the troughs of the waves (m).
+fn afloat(size: f64) -> f64 {
+    size * 1.1 + 0.9
+}
+
 impl Band {
     fn new(key: TileKey, slot: i32, land: &dyn Land) -> Option<Band> {
         let big = key.level == LARGE;
@@ -211,19 +273,21 @@ impl Band {
             b = Biome::Kelp;
         }
         // Snow on mountains far from the poles is for ibexes, not for penguins
-        if b == Biome::IceCap && home.y.abs() < 0.80 {
+        if b == Biome::IceCap && (home.y.abs() < 0.80 || s.h > 160.0) {
             b = Biome::Alpine;
         }
         if r(2) > crowd(b, big) || land.built(home) || s.slope > 0.6 || s.h > 0.0 && crate::rivers::running(home) {
             return None;
         }
         let list = if big { large(b) } else { small(b) };
-        let sp = list.get((r(3) * list.len() as f64) as usize)?;
+        let n = list.iter().filter(|sp| at_home(sp, b, &s)).count();
+        let sp = list.iter().filter(|sp| at_home(sp, b, &s)).nth((r(3) * n as f64) as usize)?;
         let depth = -s.h;
         let fits = match sp.life {
             Life::Breathe => depth > 24.0,
             Life::Leap => depth > 7.0,
             Life::Shoal(..) => depth > 1.2 + sp.size[1] * 1.5,
+            Life::Drift(_) => depth > afloat(sp.size[0]),
             _ => true,
         };
         if !fits {
@@ -241,7 +305,7 @@ impl Band {
             Life::Leap => 110.0,
             Life::Drift(_) => 22.0,
         };
-        let members = (0..n as i32)
+        let mut members: Vec<Member> = (0..n as i32)
             .map(|m| {
                 let q = |k: i32| r(20 + m * 9 + k);
                 let (a, d) = (q(0) * std::f64::consts::TAU, range * 0.6 * q(1).sqrt());
@@ -249,9 +313,30 @@ impl Band {
                 // A shoal is of one colour
                 let hue = if matches!(sp.life, Life::Shoal(..)) && !sp.hues.is_empty() { sp.hues[(r(6) * sp.hues.len() as f64) as usize % sp.hues.len()] } else { hue };
                 let p = [a.cos() * d, a.sin() * d];
-                Member { p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
+                Member { p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, going: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
             })
             .collect();
+        if matches!(sp.life, Life::Drift(_)) {
+            // The sea may be deep enough in their middle and end a few steps away: those by the shore move in, or are not there
+            let deep = |p: [f64; 2], size: f64| {
+                [[0.0, 0.0], [2.2, 0.0], [-2.2, 0.0], [0.0, 2.2], [0.0, -2.2]].iter().all(|o| {
+                    let d = home.add(east.scale((p[0] + o[0]) / R_EARTH)).add(north.scale((p[1] + o[1]) / R_EARTH)).normalize();
+                    -height(d) > afloat(size)
+                })
+            };
+            members.retain_mut(|m| {
+                (0..5).any(|_| {
+                    let ok = deep(m.p, m.size);
+                    if !ok {
+                        m.p = m.p.map(|v| v * 0.6);
+                    }
+                    ok
+                })
+            });
+        }
+        if members.is_empty() {
+            return None;
+        }
         Some(Band { sp, home, east, north, h: s.h, range, rnd: [r(7), r(8), r(9), r(10)], members })
     }
 
@@ -268,22 +353,27 @@ impl Band {
     }
 
     /// Walkers: choose, turn, step, keep the feet on the ground.
-    fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], land: &dyn Land, dice: &mut impl FnMut() -> f64) {
+    fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], fear: Option<([f64; 3], f64)>, land: &dyn Land, dice: &mut impl FnMut() -> f64) {
         let sp = self.sp;
         for i in 0..self.members.len() {
             let m = &self.members[i];
             let (dx, dz) = (m.p[0] - me[0], m.p[1] - me[1]);
             let away = dx.hypot(dz);
-            let scared = away < sp.shy && me[2] < m.h + 30.0;
+            // They go out of the way at a walk first and only run from what comes very near, each when it has had enough
+            let (threat, bold) = fear.map_or((f64::INFINITY, 1.0), |(f, daunt)| ((m.p[0] - f[0]).hypot(m.p[1] - f[1]) / if f[2] < m.h + 30.0 { 1.0 } else { 0.0 }, daunt));
+            let shy = sp.shy * bold * (0.75 + 0.5 * m.rnd[3]);
+            let (uneasy, scared) = (threat < shy, threat < shy * 0.45);
             let (mut goal, mut rest, mut speed) = (m.goal, m.rest - dt, m.speed);
-            if scared && speed < sp.pace[1] * 0.9 {
-                let a = dz.atan2(dx) + (m.rnd[0] - 0.5) * 1.1;
-                let far = 25.0 + 30.0 * m.rnd[1];
+            let haste = if scared { sp.pace[1] * (0.7 + 0.4 * m.rnd[2]) } else { (sp.pace[0] * 1.5).min(sp.pace[1]) };
+            if uneasy && speed < haste * 0.95 {
+                let f = fear.unwrap().0;
+                let a = (m.p[1] - f[1]).atan2(m.p[0] - f[0]) + (m.rnd[0] - 0.5) * 1.1;
+                let far = if scared { 25.0 + 30.0 * m.rnd[1] } else { 9.0 + 9.0 * m.rnd[1] };
                 let g = [m.p[0] + a.cos() * far, m.p[1] + a.sin() * far];
                 let home = g[0].hypot(g[1]);
                 let lim = self.range * 2.2 + 30.0;
                 goal = if home > lim { [g[0] * lim / home, g[1] * lim / home] } else { g };
-                speed = sp.pace[1] * (0.85 + 0.3 * m.rnd[2]);
+                speed = haste;
                 rest = 6.0;
             } else if rest <= 0.0 {
                 if dice() < 0.5 {
@@ -312,11 +402,14 @@ impl Band {
             }
             let (mut p, mut yaw, mut phase, mut h, mut pitch) = (m.p, m.yaw, m.phase, m.h, m.pitch);
             let size = m.size;
-            if speed > 0.0 {
+            // Legs need a moment to bring a body up to speed, and to halt it
+            let gain = (sp.pace[1] * if speed > m.going { 0.45 } else { 0.7 }).max(0.8) * dt;
+            let going = m.going + (speed - m.going).clamp(-gain, gain);
+            if going > 0.0 {
                 let mut turn = gz.atan2(gx) - yaw;
                 turn -= (turn / std::f64::consts::TAU).round() * std::f64::consts::TAU;
-                yaw += turn.clamp(-2.6 * dt, 2.6 * dt) * if speed > sp.pace[0] * 1.5 { 1.6 } else { 1.0 };
-                let v = speed * (1.0 - 0.75 * (turn.abs() / 2.0).min(1.0)) * dt;
+                yaw += turn.clamp(-2.6 * dt, 2.6 * dt) * (1.0 - 0.55 * (going / sp.pace[1].max(0.1)).min(1.0));
+                let v = going * (1.0 - 0.75 * (turn.abs() / 2.0).min(1.0)) * dt;
                 let q = [p[0] + yaw.cos() * v, p[1] + yaw.sin() * v];
                 // Neighbours keep apart
                 let near = self.members.iter().enumerate().any(|(j, o)| j != i && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < size * 0.9 && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < (o.p[0] - p[0]).hypot(o.p[1] - p[1]));
@@ -327,7 +420,7 @@ impl Band {
                     yaw += 1.5 * dt;
                 }
             }
-            if h.is_nan() || (speed > 0.0 && (away < 160.0 || (frame + i as u32) % 5 == 0)) {
+            if h.is_nan() || (going > 0.0 && (away < 160.0 || (frame + i as u32) % 5 == 0)) {
                 let d = self.dir(p[0], p[1]);
                 // They keep out of a river as they keep out of the sea
                 let raw = if crate::rivers::running(d) { height(d).min(-2.0) } else { height(d) };
@@ -349,7 +442,7 @@ impl Band {
                 }
             }
             let m = &mut self.members[i];
-            (m.p, m.yaw, m.phase, m.h, m.pitch, m.goal, m.rest, m.speed) = (p, yaw, phase, h, pitch, goal, rest, speed);
+            (m.p, m.yaw, m.phase, m.h, m.pitch, m.goal, m.rest, m.speed, m.going) = (p, yaw, phase, h, pitch, goal, rest, speed, going);
         }
     }
 
@@ -504,9 +597,13 @@ impl Fauna {
             }
             let rel = eye.sub(b.home.scale(R_EARTH));
             let me = [rel.dot(b.east), rel.dot(b.north), alt];
+            let fear = self.threat.map(|(p, daunt)| {
+                let v = p.sub(b.home.scale(R_EARTH));
+                ([v.dot(b.east), v.dot(b.north), p.len() - R_EARTH], daunt)
+            });
             let walks = matches!(b.sp.life, Life::Land | Life::Shore | Life::Floor);
             if walks {
-                b.walk(dt, frame, me, land, &mut dice);
+                b.walk(dt, frame, me, fear, land, &mut dice);
             }
             for i in 0..b.members.len() {
                 let m = &b.members[i];
@@ -517,7 +614,7 @@ impl Fauna {
                     // Crabs go sideways
                     let yaw = m.yaw + if b.sp.beast == Beast::Crab { 1.57 } else { 0.0 };
                     ahead = [yaw.cos(), yaw.sin(), if b.sp.beast == Beast::Crab { 0.0 } else { m.pitch.tan() }];
-                    act = (m.speed / b.sp.pace[0].max(0.1)).min(3.0) * 5.0;
+                    act = (m.going / b.sp.pace[0].max(0.1)).min(3.0) * 5.0;
                     tilt = 0.0;
                 } else {
                     if (b.home.scale(R_EARTH + b.h).dist(eye) - b.range * 1.6 - 60.0) > see && !matches!(b.sp.life, Life::Shoal(..) | Life::Breathe | Life::Drift(_)) {
@@ -533,19 +630,31 @@ impl Fauna {
                         Life::Drift(share) => {
                             let g = height(b.dir(p[0], p[1]));
                             let base = if share == 0.0 { g + 3.0 + 9.0 * m.rnd[3] } else { g * (1.0 - share) };
-                            p[2] = (p[2] + base).clamp(g + 0.1, (-m.size * 1.1).max(g + 0.11));
+                            p[2] = (p[2] + base).clamp(g + 0.1, (-m.size - 0.6).max(g + 0.11));
                         }
                         _ => {}
                     }
                     // Shoals part before a diver
                     let mut push = m.push;
                     if b.sp.shy > 0.0 {
-                        let d = [p[0] - me[0], p[1] - me[1], p[2] - me[2]];
+                        let from = fear.map_or([1e6; 3], |f| f.0);
+                        let d = [p[0] - from[0], p[1] - from[1], p[2] - from[2]];
                         let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(0.05);
                         let k = ((b.sp.shy - l) / l).max(0.0);
                         let ease = (dt * 4.0).min(1.0);
                         push = [0, 1, 2].map(|c| push[c] + (d[c] * k * if c == 2 { 0.4 } else { 1.0 } - push[c]) * ease);
                         p = [p[0] + push[0], p[1] + push[1], (p[2] + push[2]).clamp(b.h.min(p[2]), p[2].max(-m.size * 0.5))];
+                    }
+                    // Their round may lead over a beach: nobody swims there
+                    if b.h < 0.0 && b.h > -40.0 && matches!(b.sp.life, Life::Shoal(..) | Life::Drift(_) | Life::Leap) {
+                        let g = height(b.dir(p[0], p[1]));
+                        if g > -(m.size * 0.7 + 0.3) {
+                            continue;
+                        }
+                        // A shoal is as deep as its middle needs, which may lie in other water
+                        if matches!(b.sp.life, Life::Shoal(..)) {
+                            p[2] = p[2].clamp(g + m.size * 0.25, -m.size * 0.45 - 0.1);
+                        }
                     }
                     (x, z, y) = (p[0], p[1], p[2]);
                     ahead = if matches!(b.sp.life, Life::Drift(_)) { [m.yaw.cos(), m.yaw.sin(), 0.0] } else { f };
@@ -638,6 +747,77 @@ mod tests {
         assert!(homeless.is_empty(), "{homeless:?}");
     }
 
+    /// Every climate, height and part of the world gets animals that belong there.
+    #[test]
+    fn animals_live_where_they_belong() {
+        let (mut bands, mut empty) = (HashMap::<(Realm, Biome), std::collections::HashSet<Beast>>::new(), 0);
+        for k in 0..9000 {
+            let (y, a) = (1.0 - 2.0 * (k as f64 * 0.7548776662466927).fract(), (k as f64 * 0.5698402909980532).fract() * std::f64::consts::TAU);
+            let c = (1.0 - y * y).sqrt();
+            let d = DVec3::new(c * a.cos(), y, c * a.sin());
+            if terrain_height(d.x, d.y, d.z, 3000.0) < 20.0 {
+                continue;
+            }
+            let s = site_at(d);
+            let mut b = s.biome();
+            if b == Biome::IceCap && (y.abs() < 0.80 || s.h > 160.0) {
+                b = Biome::Alpine;
+            }
+            let here: Vec<_> = large(b).iter().chain(small(b)).filter(|sp| at_home(sp, b, &s)).map(|sp| sp.beast).collect();
+            if s.over_snow() < -300.0 && !matches!(b, Biome::Volcanic | Biome::SaltPan) {
+                empty += here.is_empty() as i32;
+            }
+            assert!(!(y > 0.0 && here.contains(&Beast::Penguin)) && !(y < 0.0 && here.contains(&Beast::PolarBear)));
+            assert!(s.over_snow() < 900.0 || s.h < 700.0 || here.is_empty(), "{here:?} at {} m", s.h);
+            bands.entry((realm(d), b)).or_default().extend(here);
+        }
+        assert_eq!(empty, 0);
+        let mut list: Vec<_> = bands.iter().map(|(k, v)| format!("{k:?} {v:?}")).collect();
+        list.sort();
+        println!("{}", list.join("\n"));
+        let of = |r| bands.get(&(r, Biome::Savanna)).cloned().unwrap_or_default();
+        assert!(of(Realm::Old).contains(&Beast::Zebra) && !of(Realm::New).contains(&Beast::Zebra));
+    }
+
+    #[test]
+    fn swimmers_keep_off_the_beach() {
+        let (mut places, mut jellies, mut fish) = (0, 0, 0);
+        let mut k = 0u32;
+        while places < 260 {
+            k += 1;
+            let (la, lo) = ((-70.0 + (k as f64 * 0.7548776).fract() * 140.0).to_radians(), (k as f64 * 0.5698403).fract() * std::f64::consts::TAU);
+            let d = DVec3::new(la.cos() * lo.sin(), la.sin(), la.cos() * lo.cos());
+            if !(-9.0..2.0).contains(&height(d)) {
+                continue;
+            }
+            places += 1;
+            let eye = d.scale(R_EARTH + 1.6);
+            let mut f = Fauna::default();
+            for frame in 0..60 {
+                f.step(eye, eye, 2.0, 0.5, frame, 1.0, &Open);
+                if frame < 40 {
+                    continue;
+                }
+                for (kind, list) in Beast::ALL.iter().zip(&f.lists) {
+                    let jelly = matches!(kind, Beast::Jellyfish | Beast::GlowJelly);
+                    if !jelly && *kind != Beast::Sardine && *kind != Beast::Squid {
+                        continue;
+                    }
+                    for i in list.chunks_exact(WILD_STRIDE) {
+                        let p = eye.add(DVec3::new(i[0] as f64, i[1] as f64, i[2] as f64));
+                        let (y, g) = (p.len() - R_EARTH, height(p.normalize()));
+                        // The bell reaches as high as the animal is long
+                        let top = y + i[3] as f64 * if jelly { 1.0 } else { 0.0 };
+                        assert!(top < -0.05 && y > g - 0.2, "{kind:?} reaches {top} m over {g}");
+                        if jelly { jellies += 1 } else { fish += 1 }
+                    }
+                }
+            }
+        }
+        println!("{jellies} jellyfish and {fish} fish seen off {places} shores");
+        assert!(jellies > 100);
+    }
+
     #[test]
     fn animals_stay_in_their_element() {
         let mut met = std::collections::HashSet::new();
@@ -663,6 +843,9 @@ mod tests {
                     assert!(y > g - 1.5 - i[3] as f64, "{kind:?} {} m under the ground", g - y);
                     if (Beast::Sardine as u8..=Beast::Swordfish as u8).contains(&(*kind as u8)) {
                         assert!(y < 4.0 && g < 0.5, "{kind:?} out of the water: {y} over {g}");
+                        if matches!(kind, Beast::Jellyfish | Beast::GlowJelly) {
+                            assert!(y < -(i[3] as f64) - 0.5 && y > g, "{kind:?} shows above the water: {y} over {g}");
+                        }
                     }
                 }
             }

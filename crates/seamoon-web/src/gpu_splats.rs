@@ -31,6 +31,8 @@ extern "C" {
     fn is_gpu(this: &Card) -> Option<bool>;
     #[wasm_bindgen(method, js_name = canSplat)]
     fn can_splat(this: &Card) -> bool;
+    #[wasm_bindgen(method, js_name = softSplats)]
+    fn soft_splats(this: &Card) -> bool;
     #[wasm_bindgen(method, js_name = splatSway)]
     fn splat_sway(this: &Card, table: &[f32]);
     #[wasm_bindgen(method, js_name = splatModel)]
@@ -104,6 +106,7 @@ pub struct Splats {
     was: Option<(DVec3, [f32; 16])>,
     packed: (u32, u32, u32),
     drawn: bool,
+    soft: bool,
 }
 
 fn card(gl: &GL) -> &Card {
@@ -148,6 +151,7 @@ impl Splats {
             was: None,
             packed: (u32::MAX, u32::MAX, u32::MAX),
             drawn: false,
+            soft: card(gl).soft_splats(),
         }))
     }
 
@@ -173,6 +177,11 @@ impl Splats {
     /// Whether all trees near by are drawn, so that their leaves can throw the shadows too.
     pub fn whole(&self, scatter: &GpuScatterSystem) -> bool {
         self.drawn && scatter.trees.iter().zip(&self.ready).all(|(t, r)| *r || t.inst_count == 0)
+    }
+
+    /// Whether Gaussians are in the picture, which only many frames together show as they are.
+    pub fn soft(&self) -> bool {
+        self.drawn && self.soft
     }
 
     /// Whether undergrowth is drawn here and tufts of grass keep away.
@@ -222,7 +231,7 @@ impl Splats {
                 // Turned as its mesh: to the right of where it looks
                 let v = |a: usize| DVec3::new(c[a] as f64, c[a + 1] as f64, c[a + 2] as f64);
                 let right = v(4).cross(v(8)).normalize();
-                let shut = matches!(k, Flora::Boulder | Flora::Pebbles | Flora::BrainCoral | Flora::Skerry | Flora::MoonRock | Flora::MoonSlab | Flora::MoonRubble | Flora::MoonStones) as u32;
+                let shut = matches!(k, Flora::Boulder | Flora::Pebbles | Flora::BrainCoral | Flora::Skerry | Flora::MoonRock | Flora::MoonSlab | Flora::MoonRubble | Flora::MoonStones | Flora::Shingle) as u32;
                 let code = c[7].rem_euclid(32768.0) as u32 | shut << 15 | ((k == Flora::Stump) as u32) << 16;
                 data.extend_from_slice(&[c[0], c[1], c[2], c[3], right.dot(east) as f32, right.dot(east.cross(zenith)) as f32, (c[3] * 377.7 + c[11]).fract().abs(), 1.0]);
                 data.extend_from_slice(&[c[8], c[9], c[10], swing(k), f32::from_bits(i as u32), f32::from_bits(code), f32::from_bits(1), seamoon_core::wild::reach(k, c[3]) * wild.reach]);

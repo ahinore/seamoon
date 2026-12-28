@@ -26,12 +26,25 @@ layout(std140) uniform FrameUBO {
   vec4 uCity;            // x = neon-megacity amount around camera (0..1), y = city ground altitude km, z = rivers brown with silt (0..1)
   vec4 uAirX;            // the box of air that clouds are taken from: its first side, and the place of the Earth's centre on it, km
   vec4 uAirZ;            // the same for the other side
-  vec4 uAirInfo;         // x = share of the state to come, y = more or less water, g/kg, z = climb of the billows, km
+  vec4 uAirInfo;         // x = share of the state to come, y = more or less water, g/kg, z = climb of the billows, km, w = the part of y that was wished for
+  vec4 uMoon;            // xyz = towards the moon
 };
 const float CLOUD_MAP_KM = 36.0;
 const float CLOUD_MAP_H = 1.5;
-// Moonlit night floor: keeps terrain, sea and facades legible instead of pure black
+// Moonlit night floor of clouds and of the globe seen from afar
 const vec3 NIGHT_AMB = vec3(0.0040, 0.0068, 0.0140);
+// Light on what faces `n` once the sun has gone: the glow that is left in the sky, stars and the moon, as bright as eyes
+// used to the dark find them. `day`: 1 by day. From space the night side stays dark
+vec3 nightLight(vec3 n, float day) {
+  vec3 up = uPlanetUpTime.xyz, sun = uSunDirInt.xyz;
+  float h = dot(up, sun), moonUp = smoothstep(-0.10, 0.25, dot(up, uMoon.xyz));
+  float dusk = smoothstep(-0.36, -0.10, h) * (1.0 - smoothstep(0.0, 0.14, h));
+  vec3 west = normalize(sun - up * (h - 0.35));
+  vec3 l = vec3(0.0270, 0.0385, 0.0660) * (0.75 + 0.25 * dot(n, up))
+         + vec3(0.0420, 0.0550, 0.0780) * moonUp * max(dot(n, uMoon.xyz) * 0.8 + 0.2, 0.0)
+         + vec3(0.0340, 0.0430, 0.0700) * dusk * (0.60 + 0.40 * dot(n, west));
+  return mix(l, NIGHT_AMB, smoothstep(60.0, 400.0, uCamPosAlt.w)) * (1.0 - day);
+}
 "#;
 
 /// Distant terrain is coarser than the ground that roads and rails were laid on and would bury
@@ -46,17 +59,18 @@ vec3 overCoarseGround(vec3 p) {
 }
 "#;
 
-/// 3-Cascade World-Anchored Sun Shadow Map Sampling (Hardware PCF + Grazing Lift + Smooth Cascade Fade).
+/// World-Anchored Sun Shadow Map Sampling (Hardware PCF + Grazing Lift + Smooth Cascade Fade).
 pub const SHADOW_COMMON_GLSL: &str = r#"
 layout(std140) uniform ShadowUBO {
   mat4 uShadowVP[3];
-  vec4 uShadowParams; // x = enabled, y = invMapSize, z = r0, w = r2
+  vec4 uShadowParams; // x = enabled, y = invMapSize, z = r0, w = radius of the map of far woods, if there is one
   vec4 uShadowRadii;  // x = r0, y = r1, z = r2, w = strength
   // The fine map of leaves around the eye: its axes and height, for places as they are here, 0..1 across it
   vec4 uLeafX;
   vec4 uLeafY;
   vec4 uLeafZ;
   vec4 uLeafInfo; // x = 1 if there is one, y = 1 / texels
+  mat4 uWoodsVP;
 };
 uniform highp sampler2DArrayShadow uShadowMap;
 #ifdef SPLATS
@@ -67,13 +81,17 @@ float sIgn(vec2 p) {
   return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+mat4 shadowVP(int layer) { return layer == 3 ? uWoodsVP : uShadowVP[layer]; }
+
 float sampleCascadePcf(int layer, vec3 wPos, vec3 N, vec3 sunDir, float radius) {
   float ndl = max(dot(N, sunDir), 0.0);
   float graze = sqrt(max(0.0, 1.0 - ndl * ndl));
   float texelM = (2.0 * radius) * uShadowParams.y;
   // Normal + sun-direction lift (prevents self-shadowing acne on steep slopes & grazing sun)
-  vec3 lifted = wPos + N * (texelM * (1.25 + 1.85 * graze)) + sunDir * (texelM * 0.70);
-  vec3 sc = (uShadowVP[layer] * vec4(lifted, 1.0)).xyz;
+  // In the middle map a texel is as wide as a small tree is high: with the full lift those would throw no shadow
+  float lift = layer == 0 ? 2.0 : layer == 1 ? 0.45 : layer == 3 ? 0.25 : 1.0;
+  vec3 lifted = wPos + (N * (texelM * (1.25 + 1.85 * graze)) + sunDir * (texelM * 0.70)) * lift;
+  vec3 sc = (shadowVP(layer) * vec4(lifted, 1.0)).xyz;
   if (sc.z <= 0.0 || sc.z >= 0.999) return 1.0;
 
   float ang = sIgn(gl_FragCoord.xy) * 6.2831853;
@@ -89,6 +107,26 @@ float sampleCascadePcf(int layer, vec3 wPos, vec3 N, vec3 sunDir, float radius) 
   return s * 0.25;
 }
 
+// Beyond the second map: that of the far woods, and round it the widest one
+float farShadow(vec3 wPos, vec3 N, vec3 sunDir) {
+  float m3 = 9.0;
+  if (uShadowParams.w > 1.0) {
+    vec3 sc3 = (uWoodsVP * vec4(wPos, 1.0)).xyz;
+    vec2 e3 = abs(sc3.xy - 0.5) * 2.0;
+    m3 = sc3.z > 0.0 && sc3.z < 1.0 ? max(e3.x, e3.y) : 9.0;
+  }
+  float s3 = m3 < 0.97 ? sampleCascadePcf(3, wPos, N, sunDir, uShadowParams.w) : 1.0;
+  if (m3 <= 0.80) return s3;
+  float s2 = 1.0;
+  if (uShadowRadii.z > 1.0) {
+    vec3 sc2 = (uShadowVP[2] * vec4(wPos, 1.0)).xyz;
+    vec2 e2 = abs(sc2.xy - 0.5) * 2.0;
+    float m2 = max(e2.x, e2.y);
+    if (m2 < 0.98 && sc2.z > 0.0 && sc2.z < 1.0) s2 = mix(sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z), 1.0, smoothstep(0.80, 0.98, m2));
+  }
+  return mix(s3, s2, smoothstep(0.80, 0.97, m3));
+}
+
 float sunShadowMaps(vec3 wPos, vec3 N, vec3 sunDir) {
   if (uShadowParams.x < 0.5 || uShadowRadii.w <= 0.001) return 1.0;
   vec3 sc0 = (uShadowVP[0] * vec4(wPos, 1.0)).xyz;
@@ -96,39 +134,21 @@ float sunShadowMaps(vec3 wPos, vec3 N, vec3 sunDir) {
   float m0 = max(e0.x, e0.y);
   if (m0 < 0.97 && sc0.z > 0.0 && sc0.z < 1.0) {
     float s0 = sampleCascadePcf(0, wPos, N, sunDir, uShadowRadii.x);
-    if (m0 > 0.80) {
+    if (m0 > 0.66) {
       float s1 = sampleCascadePcf(1, wPos, N, sunDir, uShadowRadii.y);
-      s0 = mix(s0, s1, smoothstep(0.80, 0.97, m0));
+      s0 = mix(s0, s1, smoothstep(0.66, 0.97, m0));
     }
     return mix(1.0, s0, uShadowRadii.w);
   }
   vec3 sc1 = (uShadowVP[1] * vec4(wPos, 1.0)).xyz;
   vec2 e1 = abs(sc1.xy - 0.5) * 2.0;
   float m1 = max(e1.x, e1.y);
-  bool hasC2 = uShadowRadii.z > 1.0;
   if (m1 < 0.97 && sc1.z > 0.0 && sc1.z < 1.0) {
     float s1 = sampleCascadePcf(1, wPos, N, sunDir, uShadowRadii.y);
-    if (hasC2) {
-      if (m1 > 0.80) {
-        float s2 = sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z);
-        s1 = mix(s1, s2, smoothstep(0.80, 0.97, m1));
-      }
-      return mix(1.0, s1, uShadowRadii.w);
-    } else {
-      float edgeFade = 1.0 - smoothstep(0.80, 0.97, m1);
-      return mix(1.0, s1, uShadowRadii.w * edgeFade);
-    }
+    if (m1 > 0.70) s1 = mix(s1, farShadow(wPos, N, sunDir), smoothstep(0.70, 0.97, m1));
+    return mix(1.0, s1, uShadowRadii.w);
   }
-  if (!hasC2) return 1.0;
-  vec3 sc2 = (uShadowVP[2] * vec4(wPos, 1.0)).xyz;
-  vec2 e2 = abs(sc2.xy - 0.5) * 2.0;
-  float m2 = max(e2.x, e2.y);
-  if (m2 < 0.98 && sc2.z > 0.0 && sc2.z < 1.0) {
-    float s2 = sampleCascadePcf(2, wPos, N, sunDir, uShadowRadii.z);
-    float edgeFade = 1.0 - smoothstep(0.80, 0.98, m2);
-    return mix(1.0, s2, uShadowRadii.w * edgeFade);
-  }
-  return 1.0;
+  return mix(1.0, farShadow(wPos, N, sunDir), uShadowRadii.w);
 }
 
 // Sun between leaves, from the splats of the trees around; `near` is how much of what lies just above counts as the thing itself
@@ -385,32 +405,67 @@ float cumulusBase(vec3 pKm, float timeSec) {
   return c0.x * 0.64 + c1 * 0.36;
 }
 
+// Share of the clouds with a body that is shown, `km` away
+float cloudsKept(float km, float camAltKm) {
+  return (1.0 - smoothstep(65.0, 108.0, camAltKm)) * (1.0 - smoothstep(90.0 + camAltKm, 150.0 + camAltKm, km));
+}
+
 // Turn of the weather around the globe per second, some 50 m/s
 const float CLOUD_DRIFT = 0.000008;
 
-float evalOrbitalCloudCover(vec3 up, float timeSec) {
-  float a = timeSec * CLOUD_DRIFT;
-  float ca = cos(a), sa = sin(a);
-  vec3 p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
+// How thick the great weather systems are at `up`: the same as `wind::systems`, by which rain falls. Finer patterns
+// are laid over them at `p`, or at `swept` where they shall be drawn out as the systems are
+float weatherSystems(vec3 up, float timeSec, out vec3 p, out vec3 swept) {
+  float a = timeSec * CLOUD_DRIFT, ca = cos(a), sa = sin(a);
+  p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
   float lat = abs(p.y);
-  float latBelt = 0.72 + 0.40 * exp(-pow((lat - 0.56) / 0.24, 2.0))
-                + 0.36 * exp(-pow(lat / 0.14, 2.0))
-                - 0.28 * exp(-pow((lat - 0.30) / 0.11, 2.0));
-  vec3 w = vec3(
-    pNoise3Grad(p * 3.8 + vec3(1.7, 3.1, 2.3), 128.0).x - 0.5,
-    pNoise3Grad(p * 3.8 + vec3(5.3, 1.9, 7.1), 128.0).x - 0.5,
-    pNoise3Grad(p * 3.8 + vec3(8.9, 6.2, 4.4), 128.0).x - 0.5
-  );
-  vec3 q = kOctRot * (p + w * 0.26);
-  vec4 n1 = pNoise3Grad(q * 6.5, 128.0);
-  q = kOctRot * (q + n1.yzw * 0.020);
-  vec4 n2 = pNoise3Grad(q * 15.0 + vec3(3.2, 7.8, 1.4), 256.0);
-  q = kOctRot * (q + n2.yzw * 0.010);
-  float n3 = pNoise3Grad(q * 34.0 + vec3(9.1, 2.5, 6.3), 512.0).x;
-  float n4 = pNoise3Grad(kOctRot * q * 82.0, 1024.0).x;
-  float n5 = pNoise3Grad(q * 190.0, 1024.0).x;
-  float f = n1.x * 0.42 + n2.x * 0.26 + n3 * 0.16 + n4 * 0.10 + n5 * 0.06;
-  return smoothstep(0.44, 0.70, f * latBelt);
+  float belt = 0.72 + 0.40 * exp(-pow((lat - 0.56) / 0.24, 2.0)) + 0.36 * exp(-pow(lat / 0.14, 2.0)) - 0.28 * exp(-pow((lat - 0.30) / 0.11, 2.0));
+  vec3 w = vec3(pNoise3Grad(p * 3.8 + vec3(1.7, 3.1, 2.3), 128.0).x, pNoise3Grad(p * 3.8 + vec3(5.3, 1.9, 7.1), 128.0).x, pNoise3Grad(p * 3.8 + vec3(8.9, 6.2, 4.4), 128.0).x) - 0.5;
+  swept = kOctRot * (p + w * 0.26);
+  vec4 n1 = pNoise3Grad(swept * 6.5, 128.0);
+  swept = kOctRot * (swept + n1.yzw * 0.020);
+  vec4 n2 = pNoise3Grad(swept * 15.0 + vec3(3.2, 7.8, 1.4), 256.0);
+  swept = kOctRot * (swept + n2.yzw * 0.010);
+  float n3 = pNoise3Grad(swept * 34.0 + vec3(9.1, 2.5, 6.3), 512.0).x;
+  float n4 = pNoise3Grad(kOctRot * swept * 82.0, 1024.0).x;
+  return (n1.x * 0.42 + n2.x * 0.26 + n3 * 0.16 + n4 * 0.10 + 0.03) * belt;
+}
+
+// More or less water in the air than usual, g/kg. All clouds follow it, near ones and those painted on the globe
+float weatherWater(float systems, vec3 p) {
+  // Between the great systems clouds stand in fields some tens of km wide, with open sky around them
+  vec4 a = pNoise3Grad(kOctRot * p * 34.0 + 2.3, 256.0);
+  vec4 b = pNoise3Grad(kOctRot * (p + a.yzw * 0.0035) * 88.0 + 6.1, 512.0);
+  float field = smoothstep(0.40, 0.60, a.x * 0.52 + b.x * 0.48);
+  return mix(-0.75, 0.06, max(field, smoothstep(0.46, 0.58, systems))) + mix(-0.10, 0.30, smoothstep(0.38, 0.60, systems)) + 0.62 * smoothstep(0.53, 0.62, systems)
+       + (pNoise3Grad(p * 260.0, 1024.0).x - 0.5) * 0.30 + (pNoise3Grad(kOctRot * p * 730.0, 2048.0).x - 0.5) * 0.26;
+}
+
+// Clouds seen from afar: the share of the sky they cover, and how bright their tops are. `more` is what was wished for in
+// the menu
+vec2 orbitalClouds(vec3 up, float timeSec, float more, float km) {
+  vec3 p, swept;
+  float low = weatherSystems(up, timeSec, p, swept);
+  // From far away the great systems, drawn out by the wind; from closer by the single clouds of which they consist
+  float single = 1.0 - smoothstep(700.0, 3600.0, km);
+  vec4 comb = pNoise3Grad(swept * 190.0, 1024.0);
+  float whole = smoothstep(0.44, 0.70, low + more * 0.4 + (comb.x - 0.5) * 0.06) * 0.94 + 0.04;
+  if (single <= 0.0) return vec2(whole, 1.0);
+  float w = weatherWater(low, p) + more;
+  // Measured on the box of air that near clouds are taken from (`convection`)
+  float share = 0.09 * smoothstep(-0.95, -0.40, w) + 0.11 * smoothstep(-0.4, 0.3, w) + 0.74 * smoothstep(0.22, 0.62, w);
+  // Clouds of a few km stand out from close by. From farther off they melt into the field they belong to, and what shows
+  // is how the wind has drawn the fields out and heaped them up
+  float one = 1.0 - smoothstep(220.0, 900.0, km), small = 1.0 - smoothstep(110.0, 420.0, km);
+  vec3 bent = swept + comb.yzw * 0.0011;
+  float drawn = (comb.x - 0.5) * 0.75 + (pNoise3Grad(kOctRot * bent * 430.0, 2048.0).x - 0.5) * 0.62;
+  vec4 heap = pNoise3Grad(kOctRot * p * 1250.0, 4096.0);
+  float n = mix(drawn, (pNoise3Grad(kOctRot * p * 390.0, 2048.0).x - 0.5) * 0.65, one) + (heap.x - 0.5) * mix(0.42, 1.15, one)
+          + (pNoise3Grad(p * 3300.0 + heap.yzw * 0.35, 4096.0).x - 0.5) * mix(0.10, 0.95, small);
+  // Smaller than a pixel only their mean shows
+  float soft = mix(0.26, 0.62, smoothstep(200.0, 1000.0, km));
+  float cover = smoothstep(-soft, soft, (share - 0.5) * 1.5 + n);
+  return vec2(mix(whole, cover, single), mix(1.0, 0.90 + 0.22 * clamp(n, -0.5, 0.5), single));
 }
 "#;
 
@@ -456,6 +511,12 @@ float evalWindGust(vec2 surfXY, float timeSec) {
 }
 
 #ifndef NO_CLOUDS
+// How far the clouds painted on the globe take the place of those that have a body: the rest of what `cloud_march_fs` shows
+float cloudsAfar(float km, float camAltKm) {
+  float near = cloudsKept(km, camAltKm) * clamp(1.0 + (uAirInfo.y - uAirInfo.w) / 2.4, 0.0, 1.0);
+  return (1.0 - near) * smoothstep(1.5, 4.0, camAltKm);
+}
+
 uniform sampler2D uCloudMap;
 // Sunlight that the clouds let through, looked up on the map of this frame where the sunbeam meets the level of their bases
 float evalCloudShadow(vec3 roKm, vec3 up, vec3 sunDir, float timeSec, float cloudsOn, float camAltKm) {
@@ -699,9 +760,85 @@ void main() {
 "#
 );
 
+/// Splats of the Milky Way, at no distance at all: only the way one looks counts.
+pub fn glow_vs() -> String {
+    format!("#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{}", r#"
+layout(location = 0) in vec4 aDir;    // w = width across
+layout(location = 1) in vec4 aLong;   // w = how much it hides
+layout(location = 2) in vec4 aColour;
+uniform float uShow;
+out vec2 vAt;
+flat out vec4 vInk;
+void main() {
+  vAt = (vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0) * 2.7;
+  vInk = vec4(aColour.rgb * uShow, aLong.w);
+  vec3 across = normalize(cross(aDir.xyz, aLong.xyz)) * aDir.w;
+  vec3 p = aDir.xyz + aLong.xyz * vAt.x + across * vAt.y;
+  float w = dot(p, uCamFwdFov.xyz);
+  gl_Position = dot(aDir.xyz, uCamFwdFov.xyz) < -0.2 ? vec4(2.0, 2.0, 0.0, 1.0)
+    : vec4(dot(p, uCamRightAspect.xyz) / (uCamFwdFov.w * uCamRightAspect.w), dot(p, uCamUpPad.xyz) / uCamFwdFov.w, 0.0, w);
+}
+"#)
+}
+
+pub fn glow_fs() -> &'static str {
+    r#"#version 300 es
+precision highp float;
+in vec2 vAt;
+flat in vec4 vInk;
+out vec4 fragColor;
+void main() {
+  float r = dot(vAt, vAt);
+  if (r > 7.3) discard;
+  fragColor = vInk * (exp(-0.5 * r) - 0.026);
+}
+"#
+}
+
+pub fn star_vs() -> String {
+    format!("#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{}", r#"
+layout(location = 0) in vec4 aStar;   // w = brightness, 1 for magnitude 0
+layout(location = 1) in vec4 aColour; // w = phase
+uniform vec2 uShow; // how much, and how much of that twinkles
+out vec2 vAt;
+flat out vec3 vInk;
+flat out float vBig;
+void main() {
+  float px = uCamFwdFov.w * 2.0 / uProjParams.w;
+  vBig = sqrt(aStar.w);
+  float wide = 2.4 + 15.0 * min(vBig, 1.3);
+  vAt = (vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0) * wide;
+  // The air makes them flicker, the more the lower they stand
+  float low = 1.0 - 0.75 * clamp(dot(aStar.xyz, uPlanetUpTime.xyz), 0.0, 1.0), t = uPlanetUpTime.w;
+  float flick = 1.0 + 0.45 * uShow.y * low * sin(t * (5.0 + 6.0 * aColour.w) + aColour.w * 40.0) * sin(t * (2.3 + 3.0 * aColour.w) + aColour.w * 91.0);
+  vInk = aColour.rgb * min(pow(aStar.w, 0.72) * 34.0, 22.0) * flick * uShow.x;
+  vec3 p = vec3(dot(aStar.xyz, uCamRightAspect.xyz), dot(aStar.xyz, uCamUpPad.xyz), dot(aStar.xyz, uCamFwdFov.xyz));
+  gl_Position = p.z < 0.05 ? vec4(2.0, 2.0, 0.0, 1.0)
+    : vec4(p.x / (p.z * uCamFwdFov.w * uCamRightAspect.w) + vAt.x * 2.0 / (uProjParams.w * uCamRightAspect.w), p.y / (p.z * uCamFwdFov.w) + vAt.y * 2.0 / uProjParams.w, 0.0, 1.0);
+}
+"#)
+}
+
+pub fn star_fs() -> &'static str {
+    r#"#version 300 es
+precision highp float;
+in vec2 vAt;
+flat in vec3 vInk;
+flat in float vBig;
+out vec4 fragColor;
+void main() {
+  float r = dot(vAt, vAt), wide = 2.4 + 15.0 * min(vBig, 1.3), edge = 1.0 - smoothstep(0.55, 1.0, sqrt(r) / wide);
+  // A sharp heart and a soft glow in its own colour
+  float heart = exp(-r / (0.62 + 2.4 * vBig));
+  float glow = 0.075 * vBig / (1.0 + r * 0.16);
+  fragColor = vec4((mix(vInk, vec3(dot(vInk, vec3(0.333))), 0.35 * vBig) * heart + vInk * glow) * edge, 1.0);
+}
+"#
+}
+
 pub fn sky_stars_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\n{FRAME_UBO_GLSL}\n{}",
+        "#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform sampler2D uGlow;\nuniform float uGlowOn;\nout vec4 fragColor;\n{FRAME_UBO_GLSL}\n{}",
         r#"
 float hash31(vec3 p) {
   p = fract(p * vec3(443.897, 441.423, 437.195));
@@ -720,7 +857,8 @@ void main() {
   vec3 local = fract(rd * 260.0) - 0.5;
   float h = hash31(cell);
   vec3 col = vec3(0.0);
-  if (h > 0.992) {
+  if (uGlowOn > 0.5) col = texture(uGlow, vUv).rgb;
+  else if (h > 0.992) {
     float d = length(local);
     float bright = smoothstep(0.32, 0.02, d) * pow((h - 0.992) / 0.008, 1.8) * 3.8;
     float tint = hash31(cell + 17.3);
@@ -751,7 +889,8 @@ pub fn earth_vs() -> String {
          uniform vec3 uTileRelCenter;\n\
          uniform float uTileScale;\n\
          uniform vec3 uTileMorph;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout vec4 vGround;\nout vec4 vFlow;\nout float vPxPerM;\n{}",
+         uniform vec3 uTileFine;\n\
+         out vec3 vFine;\nout float vCoarse;\nout vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec4 vBiome;\nout vec4 vFeature;\nout vec4 vGround;\nout vec4 vFlow;\nout float vPxPerM;\n{}",
         r#"
 void main() {
   // Per-vertex CDLOD radial morph + temporal birth slide:
@@ -761,9 +900,12 @@ void main() {
   float radialMorph = 1.0 - smoothstep(uTileMorph.y, uTileMorph.z, vDist);
   float effMorph = min(uTileMorph.x, radialMorph);
   float m = clamp(1.0 - effMorph, 0.0, 1.0);
+  vCoarse = m;
   vec3 pos = aPos + aMorphPos.xyz * m;
   vec3 wPos = pos * uTileScale + uTileRelCenter;
   vWorld = wPos;
+  // The same place from the next corner of a grid of 16 m: `vWorld` is too coarse for grains of sand
+  vFine = pos * uTileScale + uTileFine;
   vNormal = normalize(aNormal + aMorphNorm * m);
   vColor = aColor + aMorphCol * m;
   vBiome = vec4(aBiome.x + aMorphPos.w * m, aBiome.yzw);
@@ -778,6 +920,90 @@ void main() {
     )
 }
 
+/// `seamoon_core::crest` for each pixel: whatever change is made here has to be made there.
+const CREST_GLSL: &str = r#"
+uint crestHash(ivec3 p) {
+  uvec3 q = uvec3(p) * uvec3(0x8da6b343u, 0xd8163841u, 0xcb1ab31fu);
+  uint h = q.x ^ q.y ^ q.z;
+  h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+  h = (h ^ (h >> 12)) * 0x297a2d39u;
+  return h ^ (h >> 15);
+}
+vec3 crestRandom(uint h) { return vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u)); }
+vec4 crestWave(vec3 p) {
+  vec3 i = floor(p), f = p - i, u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0), du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  vec4 sum = vec4(0.0);
+  for (int k = 0; k < 8; k++) {
+    ivec3 o = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+    vec3 e = vec3(o), g = crestRandom(crestHash(ivec3(i) + o)) / 511.5 - 1.0;
+    vec3 w = mix(1.0 - u, u, e), dw = mix(-du, du, e);
+    float v = dot(g, f - e), all = w.x * w.y * w.z;
+    sum += vec4(all * v, vec3(dw.x * w.y * w.z, w.x * dw.y * w.z, w.x * w.y * dw.z) * v + all * g);
+  }
+  return sum;
+}
+vec2 crestFurrow(vec3 p, vec3 side) {
+  vec3 i = floor(p), f = p - i, u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 sum = vec2(0.0);
+  for (int k = 0; k < 8; k++) {
+    ivec3 o = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+    vec3 e = vec3(o), w = mix(1.0 - u, u, e), j = f - e + (crestRandom(crestHash(ivec3(i) + o)) / 1023.0 - 0.5) * 0.8;
+    float a = dot(side, j) * 6.2831853;
+    sum += w.x * w.y * w.z * vec2(cos(a), sin(a));
+  }
+  return sum / max(length(sum), 0.50);
+}
+// What the mesh leaves out, down to the width of a pixel (m): slope, and height (m)
+vec4 crestDetail(vec3 up, float px) {
+  const float R = 6371000.0;
+  float shown = 0.0, rest = 0.0, wave = 19000.0, high = 1500.0;
+  vec3 slope = vec3(0.0), extra = vec3(0.0), bend = vec3(0.0);
+#define CREST_LEFT(w) ((1.0 - mix(smoothstep(2.0 * uMeshM, 4.5 * uMeshM, w), smoothstep(4.0 * uMeshM, 9.0 * uMeshM, w), vCoarse)) * smoothstep(1.5 * px, 4.0 * px, w))
+  for (int k = 0; k < 2; k++) {
+    vec4 v = crestWave(up * (R / wave) + bend + vec3(17.3, 5.1, 9.7) * float(k));
+    float a = sqrt(v.x * v.x + 0.005), left = CREST_LEFT(wave);
+    if (k == 0) rest = 1.0 - 2.0 * smoothstep(0.04, 0.34, a);
+    shown += high * (0.52 - 2.0 * a) * left;
+    vec3 g = v.yzw - up * dot(v.yzw, up), s = g * (-2.0 * high * v.x / a / wave);
+    slope += s;
+    extra += s * left;
+    bend = g * 0.30;
+    wave = 8500.0;
+    high = 560.0;
+  }
+  // Seen from high up, gullies begin on gentler ground: walls that would stand there on foot cannot be made out
+  float above = smoothstep(8.0, 40.0, uCamPosAlt.w), soft = mix(0.40, 0.12, above), deep = mix(0.095, 0.055, above);
+  wave = 4800.0;
+  for (int o = 0; o < 6; o++) {
+    float left = CREST_LEFT(wave);
+    if (wave < 1.5 * px) break;
+    float steep = length(slope), fade = smoothstep(0.0, soft, steep);
+    vec3 side = cross(slope, up) / max(steep, 1e-6);
+    vec2 c = crestFurrow(up * (R / wave) + vec3(3.7, 11.9, 7.3) * float(o), side);
+    float tall = wave * deep * pow(0.94, float(o));
+    shown += tall * mix(rest, c.x, fade) * left;
+    vec3 s = side * (-c.y * tall * fade * 6.2831853 / wave);
+    slope += s * 0.55;
+    extra += s * left;
+    wave *= 0.5;
+  }
+  return vec4(extra, shown);
+}
+"#;
+
+const SNOW_GLSL: &str = r#"
+// Height above the line at which half of the ground is under snow (m); `terrain::snow_line`
+float aboveSnowLine(float elev, float absLat, float moist) {
+  return elev - 3400.0 + (pow(absLat, 1.35) * 1.1333333 + elev * (0.55 / 6000.0) - moist * 0.06) * 3000.0;
+}
+// How deep a foot or a tyre has pressed the ground, 0..1; below 0 where it is thrown up
+float pressed(vec3 p, int map, float px) {
+  vec4 a = uTread[map * 2], b = uTread[map * 2 + 1];
+  vec2 uv = vec2(dot(a.xyz, p) + a.w, dot(b.xyz, p) + b.w);
+  return (textureLod(uTreads, vec3(uv, float(map)), max(log2(px / (map == 0 ? 0.02 : 0.16)), 0.0)).r - uTread[4].y) * 1.335;
+}
+"#;
+
 /// `far`: for tiles so far away that neither stones nor grains of sand nor the bed of a brook can be made out. Without them the
 /// ground takes a third less time: with all of it together the card runs out of registers.
 pub fn earth_fs(far: bool) -> String {
@@ -787,9 +1013,9 @@ pub fn earth_fs(far: bool) -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform sampler2D uSkyViewLut;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin vec4 vGround;\nin vec4 vFlow;\nin float vPxPerM;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin vec4 vGround;\nin vec4 vFlow;\nin float vPxPerM;\nin float vCoarse;\nin vec3 vFine;\nuniform float uMeshM;\nuniform vec4 uTread[5];\nuniform highp sampler2DArray uTreads;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PATCH_GLSL}\n{RIVER_WATER_GLSL}\n{DEEP_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PATCH_GLSL}\n{RIVER_WATER_GLSL}\n{DEEP_GLSL}\n{CREST_GLSL}\n{SNOW_GLSL}\n{}",
         r#"
 // Painted plans of the nearest towns (`CityPlan::picture`): what is left of a town once its houses are too small
 uniform highp sampler2DArray uTownMap;
@@ -818,6 +1044,115 @@ vec4 townPlan(vec3 p, out float w) {
 }
 
 // Distances to the two nearest of scattered points, for crusts and cracks
+// The lattice of the noise stands askew here, another way for every size: along the axes its cells show as rows of dots.
+// The matrices are whole numbers, so all still repeats every 4096 m; a cell is a third wider than 1 / (scale of p)
+const mat3 ASKEW_A = mat3(2.0, 2.0, -1.0, -1.0, 2.0, 2.0, 2.0, -1.0, 2.0);
+const mat3 ASKEW_B = mat3(2.0, -1.0, 2.0, 2.0, 2.0, -1.0, -1.0, 2.0, 2.0);
+vec4 askew(mat3 m, vec3 p, float period) {
+  vec4 n = pNoise3Grad(m * p, period);
+  return vec4(n.x, n.yzw * m * (1.0 / 3.0));
+}
+
+// Space broken into blocks: how the face of this one leans, and how far it is to the cleft; `away` points to that, `tone` is its own
+vec4 broken(vec3 p, uint wrap, out vec3 away, out float tone) {
+  vec3 c = floor(p - 0.5), f = p - c, r1 = vec3(9.0), r2 = vec3(9.0);
+  uvec3 u = uvec3(ivec3(c));
+  float d1 = 99.0, d2 = 99.0;
+  uint own = 0u;
+  for (int k = 0; k < 8; k++) {
+    uvec3 o = uvec3(k & 1, (k >> 1) & 1, k >> 2), q = (u + o) & wrap;
+    uint h = (q.x * 0x8da6b343u) ^ (q.y * 0xd8163841u) ^ (q.z * 0xcb1ab31fu);
+    h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+    h ^= h >> 13;
+    vec3 r = vec3(o) + 0.12 + vec3(h & 1023u, (h >> 10) & 1023u, (h >> 20) & 1023u) * (0.76 / 1023.0) - f;
+    float d = dot(r, r);
+    if (d < d1) { d2 = d1; r2 = r1; d1 = d; r1 = r; own = h; }
+    else if (d < d2) { d2 = d; r2 = r; }
+  }
+  own *= 0x297a2d39u;
+  own ^= own >> 14;
+  away = normalize(r2 - r1 + 1e-5);
+  tone = float(own >> 24) / 255.0;
+  return vec4(vec3(own & 255u, (own >> 8) & 255u, (own >> 16) & 255u) / 255.0 - 0.5, dot(0.5 * (r1 + r2), away));
+}
+
+// The grain of sand that the eye meets at `p`, in sizes of a grain: which way it bulges and in `w` how deep it is in the gap to
+// the next; `own` is its lot. As they lie in space and not on a plane, none is drawn out, and they are of many sizes
+vec4 grains(vec3 p, uint wrap, out vec3 own) {
+  vec3 c = floor(p - 0.5), f = p - c, near = vec3(0.0);
+  uvec3 u = uvec3(ivec3(c));
+  float d1 = 9.0, d2 = 9.0;
+  uint lot = 0u;
+  for (int k = 0; k < 8; k++) {
+    uvec3 o = uvec3(k & 1, (k >> 1) & 1, k >> 2), q = (u + o) & wrap;
+    uint h = (q.x * 0x8da6b343u) ^ (q.y * 0xd8163841u) ^ (q.z * 0xcb1ab31fu);
+    h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+    h ^= h >> 13;
+    vec3 way = f - (vec3(o) + 0.15 + vec3(h & 1023u, (h >> 10) & 1023u, (h >> 20) & 1023u) * (0.70 / 1023.0));
+    float d = dot(way, way);
+    if (d < d1) { d2 = d1; d1 = d; near = way; lot = h; } else d2 = min(d2, d);
+  }
+  lot *= 0x297a2d39u;
+  lot ^= lot >> 14;
+  own = vec3(lot & 255u, (lot >> 8) & 255u, (lot >> 16) & 255u) / 255.0;
+  return vec4(near, 1.0 - smoothstep(0.0, 0.30, sqrt(d2) - sqrt(d1)));
+}
+
+// Sand from close by: what it does to the colour, and how it leans (added to `lean`). Grains of 4 mm, from farther off never less
+// than two pixels wide, for what is finer than that only flickers. `px`: size of a pixel (m), `p`: `vFine`
+vec3 sandGrain(vec3 p, float px, float wet, inout vec3 lean, out float glint) {
+  float lod = max(log2(max(px, 1e-5) * 3.0 * 256.0), 0.0), k0 = floor(lod);
+  vec3 tone = vec3(0.0);
+  glint = 0.0;
+  for (int i = 0; i < 2; i++) {
+    float k = k0 + float(i), part = i == 0 ? 1.0 - (lod - k0) : lod - k0;
+    // Coarser ones stand for many: they even out
+    float much = part * 1.75 * exp2(-0.50 * k) * (1.0 - smoothstep(3.0, 5.0, k));
+    if (much < 0.01) continue;
+    float per = exp2(8.0 - k);
+    vec3 own;
+    vec4 g = grains(p * per, uint(per) * 16u - 1u, own);
+    // Quartz and feldspar, honey-coloured ones, bits of shell, and a few dark ones
+    vec3 c = own.x < 0.62 ? vec3(0.06, 0.05, 0.03) : own.x < 0.84 ? vec3(0.04, -0.09, -0.24) : own.x < 0.92 ? vec3(0.46, 0.46, 0.46) : vec3(-0.52, -0.50, -0.45);
+    c += (own.y - 0.5) * 0.44 - 0.40 * g.w + 0.05;
+    tone += c * much;
+    lean -= (g.xyz * 0.75 + (own - 0.5) * 0.35) * much * (1.0 - 0.45 * wet);
+    glint += step(0.93, own.z) * much * (1.0 - g.w);
+  }
+  return tone;
+}
+
+// Bare rock as it is seen on high walls: thin beds one over the other, each standing out a little over the one below, cut by
+// joints along which they are shifted. In space, so that no wall draws it out. How high it stands (0..1) and its slope.
+// `lie` is the height along the beds (m) and `rise` its slope; `w`: how much of the beds of 5 m, 1.2 m and 0.3 m is seen
+vec4 cragged(vec3 p, vec3 bend, float lie, vec3 rise, vec3 w) {
+  vec3 away; float tone;
+  vec4 b = broken(ASKEW_A * (p + bend * 1.5) * (1.0 / 16.0), 255u, away, tone);
+  float cleft = 1.0 - smoothstep(0.0, 0.045, b.w), shift = tone, h = 0.52 + 0.10 * (tone - 0.5) - 0.24 * cleft;
+  vec3 g = (b.xyz * 0.42 - away * (0.55 * cleft)) * ASKEW_A * (1.0 / 3.0);
+  if (w.y > 0.01) {
+    b = broken(ASKEW_B * (p + bend * 0.5) * (1.0 / 4.0), 1023u, away, tone);
+    // Only some of the joints are open, and none along its whole length
+    cleft = (1.0 - smoothstep(0.0, 0.07, b.w)) * smoothstep(0.42, 0.62, tone) * smoothstep(-0.25, 0.2, bend.x + bend.y);
+    g += (b.xyz * mix(0.10, 0.26, smoothstep(0.42, 0.62, tone)) - away * (0.45 * cleft)) * ASKEW_B * (w.y / 3.0);
+    h += (0.04 * (tone - 0.5) - 0.17 * cleft) * w.y;
+  }
+  for (int i = 0; i < 3; i++) {
+    float seen = i == 0 ? w.x : i == 1 ? w.y : w.z;
+    if (seen < 0.01) continue;
+    float thick = i == 0 ? 5.3 : i == 1 ? 1.27 : 0.31;
+    float s = lie / thick + shift * (i == 0 ? 0.6 : 2.3), id = floor(s), f = s - id;
+    float own = fract(sin(id * 12.9898 + float(i) * 4.1) * 43758.5453);
+    // Not every bed stands out, and none of them as far as the next
+    float out_ = (0.35 + 0.65 * own) * seen * (i == 2 ? 0.55 : 1.0);
+    // From below: the dark gap under the ledge, its face, and the top that slopes back
+    float gap = 1.0 - smoothstep(0.0, 0.16, f), back = smoothstep(0.62, 1.0, f);
+    h += (0.10 * (own - 0.5) - 0.30 * gap + 0.05 * back) * out_;
+    g += rise * ((0.55 * gap - 0.95 * back) * out_);
+  }
+  return vec4(clamp(h, 0.0, 1.0), g);
+}
+
 vec2 groundCells(vec2 p) {
   vec2 c = floor(p), f = p - c;
   float a = 9.0, b = 9.0;
@@ -830,45 +1165,111 @@ vec2 groundCells(vec2 p) {
   return vec2(a, b);
 }
 
-// Rounded stones strewn over the ground, seen from above: how high one stands here (0 between them), its tint, and how it
-// faces along `p`. `many`: the share of places that have one
-vec4 cobbles(vec2 p, float many) {
+// Rounded stones strewn over the ground: how high one stands where the eye meets it (0 between them), its tint, and which way
+// it faces, level parts of a direction of length 1. They are solid: the eye's ray is followed into half-buried ellipsoids, so
+// they hide each other and shift as one walks. `many`: the share of places that have one, `v` and `l`: towards the eye and
+// the sun (the last number upwards), `dark`: how much of the sun they keep from the ground here
+// `edge`: broken pieces with flat faces and corners, `at`: where the eye meets the stone
+vec4 cobbles(vec2 p, float many, bool edge, vec3 v, vec3 l, out float dark, out vec3 at) {
+  dark = 0.0;
+  at = vec3(p, 0.0);
   vec2 c = floor(p), f = p - c;
   vec4 best = vec4(0.0);
+  float top = -1.0;
+  v.z = max(v.z, 0.42);
+  l.z = max(l.z, 0.30);
   // As often as cannot be known beforehand: some compilers would write all 27 rounds out and take seconds longer
   int cells = many > 0.0 ? 9 : 0;
   for (int k = 0; k < cells; k++) {
     vec2 o = vec2(float(k % 3 - 1), float(k / 3 - 1)), q = c + o;
-    vec3 j = fract(sin(vec3(dot(q, vec2(127.1, 311.7)), dot(q, vec2(269.5, 183.3)), dot(q, vec2(419.2, 371.9)))) * 43758.5453);
-    float s = fract(j.x * 57.3 + j.z * 13.1);
+    // Whole numbers: the sine of such large ones would lay the stones in rows
+    uvec2 u = uvec2(ivec2(q));
+    uint w = (u.x * 0x8da6b343u) ^ (u.y * 0xd8163841u);
+    w = (w ^ (w >> 15)) * 0x2c1b3c6du;
+    w ^= w >> 13;
+    float s = float((w * 0x297a2d39u) >> 16) / 65535.0;
     if (s > many) continue;
+    vec3 j = vec3(w & 1023u, (w >> 10) & 1023u, (w >> 20) & 1023u) / 1023.0;
     float a = j.z * 6.2831853, r = 0.30 + 0.38 * fract(j.y * 91.7 + j.z);
     vec2 d = o + 0.1 + 0.8 * j.xy - f;
-    vec2 e = vec2(d.x * cos(a) + d.y * sin(a), (d.y * cos(a) - d.x * sin(a)) * (1.15 + 0.6 * j.x)) / r;
-    // Between an ellipse and a box, as water wears them
-    float h = 1.0 - pow(pow(abs(e.x), 2.5) + pow(abs(e.y), 2.5), 0.8);
-    if (h * r > best.x) best = vec4(h * r, fract(j.y * 31.7 + j.x), -d / r);
+    float slim = edge ? 1.15 + 0.6 * j.x : 1.05 + 0.42 * j.x, ca = cos(a), sa = sin(a);
+    vec2 e = vec2(d.x * ca + d.y * sa, (d.y * ca - d.x * sa) * slim) / r;
+    float h = 0.0;
+    vec2 lean = vec2(0.0);
+    if (!edge) {
+      // In a space where the stone is a ball of radius 1 whose middle lies a little above the ground
+      float c0 = r * (0.52 + 0.28 * j.y);
+      vec3 o3 = vec3(-e, -0.22);
+      vec3 w = vec3(vec2(v.x * ca + v.y * sa, (v.y * ca - v.x * sa) * slim) / r, v.z / c0);
+      float A = dot(w, w), B = dot(o3, w), C = dot(o3, o3) - 1.0, D = B * B - A * C;
+      vec3 q3 = vec3(vec2(l.x * ca + l.y * sa, (l.y * ca - l.x * sa) * slim) / r, l.z / c0);
+      float As = dot(q3, q3), Bs = dot(o3, q3), Ds = Bs * Bs - As * C;
+      if (Ds > 0.0 && (sqrt(Ds) - Bs) > 0.0) dark = max(dark, smoothstep(0.0, 0.35, Ds / As));
+      if (D <= 0.0) continue;
+      float way = (sqrt(D) - B) / A;
+      if (way <= 0.0 || way <= top) continue;
+      top = way;
+      at = vec3(p + v.xy * way, v.z * way);
+      vec3 n = o3 + w * way;
+      n = normalize(vec3(n.xy * vec2(1.0, slim) / r, n.z / c0));
+      best = vec4(max(way * v.z, 0.01 * r) + 0.02, fract(j.y * 31.7 + j.x), n.x * ca - n.y * sa, n.x * sa + n.y * ca);
+      continue;
+    }
+    if (edge) {
+      vec2 q = abs(e);
+      h = 1.0 - max(max(q.x * 0.92 + q.y * 0.42, q.y), dot(e, vec2(cos(a * 3.0), sin(a * 3.0))) * 1.25);
+      lean = (vec2(fract(j.x * 17.3), fract(j.y * 23.9)) - 0.5) * 2.6;
+    }
+    if (h * r > best.x) best = vec4(h * r, fract(j.y * 31.7 + j.x), lean);
   }
   return best;
 }
 
 // Pebbles in drifts and a few large stones: their colour, and in `w` what is left of the ground's, so that
 // `ground * w + rgb` is ground strewn with them. `drift` says where they gather, `fine` is a small noise, `px` the size
-// of a pixel (m), `glow` the level part of the way to the sun. Call it from one place only: each further one slows the
+// of a pixel (m), `v` and `l` the ways to the eye and the sun, the last number upwards. Call it from one place only: each further one slows the
 // whole ground down by a fifth, even where there are no stones
-vec4 gravel(vec2 p, float many, float drift, float fine, float px, vec2 glow, float mossy) {
+// `look` is another colour for them and how far they take it: splinters of the rock above, or fallen leaves
+vec4 gravel(vec2 p, float many, float drift, float fine, float px, vec3 v, vec3 l, float mossy, vec4 look) {
   vec4 all = vec4(0.0, 0.0, 0.0, 1.0);
+  bool broken = look.a > 0.8 && look.r > 0.28;
+  float sunny = smoothstep(0.03, 0.20, l.z);
   int layers = px < 0.42 && many > 0.0 ? 3 : 0;
   for (int i = 0; i < layers; i++) {
-    float size = i == 0 ? 15.0 : i == 1 ? 6.1 : 1.9;
+    float size = i == 0 ? 15.0 : i == 1 ? 6.6 : broken ? 1.9 : 3.3;
     float seen = 1.0 - smoothstep(0.25, 0.8, px * size);
     if (seen <= 0.0) continue;
     float share = i == 0 ? 0.85 : i == 1 ? 0.15 + 0.85 * smoothstep(0.38, 0.62, drift) : 0.06 + 0.45 * smoothstep(0.52, 0.72, drift);
-    vec4 s = cobbles(p * size + float(i) * 7.3 + 0.18 * sin(p.yx * size * 0.7), share * many);
+    float dark;
+    vec3 at;
+    vec4 s = cobbles(p * size + float(i) * 7.3 + 0.18 * sin(p.yx * size * 0.7), share * many, broken, v, l, dark, at);
+    all *= vec4(vec3(1.0), 1.0 - 0.50 * dark * seen * sunny);
     if (s.x <= 0.0) continue;
-    vec3 stone = s.y < 0.45 ? vec3(0.255, 0.245, 0.225) : s.y < 0.70 ? vec3(0.360, 0.310, 0.235) : s.y < 0.88 ? vec3(0.150, 0.155, 0.155) : s.y < 0.96 ? vec3(0.300, 0.205, 0.150) : vec3(0.520, 0.500, 0.460);
-    stone *= (0.80 + 0.35 * fract(s.y * 37.0)) * (0.88 + 0.24 * fine) * (1.0 + dot(s.zw, glow));
+    // Lit as something round, against level ground which the light after this is meant for
+    vec3 n = vec3(s.zw, sqrt(max(1.0 - dot(s.zw, s.zw), 0.0)));
+    // Uneven and speckled, of the same colours as the solid ones of `splat_things::shingle` that lie among them
+    float t = 0.5;
+    float close = broken ? 0.0 : 1.0 - smoothstep(0.03, 0.16, px * size);
+    if (close > 0.0) {
+      vec3 q = at * 3.1 + s.y * 91.0;
+      vec4 a = pNoise3Grad(q, 4096.0), b = pNoise3Grad(q * 4.3 + 3.7, 16384.0);
+      t += (0.75 * (a.x - 0.5) + 0.70 * (b.x - 0.5)) * close;
+      vec3 g = (a.yzw * 0.30 + b.yzw * 0.26) * close;
+      n = normalize(n - (g - n * dot(g, n)));
+    }
+    vec3 stone = s.y < 0.42 ? mix(vec3(0.185, 0.180, 0.170), vec3(0.385, 0.375, 0.350), t) : s.y < 0.68 ? mix(vec3(0.235, 0.195, 0.145), vec3(0.450, 0.390, 0.300), t)
+      : s.y < 0.86 ? mix(vec3(0.085, 0.088, 0.092), vec3(0.200, 0.205, 0.210), t) : s.y < 0.94 ? mix(vec3(0.200, 0.115, 0.080), vec3(0.400, 0.255, 0.185), t) : mix(vec3(0.430, 0.415, 0.385), vec3(0.680, 0.665, 0.625), t);
+    stone = mix(stone, look.rgb * (0.55 + 0.9 * fract(s.y * 7.3)), look.a);
+    stone *= (0.80 + 0.35 * fract(s.y * 37.0)) * (0.88 + 0.24 * fine);
+    if (broken) stone *= 1.0 + dot(s.zw, l.xy) * 0.55;
+    else {
+      // The eye meets them higher up than it would, see `cobbles`: they face it a little more. Their dark side has only the blue of the sky
+      n = normalize(vec3(n.xy + v.xy * 0.45 * (1.0 - v.z), n.z));
+      stone *= mix(vec3(0.45 + 0.60 * n.z), (max(dot(n, l), 0.0) + vec3(0.09, 0.125, 0.18) * (0.4 + 0.6 * n.z)) / (max(l.z, 0.12) + 0.13), (look.a > 0.001 ? 0.50 : 0.95) * sunny);
+    }
     if (i == 2) stone = mix(stone, vec3(0.105, 0.120, 0.050), mossy * smoothstep(0.45, 0.65, fine));
+    // Dark round its foot, where it lies on the others
+    stone *= mix(0.45, 1.0, smoothstep(0.0, 0.13, s.x));
     float on = smoothstep(0.0, 0.07, s.x);
     all = all * mix(mix(0.55, 1.0, 1.0 - seen), 1.0 - seen, on) + vec4(stone * (seen * on), 0.0);
   }
@@ -921,6 +1322,23 @@ void main() {
   float slope = vBiome.y;
   float moist = vBiome.z;
   float absLat = clamp(abs(vBiome.w) / 1.5707963, 0.0, 1.0);
+  // Mountains keep all their ridges and gullies, however coarse the mesh is far away
+  float hollow = 0.0;
+  float peaks = smoothstep(850.0, 2000.0, elev);
+  if (peaks > 0.0 && uMeshM > 17.0 && camAltKm < 4000.0) {
+    vec4 more = crestDetail(up, max(vPxPerM * 1.4, 1.0)) * peaks;
+    N0 = normalize(N0 - more.xyz);
+    N = N0;
+    slope = max(slope, 0.0) * 0.6 + tan(acos(clamp(dot(N0, up), 0.2, 1.0))) * 0.4;
+    elev = max(elev + more.w, 60.0);
+    hollow = more.w;
+  }
+  // The eye has no measure of heights from space; relief is drawn stronger there, as on a good map
+  float aloft = peaks * smoothstep(10.0, 60.0, camAltKm) * (1.0 - smoothstep(2500.0, 6000.0, camAltKm));
+  if (aloft > 0.0) {
+    N0 = normalize(N0 + (N0 - up * dot(N0, up)) * 1.5 * aloft);
+    N = N0;
+  }
   // Per-pixel smooth distance fade for tile-level feature & close-up biome overlays so adjacent
   // orbital LOD levels (e.g. L6 next to L7 at 500 km alt) NEVER show a rectangular block boundary!
   float featDistW = 1.0 - smoothstep(55000.0, 135000.0, dist);
@@ -937,7 +1355,7 @@ void main() {
     patchW *= 1.0 - st.w;
     current.xyz = mix(current.xyz, uPatch[0].xyz * st.y + uPatch[1].xyz * st.z, patchW);
   }
-  float canyonW = vFeature.y * featDistW;
+  float canyonW = max(vFeature.y, 0.0) * featDistW;
   float urbanPlanetary = vFeature.z; // Continuous planetary 2D city master map across L0..L16!
   float urbanW  = urbanPlanetary * featDistW;
   float forestW = vFeature.w * featDistW;
@@ -967,17 +1385,17 @@ void main() {
 
   vec4 n64  = (w64  > 0.002) ? pNoise3Grad(detailP * (1.0 / 64.0),   64.0)    : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n16  = (w16  > 0.002) ? pNoise3Grad(detailP * (1.0 / 16.0),   256.0)   : vec4(0.5, 0.0, 0.0, 0.0);
-  vec4 n4   = (w4   > 0.002) ? pNoise3Grad(detailP * (1.0 / 4.0),    1024.0)  : vec4(0.5, 0.0, 0.0, 0.0);
-  vec4 n1   = (w1   > 0.002) ? pNoise3Grad(detailP * (1.0 / 1.0),    4096.0)  : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n4   = (w4   > 0.002) ? askew(ASKEW_A, detailP * (1.0 / 16.0), 256.0)  : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n1   = (w1   > 0.002) ? askew(ASKEW_B, detailP * (1.0 / 4.0),  1024.0)  : vec4(0.5, 0.0, 0.0, 0.0);
 #ifdef FAR_GROUND
   const vec4 n025 = vec4(0.5, 0.0, 0.0, 0.0), n006 = n025;
   const float g002 = 0.0;
 #else
-  vec4 n025 = (w025 > 0.002) ? pNoise3Grad(detailP * (1.0 / 0.25),   16384.0) : vec4(0.5, 0.0, 0.0, 0.0);
-  vec4 n006 = (w006 > 0.002) ? pNoise3Grad(detailP * 16.0,           65536.0) : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n025 = (w025 > 0.002) ? askew(ASKEW_A, detailP,              4096.0)  : vec4(0.5, 0.0, 0.0, 0.0);
+  vec4 n006 = (w006 > 0.002) ? askew(ASKEW_B, detailP * 4.0,        16384.0) : vec4(0.5, 0.0, 0.0, 0.0);
   // Crisp 2cm blade/sand micro-grain right beneath buggy wheels & low hovers
   float w002 = (1.0 - smoothstep(1.5, mobile > 0.5 ? 7.0 : 16.0, dist)) * smoothstep(0.025, 0.006, pxM);
-  float g002 = (w002 > 0.002) ? (pNoise3Grad(detailP * 48.0, 196608.0).x - 0.5) * w002 : 0.0;
+  float g002 = (w002 > 0.002) ? (pNoise3Grad(vFine * 48.0, 768.0).x - 0.5) * w002 : 0.0;
 #endif
 
   vec3 east = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up));
@@ -991,7 +1409,38 @@ void main() {
   float wetBed = mix(smoothstep(0.34, 0.56, rEdge), smoothstep(0.015, 0.075, nearWater.w), patchW);
   float bedW = elev > -4.0 && wetBed > 0.005 ? w025 * (1.0 - smoothstep(1.5, 4.0, deep)) : 0.0;
   float banked = smoothstep(0.16, 0.21, rEdge);
-  float strand = elev < 14.0 ? smoothstep(0.47, 0.60, n64.x * 0.62 + n4.x * 0.38 + 0.10 * smoothstep(2.6, 0.7, elev)) * w4 : 0.0;
+  // Bars of stones that the river has left, and all of its bed
+  float gritty = max(0.62 + 0.38 * smoothstep(0.38, 0.54, n16.x * 0.8 + n4.x * 0.2), wetBed);
+  // Most shores are of sand, with a pebble here and there; one in six or so, for some hundred metres, is of shingle
+  float strand = 0.0, pebbly = 0.0;
+  if (elev < 14.0 && w4 > 0.0) {
+    strand = smoothstep(0.62, 0.68, pNoise3Grad(detailP * (1.0 / 512.0), 8.0).x + (n64.x - 0.5) * 0.10);
+    if (strand > 0.0) strand *= smoothstep(0.40, 0.54, n64.x * 0.62 + n4.x * 0.38 + 0.10 * smoothstep(2.6, 0.7, elev)) * w4;
+    pebbly = 0.04 * smoothstep(0.57, 0.72, n16.x) * w4 * step(-2.5, elev) * (1.0 - clamp(cover.y + cover.z + cover.w, 0.0, 1.0));
+  }
+  // Gravel beside rivers, torn at its edge, with tongues of green in it
+  float bankW = elev > 0.3 && vFeature.y < 0.0 ? smoothstep(0.24, 0.50, -vFeature.y * featDistW + (n16.x - 0.5) * 0.55 * w16 + (n4.x - 0.5) * 0.35 * w4) : 0.0;
+  strand = max(strand, bankW * w4);
+  pebbly = max(pebbly, smoothstep(0.0, 0.7, strand));
+  // How well things grow, from 1 in the valleys to 0 below the lasting snow: up there the ground is bare rock and splinters
+  float overSnow = aboveSnowLine(elev, absLat, moist);
+  float grows = elev > 0.0 ? 1.0 - smoothstep(-430.0, -90.0, overSnow + (n64.x - 0.5) * 260.0 * w64 + (n16.x - 0.5) * 160.0 * w16 + slope * 130.0) : 1.0;
+  // Where the wind heaps up sand it has buried all stones, long before the dunes are at their highest
+  float drifted = smoothstep(0.03, 0.28, cover.x);
+  float arid = max(1.0 - smoothstep(-0.22, 0.0, moist), clamp(cover.z + cover.w, 0.0, 1.0)) * (1.0 - drifted);
+  float strewn = 0.0;
+  vec4 look = vec4(0.0);
+  if (elev > 9.0 && w4 > 0.05 && mobile < 0.5) {
+    float open = (1.0 - vFeature.z) * (1.0 - bankW);
+    strewn = max(max((1.0 - grows), 0.42 * arid * smoothstep(0.52, 0.66, n64.x * 0.6 + n16.x * 0.4)), max(0.62 * forestW * (1.0 - cover.y), (0.10 + 0.14 * (1.0 - smoothstep(0.14, 0.30, warm))) * (1.0 - arid))) * (1.0 - drifted) * open * w1 * smoothstep(0.02, 0.30, w025);
+    // On walls only the clefts hold any, and those far off are not seen
+    strewn *= 1.0 - smoothstep(0.55, 0.85, slope) * (1.0 - w025 * w006);
+    // Nor does any scree lie on a beach
+    strewn *= smoothstep(3.0, 9.0, elev + (n16.x - 0.5) * 3.0);
+    if (strewn < 0.04) strewn = 0.0;
+    look = mix(vec4(0.44, 0.30, 0.19, 0.85 * arid), vec4(0.215, 0.130, 0.060, 0.93), forestW * grows);
+    look = mix(look, vec4(0.265, 0.257, 0.240, 0.88), 1.0 - grows);
+  }
   vec4 stones = vec4(0.0, 0.0, 0.0, 1.0);
 #ifndef FAR_GROUND
   vec3 stoneP = detailP;
@@ -1001,23 +1450,28 @@ void main() {
     vec2 sway = (texture(uRipple, surfXY / 5.3 + timeSec * vec2(0.03, -0.045)).xy - 0.5) * 0.55;
     vec3 bent = refract(-V, up, 0.75);
     stoneP += (bent * (down / max(-dot(bent, up), 0.5)) + (east * sway.x + north * sway.y) * min(down, 1.2)) * smoothstep(0.0, 0.3, wetBed);
-    drift = pNoise3Grad(stoneP * 0.25, 1024.0).x;
-    fine = pNoise3Grad(stoneP * 4.0, 16384.0).x;
+    drift = askew(ASKEW_A, stoneP * (1.0 / 16.0), 256.0).x;
+    fine = askew(ASKEW_A, stoneP, 4096.0).x;
   }
-  if (w4 > 0.05 && pxM < 0.42 && elev > -4.0 && max(max(bedW, banked), strand) > 0.01) {
-    stones = gravel(vec2(dot(stoneP, east), dot(stoneP, north)), max(banked, smoothstep(0.0, 0.7, strand)), drift, fine, pxM,
-      vec2(dot(sunDir, east), dot(sunDir, north)) * 0.55, 0.45 * banked);
+  if (w4 > 0.05 && pxM < 0.42 && elev > -4.0 && max(max(bedW, banked), max(pebbly, strewn)) > 0.01) {
+    stones = gravel(vec2(dot(stoneP, east), dot(stoneP, north)), max(max(banked * gritty, pebbly), strewn), drift, fine, pxM,
+      vec3(dot(V, east), dot(V, north), dot(V, up)), vec3(dot(sunDir, east), dot(sunDir, north), dot(sunDir, up)), 0.12 * banked, look * step(max(max(bedW, banked), pebbly), 0.01));
   }
 #endif
 
   vec3 albedo = vColor;
   float rough = 0.86;
   float microSparkle = 0.0;
+  float sandy = 0.0;
   float normalGain = 1.0;
   float vegW = 0.0;
   float meadowW = 0.0;
   float meadowGust = 0.0;
   float surfAo = 1.0;
+  vec4 crag = vec4(0.5, 0.0, 0.0, 0.0);
+  float cragW = 0.0;
+  float snowOut = 0.0, softW = 0.0, treadSun = 1.0;
+  vec3 snowRelief = vec3(0.0);
 
   // Orbital views: fractal coastline + per-pixel biomes (coarse LOD vertices alone give polygonal, washed-out continents)
   float orbW = smoothstep(90.0, 420.0, camAltKm);
@@ -1036,15 +1490,14 @@ void main() {
     oLand = mix(oLand, vec3(0.040, 0.088, 0.030), wet);
     oLand = mix(oLand, vec3(0.200, 0.190, 0.150), smoothstep(0.56, 0.74, absLat + oFbm * 0.10));
     oLand = mix(oLand, vec3(0.300, 0.250, 0.200), smoothstep(700.0, 2300.0, elev) * 0.60);
-    oLand = mix(oLand, vec3(0.880, 0.910, 0.950),
-                max(smoothstep(0.74, 0.86, absLat + oFbm * 0.14), smoothstep(2800.0, 4200.0, elev + oFbm * 1600.0)));
     albedo = mix(albedo, oLand * (1.0 + (o3 + o4) * 0.55), orbW * 0.88);
   }
 
   bool isOrbitalOcean = (elev <= 0.0) && (camAltKm > 80.0);
   if (isOrbitalOcean) {
     // Rich NASA Blue Marble orbital ocean color & smooth specular sun-glint (ZERO sea-mesh grid!)
-    float depthT = clamp(-elev / 3200.0, 0.0, 1.0);
+    // Only the shallows by the coasts stand out: the troughs of the open sea would look like a maze
+    float depthT = 0.88 * (1.0 - exp(elev / 300.0)) + 0.12 * clamp(-elev / 3200.0, 0.0, 1.0);
     albedo = mix(vec3(0.014, 0.115, 0.210), vec3(0.003, 0.022, 0.072), depthT);
     rough = 0.22;
     N = up;
@@ -1057,7 +1510,13 @@ void main() {
     float grit = (n16.x - 0.5) * 0.24 * w16 + (n4.x - 0.5) * 0.20 * w4 + (ripple - 0.5) * 0.14 * w4
                + (n1.x - 0.5) * 0.18 * w1;
     albedo *= clamp(1.0 + grit, 0.58, 1.42);
-    normalGain = 0.95;
+    normalGain = mix(0.72, 0.95, smoothstep(-0.3, -1.2, elev));
+#ifndef FAR_GROUND
+    // It looks no other than the beach above it
+    sandy = smoothstep(-2.6, -0.9, elev) * (1.0 - clamp(cover.x + cover.y + cover.z + cover.w, 0.0, 1.0)) * step(mobile, 0.5);
+    albedo *= 1.0 - 0.4 * smoothstep(0.0, 0.35, strand) * sandy;
+    albedo = mix(albedo, albedo * stones.w + stones.rgb * 0.62, sandy);
+#endif
     vec4 bed = cover * w16;
     if (max(max(bed.x, bed.y), max(bed.z, bed.w)) > 0.01) {
       // Encrusted limestone in purples and ochres; meadows; black chimneys' ash with sulphur; bare rock under kelp
@@ -1072,9 +1531,18 @@ void main() {
   } else {
     // ---- Biome-specific procedural surface textures (faded cleanly into morphed vColor at orbital distances!) ----
     float detailBiomeW = 1.0 - smoothstep(70000.0, 175000.0, dist);
-    float snowLine = mix(2750.0, 320.0, smoothstep(0.55, 0.92, absLat));
-    float snowW = smoothstep(snowLine - 220.0, snowLine + 260.0, elev + (n64.x - 0.5) * 280.0)
-                * (1.0 - smoothstep(0.40, 0.68, slope)) * detailBiomeW;
+    // Snow lies where it is high or cold enough and not too steep; at its edge it keeps to the hollows and breaks up into patches
+    float cold = max(smoothstep(-260.0, 300.0, aboveSnowLine(elev, absLat, moist) + (hollow * 1.6 - 120.0) * aloft + (n64.x - 0.5) * 300.0 * w64), smoothstep(0.10, 0.02, warm));
+    // Rock looks through in streaks down the steep faces
+    float streak = 0.5;
+    if (slope > 0.35 && w16 > 0.01 && cold > 0.01) {
+      streak = pNoise3Grad((detailP - up * dot(detailP, up) * 0.88) / 6.0 + n16.yzw * 0.30, 4096.0).x;
+    }
+    float holds = 1.0 - smoothstep(0.58, 1.12, slope + (streak - 0.5) * 0.75 * w16 + (n16.x - 0.5) * 0.45 * w16 + (n4.x - 0.5) * 0.40 * w4 + (n1.x - 0.5) * 0.18 * w1);
+    float snowIn = cold * holds;
+    float patchy = (n16.x - 0.5) * 0.55 * w16 + (n4.x - 0.5) * 0.40 * w4 + (n1.x - 0.5) * 0.16 * w1 + (n025.x - 0.5) * 0.06 * w025;
+    float snowW = snowIn > 0.02 ? smoothstep(mix(0.28, 0.40, w4), mix(0.66, 0.54, w4), snowIn + patchy * (1.0 - smoothstep(0.75, 1.0, snowIn) * 0.6)) : 0.0;
+    snowW *= 1.0 - 0.7 * urbanW;
     // Hectare- to km-scale variation (4096m-periodic) so plains read as terrain rather than one flat tint
     float wKm = 1.0 - smoothstep(30000.0, 90000.0, dist);
     vec4 nKmA = (wKm > 0.002) ? pNoise3Grad(detailP * (1.0 / 1024.0), 4.0) : vec4(0.5, 0.0, 0.0, 0.0);
@@ -1082,11 +1550,11 @@ void main() {
     float kmVar = ((nKmA.x - 0.5) * 1.1 + (nKmB.x - 0.5) * 0.9) * wKm;
 
     float beachW = (1.0 - smoothstep(3.0, 9.0, elev + kmVar * 6.0 + (n16.x - 0.5) * 3.0))
-                 * (1.0 - smoothstep(0.14, 0.30, slope)) * (1.0 - urbanW) * detailBiomeW;
+                 * (1.0 - smoothstep(0.24, 0.46, slope)) * (1.0 - urbanW) * detailBiomeW;
     float hotDry = clamp(cover.x + cover.z + cover.w, 0.0, 1.0);
     float desertW = max(1.0 - smoothstep(-0.22, 0.02, moist), hotDry) * (1.0 - snowW) * (1.0 - beachW)
                   * (1.0 - forestW) * (1.0 - urbanW) * detailBiomeW;
-    float cliffW = max(canyonW, smoothstep(0.24, 0.56, slope) * detailBiomeW * (1.0 - cover.x)) * (1.0 - urbanW * 0.6);
+    float cliffW = max(canyonW, smoothstep(0.24, 0.56, slope) * detailBiomeW * (1.0 - drifted) * (1.0 - beachW)) * (1.0 - urbanW * 0.6);
 
     // Coastal plains behind the beach: the vertex palette stays sand-coloured up to 40 m, so vegetate it here
     float coastVeg = (1.0 - beachW) * (1.0 - smoothstep(28.0, 64.0, elev)) * (1.0 - smoothstep(0.16, 0.34, slope))
@@ -1096,13 +1564,21 @@ void main() {
     albedo = mix(albedo, coastCol, coastVeg * 0.88);
     albedo *= mix(vec3(1.0), clamp(vec3(1.0) + kmVar * vec3(0.46, 0.26, 0.40), 0.62, 1.45), 1.0 - snowW);
 
+    softW = 0.45 * max(beachW, drifted);
+
+#ifndef FAR_GROUND
+    sandy = max(beachW * (1.0 - clamp(cover.y + cover.z + cover.w, 0.0, 1.0)), drifted) * step(mobile, 0.5);
+    g002 *= 1.0 - sandy;
+#endif
     // 1. Broad natural land mottling + crisp multi-scale micro-grain
     float macroVar = (n64.x - 0.5) * 0.22 * w64 + (n16.x - 0.5) * 0.18 * w16;
     float microVar = (n4.x - 0.5) * 0.18 * w4 + (n1.x - 0.5) * 0.20 * w1
                    + (n025.x - 0.5) * 0.24 * w025 + (n006.x - 0.5) * 0.34 * w006 + g002 * 0.42;
+    // Sand is made of grains, not of spots
+    microVar *= 1.0 - 0.75 * sandy * w025;
 
     // 2. Grasslands / Meadows: multi-scale vegetation patches, wildflowers, shrubs & Ghost-of-Tsushima wind waves!
-    float grassMask = (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
+    float grassMask = grows * (1.0 - bankW) * (1.0 - snowW) * (1.0 - beachW) * (1.0 - desertW) * (1.0 - cliffW) * (1.0 - urbanW);
     vegW = grassMask * detailBiomeW;
     meadowW = grassMask * (1.0 - forestW) * detailBiomeW;
     surfAo = mix(1.0, 0.56, forestW) * mix(1.0, 0.78, smoothstep(0.24, 0.65, slope));
@@ -1179,7 +1655,9 @@ void main() {
       vec3 moss = vec3(0.065, 0.165, 0.055);
       vec3 humus = vec3(0.11, 0.085, 0.050);
       float dapple = smoothstep(0.28, 0.76, n16.x * 0.5 + n4.x * 0.5);
-      vec3 floorCol = mix(humus, moss, dapple) * clamp(1.0 + microVar * 1.15, 0.58, 1.45);
+      vec3 floorCol = mix(humus, moss, dapple * 0.75) * clamp(1.0 + microVar * 1.15, 0.58, 1.45);
+      // Fallen leaves and needles
+      floorCol = floorCol * mix(1.0, stones.w, w4) + stones.rgb;
       albedo = mix(albedo, floorCol, forestW * 0.78);
 
       // Aerial canopy carpet beyond ~1.4 km: textured dark conifer/broadleaf crown clusters so far impostors
@@ -1230,19 +1708,31 @@ void main() {
       float wetW = 1.0 - smoothstep(0.45, 1.15, elev + (n4.x - 0.5) * 0.35);
       float ripple = 0.5 + 0.5 * sin((surfXY.x * 0.82 + surfXY.y * 0.57) * 2.8 + n4.x * 3.6);
       vec3 drySand = vec3(0.66, 0.59, 0.44) * (1.0 + (ripple - 0.5) * 0.14 * w4 + (n1.x - 0.5) * 0.18 * w1 + (n025.x - 0.5) * 0.16 * w025);
-      vec3 wetSand = vec3(0.32, 0.28, 0.20) * (1.0 + (n1.x - 0.5) * 0.12 * w1);
-      albedo = mix(albedo, mix(drySand, wetSand, wetW), beachW * 0.85);
-      rough = mix(rough, mix(0.84, 0.24, wetW), beachW);
+      vec3 wetSand = vec3(0.33, 0.29, 0.21) * (1.0 + (n1.x - 0.5) * 0.18 * w1 + (n16.x - 0.5) * 0.24 * w16 + (n4.x - 0.5) * 0.20 * w4);
+      albedo = mix(albedo, mix(drySand, wetSand, wetW), beachW * mix(0.85, 1.0, wetW));
+      rough = mix(rough, mix(0.90, 0.30, 1.0 - smoothstep(0.10, 0.45, elev + (n4.x - 0.5) * 0.2)), beachW);
       microSparkle += beachW * (1.0 - wetW) * pow(max(0.0, n025.x - 0.66) / 0.34, 5.5) * w025 * 0.55;
       normalGain = mix(normalGain, 0.72, beachW);
       // Shingle in bands and tongues, more of it on some shores than on others
       float shingle = beachW * strand;
       if (shingle > 0.02) {
-        vec3 base = mix(albedo, mix(vec3(0.30, 0.275, 0.235), vec3(0.17, 0.155, 0.135), wetW), 0.55);
-        base = (base * stones.w + stones.rgb) * mix(1.0, 0.62, wetW);
-        albedo = mix(albedo, base, smoothstep(0.0, 0.35, shingle));
+        albedo *= 1.0 - 0.4 * smoothstep(0.0, 0.35, shingle);
         normalGain *= 1.0 - 0.5 * shingle;
       }
+      // Whole stones, none half seen through
+      albedo = mix(albedo, albedo * stones.w + stones.rgb * mix(1.0, 0.62, wetW), smoothstep(0.02, 0.10, beachW));
+    }
+
+    if (bankW > 0.01) {
+      // Floods leave sand in the lee and cobbles in bars; damp towards the water
+      float bars = smoothstep(0.36, 0.60, n16.x * 0.5 + n4.x * 0.5);
+      vec3 grit = mix(vec3(0.33, 0.30, 0.245), vec3(0.235, 0.225, 0.205), bars) * (0.80 + 0.25 * n1.x + 0.15 * n025.x);
+      vec3 cobbles = (grit * 0.75) * stones.w + stones.rgb;
+      float bank = bankW * (1.0 - snowW);
+      albedo = mix(albedo, mix(grit, cobbles, mix(0.65, 1.0, bars)), bank);
+      rough = mix(rough, 0.84, bank);
+      normalGain = mix(normalGain, 0.55, bank);
+      surfAo = mix(surfAo, 1.0, bank);
     }
 
     // 6. Desert / arid plains: wind-blown ripples & rocky ochre scree
@@ -1264,8 +1754,8 @@ void main() {
       float rip = 0.5 + 0.5 * sin(surfXY.x * 5.2 + surfXY.y * 2.1 + n4.x * 5.0 + n16.x * 6.0);
       vec3 sand = mix(vec3(0.62, 0.38, 0.19), vec3(0.80, 0.57, 0.33), clamp(0.5 + (n64.x - 0.5) * 1.2 + (N0.x + N0.z) * 0.6, 0.0, 1.0));
       sand *= 1.0 + (rip - 0.5) * 0.20 * w1 + (n006.x - 0.5) * 0.16 * w006 + g002 * 0.3;
-      albedo = mix(albedo, sand, cover.x);
-      normalGain = mix(normalGain, 0.30, cover.x);
+      albedo = mix(albedo, sand, max(cover.x, 0.9 * drifted));
+      normalGain = mix(normalGain, 0.30, max(cover.x, 0.9 * drifted));
       microSparkle += cover.x * pow(max(0.0, n006.x - 0.66) / 0.34, 6.0) * w006 * 0.5;
     }
     if (cover.w > 0.01) {
@@ -1294,20 +1784,58 @@ void main() {
       albedo = mix(albedo, vec3(0.055, 0.075, 0.050), crackT * 0.55 * w4 * tundraPolygons(warm, snowW, slope) * (1.0 - urbanW) * (1.0 - forestW));
     }
 
+#ifndef FAR_GROUND
+    // Dead stalks and roots over crumbs of earth: the ground between the living plants
+    float litter = w025 * smoothstep(0.0, 0.25, w006) * (1.0 - snowW) * (1.0 - beachW) * (1.0 - bankW) * (1.0 - urbanW) * (1.0 - clamp(cover.x + cover.z + cover.w, 0.0, 1.0)) * grows * (1.0 - cliffW) * step(mobile, 0.5);
+    if (litter > 0.02) {
+      vec3 bent = n1.yzw * 0.5;
+      float a = pNoise3Grad(vec3(dot(detailP, vec3(31.0, -17.0, 9.0)), dot(detailP, vec3(3.0, 4.0, -2.0)), dot(detailP, vec3(-2.0, 3.0, 5.0))) + bent, 4096.0).x;
+      float b = pNoise3Grad(vec3(dot(detailP, vec3(11.0, 23.0, 27.0)), dot(detailP, vec3(4.0, -3.0, 1.0)), dot(detailP, vec3(2.0, 3.0, -4.0))) - bent, 4096.0).x;
+      float stalk = smoothstep(0.60, 0.74, max(a, b)), gap = 1.0 - smoothstep(0.30, 0.46, max(a, b));
+      vec3 straw = mix(albedo * 1.25, mix(vec3(0.37, 0.30, 0.17), vec3(0.24, 0.17, 0.09), smoothstep(0.0, 0.2, moist)), 0.55);
+      albedo = mix(albedo, straw, stalk * 0.62 * litter);
+      albedo *= 1.0 - 0.42 * gap * litter;
+      albedo *= 1.0 + (n006.x - 0.5) * 0.55 * w006 + g002 * 0.7;
+      normalGain *= 1.0 - 0.45 * litter;
+    }
+#endif
+    // Below the snow, where nothing grows: rubble and splinters of the rock over coarse grit
+    float barren = (1.0 - grows) * (1.0 - urbanW) * (1.0 - snowW) * detailBiomeW;
+    if (barren > 0.01) {
+      vec3 grit = mix(vec3(0.205, 0.195, 0.178), vec3(0.300, 0.282, 0.250), clamp(0.5 + (n16.x - 0.5) * 1.1 * w16 + (n4.x - 0.5) * 0.9 * w4, 0.0, 1.0));
+      grit *= clamp(1.0 + (n1.x - 0.5) * 0.35 * w1 + (n025.x - 0.5) * 0.45 * w025 + (n006.x - 0.5) * 0.5 * w006, 0.5, 1.5);
+      albedo = mix(albedo, grit * mix(1.0, stones.w, w4) + stones.rgb, barren * 0.94);
+      rough = mix(rough, 0.92, barren);
+      normalGain = mix(normalGain, 0.85, barren);
+    } else if (strewn > 0.0 && forestW < 0.5) {
+      // A few stones lie everywhere
+      albedo = albedo * stones.w + stones.rgb * (1.0 - snowW);
+    }
+
     // 7. Cliffs, canyons & alpine rock: tilted geological strata + iron-oxide veins + mossy ledges + fractured crevices
     if (cliffW > 0.02) {
       float tiltElev = elev * 0.24 + (surfXY.x * 0.018 - surfXY.y * 0.012);
       float strataA = 0.5 + 0.5 * sin(tiltElev + n64.x * 5.2 + n16.x * 2.6 + n4.x * 0.95);
       float strataB = 0.5 + 0.5 * sin(tiltElev * 2.7 + n16.x * 3.8);
       float strata = strataA * 0.68 + strataB * 0.32;
-      float crack = 1.0 - smoothstep(0.02, 0.15, abs(n4.x * 2.0 - 1.0));
-      float scree = smoothstep(0.64, 0.86, n1.x) * 0.24 - smoothstep(0.36, 0.14, n1.x) * 0.26;
+      // The beds lie tilted and folded, elsewhere otherwise
+      float lie = elev + (n64.x - 0.5) * 30.0 + (n16.x - 0.5) * 5.0 + (n4.x - 0.5) * 0.9 * w4 + (n1.x - 0.5) * 0.16 * w1;
+      vec3 rise = up + n64.yzw * (30.0 / 64.0) + n16.yzw * (5.0 / 16.0);
+      crag = w16 * cliffW > 0.03 ? cragged(detailP, n4.yzw + n1.yzw * 0.35, lie, rise / max(length(rise), 0.5), vec3(w4, w1, w025)) : crag;
+      // Broken, not smooth
+      crag.yzw += (n1.yzw * 0.16 * w1 + n025.yzw * 0.10 * w025) * cliffW;
+      crag.x = clamp(crag.x + (n1.x - 0.5) * 0.22 * w1 + (n025.x - 0.5) * 0.16 * w025, 0.0, 1.0);
+      // Earth and turf keep in the hollows and on ledges, the less the steeper it is
+      float hold = 1.0 - smoothstep(0.24, 0.58, slope + (n16.x - 0.5) * 0.34 * w16 + (n64.x - 0.5) * 0.16 * w64);
+      hold *= mix(0.35, 1.0, grows);
+      float bare = smoothstep(-0.07, 0.07, crag.x - mix(0.22, 0.82, hold) + (n1.x - 0.5) * 0.30 * w1 + (n025.x - 0.5) * 0.14 * w025);
+      cragW = cliffW * w16 * (1.0 - snowW) * mix(0.12, 1.0, bare);
       vec3 redRock = mix(vec3(0.44, 0.20, 0.12), vec3(0.70, 0.44, 0.26), strata);
-      vec3 slateDark = vec3(0.19, 0.22, 0.26);
-      vec3 graniteLit = vec3(0.48, 0.49, 0.47);
+      vec3 slateDark = vec3(0.232, 0.232, 0.230);
+      vec3 graniteLit = vec3(0.345, 0.337, 0.315);
       vec3 ironOchre = vec3(0.44, 0.28, 0.17);
       vec3 alpineRock = mix(slateDark, graniteLit, strata);
-      alpineRock = mix(alpineRock, ironOchre, smoothstep(0.68, 0.90, n64.x * 0.6 + strataB * 0.4) * 0.36);
+      alpineRock = mix(alpineRock, ironOchre, smoothstep(0.68, 0.90, n64.x * 0.6 + strataB * 0.4) * 0.26);
       if (canyonW > 0.02) {
         // Thick beds of different stone, level all along the canyon
         float bed = elev * 0.0125 + (n64.x - 0.5) * 0.22;
@@ -1316,34 +1844,55 @@ void main() {
         b = mix(vec3(0.50, 0.21, 0.12), vec3(0.74, 0.55, 0.38), b * b);
         redRock = mix(redRock, mix(b, a, edge), 0.66) * (0.86 + 0.24 * strata);
       }
-      vec3 rockCol = mix(alpineRock, redRock, canyonW);
+      // Hot deserts have sandstone
+      float sandstone = (1.0 - smoothstep(-0.22, -0.06, moist)) * smoothstep(0.34, 0.48, warm);
+      vec3 rockCol = mix(alpineRock, mix(redRock, vec3(0.56, 0.42, 0.27) * (0.75 + 0.4 * strata), 0.6 * (1.0 - canyonW)), max(canyonW, 0.85 * sandstone));
       // Moss & lichen clinging to flatter horizontal rock ledges below snowline
-      float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist);
+      float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist) * grows * grows;
       rockCol = mix(rockCol, vec3(0.13, 0.21, 0.085), ledgeMoss * 0.48 * w16);
-      rockCol *= clamp(1.0 - crack * 0.40 * w4 + scree * w1 + (n025.x - 0.5) * 0.26 * w025, 0.42, 1.50);
+      rockCol *= mix(0.88, clamp(0.38 + 1.05 * crag.x, 0.34, 1.12), w16) * (1.0 + (n1.x - 0.5) * 0.18 * w1 + (n025.x - 0.5) * 0.30 * w025) * (1.0 + (n006.x - 0.5) * 0.45 * w006 + g002 * 0.5);
+      // Dark stains and black lichen in blotches
+      rockCol *= 1.0 - 0.24 * smoothstep(0.54, 0.74, n4.x * 0.45 + n1.x * 0.35 + n025.x * 0.20) * w1;
+      // Pale crusts of lichen, rust where water runs
+      float crust = n1.x * 0.45 + n025.x * 0.55;
+      rockCol = mix(rockCol, vec3(0.36, 0.38, 0.27), smoothstep(0.63, 0.70, crust) * 0.42 * w025 * (1.0 - canyonW));
+      rockCol = mix(rockCol, vec3(0.46, 0.19, 0.06), smoothstep(0.66, 0.72, n025.x) * smoothstep(0.56, 0.66, n006.x) * 0.26 * w006 * (1.0 - canyonW));
+      vec3 earth = mix(vec3(0.135, 0.112, 0.080), vec3(0.205, 0.178, 0.130), n1.x) * mix(1.0, 0.72 + 0.56 * n025.x, w025);
+      vec3 turf = mix(vec3(0.225, 0.225, 0.095), vec3(0.090, 0.165, 0.048), clamp(moist * 1.3 + 0.45 + (n16.x - 0.5) * 0.7, 0.0, 1.0)) * (0.70 + 0.60 * mix(n025.x, n006.x, 0.5 * w006));
+      earth = mix(earth, vec3(0.47, 0.35, 0.21) * (0.75 + 0.5 * n1.x), 0.85 * sandstone);
+      earth = mix(earth, turf, smoothstep(0.28, 0.50, n4.x * 0.55 + n1.x * 0.45) * smoothstep(-0.18, 0.05, moist) * (1.0 - snowW) * grows);
+      earth = mix(earth * stones.w + stones.rgb, redRock * 0.72, canyonW);
+      // From afar the two are one mean colour
+      rockCol = mix(rockCol, earth, (1.0 - bare) * mix(0.55, 1.0, w4));
       albedo = mix(albedo, rockCol, cliffW * 0.90);
       rough = mix(rough, 0.92, cliffW);
-      normalGain = mix(normalGain, 1.75, cliffW);
+      normalGain = mix(normalGain, mix(1.35, mix(0.75, 0.40, bare), w4), cliffW);
+      surfAo *= mix(1.0, 0.55 + 0.75 * min(crag.x, 0.60), cliffW * w16);
     }
 
     // 8. Alpine snow & polar ice: wind-carved sastrugi + sunlit ice crystal micro-sparkle
     if (snowW > 0.02) {
-      float drift = 0.5 + 0.5 * sin((surfXY.x * 0.62 + surfXY.y * 0.78) * 0.95 + n16.x * 3.8);
-      vec3 snowCol = mix(vec3(0.74, 0.81, 0.90), vec3(0.95, 0.97, 1.0), 0.55 + 0.45 * drift);
-      snowCol *= clamp(1.0 + (n4.x - 0.5) * 0.12 * w4 + (n1.x - 0.5) * 0.10 * w1, 0.82, 1.12);
-      albedo = mix(albedo, snowCol, snowW * 0.88);
-      rough = mix(rough, 0.48, snowW);
-      // Glaciers: blue ice with crevasses across the flow
-      float iceW = snowW * smoothstep(0.05, 0.11, slope) * (1.0 - smoothstep(0.24, 0.36, slope)) * smoothstep(0.44, 0.58, nKmB.x) * w64;
-      if (iceW > 0.01) {
-        vec2 down = normalize(vec2(dot(N0, east), dot(N0, north)) + 1e-5);
-        float cr = abs(fract(dot(surfXY, down) / 13.0 + n64.x * 2.4 + n16.x * 0.7) - 0.5);
-        float crev = (1.0 - smoothstep(0.03, 0.09, cr)) * w4;
-        albedo = mix(albedo, mix(vec3(0.42, 0.66, 0.80), vec3(0.04, 0.20, 0.34), crev), iceW * 0.8);
-        rough = mix(rough, 0.22, iceW);
-      }
-      microSparkle += snowW * pow(max(0.0, n025.x - 0.62) / 0.38, 6.0) * w025 * 1.15;
-      normalGain = mix(normalGain, 0.78, snowW);
+      // Blown into long low ridges across the wind, pressed smooth between them
+      vec2 blown = vec2(surfXY.x * 0.62 + surfXY.y * 0.78, surfXY.y * 0.62 - surfXY.x * 0.78);
+      vec4 dune = w4 > 0.01 ? pNoise3Grad(vec3(blown.x * 0.55 + n16.x * 1.6, blown.y * 0.13, 3.0), 4096.0) : vec4(0.5, 0.0, 0.0, 0.0);
+      vec4 rib = w1 > 0.01 ? pNoise3Grad(vec3(blown.x * 2.6 + dune.x * 2.0, blown.y * 0.55, 9.0), 4096.0) : vec4(0.5, 0.0, 0.0, 0.0);
+      vec3 snowCol = mix(vec3(0.80, 0.85, 0.92), vec3(0.93, 0.95, 0.98), 0.35 + 0.65 * dune.x);
+      snowCol *= 1.0 + (n64.x - 0.5) * 0.06 * w64 + (n025.x - 0.5) * 0.05 * w025;
+      // Damp ground along its edge
+      albedo *= 1.0 - 0.30 * smoothstep(0.0, 0.5, snowW) * w4;
+      albedo = mix(albedo, snowCol * (1.0 - 0.34 * aloft), snowW * 0.97);
+      rough = mix(rough, 0.62, snowW);
+      surfAo = mix(surfAo, 1.0, snowW * 0.7);
+      snowOut = snowW;
+      vec3 across = east * 0.62 + north * 0.78, along = north * 0.62 - east * 0.78;
+      snowRelief = ((across * dune.y * 0.55 + along * dune.z * 0.13) * 0.34 * w4 + (across * rib.y * 2.6 + along * rib.z * 0.55) * 0.022 * w1) * snowW;
+      // Here and there the wind has swept the snow off old ice: faint, and with no edge to it.
+      // Not by the slope, which comes from the corners of the mesh and would show them
+      float iceW = snowW * smoothstep(0.50, 0.78, n64.x * 0.55 + n16.x * 0.30 + n4.x * 0.15) * smoothstep(0.45, 0.70, nKmB.x) * w16;
+      albedo = mix(albedo, vec3(0.60, 0.76, 0.86), iceW * 0.35);
+      rough = mix(rough, 0.34, iceW * 0.7);
+      normalGain = mix(normalGain, 0.16, snowW);
+      cragW *= 1.0 - snowW;
     }
 
     if (cover.z > 0.01) {
@@ -1412,16 +1961,81 @@ void main() {
       float bankW = smoothstep(0.16, 0.36, rEdge) * (1.0 - smoothstep(0.36, 0.58, rEdge) * (1.0 - patchW));
       vec3 wetBank = mix(vec3(0.24, 0.21, 0.15), vec3(0.12, 0.11, 0.08), smoothstep(2.0, 16.0, elev));
       vec3 bankC = wetBank * (1.0 + (n1.x - 0.5) * 0.28 * w1);
-      if (bankW > 0.05 && w4 > 0.05) {
-        // Gravel that the river has left, darker where it is wet
-        float gritty = smoothstep(0.40, 0.56, n16.x) * w4;
-        bankC = mix(bankC, (bankC * 1.25 * stones.w + stones.rgb) * mix(1.0, 0.70, smoothstep(0.28, 0.40, rEdge)), gritty);
-        normalGain *= 1.0 - 0.6 * bankW * gritty;
+      float bars = gritty * w4 * smoothstep(0.16, 0.22, rEdge);
+      // Sand and grit between the stones that the river has left
+      bankC = mix(bankC, vec3(0.215, 0.185, 0.140) * (0.75 + 0.30 * n1.x + 0.20 * n025.x), 0.75 * bars);
+      albedo = mix(albedo, bankC, max(bankW * 0.82, 0.9 * bars * (1.0 - smoothstep(0.36, 0.58, rEdge) * (1.0 - patchW))));
+      rough = mix(rough, mix(0.45, 0.88, 1.0 - smoothstep(0.26, 0.38, rEdge)), bankW);
+      if (bars > 0.0) {
+        // The stones are whole up to the edge: fewer of them there, but none half seen through. Darker where it is wet
+        float whole = w4 * smoothstep(0.0, 0.03, bankW);
+        albedo = mix(albedo, (albedo * stones.w + stones.rgb) * mix(1.0, 0.70, smoothstep(0.28, 0.40, rEdge)), whole);
+        normalGain *= 1.0 - 0.6 * bankW * bars;
       }
-      albedo = mix(albedo, bankC, bankW * 0.82);
-      rough = mix(rough, 0.34, bankW);
     }
   }
+
+#ifndef FAR_GROUND
+  vec3 sandLean = vec3(0.0);
+  float sandGlint = 0.0;
+  sandy *= (1.0 - snowOut) * (1.0 - smoothstep(0.03, 0.12, pxM));
+  // Not on the stones that lie in it
+  sandy *= smoothstep(0.55, 0.95, stones.w);
+  if (sandy > 0.01) {
+    float wet = drifted > 0.5 ? 0.0 : 1.0 - smoothstep(0.45, 1.15, elev + (n4.x - 0.5) * 0.35);
+    // The wind has drawn fine ripples in what is dry, a hand apart, steeper on their lee side, and not everywhere
+    float drawn = smoothstep(0.030, 0.012, pxM) * (1.0 - wet) * smoothstep(0.40, 0.62, n16.x * 0.55 + n4.x * 0.45);
+    if (drawn > 0.01) {
+      float turn = dot(detailP, vec3(5.0, 4.0, 5.0)) * 6.2831853 + n4.x * 34.0 + n1.x * 15.0 + n025.x * 2.6;
+      sandLean += vec3(0.615, 0.492, 0.615) * (cos(turn) + 0.45 * cos(turn * 2.0 + 0.9)) * (0.10 + 0.12 * n1.x) * drawn;
+      albedo *= 1.0 + 0.07 * sin(turn + 0.6) * drawn * sandy;
+    }
+    vec3 tone = sandGrain(vFine, pxM, wet, sandLean, sandGlint);
+    albedo *= mix(vec3(1.0), clamp(1.0 + tone * mix(1.0, 0.75, wet), 0.25, 1.8), sandy);
+    sandLean *= sandy;
+    sandGlint *= sandy;
+    // The soft bumps of the common ground would look like cloth under it
+    normalGain *= 1.0 - 0.72 * sandy * w025;
+  }
+  // Footprints and ruts, seen into along the line of sight
+  vec3 treadSlope = vec3(0.0);
+  softW = max(softW, snowOut);
+  if (uTread[4].x > 0.5 && softW > 0.03 && dist < 90.0) {
+    vec2 off = abs(vec2(dot(uTread[0].xyz, vWorld) + uTread[0].w, dot(uTread[1].xyz, vWorld) + uTread[1].w) - 0.5);
+    int map = max(off.x, off.y) < 0.46 ? 0 : 1;
+    vec2 wide = abs(vec2(dot(uTread[2].xyz, vWorld) + uTread[2].w, dot(uTread[3].xyz, vWorld) + uTread[3].w) - 0.5);
+    if (max(wide.x, wide.y) < 0.48 && abs(pressed(vWorld, 1, 0.33)) > 0.002) {
+      float D = 0.13 * softW, px = pxM * 0.6;
+      vec3 at = vWorld, lat = (up * dot(V, up) - V) / max(dot(V, up), 0.22);
+      float hit = pressed(at, map, px);
+      if (map == 0 && dist < 26.0) {
+        for (int k = 1; k <= 8; k++) {
+          float z = D * float(k) / 8.0;
+          vec3 q = vWorld + lat * z;
+          float h = pressed(q, map, px);
+          if (h * D < z) break;
+          at = q; hit = h;
+        }
+      }
+      float e = max(map == 0 ? 0.018 : 0.12, px);
+      vec3 X = normalize(uTread[map * 2].xyz), Z = normalize(uTread[map * 2 + 1].xyz);
+      treadSlope = (X * (pressed(at - X * e, map, px) - pressed(at + X * e, map, px)) + Z * (pressed(at - Z * e, map, px) - pressed(at + Z * e, map, px))) * (D / (2.0 * e));
+      float rise = dot(sunDir, up);
+      if (rise > 0.0 && map == 0) {
+        vec3 way = sunDir - up * rise;
+        float run = max(length(way), 1e-3);
+        for (int k = 1; k <= 5; k++) {
+          float l = 0.035 * float(k);
+          float over = (hit - pressed(at + way / run * l, map, px)) * D - l * rise / run;
+          treadSun = min(treadSun, 1.0 - smoothstep(0.0, 0.018, over));
+        }
+      }
+      float down = clamp(hit, 0.0, 1.0);
+      surfAo *= 1.0 - 0.42 * down * softW;
+      albedo *= mix(vec3(1.0), snowOut > 0.5 ? vec3(0.86, 0.91, 0.97) : vec3(0.80), down * softW);
+    }
+  }
+#endif
 
   // Apply 6-octave tangent-plane micro-normal relief (crisp rock crags, grass blades, sand & gravel!)
   float riverMask = elev > -4.0 ? wetBed : wetBed * step(0.001, patchW);
@@ -1445,11 +2059,20 @@ void main() {
       g += vec3(0.667, 0.333, 0.667) * (cos(turn) + 0.35 * cos(turn * 2.0 + 1.0)) * 0.20 * w025 * seabed * smoothstep(0.30, 0.62, n16.x);
     }
     g *= normalGain;
+    g += crag.yzw * cragW * (1.0 - riverMask);
+    g += snowRelief;
     g -= N0 * dot(g, N0);
     float gLen = length(g);
     if (gLen > 0.88) g *= (0.88 / gLen);
     N = normalize(N - g);
   }
+#ifndef FAR_GROUND
+  sandLean *= 1.0 - riverMask;
+  N = normalize(N - treadSlope - (sandLean - N0 * dot(sandLean, N0)));
+#endif
+  // The sky reaches less far into valleys
+  surfAo *= clamp(1.0 + hollow * 0.0009, 0.45, 1.12);
+  surfAo *= mix(1.0, clamp(0.72 + 0.0016 * hollow, 0.30, 1.0) * smoothstep(0.35, 0.95, dot(N0, up)), aloft);
 
   float sunH = dot(up, sunDir);
   float planetLit = (atmoRaySphere(roKm, sunDir, ATMO_RE - 0.08).x > 0.0) ? 0.0 : 1.0;
@@ -1460,23 +2083,41 @@ void main() {
 
   float ndl = max(dot(N, sunDir), 0.0);
   float cloudVis = isOrbitalOcean ? 1.0 : evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
-  float sunVis = ((ndl > 0.001 && !isOrbitalOcean) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0) * cloudVis;
+  float sunVis = ((ndl > 0.001 && !isOrbitalOcean) ? sampleSunShadow(vWorld, normalize(vNormal), sunDir) : 1.0) * cloudVis * treadSun;
   // Softened upright-blade diffuse wrap & backlit PROSPECT leaf transmission on meadows & forest canopy!
   float effVeg = vegW * (1.0 - riverMask);
   float diffLit = mix(ndl, clamp((dot(N, sunDir) + 0.14) / 1.14, 0.0, 1.0), effVeg);
+  // Light goes some way through snow
+  diffLit = mix(diffLit, clamp((dot(N, sunDir) + 0.10) / 1.10, 0.0, 1.0), snowOut * w4);
   float vegTrans = effVeg * (0.24 - 0.24 * dot(sunDir, V)) * (0.45 + 0.35 * pow(max(dot(-sunDir, V), 0.0), 4.0))
                  * smoothstep(-0.06, 0.18, sunH);
 
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(96.0, 14.0, rough)) * mix(0.48, 0.04, rough) * ndl * sunVis;
+#ifndef FAR_GROUND
+  // The sheen of wet ground does not lie over the stones on it
+  spec *= mix(0.2, 1.0, stones.w);
+#endif
   // Wind-gust glossy sheen rolling across sun-kissed meadows
   spec += meadowGust * pow(max(dot(N, H), 0.0), 18.0) * 0.13 * ndl * sunVis;
+#ifndef FAR_GROUND
+  // A few grains have a face that is turned right
+  if (sandGlint > 0.01) spec += sandGlint * pow(max(dot(N, H), 0.0), 24.0) * 0.9 * ndl * sunVis;
+  if (snowOut > 0.1 && dist < 34.0) {
+    // Crystals: each has its own face, and flashes when that is turned right
+    vec3 q = floor(detailP * 42.0), in_q = detailP * 42.0 - q - 0.5;
+    // A round grain a few millimetres across; from farther off, never less than its pixel
+    float grain = clamp(pxM * 42.0 * 0.8, 0.16, 0.6);
+    vec3 face = normalize(N + (vec3(pHash3(q), pHash3(q + 19.0), pHash3(q + 47.0)) - 0.5) * 1.5);
+    spec += (1.0 - smoothstep(grain * 0.5, grain, length(in_q))) * pow(max(dot(face, H), 0.0), 420.0) * 4.0 * snowOut * sunVis * smoothstep(0.0, 0.1, ndl) * (1.0 - smoothstep(9.0, 34.0, dist));
+  }
+#endif
   if (microSparkle > 0.001) {
     float spLobe = pow(max(dot(reflect(-sunDir, N), V), 0.0), 12.0);
     spec += microSparkle * spLobe * ndl * sunVis * 0.85;
   }
 
-  vec3 ambSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vec3 ambSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) + nightLight(N0, dayAmt);
   ambSky *= multiBounceAO(surfAo, albedo);
   vec3 directLit = sunIrrad * sunVis * (albedo * diffLit + albedo * kLeafTransmission * (vegTrans * 0.55));
   vec3 col = directLit + albedo * ambSky + sunIrrad * spec + lava;
@@ -1510,7 +2151,7 @@ void main() {
 #ifdef FAR_GROUND
     const float net = 0.0;
 #else
-    float net = (pxM < 0.42) ? shallowNet(detailP, timeSec, -elev) * (1.0 - smoothstep(0.12, 0.42, pxM)) : 0.0;
+    float net = (pxM < 0.42) ? shallowNet(detailP, timeSec, -elev) * (1.0 - smoothstep(0.12, 0.42, pxM)) * smoothstep(0.0, 0.25, -elev) : 0.0;
 #endif
     col = (col + albedo * sunIrrad * sunVis * max(dot(up, sunDir), 0.0) * net * dayAmt) * seaThrough(-elev);
   }
@@ -1578,14 +2219,14 @@ void main() {
     }
   }
 
-  float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
+  float cloudKm = distance(uCamPosAlt.xyz, vWorld) * 0.001, spaceCloudW = uFlags.y * cloudsAfar(cloudKm, camAltKm);
   if (spaceCloudW > 0.01) {
-    float cov = evalOrbitalCloudCover(up, timeSec);
+    vec2 cov = orbitalClouds(up, timeSec, uAirInfo.w, cloudKm);
     float cloudLit = smoothstep(-0.08, 0.18, sunH) * max(dot(up, sunDir), 0.0);
     vec3 cloudCol = vec3(0.95, 0.97, 1.0) * (sunIrrad * cloudLit * 1.1 + skyMs * 0.35 * dayAmt);
     // At night only the Moon shows them, faintly
     cloudCol += NIGHT_AMB * 0.9 * (1.0 - dayAmt);
-    col = mix(col, cloudCol, cov * spaceCloudW * 0.82);
+    col = mix(col, cloudCol * cov.y, cov.x * spaceCloudW * 0.82);
   }
 
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -1657,7 +2298,7 @@ vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, 
   // The rivers of great basins carry silt; still water has let it sink and is dark as tea
   float silt = uCity.z * smoothstep(1.0, 40.0, elev);
   riverBody = mix(riverBody, mix(vec3(0.050, 0.052, 0.026), vec3(0.235, 0.165, 0.085) * (0.94 + 0.12 * blot), smoothstep(-0.8, -0.1, flow.w)), silt);
-  vec3 rWater = riverBody * (sunIrrad * rNdl * rVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt));
+  vec3 rWater = riverBody * (sunIrrad * rNdl * rVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt) + nightLight(uPlanetUpTime.xyz, dayAmt));
   float murk = 1.0 + 2.6 * silt;
   rWater = mix(rWater, bed * exp(-deep * vec3(0.62, 0.20, 0.22) * murk), exp(-deep * 0.62 * murk));
 
@@ -1683,7 +2324,7 @@ vec3 riverWater(vec3 detailP, vec3 up, vec3 V, float elev, float w16, float w4, 
   float white = smoothstep(0.98 - 0.62 * foam, 1.20 - 0.56 * foam, lace + 0.18) * smoothstep(0.02, 0.20, foam);
   white = mix(foam * 0.55, white, w16);
   float fNdl = max(dot(normalize(up - wrG * 1.1), sunDir), 0.0);
-  vec3 froth = mix(vec3(0.50, 0.66, 0.69), vec3(0.92, 0.95, 0.96), smoothstep(0.30, 0.80, lace)) * (sunIrrad * mix(rNdl, fNdl, 0.8) * rVis + skyMs * 0.45 + NIGHT_AMB * (1.0 - dayAmt));
+  vec3 froth = mix(vec3(0.50, 0.66, 0.69), vec3(0.92, 0.95, 0.96), smoothstep(0.30, 0.80, lace)) * (sunIrrad * mix(rNdl, fNdl, 0.8) * rVis + skyMs * 0.45 + nightLight(uPlanetUpTime.xyz, dayAmt));
   return mix(rCol, froth, white * 0.92);
 }
 "#;
@@ -1719,9 +2360,16 @@ uniform vec4 uSeaPlane[4]; // downwind, share; to its right, wind (m/s) and stor
 uniform vec2 uSeaAt[6];
 const vec3 SEA_TILE_M = vec3(503.0, 83.0, 13.0);
 
+// Height of the highest third of the waves
+float seaHigh() {
+  float w = uSeaPlane[1].w;
+  return 0.0016 * sqrt(min(22500.0 * w * w / 9.81, 150000.0) / 9.81) * w * (1.0 + 1.6 * smoothstep(14.0, 25.0, w));
+}
+
 vec3 seaGrown(float depth, float river) {
   float d = max(depth, 0.0);
   vec3 open = vec3(0.45 + 0.55 * smoothstep(5.0, 80.0, d), vec2(0.7 + 0.3 * smoothstep(3.0, 40.0, d)));
+  open.x = min(open.x, (1.0 + 0.24 * d) / max(seaHigh(), 0.1));
   return min(open * (1.0 + 0.35 * exp(-d / vec3(6.0, 0.7, 0.1))), vec3(d * 0.15)) * (1.0 - 0.85 * river);
 }
 
@@ -1780,8 +2428,8 @@ void main() {
       way *= 1.0 - worked;
     }
     // The eye is either above the water or under it, never inside a crest
-    float eye = uCamPosAlt.w * 1000.0, close = 1.0 - smoothstep(6.0, 28.0, dist);
-    if (close > 0.0 && abs(eye) < 8.0) lift = mix(lift, (eye > 0.0) ? min(lift, eye - 0.7) : max(lift, eye + 0.6), close);
+    float eye = uCamPosAlt.w * 1000.0, wild = max(seaHigh() - 3.0, 0.0), close = 1.0 - smoothstep(6.0, 28.0 + 2.5 * wild, dist);
+    if (close > 0.0 && abs(eye) < 8.0 + wild) lift = mix(lift, (eye > 0.0) ? min(lift, eye - 0.7) : max(lift, eye + 0.6), close);
     wPos += aNormal * lift + way;
   }
 #else
@@ -1906,6 +2554,13 @@ void main() {
     waveCrest = max(top, 0.0) * 0.45;
     // Short waves break where they ride on the crest of a long one
     crestFoam = clamp(foam.x + foam.y * (0.55 + 0.75 * top) + foam.z * 0.4 * max(top, 0.0), 0.0, 1.0) * mix(0.15, 1.5, windPatch);
+    // A gale tears the foam into long threads downwind
+    float gale = smoothstep(15.0, 24.0, wind) * (1.0 - calm) * wMid * grown.x;
+    if (gale > 0.01) {
+      vec2 q = seaSpot(0, 0, vBase).xy;
+      float thread = pNoise3Grad(vec3(q * vec2(16.0, 256.0), 0.5), 16.0).x * 0.6 + pNoise3Grad(vec3(q * vec2(32.0, 576.0), 7.5), 64.0).x * 0.4;
+      crestFoam = max(crestFoam, gale * 0.62 * smoothstep(0.52, 0.80, thread + 0.10 * top + 0.08 * (windPatch - 0.5)));
+    }
     crestFoam = min(crestFoam, 1.0);
   }
 #else
@@ -1971,6 +2626,11 @@ void main() {
   float planetLit = (atmoRaySphere(roKm, sunDir, ATMO_RE - 0.08).x > 0.0) ? 0.0 : 1.0;
   vec3 sunTrans = sampleTransmittance(uTransmittanceLut, rKm, sunH) * planetLit;
   vec3 sunIrrad = sunTrans * sunInt * 0.135;
+#ifdef SEA_TILES
+  // Thick clouds take most of the sun
+  float gloom = uSeaPlane[3].w * (1.0 - smoothstep(1.0, 6.0, camAltKm));
+  sunIrrad *= 1.0 - 0.72 * gloom;
+#endif
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * sunInt;
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
 
@@ -1996,10 +2656,13 @@ void main() {
   float seaWarm = 1.0 - pow(abs(asin(clamp(up.y, -1.0, 1.0))) / 1.5707963, 1.35) * 1.13;
   bodyAlbedo = mix(bodyAlbedo, vec3(0.045, 0.42, 0.44), smoothstep(0.64, 0.76, seaWarm) * exp(-sea / 13.0) * (1.0 - calm) * 0.75);
 
+#ifdef SEA_TILES
+  bodyAlbedo = mix(bodyAlbedo, vec3(0.020, 0.044, 0.050) + vec3(0.012, 0.045, 0.043) * waveCrest, 0.75 * gloom);
+#endif
   float ndl = max(dot(N0, sunDir), 0.0);
   float cloudVis = evalCloudShadow(roKm, up, sunDir, timeSec, uFlags.y, camAltKm);
   float sunVis = ((ndl > 0.001) ? sampleSunShadow(vWorld, N0, sunDir) : 1.0) * cloudVis;
-  vec3 waterCol = bodyAlbedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt));
+  vec3 waterCol = bodyAlbedo * (sunIrrad * ndl * sunVis + max(skyMs * 0.50, vec3(0.002, 0.004, 0.009)) * (0.06 + 0.94 * dayAmt) + nightLight(N0, dayAmt));
 
   float backScatter = pow(clamp(dot(V, -sunDir + N * 0.45), 0.0, 1.0), 3.0);
   waterCol += vec3(0.02, 0.24, 0.22) * clamp(waveCrest * 1.4, 0.0, 1.0) * (0.35 + 0.65 * backScatter) * sunIrrad * sunVis * 0.55;
@@ -2027,6 +2690,8 @@ void main() {
   }
 #endif
 
+  // Glow of the sky at night, and the moon
+  envRefl += nightLight(up, dayAmt) * (1.0 - smoothstep(20.0, 90.0, camAltKm)) * 1.1;
   vec3 H = normalize(sunDir + V);
   float ndh = max(dot(N, H), 0.0);
 #ifdef SEA_TILES
@@ -2038,9 +2703,13 @@ void main() {
   float denom = ndh * ndh * (a2 - 1.0) + 1.0;
   float D = a2 / max(ATMO_PI * denom * denom, 1e-5);
   vec3 sunGlitter = sunIrrad * D * fresnel * ndl * sunVis * 0.26;
+  if (dayAmt < 0.98 && camAltKm < 60.0) {
+    float mh = max(dot(N, normalize(uMoon.xyz + V)), 0.0), md = mh * mh * (a2 - 1.0) + 1.0;
+    sunGlitter += vec3(0.050, 0.058, 0.072) * a2 / max(ATMO_PI * md * md, 1e-5) * fresnel * smoothstep(0.0, 0.12, dot(up, uMoon.xyz)) * (1.0 - dayAmt) * (1.0 - smoothstep(20.0, 60.0, camAltKm));
+  }
 
   vec3 col = mix(waterCol, envRefl, fresnel * 0.88) + sunGlitter;
-  vec3 foamLit = vec3(0.90, 0.94, 0.96) * (sunIrrad * ndl * sunVis + skyMs * 0.45 + NIGHT_AMB * (1.0 - dayAmt));
+  vec3 foamLit = vec3(0.90, 0.94, 0.96) * (sunIrrad * ndl * sunVis + skyMs * 0.45 + nightLight(N0, dayAmt));
   // Share of what lies under the surface that comes through it; the blending adds that
   float clear = 0.0;
   // How much water there is at the very edge of the sheet that runs up the beach: it ends in tongues, not along the mesh
@@ -2122,7 +2791,7 @@ void main() {
   float nightSea = 1.0 - smoothstep(-0.10, 0.02, sunH);
   if (nightSea > 0.01 && seaWarm > 0.6) {
     // Sea sparkle: plankton lights up where the water breaks
-    float stir = clamp(broken + ((vDepth < 4.0) ? (1.0 - smoothstep(0.2, 3.5, vDepth)) * shoreVis * 0.7 : 0.0), 0.0, 1.0);
+    float stir = clamp(broken + ((vDepth < 4.0) ? (1.0 - smoothstep(0.2, 3.5, vDepth)) * shoreVis * 0.7 * smoothstep(0.55, 0.80, ripple + 0.5 * broken + 0.35 * windPatch) : 0.0), 0.0, 1.0);
     col += vec3(0.02, 0.32, 0.55) * stir * nightSea * smoothstep(0.6, 0.72, seaWarm) * (0.25 + 0.75 * windPatch);
   }
   col *= sheet;
@@ -2151,7 +2820,7 @@ void main() {
     }
     ice = mix(iceCover * 0.75, ice, seen);
     vec3 iceCol = mix(vec3(0.84, 0.88, 0.92), vec3(0.42, 0.66, 0.76), rimI * 0.7);
-    col = mix(col, iceCol * (sunIrrad * max(dot(up, sunDir), 0.0) * sunVis + skyMs * 0.45 + NIGHT_AMB * (1.0 - dayAmt)), ice);
+    col = mix(col, iceCol * (sunIrrad * max(dot(up, sunDir), 0.0) * sunVis + skyMs * 0.45 + nightLight(N0, dayAmt)), ice);
     clear *= 1.0 - ice;
   }
 
@@ -2168,11 +2837,11 @@ void main() {
     clear *= 1.0 - plume;
   }
 
-  float spaceCloudW = smoothstep(45.0, 260.0, camAltKm) * uFlags.y;
+  float cloudKm = distance(uCamPosAlt.xyz, vWorld) * 0.001, spaceCloudW = uFlags.y * cloudsAfar(cloudKm, camAltKm);
   if (spaceCloudW > 0.01) {
-    float cov = evalOrbitalCloudCover(up, timeSec);
+    vec2 cov = orbitalClouds(up, timeSec, uAirInfo.w, cloudKm);
     vec3 cloudCol = vec3(0.95, 0.97, 1.0) * (sunIrrad * max(dot(up, sunDir), 0.0) * 1.1 + skyMs * 0.35 * dayAmt);
-    col = mix(col, cloudCol, cov * spaceCloudW * 0.88);
+    col = mix(col, cloudCol * cov.y, cov.x * spaceCloudW * 0.88);
   }
 
   fragColor = vec4(max(col, vec3(0.0)), clear);
@@ -2561,7 +3230,7 @@ void main() {
   vLocalNorm = aNormal;
   vMatAo = aMatAo;
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
   vSeed = iScaleYRotSeedKind.z;
   vStyleZone = iScaleYRotSeedKind.w;
   vLodFar = vec2(lodAlpha, farAlpha);
@@ -2623,7 +3292,7 @@ void main() {
   vLocalNorm = lNorm;
   vMatAo = aMatAo;
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
   vSeed = aMeta.x;
   vStyleZone = aMeta.y;
   vLodFar = vec2(heroAlpha, 1.0);
@@ -2805,7 +3474,7 @@ void main() {
   vWorld = wPos;
   vNormal = uImpostor > 0.5 ? cardRight : normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
   vUv = aUvPart.xy;
   vPart = aUvPart.z;
   vHeightFrac = hNorm;
@@ -3372,7 +4041,7 @@ void main() {
   float dayAmt = smoothstep(-0.14, 0.14, sunH);
   vSunLit = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
   vec3 skyMs = sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w;
-  vAmbSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.46, vec3(0.002, 0.004, 0.008)) * (0.08 + 0.92 * dayAmt) + nightLight(uPlanetUpTime.xyz, dayAmt);
   gl_Position = vec4(p, 0.5, 1.0);
 }
 "#
@@ -4241,7 +4910,7 @@ void main() {
   vNormal = normalize(aNormal);
   vUvKind = vec3(aUKind.x, aV, aUKind.y);
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
   vFarAlpha = farAlpha;
   gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
@@ -4876,7 +5545,7 @@ void main() {
   vPhase = iFwdPhase.w;
   vMorphGlow = morphGlow;
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.52, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
   // Out in space and on the Moon no air of the Earth reddens or dims the sun; dust and hulls around throw some light back
   if (camAltKm > 120.0) {
     float space = smoothstep(120.0, 240.0, camAltKm);
@@ -4986,7 +5655,7 @@ void main() {
   vColAlpha = iColAlpha;
   vLifeSeedSmoke = iRotLifeSeed.yzw;
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.58, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.58, vec3(0.003, 0.005, 0.012)) * (0.08 + 0.92 * dayAmt) + nightLight(uPlanetUpTime.xyz, dayAmt);
   if (camAltKm > 200.0) {
     vSunLit = vec3(1.44, 1.42, 1.38);
     vAmbSky = vec3(0.20, 0.20, 0.205);
@@ -5216,7 +5885,7 @@ void main() {
   vec3 dim = seaDim(wPos);
   float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
   vSunLit = sampleTransmittance(uTransmittanceLut, max(rKm, ATMO_RE + 0.01), sunH) * uSunDirInt.w * 0.135 * cloudVis * dim;
-  vAmbSky = (max(sampleMultiScatter(uMultiScatterLut, max(rKm, ATMO_RE + 0.01), sunH) * uSunDirInt.w * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt)) * dim;
+  vAmbSky = (max(sampleMultiScatter(uMultiScatterLut, max(rKm, ATMO_RE + 0.01), sunH) * uSunDirInt.w * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt) + nightLight(uPlanetUpTime.xyz, dayAmt)) * dim;
   float k = mod(iFwdCode.w, 32768.0);
   vec3 hue = vec3(mod(k, 32.0), floor(mod(k, 1024.0) / 32.0), floor(k / 1024.0)) / 15.5;
   vCol = vec4(aColMove.rgb * hue, max(aColMove.a, 0.0));
@@ -5426,7 +6095,7 @@ void main() {
   vec3 roKm = up * (ATMO_RE + max(km, 0.01)) + (p - uCamPosAlt.xyz) * 0.001;
   float r = max(length(roKm), ATMO_RE + 0.01), sunH = dot(up, sunDir), day = smoothstep(-0.14, 0.14, sunH);
   vSunLit = sampleTransmittance(uTransmittanceLut, r, sunH) * uSunDirInt.w * 0.135 * evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, km);
-  vAmbSky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  vAmbSky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + nightLight(uPlanetUpTime.xyz, day);
   vWorld = p;
   vNormal = turn * nl;
   float grain = pNoise3Grad(aPos * 7.0 + aLook.z * 31.0, 64.0).x;
@@ -5460,7 +6129,7 @@ void main() {
   float r = max(length(roKm), ATMO_RE + 0.01), sunH = dot(up, sunDir), day = smoothstep(-0.14, 0.14, sunH);
   float cloud = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, km);
   vSunLit = sampleTransmittance(uTransmittanceLut, r, sunH) * uSunDirInt.w * 0.135 * cloud;
-  vAmbSky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  vAmbSky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + nightLight(uPlanetUpTime.xyz, day);
   vWorld = p;
   vOut = aOut;
   vFlow = aFlow;
@@ -5518,7 +6187,7 @@ void main() {
   vec3 roKm = up * (ATMO_RE + max(km, 0.01)) + (p - uCamPosAlt.xyz) * 0.001;
   float r = max(length(roKm), ATMO_RE + 0.01), away = dot(eye, -sunDir);
   vec3 sun = sampleTransmittance(uTransmittanceLut, r, sunH) * uSunDirInt.w * 0.135 * evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, km);
-  vec3 sky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  vec3 sky = max(sampleMultiScatter(uMultiScatterLut, r, sunH) * uSunDirInt.w * 0.5, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * day) + nightLight(uPlanetUpTime.xyz, day);
   // Bright against the sun
   vLit = vec3(0.90, 0.94, 0.96) * (sun * (0.55 + 0.25 * max(dot(outw, sunDir), 0.0) + 0.8 * pow(max(away, 0.0), 6.0)) + sky * 0.9);
   vLook = vec4(s1 * 13.0, s2 * 7.0, alpha, size);
@@ -5656,7 +6325,7 @@ pub fn nature_vs() -> String {
          uniform vec4 uKind;\nuniform vec4 uPlume;\n\
          uniform sampler2D uTransmittanceLut;\nuniform sampler2D uMultiScatterLut;\n\
          out vec2 vUv;\nout vec4 vCol;\nout float vZ;\nflat out vec3 vShape; // kind, seed, softness (m)\n\
-         {ATMO_COMMON_GLSL}\n{}",
+         #define SEA_TILES\n{SEA_TILES_GLSL}\n{ATMO_COMMON_GLSL}\n{}",
         r#"
 vec4 rnd4(float i) {
   vec4 q = fract(vec4(i) * vec4(0.1031, 0.1030, 0.0973, 0.1099) + vec4(0.17, 0.43, 0.71, 0.29));
@@ -5675,7 +6344,7 @@ void main() {
   float day = smoothstep(-0.14, 0.14, sunH);
   float rKm = ATMO_RE + max(uCamPosAlt.w, 0.01);
   vec3 sun = sampleTransmittance(uTransmittanceLut, rKm, sunH) * uSunDirInt.w * 0.135;
-  vec3 light = sun * 0.55 + sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w * 0.5 * (0.08 + 0.92 * day) + NIGHT_AMB * (1.0 - day);
+  vec3 light = sun * 0.55 + sampleMultiScatter(uMultiScatterLut, rKm, sunH) * uSunDirInt.w * 0.5 * (0.08 + 0.92 * day) + nightLight(uPlanetUpTime.xyz, day);
   vUv = c;
   vShape = vec3(uKind.x, r.w, 0.05);
   vec3 p, ax = rightC, ay = upC;
@@ -5689,7 +6358,7 @@ void main() {
     vec3 vel = vec3(0.0);
     float size = 0.02;
     vec3 wob = vec3(sin(t * 0.9 + r.x * 40.0), sin(t * 0.7 + r.y * 40.0), sin(t * 0.8 + r.z * 40.0));
-    if (kind == 1) vel = -up * (8.5 + 1.5 * r.w) + wind * 1.4;
+    if (kind == 1) vel = -up * (8.5 + 1.5 * r.w) + wind * (1.4 + 2.6 * smoothstep(0.6, 1.0, uKind.y));
     else if (kind == 2) vel = -up * (0.9 + 0.7 * r.w) + wind * (0.7 + uKind.y);
     else if (kind == 3) vel = wind * (9.0 + 4.0 * r.w) + up * 0.4 * sin(r.x * 50.0);
     else if (kind == 4) vel = -up * (0.45 + 0.3 * r.w) + wind * 0.55;
@@ -5803,12 +6472,47 @@ void main() {
       life25 = life;
       float an = side + (r.x - 0.5) * 2.2;
       vec3 off = east * cos(an) + north * sin(an);
-      float up0 = (haze ? 3.4 : 5.0 + 4.6 * q.x) * strong * (1.0 - 0.45 * abs(r.x - 0.5) * 2.0);
+      float up0 = (haze ? 3.4 : 5.0 + 4.6 * q.x) * uKind.y * strong * (1.0 - 0.45 * abs(r.x - 0.5) * 2.0);
       vec3 v = up * up0 + off * (0.6 + 1.6 * q.y) + wind * 0.5;
       p = foot + off * s * (0.85 + 0.25 * q.z) + v * life * (haze ? 0.75 : 1.0) - up * (haze ? 0.9 : 4.9) * life * life;
       size = (haze ? 0.7 + 1.5 * life : 0.030 + 0.13 * q.w * q.w * q.w + 0.07 * life) * (0.7 + 0.10 * s) + 0.0012 * distance(p, cam);
       a = step(0.0, life) * (1.0 - smoothstep(haze ? 0.9 : 0.8, haze ? 2.4 : 1.7, life)) * (haze ? 0.11 : 0.55) * smoothstep(-0.4, 0.2, dot(p - foot, up)) * (0.4 + 0.6 * strong);
       col = vec4(light * 1.15, 1.0);
+    } else if (kind == 26) {
+      // What the gale tears off the crests: drops in long arcs, veils of spray, and where a great wave breaks a cloud of it.
+      // They are strewn over a square that goes along with the eye, and show where there is a breaking crest right now
+      float box = SEA_TILE_M.x / 3.0, blows = uSeaPlane[1].w, high = max(seaHigh(), 0.5);
+      vec3 along = uSeaPlane[0].xyz, right = uSeaPlane[1].xyz;
+      along = normalize(along - up * dot(along, up));
+      right = normalize(right - up * dot(right, up));
+      // Drops fly in sheaves, all of one from the same spot of the same crest
+      float whole = 0.62 * n, sheaf = floor(id / 110.0);
+      bool drop = id < whole;
+      vec4 g4 = drop ? rnd4(sheaf * 3.1 + 17.0) : vec4(q.x, q.y, r.z, r.w);
+      float lasts = 1.4 + 1.2 * g4.x, turn = t / lasts + g4.z * 7.0, life = fract(turn);
+      vec4 e = rnd4((drop ? sheaf + 5000.0 : id) * 1.3 + floor(turn) * 71.0);
+      vec3 level = cam - up * (uCamPosAlt.w * 1000.0);
+      // Where it left the water, moving with the crest, and how far the wind has blown it ahead of that
+      vec2 at = (fract(e.xy + vec2(t * 13.0 / box, 0.0) - seaSpot(0, 0, level).xy * 3.0) - 0.5) * box;
+      vec3 rest = level + along * at.x + right * at.y;
+      vec4 far = vec4(0.0);
+      vec4 w = textureLod(uSeaWay, seaSpot(0, 0, rest), 1.0), w1 = textureLod(uSeaWay, seaSpot(0, 1, rest), 1.0);
+      float crest = smoothstep(0.90, 0.55, w.w + 0.5 * (w1.w - 1.0)) * smoothstep(0.02, 0.20, w.y / high);
+      crest = max(crest, 0.5 * smoothstep(0.20, 0.42, w.y / high));
+      bool cloud = r.y > 0.82;
+      float strong = uKind.y * crest;
+      p = rest + along * (w.x + w1.x) + right * (w.z + w1.z) + up * (w.y + w1.y);
+      p += along * (life * lasts * blows * (drop ? 0.45 : 0.30)) + (right * (r.x - 0.5) + along * (r.z - 0.5)) * (drop ? 5.0 + life * 13.0 : 3.0);
+      float rise = drop ? (2.0 + 19.0 * q.y * q.x * (0.35 + 0.65 * g4.y)) * sqrt(high / 11.0) * lasts * life - 3.9 * lasts * lasts * life * life : (cloud ? 7.5 : 1.8) * high * 0.14 * sqrt(life) * (0.5 + q.y) + 0.2;
+      p += up * rise;
+      size = drop ? 0.024 + 0.12 * q.w * q.w * q.w * q.w + 0.0015 * distance(p, cam) : (cloud ? 2.0 + 5.0 * life : 0.7 + 2.3 * life) * (0.7 + 0.6 * q.z);
+      a = smoothstep(0.0, 0.10, life) * (1.0 - smoothstep(0.45, 1.0, life)) * strong * (drop ? 0.80 : cloud ? 0.34 : 0.19);
+      a *= 1.0 - smoothstep(box * 0.34, box * 0.49, length(at));
+      if (a < 0.004) size = 0.0;
+      col = vec4(light * 0.95, 1.0);
+      ax = normalize(along * 0.8 + up * (0.9 - 2.4 * life) * (0.4 + q.y));
+      if (drop) { ay = normalize(cross(ax, p - cam)); ax *= 2.4; }
+      else { ax = rightC * 1.7; ay = upC * 0.8; }
     } else {
       // Lava bombs
       float cyc = t * 0.16 + r.w;
@@ -5862,6 +6566,8 @@ void main() {
     vec2 q = vUv * 1.6 + vShape.y * 37.0;
     float f = vn(q) * 0.55 + vn(q * 2.3) * 0.30 + vn(q * 5.1) * 0.15;
     a = smoothstep(1.0, 0.25, r + (f - 0.5) * 0.9);
+    // Torn by the wind, not fog
+    if (kind == 26 && vShape.z > 0.25) a *= 0.25 + 0.95 * smoothstep(0.40, 0.68, vn(q * vec2(2.2, 4.4)) * 0.6 + vn(q * vec2(5.0, 11.0)) * 0.4);
   } else a = smoothstep(1.0, 0.4, r);
   if (a * max(vCol.a, max(vCol.r, vCol.g)) < 0.002) discard;
   // Drawn over the finished picture: hide behind the scene, and to its brightness
@@ -5914,7 +6620,7 @@ void main() {
   vNormal = normalize(nrm);
   vColEmis = colEmis;
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
   vFarAlpha = farAlpha;
   gl_Position = uViewProj * vec4(wPos, 1.0);
 }
@@ -6670,40 +7376,47 @@ float cloudPhase3(float mu) {
   return 0.50 * hgLobe(mu, 0.80) + 0.40 * hgLobe(mu, -0.25) + 0.10 * hgLobe(mu, 0.97);
 }
 
-// High-altitude domain-warped sweeping cirrus plumes at 10.5 km (organic jetstream mares'-tails, zero ruler stripes!)
+// Ice clouds at 10.5 km, combed out by the wind. The pattern hangs on the Earth, not on the eye, or it would come along
+// with whoever flies. `tHit`: how far away they are, km
 vec4 evalCirrusLayer(
   vec3 roKm, vec3 rd, float tSceneKm, vec3 sunDir, vec3 camUp,
-  float timeSec, vec3 sunCol, vec3 ambCol, float phase3
+  float timeSec, vec3 sunCol, vec3 ambCol, float phase3, out float tHit
 ) {
   const float R_CIRRUS = ATMO_RE + 10.5;
+  tHit = 0.0;
+  // Seen from above they are but a dull film over land and clouds: they go as the eye leaves them below
+  float camKm = length(roKm) - ATMO_RE;
+  float above = 1.0 - smoothstep(10.6, 20.0, camKm);
+  if (above <= 0.0) return vec4(0.0);
   vec2 hit = atmoRaySphere(roKm, rd, R_CIRRUS);
   float t = (hit.x > 0.0) ? hit.x : hit.y;
-  if (t <= 0.0 || t >= tSceneKm || t > 165.0) return vec4(0.0);
-  if (length(roKm) < R_CIRRUS && atmoRaySphere(roKm, rd, ATMO_RE).x > 0.0) return vec4(0.0);
+  if (t <= 0.0 || t >= tSceneKm || t > 330.0) return vec4(0.0);
+  if (camKm < 10.5 && atmoRaySphere(roKm, rd, ATMO_RE).x > 0.0) return vec4(0.0);
+  tHit = t;
 
-  vec3 pKm = roKm + rd * t;
-  vec3 upP = normalize(pKm);
-  vec3 refA = (abs(upP.y) < 0.92) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-  vec3 east = normalize(cross(refA, upP));
-  vec3 north = cross(upP, east);
-  vec3 relKm = pKm - camUp * R_CIRRUS;
-  vec2 uv = vec2(dot(relKm, east), dot(relKm, north)) + vec2(timeSec * 0.045, timeSec * 0.022);
-  vec2 q = mat2(0.84, -0.54, 0.54, 0.84) * uv;
-  // Broad organic domain warp + patch mask creates scattered feathery cirrus wisps (zero parallel contrail stripes!)
-  float w1 = pNoise3Grad(vec3(q.x * 0.016, 0.31, q.y * 0.016), 128.0).x;
-  float w2 = pNoise3Grad(vec3(q.x * 0.024 + 4.7, 0.67, q.y * 0.024), 128.0).x;
-  vec2 qw = q + vec2((w2 - 0.5) * 24.0, (w1 - 0.5) * 26.0);
-  float patchMask = smoothstep(0.46, 0.74, pNoise3Grad(vec3(qw.x * 0.014, 0.19, qw.y * 0.014), 128.0).x);
-  float n1 = pNoise3Grad(vec3(qw.x * 0.034, 0.53, qw.y * 0.052), 128.0).x;
-  float n2 = pNoise3Grad(vec3(qw.x * 0.088 + n1 * 2.2, 0.81, qw.y * 0.135), 256.0).x;
-  float wisps = patchMask * smoothstep(0.50, 0.84, n1 * 0.58 + n2 * 0.42) * smoothstep(0.28, 0.72, n2);
+  vec3 upP = normalize(roKm + rd * t);
+  float cosZ = abs(dot(rd, upP));
+  float fade = above * (1.0 - smoothstep(130.0, 320.0, t)) * smoothstep(0.02, 0.14, cosZ);
+  if (fade <= 0.0) return vec4(0.0);
+  // Carried round the axis by the high wind, some 45 m/s
+  float turn = timeSec * 0.000007, ct = cos(turn), st = sin(turn);
+  vec3 q = vec3(upP.x * ct - upP.z * st, upP.y, upP.x * st + upP.z * ct) * R_CIRRUS;
+  // Broad fields with clear sky between them; within a field the wind bends the threads
+  vec4 bend = pNoise3Grad(kOctRot * (q * 0.021) + 3.7, 128.0);
+  float field = smoothstep(0.50, 0.78, pNoise3Grad(kOctRot * (q * 0.011) + 8.3, 128.0).x * 0.7 + bend.x * 0.3);
+  if (field <= 0.0) return vec4(0.0);
+  q += (bend.yzw) * vec3(5.0, 7.0, 5.0);
+  // Threads run east and west: across them the pattern is much finer
+  float sharp = 1.0 - smoothstep(40.0, 150.0, t);
+  float n1 = pNoise3Grad(q * vec3(0.060, 0.21, 0.060), 512.0).x;
+  float n2 = pNoise3Grad((q + n1 * 3.0) * vec3(0.17, 0.72, 0.17) + 5.1, 2048.0).x;
+  float n3 = mix(0.5, pNoise3Grad((q + n2 * 1.1) * vec3(0.46, 2.3, 0.46) + 1.9, 4096.0).x, sharp);
+  float n4 = mix(0.5, pNoise3Grad((q + n3 * 0.5) * vec3(1.3, 6.1, 1.3) + 7.7, 8192.0).x, sharp * sharp);
+  float wisps = field * smoothstep(0.42, 0.86, n1 * 0.40 + n2 * 0.30 + n3 * 0.19 + n4 * 0.11);
   if (wisps <= 0.002) return vec4(0.0);
 
-  float fade = (1.0 - smoothstep(55.0, 145.0, t)) * smoothstep(0.04, 0.18, abs(dot(rd, upP)));
-  float cosZ = abs(dot(rd, upP));
-  float tau = wisps * 0.24 * fade / max(cosZ, 0.10);
-  float T = exp(-tau);
-  float alpha = clamp(1.0 - T, 0.0, 0.52);
+  float tau = wisps * 0.34 * fade / max(cosZ, 0.16);
+  float alpha = min(1.0 - exp(-tau), 0.52);
   vec3 S = sunCol * (phase3 * 5.2 + 0.55) + ambCol * 0.85;
   return vec4(S * alpha, alpha);
 }
@@ -6800,7 +7513,8 @@ void main() {
 
   // High-altitude icy cirrus streaks (10.5 km) behind cumulus deck
   float altFadeAll = 1.0 - smoothstep(42.0, 64.0, camAltKm);
-  vec4 cirrus = evalCirrusLayer(roKm, rd, tSceneKm, sunDir, camUp, timeSec, sunCol, ambCol, phase3);
+  float tCirrus;
+  vec4 cirrus = evalCirrusLayer(roKm, rd, tSceneKm, sunDir, camUp, timeSec, sunCol, ambCol, phase3, tCirrus);
 
   const float R_BOT = ATMO_RE + 1.6;
   const float R_TOP = ATMO_RE + 4.2;
@@ -7097,9 +7811,9 @@ void main() {
         atmoT = mix(nearT, atmoT, direct);
       }
       // From orbit, thin the veil over the disc centre (limb glow untouched) so land & ocean keep their colour
-      if (camAltKm > 80.0) {
+      if (camAltKm > 15.0) {
         float facing = smoothstep(0.10, 0.75, dot(normalize(roKm + rd * tSceneKm), -rd));
-        atmoIn *= 1.0 - 0.50 * facing * smoothstep(80.0, 1500.0, camAltKm);
+        atmoIn *= 1.0 - 0.66 * facing * smoothstep(15.0, 90.0, camAltKm);
       }
       col = col * atmoT + atmoIn;
     }
@@ -7163,7 +7877,7 @@ void main() {
   float spaceT = smoothstep(40.0, 600.0, camAltKm);
   vec3 bloom = texture(uBloomTex, vUv).rgb;
   col += bloom * mix(0.055, 0.085, spaceT);
-  col = agxPunchy(max(col, vec3(0.0)) * mix(1.18, 1.02, spaceT) * uFlags.w);
+  col = agxPunchy(max(col, vec3(0.0)) * mix(1.18, 0.90, spaceT) * uFlags.w);
   // Display-space grade: gentle S-curve + saturation (AgX alone reads flat and grey)
   col = mix(col, col * col * (3.0 - 2.0 * col), 0.42);
   col = max(mix(vec3(dot(col, vec3(0.2126, 0.7152, 0.0722))), col, 1.16), vec3(0.0));
@@ -7278,6 +7992,7 @@ pub fn grass_vs() -> String {
          uniform sampler2D uMultiScatterLut;\n\
          uniform float uGrassMaxDist;\n\
          uniform vec2 uGrassNear; // splats keep to this side of it\n\
+         uniform vec3 uGrassShift; // where the places of the tufts count from\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\nout float vFadeAlpha;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
@@ -7288,7 +8003,8 @@ void main() {
   vec3 north = cross(up, east);
 
   // Fast view-frustum behind-camera rejection (skips ~60% of 360-deg ring vertices immediately!)
-  vec3 toTuft = iPosH.xyz - uCamPosAlt.xyz;
+  vec3 foot = iPosH.xyz + uGrassShift;
+  vec3 toTuft = foot - uCamPosAlt.xyz;
   float dist = length(toTuft);
   if (dist > 3.0 && dot(toTuft, uCamFwdFov.xyz) < -3.5) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -7318,14 +8034,14 @@ void main() {
   bool hasBloom = (flower > 0.01 && t > 0.62);
 
   // Continuous perspective-compensated blade width & tuft spread (ZERO ring boundary size jumps!)
-  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.36 * smoothstep(14.0, 155.0, dist));
+  float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.36 * smoothstep(14.0, 155.0, dist) + 0.55 * smoothstep(140.0, 420.0, dist));
   vec3 bladeFwd = east * cos(rot) + north * sin(rot);
   vec3 bladeSide = cross(up, bladeFwd);
-  vec3 basePos = iPosH.xyz + bladeFwd * tuftRad;
+  vec3 basePos = foot + bladeFwd * tuftRad;
 
   float widthRnd = fract(sin(iParams.x * 53.1 + iPosH.w * 29.7) * 43758.5453);
   float baseW = 0.068 + 0.030 * widthRnd;
-  float distW = 1.0 + 3.2 * smoothstep(12.0, 155.0, dist);
+  float distW = 1.0 + 3.2 * smoothstep(12.0, 155.0, dist) + 4.5 * smoothstep(140.0, 420.0, dist);
   float distH = 1.0 + 0.45 * smoothstep(18.0, 150.0, dist);
   float taper = hasBloom
     ? (1.0 + 1.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
@@ -7380,6 +8096,17 @@ void main() {
   vec3 tipDry   = vec3(0.395, 0.380, 0.142);
   vec3 baseCol = mix(baseDry, baseLush, moist);
   vec3 tipCol  = mix(tipDry, tipLush, moist);
+  // Straw of dry country and the sparse turf of cold one, in the colours that `lowLight` gives them afar
+  if (moist > 1.5) {
+    bool straw = moist < 3.5;
+    float m = straw ? moist - 2.0 : moist - 4.0;
+    baseCol = straw ? vec3(0.285, 0.235, 0.105) : mix(vec3(0.185, 0.140, 0.060), vec3(0.140, 0.140, 0.055), m);
+    tipCol = straw ? mix(vec3(0.590, 0.490, 0.255), vec3(0.500, 0.450, 0.205), m) : mix(vec3(0.375, 0.275, 0.115), vec3(0.300, 0.290, 0.110), m);
+    vec3 pale = straw ? vec3(0.490, 0.430, 0.185) : vec3(0.360, 0.325, 0.155);
+    float far = 0.7 * smoothstep(10.0, 60.0, dist);
+    baseCol = mix(baseCol, pale * 0.85, far);
+    tipCol = mix(tipCol, pale * 1.1, far);
+  }
   float varTint = 0.88 + 0.24 * fract(sin(rot * 17.3) * 43758.5453);
   vec3 col = mix(baseCol, tipCol, smoothstep(0.0, 0.90, t)) * varTint;
   if (hasBloom) {
@@ -7392,7 +8119,7 @@ void main() {
   vNormal = N;
   vColor = col;
   vSunLit = sunIrrad * cloudVis;
-  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) + NIGHT_AMB * (1.0 - dayAmt);
+  vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) + nightLight(N, dayAmt);
   vHeight = t;
   vBend = bendAmt;
   vFlower = (flower > 0.01) ? flower : 0.0;
@@ -7542,13 +8269,16 @@ pub fn shadow_tree_vs() -> String {
          layout(location = 0) in vec3 aPos;\nlayout(location = 2) in vec3 aUvPart;\nlayout(location = 3) in vec4 iPosScaleXZ;\n\
          layout(location = 4) in vec4 iScaleYRotSeedKind;\nlayout(location = 5) in vec4 aGive;\n\
          {FRAME_UBO_GLSL}\n\
-         uniform mat4 uLightVP;\nuniform float uTreeReach;\nuniform vec2 uBand; // nearest and farthest (m)\nout vec2 vUv;\nflat out float vLayer;\nout vec2 vLeaf;\nuniform vec4 uLeafAt[2];\n{TREE_REACH_GLSL}\n{TREE_SWAY_GLSL}\n{}",
+         uniform mat4 uLightVP;\nuniform float uTreeReach;\nuniform vec2 uBand; // nearest and farthest (m)\nuniform vec2 uEnd;\nout vec2 vUv;\nflat out float vLayer;\nflat out float vStay;\nout vec3 vSpot;\nout vec2 vLeaf;\nuniform vec4 uLeafAt[2];\n{TREE_REACH_GLSL}\n{TREE_SWAY_GLSL}\n{}",
         r#"
 void main() {
   float maxDist = treeReach(fract(iScaleYRotSeedKind.z * 17.31 + 0.13), uTreeReach);
   float instDist = distance(uCamPosAlt.xyz, iPosScaleXZ.xyz);
-  float distFade = 1.0 - smoothstep(maxDist * 0.68, maxDist, instDist);
-  // As in `tree_vs`
+  // As in `tree_vs`: a tree goes by fading. Were its shadow to shrink instead, shadows would sprout wherever one flies
+  float distFade = 1.0 - smoothstep(maxDist * 0.70, maxDist, instDist);
+  distFade *= 1.0 - smoothstep(uEnd.x, uEnd.y, instDist);
+  vStay = distFade;
+  vSpot = aPos * vec3(9.0, 13.0, 9.0) + iScaleYRotSeedKind.z * 50.0;
   float lodDist = instDist * clamp(12.0 / iScaleYRotSeedKind.x, 1.0, 1.7);
   if (distFade <= 0.02 || lodDist < uBand.x || lodDist >= uBand.y) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -7559,7 +8289,7 @@ void main() {
   vec3 east = normalize(cross(refA, up));
   vec3 south = cross(east, up);
   float cs = cos(iScaleYRotSeedKind.y), sn = sin(iScaleYRotSeedKind.y);
-  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w) * distFade;
+  vec3 sp = vec3(aPos.x * iPosScaleXZ.w, aPos.y * iScaleYRotSeedKind.x, aPos.z * iPosScaleXZ.w);
   vec3 wPos = iPosScaleXZ.xyz + (east * cs + south * sn) * sp.x + up * sp.y + (south * cs - east * sn) * sp.z;
   float shape = floor(iScaleYRotSeedKind.w + 0.02);
   if (uBand.x <= 0.0) wPos += treeSway(iPosScaleXZ.xyz + uOriginModMobile.xyz, up, clamp(aPos.y, 0.0, 1.0), iScaleYRotSeedKind.x, iScaleYRotSeedKind.z, shape, aGive, uPlanetUpTime.w);
@@ -7573,8 +8303,8 @@ void main() {
 }
 
 pub fn shadow_tree_fs() -> String {
-    "#version 300 es\nprecision highp float;\nuniform highp sampler2DArray uLeaves;\nuniform float uSolid;\nin vec2 vUv;\nflat in float vLayer;\nin vec2 vLeaf;\n\
-     void main() {\n  // Where the fine map of leaves takes over\n  float e = max(abs(vLeaf.x), abs(vLeaf.y));\n  if (e < 0.98 && smoothstep(0.80, 0.98, e) <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))))) discard;\n  float a = textureLod(uLeaves, vec3(vUv, max(vLayer, 0.0)), 1.5).a;\n  if (uSolid < 0.5 && vLayer >= 0.0 && a < 0.45) discard;\n}\n".to_string()
+    "#version 300 es\nprecision highp float;\nuniform highp sampler2DArray uLeaves;\nuniform float uSolid;\nin vec2 vUv;\nflat in float vLayer;\nflat in float vStay;\nin vec3 vSpot;\nin vec2 vLeaf;\n\
+     void main() {\n  // Holes that stay where they are on the tree\n  if (vStay < 1.0 && fract(sin(dot(floor(vSpot), vec3(12.9898, 78.233, 37.719))) * 43758.5453) >= vStay) discard;\n  // Where the fine map of leaves takes over\n  float e = max(abs(vLeaf.x), abs(vLeaf.y));\n  if (e < 0.98 && smoothstep(0.80, 0.98, e) <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))))) discard;\n  float a = textureLod(uLeaves, vec3(vUv, max(vLayer, 0.0)), 1.5).a;\n  if (uSolid < 0.5 && vLayer >= 0.0 && a < 0.45) discard;\n}\n".to_string()
 }
 
 /// Depth-only vertex shader for street furniture.
@@ -7719,7 +8449,8 @@ pub fn taa_fs() -> String {
          uniform mat4 uPrevViewProj;\n\
          uniform vec3 uDeltaOrigin;\n\
          uniform vec2 uJitterUv;\n\
-         uniform vec4 uTaaParams; // x = reset(0/1), y = baseAlpha, z = mobile, w = unused\n\
+         uniform vec4 uTaaParams; // x = reset(0/1), y = baseAlpha, z = mobile, w = 1 where Gaussian splats are drawn\n\
+         #ifdef SPLATS\nuniform highp sampler2D uSplatNear;\n#endif\n\
          in vec2 vUv;\nout vec4 fragColor;\n{}",
         r#"
 vec3 rgbToYcocg(vec3 c) {
@@ -7765,6 +8496,21 @@ void main() {
 
   bool isSky;
   float distM = readSceneDistM(vUv, rd, isSky);
+  // Nearness of the nearest Gaussian around: at their soft edges the pixel moves with them, not with what is behind
+  float lots = 0.0;
+#ifdef SPLATS
+  if (uTaaParams.w > 0.5) {
+    ivec2 top = textureSize(uSplatNear, 0) - 1;
+    for (int k = 0; k < 9; k++) {
+      float n = texelFetch(uSplatNear, clamp(ivec2(gl_FragCoord.xy) + ivec2(k % 3, k / 3) - 1, ivec2(0), top), 0).r;
+      // Things are below zero; of these, thin sea plants are Gaussians and have the last bit set
+      if (n < 0.0 && (floatBitsToUint(n) & 1u) == 1u) n = -n;
+      lots = max(lots, n);
+    }
+    float d = 1.0 / (max(lots, 1e-9) * max(dot(rd, uCamFwdFov.xyz), 1e-4));
+    if (lots > 0.0 && d < distM) { distM = d; isSky = false; }
+  }
+#endif
   vec3 prevPos = isSky
     ? (uCamPosAlt.xyz + rd * 50000.0 + uDeltaOrigin)
     : (uCamPosAlt.xyz + rd * distM + uDeltaOrigin);
@@ -7798,6 +8544,12 @@ void main() {
   float sigmaK = mix(1.48, 1.05, motionT);
   vec3 boxMin = max(cMin, m1 - sigma * sigmaK);
   vec3 boxMax = min(cMax, m1 + sigma * sigmaK);
+  // Gaussians draw lots for their pixels: one frame says little, so more of the frames before must count, or edges stay ragged
+  if (lots > 0.0) {
+    float wide = mix(1.9, 1.25, motionT);
+    boxMin = max(cMin, m1 - sigma * wide);
+    boxMax = min(cMax, m1 + sigma * wide);
+  }
 
   vec3 histY = rgbToYcocg(texture(uHistTex, prevUv).rgb);
   vec3 histClamped = ycocgToRgb(clamp(histY, boxMin, boxMax));

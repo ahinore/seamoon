@@ -4,7 +4,7 @@
 use crate::settlement::Urbanity;
 use crate::math::DVec3;
 use crate::moon::{moon_color, moon_height, MOON_MAX_ELEV, R_MOON};
-use crate::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, river_mouth, MAX_ELEV, R_EARTH};
+use crate::terrain::{bare_color, terrain_features, terrain_height, terrain_moisture, river_mouth, MAX_ELEV, R_EARTH};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CubeFace {
@@ -144,6 +144,60 @@ fn orbital_seabed_sink(kind: BodyKind, h: f64, spacing: f64, radius: f64) -> f64
     }
 }
 
+/// Finest tiles of the Earth, and how many corners they have along a side. `renderer` tells what it draws.
+pub const FINEST: u8 = 16;
+static CORNERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(29);
+pub fn set_corners(res: usize) {
+    CORNERS.store(res, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The ground as it is drawn close by: flat between the corners of the mesh, which cuts the tops of sharp ridges off by up
+/// to a metre. What stands on the ground has to stand on this.
+pub fn drawn_height(d: DVec3) -> f64 {
+    use crate::road_bed::FINE_M;
+    if crate::rivers::unseen() {
+        return terrain_height(d.x, d.y, d.z, FINE_M);
+    }
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<u64, f64>> = Default::default();
+    }
+    let (face, u, v) = face_spot(d);
+    let n = (1u64 << FINEST) * (CORNERS.load(std::sync::atomic::Ordering::Relaxed) as u64 - 1);
+    let at = |u: f64| {
+        let q = (u + 1.0) * 0.5 * n as f64;
+        let i = q.floor().clamp(0.0, n as f64 - 1.0);
+        (i as u64, q - i)
+    };
+    let ((i, a), (j, b)) = (at(u), at(v));
+    KNOWN.with_borrow_mut(|known| {
+        if known.len() > 30_000 {
+            known.clear();
+        }
+        let mut corner = |i: u64, j: u64| {
+            *known.entry((face as u64) << 60 ^ i << 30 ^ j).or_insert_with(|| {
+                let p = cube_to_sphere_dir(face, -1.0 + 2.0 * i as f64 / n as f64, -1.0 + 2.0 * j as f64 / n as f64);
+                terrain_height(p.x, p.y, p.z, FINE_M)
+            })
+        };
+        // The two triangles of `build_shared_indices`
+        let (o, q) = (corner(i, j), corner(i + 1, j + 1));
+        if a > b {
+            let r = corner(i + 1, j);
+            o + (r - o) * a + (q - r) * b
+        } else {
+            let r = corner(i, j + 1);
+            o + (r - o) * b + (q - r) * a
+        }
+    })
+}
+
+/// Metres between the corners of an Earth tile's mesh.
+pub fn mesh_spacing(key: TileKey, res: usize) -> f64 {
+    let scale = 2.0 / (1u64 << key.level) as f64;
+    let (u, v) = (-1.0 + key.ix as f64 * scale, -1.0 + key.iy as f64 * scale);
+    cube_to_sphere_dir(key.face, u, v).dist(cube_to_sphere_dir(key.face, u + scale, v)) * R_EARTH / (res - 1) as f64
+}
+
 /// Build an Earth or Moon tile into a single interleaved vertex buffer.
 pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileData {
     let radius = match kind {
@@ -276,7 +330,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                     BodyKind::Moon => moon_color(d.x, d.y, d.z, h, p_slope),
                     _ => {
                         let m = terrain_moisture(d.x, d.y, d.z);
-                        terrain_color(d.x, d.y, d.z, h, p_slope, m)
+                        bare_color(d.x, d.y, d.z, h, p_slope, m)
                     }
                 };
                 par_col.push(pc);
@@ -351,7 +405,7 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                 }
                 _ => {
                     let m = terrain_moisture(d.x, d.y, d.z);
-                    let c = terrain_color(d.x, d.y, d.z, h, slope, m);
+                    let c = bare_color(d.x, d.y, d.z, h, slope, m);
                     // Smoothly fade fine terrain features (river/canyon/forest) over spacing,
                     // while keeping unified 2D planetary city map (`aFeature.z`) continuous across ALL levels L0..L16
                     // for high-altitude aerial city visibility & NASA Black-Marble orbital night lights!
@@ -362,8 +416,9 @@ pub fn build_body_tile(key: TileKey, res: usize, kind: BodyKind) -> BuiltTileDat
                             let tf = terrain_features(d.x, d.y, d.z, h, slope, m);
                             cover = tf.ground.map(|v| v as f32 * feat_w);
                             [
-                                tf.river as f32 * feat_w,
-                                tf.canyon as f32 * feat_w,
+                                tf.river.max(crate::rivers::water_seen(d, spacing)) as f32 * feat_w,
+                                // Below zero: gravel of a river
+                                (tf.canyon - crate::rivers::gravel(d)) as f32 * feat_w,
                                 urbanity.at(d, h, slope, m) as f32,
                                 tf.forest as f32 * feat_w,
                             ]

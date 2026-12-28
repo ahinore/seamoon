@@ -26,7 +26,7 @@ const float FINE_KM = AIR_KM / 21.0;
 vec2 airPlace(vec3 pKm) { return vec2(dot(pKm, uAirX.xyz) + uAirX.w, dot(pKm, uAirZ.xyz) + uAirZ.w); }
 
 // More or less water in the air at `m`, km from the eye along the axes of the box
-float airWet(vec2 m) { return textureLod(uCloudWet, m / (2.0 * WET_KM) + 0.5, 0.0).r - 0.5 + uAirInfo.y; }
+float airWet(vec2 m) { return textureLod(uCloudWet, m / (2.0 * WET_KM) + 0.5, 0.0).r * 2.0 - 1.0 + uAirInfo.y; }
 
 // Surplus in g/kg at `at` = place on the box and height above the sea, km
 float airSurplus(vec3 at, float lod) {
@@ -51,15 +51,9 @@ pub fn cloud_wet_fs() -> String {
 void main() {
   vec2 m = (vUv * 2.0 - 1.0) * 262.0;
   vec3 up = normalize(uPlanetUpTime.xyz * sqrt(ATMO_RE * ATMO_RE - dot(m, m)) + uAirX.xyz * m.x + uAirZ.xyz * m.y);
-  float a = uPlanetUpTime.w * CLOUD_DRIFT, ca = cos(a), sa = sin(a);
-  vec3 p = vec3(up.x * ca - up.z * sa, up.y, up.x * sa + up.z * ca);
-  float lat = abs(p.y);
-  float belt = 0.72 + 0.40 * exp(-pow((lat - 0.56) / 0.24, 2.0)) + 0.36 * exp(-pow(lat / 0.14, 2.0)) - 0.28 * exp(-pow((lat - 0.30) / 0.11, 2.0));
-  vec4 n1 = pNoise3Grad(kOctRot * p * 6.5, 128.0);
-  float n2 = pNoise3Grad(kOctRot * (kOctRot * p + n1.yzw * 0.02) * 15.0 + vec3(3.2, 7.8, 1.4), 256.0).x;
-  float n3 = pNoise3Grad(kOctRot * p * 260.0, 1024.0).x;
-  float low = (n1.x * 0.42 + n2 * 0.26 + 0.16) * belt;
-  oCol = vec4(mix(-0.10, 0.36, smoothstep(0.36, 0.64, low)) + (n3 - 0.5) * 0.30 + 0.5, 0.0, 0.0, 1.0);
+  vec3 p, swept;
+  float low = weatherSystems(up, uPlanetUpTime.w, p, swept);
+  oCol = vec4(weatherWater(low, p) * 0.5 + 0.5, 0.0, 0.0, 1.0);
 }
 "#
     )
@@ -109,9 +103,26 @@ vec3 aerial(float slice, float row) {
   return textureLod(uAerialTex, uv, 0.0).rgb;
 }
 
+// Light of a cloud `dist` km away after the air between
+vec3 through(vec3 light, float alpha, float dist) {
+  float z = 16.0 * pow(clamp(dist / 500.0, 0.0, 1.0), 1.0 / 3.0) - 1.0;
+  vec3 veil, thru;
+  if (z < 0.0) {
+    float f = (z + 1.0) * (z + 1.0) * (z + 1.0);
+    veil = aerial(0.0, 0.0) * f;
+    thru = mix(vec3(1.0), aerial(0.0, 1.0), f);
+  } else {
+    float k = min(floor(z), 14.0);
+    veil = mix(aerial(k, 0.0), aerial(k + 1.0, 0.0), z - k);
+    thru = mix(aerial(k, 1.0), aerial(k + 1.0, 1.0), z - k);
+  }
+  return light * thru + veil * alpha;
+}
+
 // Turned by whole numbers, so that the patterns still repeat within the box, but not in line with it
 const float FINE_MEAN = 0.551;
 const mat3 GRAIN_TURN = mat3(3.0, -4.0, 0.0, 4.0, 3.0, 0.0, 0.0, 0.0, 5.0);
+const mat3 OTHER_TURN = mat3(2.0, 3.0, 0.0, -3.0, 2.0, 0.0, 0.0, 0.0, 4.0);
 const mat3 FINE_TURN = mat3(1.0, 2.0, 2.0, 2.0, 1.0, -2.0, 2.0, -2.0, 1.0);
 
 // The box is bent a little, so that its cells do not show. How it is bent must not change with time: whole clouds would writhe
@@ -121,20 +132,28 @@ vec3 bent(vec3 at) {
 }
 
 // Adds the billows that the box is too coarse for to a surplus of `s`. `off` is what bending has moved
-float billows(float s, vec3 at, vec3 off, float lod, float fine) {
+float billows(float s, vec3 at, vec3 off, float w, float lod, float fine) {
   vec3 q = vec3(at.xy, at.z * 1.1 - uAirInfo.z);
   float calm = smoothstep(CLOUD_LOW, CLOUD_LOW + 0.55, at.z);
   // Billows belong to rising air; the clear air between has none
   float live = smoothstep(-0.55, 0.25, s);
-  s += (textureLod(uCloudGrain, GRAIN_TURN * (q + vec3(off.xy * 1.6, 0.0)) / GRAIN_KM, lod).r - 0.70) * mix(0.8, 2.3, calm) * live;
+  float g = textureLod(uCloudGrain, GRAIN_TURN * (q + vec3(off.xy * 1.6, 0.0)) / GRAIN_KM, lod).r;
+  // A closed cover shows how the billows repeat every few km: there others are laid over them, turned another way.
+  // Where it is closed depends on the place alone, so that no cloud changes with the eye
+  float closed = smoothstep(0.15, 0.55, w - uAirInfo.y);
+  if (closed > 0.0) {
+    float o = textureLod(uCloudGrain, OTHER_TURN * (q + vec3(off.yx * 1.6, 0.0)) / GRAIN_KM, lod).r;
+    g = mix(g, 0.70 + (g + o - 1.40) * 0.71, closed);
+  }
+  s += (g - 0.70) * mix(0.8, 2.3, calm) * live;
   // Where they are too small to be seen their mean takes their place: clouds must not swell with distance
   if (s > -0.4) {
-    float g = fine > 0.0 ? mix(FINE_MEAN, textureLod(uCloudGrain, FINE_TURN * q / FINE_KM, 0.0).g, fine) : FINE_MEAN;
+    g = fine > 0.0 ? mix(FINE_MEAN, textureLod(uCloudGrain, FINE_TURN * q / FINE_KM, 0.0).g, fine) : FINE_MEAN;
     s += (g - 0.62) * 0.95 * live * mix(0.4, 1.0, calm);
   }
   return s;
 }
-float billowed(vec3 at, vec3 off, float w, float lod, float fine) { return billows(airSurplus(at + off, 0.0) + w, at, off, lod, fine); }
+float billowed(vec3 at, vec3 off, float w, float lod, float fine) { return billows(airSurplus(at + off, 0.0) + w, at, off, w, lod, fine); }
 
 @TAPS@
 void main() {
@@ -153,7 +172,9 @@ void main() {
               + mix(vec3(0.020, 0.040, 0.075), vec3(0.060, 0.018, 0.070), 0.5) * uCity.x * smoothstep(0.10, -0.08, sunH);
 
   float altFade = 1.0 - smoothstep(65.0, 108.0, camAltKm);
-  vec4 cirrus = evalCirrusLayer(ro, rd, tScene, sunDir, camUp, uPlanetUpTime.w, sun * 1.04, sky * 0.88, cloudPhase3(cosT));
+  float tCirrus;
+  vec4 cirrus = evalCirrusLayer(ro, rd, tScene, sunDir, camUp, uPlanetUpTime.w, sun * 1.04, sky * 0.88, cloudPhase3(cosT), tCirrus);
+  cirrus.rgb = through(cirrus.rgb, cirrus.a, tCirrus);
 
   vec2 top = atmoRaySphere(ro, rd, ATMO_RE + CLOUD_TOP), low = atmoRaySphere(ro, rd, ATMO_RE + CLOUD_LOW);
   float t0 = -1.0, t1 = -1.0;
@@ -192,7 +213,7 @@ void main() {
       // the steps for clouds behind it
       if (s < -0.34) { t += max(unit, min((-s - 0.24) * mix(0.7, 1.2, away), max(1.0, t * 0.025))) * uneven; spent += 0.15; continue; }
       spent += 1.0;
-      s = billows(s, at, off, min(t * 0.02, 1.6), fine);
+      s = billows(s, at, off, w, min(t * 0.02, 1.6), fine);
       float ext = airThick(s, h);
       if (ext <= 0.0) { t += max(unit * 0.9, min(-s * mix(0.25, 0.45, away), 0.25)) * uneven; spent -= 0.7; continue; }
       float dt = unit * mix(1.5, 0.8, trans);
@@ -212,24 +233,12 @@ void main() {
       t += dt;
     }
   }
-  float dist = weight > 1e-4 ? far / weight : max(t0, 0.0) + 4.0;
+  float dist = weight > 1e-4 ? far / weight : cirrus.a > 0.0 ? tCirrus : max(t0, 0.0) + 4.0;
   float alpha = 1.0 - trans;
   if (alpha > 1e-3) {
-    // The air between
-    float z = 16.0 * pow(clamp(dist / 500.0, 0.0, 1.0), 1.0 / 3.0) - 1.0;
-    vec3 veil, thru;
-    if (z < 0.0) {
-      float f = (z + 1.0) * (z + 1.0) * (z + 1.0);
-      veil = aerial(0.0, 0.0) * f;
-      thru = mix(vec3(1.0), aerial(0.0, 1.0), f);
-    } else {
-      float k = min(floor(z), 14.0);
-      veil = mix(aerial(k, 0.0), aerial(k + 1.0, 0.0), z - k);
-      thru = mix(aerial(k, 1.0), aerial(k + 1.0, 1.0), z - k);
-    }
-    light = light * thru + veil * alpha;
+    light = through(light, alpha, dist);
   }
-  float keep = altFade * (1.0 - smoothstep(90.0 + camAltKm, 150.0 + camAltKm, dist));
+  float keep = cloudsKept(dist, camAltKm);
   light *= keep;
   alpha *= keep;
   oCol = vec4(light + (1.0 - alpha) * cirrus.rgb * altFade, clamp(alpha + (1.0 - alpha) * cirrus.a * altFade, 0.0, 1.0));

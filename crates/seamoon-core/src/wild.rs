@@ -6,7 +6,7 @@ use crate::noise::hash3a;
 use crate::road_bed::FINE_M;
 use crate::settlement::hub_frame;
 use crate::terrain::{terrain_height, R_EARTH, SEED};
-use crate::tiles::{cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
+use crate::tiles::{drawn_height, cube_to_sphere_dir, sphere_dir_to_tile_key, TileKey};
 use crate::wild_mesh::Flora;
 
 /// Position and size, direction ahead and code, up and phase. The code is `tint + 32768 * action`.
@@ -53,6 +53,13 @@ const TROPIC: &[[f64; 3]] = &[[0.8, 1.1, 0.8], [1.0, 1.15, 0.7], [1.9, 0.55, 0.8
 const DRY_BUSH: &[[f64; 3]] = &[[1.5, 1.05, 0.9], [1.7, 1.15, 1.2], [1.2, 0.95, 0.9]];
 const SAND_ROCK: &[[f64; 3]] = &[[1.55, 1.05, 0.72], [1.40, 0.90, 0.62]];
 const LAVA_ROCK: &[[f64; 3]] = &[[0.36, 0.33, 0.33], [0.55, 0.36, 0.30]];
+
+/// What lies on the gravel beside a river: near things, and large ones.
+const BANK: [&[Rule]; 2] = [
+    &[hued(Flora::Pebbles, 0.50, [0.35, 1.5], 3, 1.9, SHINGLE), hued(Flora::Boulder, 0.10, [0.35, 1.1], 2, 1.6, SHINGLE), one(Flora::Driftwood, 0.022, [1.0, 3.4]), clump(Flora::BeachGrass, 0.030, [0.4, 0.8], 3, 1.2), hued(Flora::Bush, 0.018, [0.5, 1.1], 1, 0.0, BUSHES)],
+    &[hued(Flora::Boulder, 0.16, [1.0, 3.6], 1, 0.0, SHINGLE), one(Flora::Driftwood, 0.02, [3.0, 6.0])],
+];
+const SNOWY: [&[Rule]; 2] = [&[one(Flora::Boulder, 0.07, [1.2, 6.0])], &[one(Flora::Boulder, 0.022, [0.5, 1.3])]];
 
 fn small(b: Biome) -> &'static [Rule] {
     use Flora::*;
@@ -117,8 +124,42 @@ fn large(b: Biome) -> &'static [Rule] {
     }
 }
 
+/// What grows below the snow, from the last cushions among the stones over mats of flowers down to dwarf shrubs.
+fn alpine(over_snow: f64) -> &'static [Rule] {
+    use Flora::*;
+    match over_snow {
+        o if o > -210.0 => const { &[hued(AlpineFlower, 0.05, [0.07, 0.13], 2, 0.8, ALPINE), one(Pebbles, 0.30, [0.7, 2.6]), one(Boulder, 0.05, [0.5, 1.4])] },
+        o if o > -520.0 => const { &[hued(AlpineFlower, 0.26, [0.12, 0.24], 4, 1.6, ALPINE), clump(Heather, 0.06, [0.12, 0.22], 3, 1.3), one(Pebbles, 0.18, [0.7, 2.4])] },
+        _ => const { &[clump(Heather, 0.24, [0.22, 0.42], 4, 1.6), hued(Bush, 0.12, [0.35, 0.9], 2, 1.4, BUSHES), hued(AlpineFlower, 0.16, [0.14, 0.28], 4, 1.6, ALPINE), one(Pebbles, 0.10, [0.7, 2.0])] },
+    }
+}
+
+/// Some plants are at home in parts of the world only. What stands in their place elsewhere, if anything.
+fn local(rule: &'static Rule, b: Biome, s: &Site, luck: f64) -> Option<&'static Rule> {
+    use crate::biome::{realm, Realm};
+    use Flora::*;
+    let warm = warmth(s.d.y, s.h);
+    match rule.kind {
+        Saguaro | PricklyPear | BarrelCactus if realm(s.d) != Realm::New => match rule.kind {
+            Saguaro if luck < 0.22 => Some(const { &one(DeadTree, 1.0, [2.5, 5.5]) }),
+            Saguaro => None,
+            PricklyPear => Some(const { &clump(GoldGrass, 1.0, [0.4, 0.9], 3, 1.6) }),
+            _ => Some(const { &hued(Bush, 1.0, [0.6, 1.5], 1, 0.0, DRY_BUSH) }),
+        },
+        Agave if matches!(realm(s.d), Realm::East) => Some(const { &one(Tumbleweed, 1.0, [0.5, 1.0]) }),
+        TermiteMound if !matches!(realm(s.d), Realm::Old | Realm::South) => None,
+        // Reeds of the north are lower, and there are no thickets of them on the tundra
+        Reed | Cattail if warm < 0.20 => Some(const { &clump(CottonGrass, 1.0, [0.3, 0.6], 4, 1.4) }),
+        Skull if b == Biome::Dunes && luck < 0.5 => None,
+        _ => Some(rule),
+    }
+}
+
 /// How far a plant or rock of this height is drawn (m).
 pub fn reach(kind: Flora, size: f32) -> f32 {
+    if kind == Flora::Shingle {
+        return 19.0 * size;
+    }
     let low = matches!(kind, Flora::Lotus | Flora::Log | Flora::Driftwood | Flora::GardenEels | Flora::Litter | Flora::Wrack) as u32 as f32;
     (size * (130.0 - 70.0 * low)).clamp(22.0, if size > 1.8 { 1_500.0 } else { 150.0 })
 }
@@ -223,6 +264,17 @@ fn height(d: DVec3) -> f64 {
     terrain_height(d.x, d.y, d.z, FINE_M)
 }
 
+/// How far a rock of this size at `p` has to go down so that no side of it hangs over the ground. At the edge of a drop
+/// it cannot lie at all.
+fn seat(kind: Flora, p: DVec3, h: f64, size: f64, east: DVec3, north: DVec3) -> Option<f64> {
+    if !matches!(kind, Flora::Boulder | Flora::Basalt | Flora::IceBlock | Flora::SeaRock | Flora::Bommie) {
+        return Some(0.0);
+    }
+    let r = size.min(8.0) * 0.5 / R_EARTH;
+    let low = (0..8).map(|k| (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos()).map(|(s, c)| (c * r, s * r)).map(|o| drawn_height(p.add(east.scale(o.0)).add(north.scale(o.1)).normalize())).fold(h, f64::min);
+    Some(h - low).filter(|v| *v < size * 0.6)
+}
+
 pub fn site_at(d: DVec3) -> Site {
     let (e, n) = hub_frame(d);
     let h = height(d);
@@ -254,12 +306,17 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
         // Jitter the choice of country too, or its borders would show as squares
         let c = |v: usize, q: f64| (((v as f64 + 0.5 + (q - 0.5) * fine as f64 / coarse as f64 * 0.9) / fine as f64 * coarse as f64).max(0.0) as usize).min(coarse - 1);
         let (biome, s) = &sites[c(j, r(1)) * coarse + c(i, r(0))];
-        if s.river > 0.2 && *biome != Biome::Marsh || s.canyon > 0.5 {
+        let d = sample(key, i as f64 + 0.1 + 0.8 * r(3), j as f64 + 0.1 + 0.8 * r(4), fine as f64);
+        let bar = crate::rivers::gravel(d) > 0.15 + 0.5 * r(6);
+        if !bar && s.river > 0.2 && *biome != Biome::Marsh || s.canyon > 0.5 {
             continue;
         }
         let mut roll = r(2);
-        let Some(rule) = (if big { large(*biome) } else { small(*biome) }).iter().find(|q| { roll -= q.share; roll < 0.0 }) else { continue };
-        let d = sample(key, i as f64 + 0.1 + 0.8 * r(3), j as f64 + 0.1 + 0.8 * r(4), fine as f64);
+        // Stones look out of the snow of the mountains, no blocks of ice
+        let snowy = *biome == Biome::IceCap && s.h > 160.0;
+        let list = if bar { BANK[big as usize] } else { match (snowy, big) { (true, true) => SNOWY[0], (true, false) => SNOWY[1], (_, true) => large(*biome), _ if *biome == Biome::Alpine => alpine(s.over_snow()), _ => small(*biome) } };
+        let Some(rule) = list.iter().find(|q| { roll -= q.share; roll < 0.0 }) else { continue };
+        let Some(rule) = local(rule, *biome, s, r(7)) else { continue };
         if wonder && crate::wonders::cover(d).is_some_and(|c| c.0 > 0.1) {
             continue;
         }
@@ -277,7 +334,7 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
                 continue;
             }
         }
-        place(&mut out, rule, d, *biome, east, north, &r, land);
+        place(&mut out, rule, d, if snowy || bar { Biome::Alpine } else { *biome }, east, north, &r, land);
     }
     extras(&mut out, &sites, coarse, land);
     out
@@ -294,6 +351,9 @@ fn place(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, east: DVec3, north: D
     let (gx, gz) = ((height(d.add(east.scale(step)).normalize()) - raw) / 3.0, (height(d.add(north.scale(step)).normalize()) - raw) / 3.0);
     let steep = gx.hypot(gz);
     if steep > if matches!(rule.kind, Flora::Boulder | Flora::Pebbles | Flora::SeaRock | Flora::Bommie | Flora::Skerry | Flora::Basalt) { 0.9 } else { 0.55 } {
+        if !wet && steep < 1.7 && !matches!(b, Biome::IceCap | Biome::Dunes | Biome::SaltPan) {
+            crop_out(out, rule, d, b, [gx, gz], east, north, r, land);
+        }
         return;
     }
     let (n, spread) = rule.clump;
@@ -302,7 +362,7 @@ fn place(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, east: DVec3, north: D
         let (a, dist) = (q(0) * std::f64::consts::TAU, if n > 1 { spread * q(1).sqrt() } else { 0.0 });
         let (dx, dz) = (a.cos() * dist, a.sin() * dist);
         let p = d.add(east.scale(dx / R_EARTH)).add(north.scale(dz / R_EARTH)).normalize();
-        let natural = if spread > 4.0 { height(p) } else { raw + gx * dx + gz * dz };
+        let natural = drawn_height(p);
         let mut size = rule.size[0] + (rule.size[1] - rule.size[0]) * q(2) * q(3).max(0.35);
         let (h, kerb) = if wet { (natural, f64::MAX) } else { land.shaped(p, natural) };
         if kerb < size.min(8.0) * 0.6 + 0.8 {
@@ -325,12 +385,43 @@ fn place(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, east: DVec3, north: D
                 continue;
             }
         }
-        let sink = size * 0.03 + steep * size.min(2.0) * 0.18;
+        let Some(seat) = (if rule.at == At::Ground { seat(rule.kind, p, natural, size, east, north) } else { Some(0.0) }) else { continue };
+        let sink = size * 0.03 + if rule.at == At::Ground { (steep * size.min(2.0) * 0.18).max(seat) } else { 0.0 };
         push(out, rule.kind, p, y - sink, size, a * 3.7, hue(rule.hues, q(4), q(5)), q(6), [gx, gz], east, north);
         if !wet && size > 1.4 {
             if let Some(w) = girth(rule.kind) {
                 out.solids.push((p.scale(R_EARTH + h).sub(out.center), size * w));
             }
+        }
+    }
+}
+
+/// Where it is too steep for a plant the rock comes through: ribs of it deep in the ground, and pieces that have come off.
+#[allow(clippy::too_many_arguments)]
+fn crop_out(out: &mut Patch, rule: &Rule, d: DVec3, b: Biome, grad: [f64; 2], east: DVec3, north: DVec3, r: &dyn Fn(i32) -> f64, land: &dyn Land) {
+    let big = rule.size[1] > 3.0;
+    let hues: &[[f64; 3]] = match b {
+        Biome::Savanna | Biome::Badlands => SAND_ROCK,
+        Biome::Volcanic => LAVA_ROCK,
+        _ => &[[1.0, 1.0, 1.0], [0.82, 0.86, 0.90], [1.12, 1.04, 0.92]],
+    };
+    for m in 0..if big { 2 } else { 3 } {
+        let q = |k: i32| r(60 + m * 8 + k);
+        let (a, far) = (q(0) * std::f64::consts::TAU, if big { 6.0 } else { 2.2 } * q(1).sqrt());
+        let (dx, dz) = (a.cos() * far, a.sin() * far);
+        let p = d.add(east.scale(dx / R_EARTH)).add(north.scale(dz / R_EARTH)).normalize();
+        let natural = drawn_height(p);
+        let (h, kerb) = land.shaped(p, natural);
+        let rib = big || q(2) < 0.45;
+        let size = if big { 1.6 + 3.6 * q(3) * q(4) } else if rib { 0.5 + 1.1 * q(3) * q(4) } else { 0.6 + 1.0 * q(3) };
+        if kerb < size * 0.6 + 0.8 {
+            continue;
+        }
+        let Some(seat) = (if rib { seat(Flora::Boulder, p, natural, size, east, north) } else { Some(0.0) }) else { continue };
+        let sink = if rib { size * 0.10 + (size * (0.06 + 0.20 * grad[0].hypot(grad[1]))).max(seat) } else { size * 0.03 };
+        push(out, if rib { Flora::Boulder } else { Flora::Pebbles }, p, h - sink, size, q(5) * std::f64::consts::TAU, hue(hues, q(6), q(7)), q(3), grad, east, north);
+        if size > 1.4 {
+            out.solids.push((p.scale(R_EARTH + h).sub(out.center), size * 0.52));
         }
     }
 }
@@ -357,13 +448,65 @@ fn hue(hues: &[[f64; 3]], pick: f64, shade: f64) -> [f64; 3] {
 #[allow(clippy::too_many_arguments)]
 fn push(out: &mut Patch, kind: Flora, d: DVec3, y: f64, size: f64, yaw: f64, hue: [f64; 3], phase: f64, grad: [f64; 2], east: DVec3, north: DVec3) {
     // Low things lie on the slope, tall ones stand upright
-    let lean = if matches!(kind, Flora::Log | Flora::Driftwood | Flora::Starfish | Flora::Shell | Flora::Pebbles | Flora::Litter | Flora::Wrack | Flora::Steam | Flora::Wreck | Flora::WhaleBones | Flora::Skull) { 1.0 } else { 0.25 };
+    let lean = if matches!(kind, Flora::Log | Flora::Driftwood | Flora::Starfish | Flora::Shell | Flora::Pebbles | Flora::Shingle | Flora::Litter | Flora::Wrack | Flora::Steam | Flora::Wreck | Flora::WhaleBones | Flora::Skull) { 1.0 } else { 0.25 };
     let up = d.sub(east.scale(grad[0] * lean)).sub(north.scale(grad[1] * lean)).normalize();
     let a = east.scale(yaw.cos()).add(north.scale(yaw.sin()));
     let fwd = a.sub(up.scale(a.dot(up))).normalize();
     let p = d.scale(R_EARTH + y).sub(out.center);
     out.items.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, size as f32, fwd.x as f32, fwd.y as f32, fwd.z as f32, tint(hue), up.x as f32, up.y as f32, up.z as f32, phase as f32]);
     out.kinds.push(kind);
+}
+
+/// Where a river has left its stones: on the bars of the brooks, and along the waterline of the great ones.
+fn stony(d: DVec3) -> f64 {
+    crate::rivers::gravel(d).max(crate::math::smoothstep(0.08, 0.20, crate::rivers::water(d)) * crate::rivers::share(d))
+}
+
+/// Beds of rolled stones, side by side wherever a river has left its gravel.
+fn beds(out: &mut Patch, land: &dyn Land, east: DVec3, north: DVec3) {
+    let key = out.key;
+    // Is there any here at all?
+    const LOOK: usize = 9;
+    if (0..LOOK * LOOK).all(|k| stony(sample(key, (k % LOOK) as f64 + 0.5, (k / LOOK) as f64 + 0.5, LOOK as f64)) < 0.05) {
+        return;
+    }
+    let salt = SEED + 5_407 + key.face as i32 * 23;
+    let across = |a: DVec3, b: DVec3| a.dist(b) * R_EARTH;
+    let n = (across(sample(key, 0.0, 0.5, 1.0), sample(key, 1.0, 0.5, 1.0)) / 1.75).round().max(2.0) as usize;
+    let mut known: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+    for j in 0..n {
+        for i in 0..n {
+            let r = |s: i32| hash3a((key.ix * 64) as i32 + i as i32, (key.iy * 64) as i32 + j as i32, s, salt);
+            let d = sample(key, i as f64 + 0.25 + 0.5 * r(0), j as f64 + 0.25 + 0.5 * r(1), n as f64);
+            let g = stony(d);
+            // The water sorts them: bars of large ones, and sand and fine gravel in between
+            let k = R_EARTH / 17.0;
+            let bar = 0.5 + 0.9 * crate::noise::grad_fbm3(d.x * k, d.y * k, d.z * k, SEED + 5_411, 2, 0.0, 0.0);
+            // Thinner towards the meadow, but none out in the stream
+            // Round the bars lie smaller ones by themselves, so that these do not end like a carpet
+            let rim = bar < 0.36 + 0.10 * r(8);
+            if rim && (bar < 0.22 || r(9) < 0.35 + 3.0 * (0.36 - bar).max(0.0)) || g < 0.22 + 0.45 * r(2) || crate::rivers::running(d) || land.built(d) {
+                continue;
+            }
+            let mut high = |i: usize, j: usize| *known.entry((i, j)).or_insert_with(|| drawn_height(sample(key, i as f64, j as f64, n as f64)));
+            let (a, b, c) = (high(i, j), high(i + 1, j), high(i, j + 1));
+            let h = drawn_height(d);
+            // The slope along the edges of the cell, as one towards the east and the north
+            let (o, x, z) = (sample(key, i as f64, j as f64, n as f64), sample(key, i as f64 + 1.0, j as f64, n as f64), sample(key, i as f64, j as f64 + 1.0, n as f64));
+            let flat = |v: DVec3| (v.sub(o).dot(east) * R_EARTH, v.sub(o).dot(north) * R_EARTH);
+            let ((xe, xn), (ze, zn)) = (flat(x), flat(z));
+            let det = xe * zn - xn * ze;
+            if h < 0.3 || det.abs() < 1e-6 {
+                continue;
+            }
+            let grad = [((b - a) * zn - (c - a) * xn) / det, ((c - a) * xe - (b - a) * ze) / det];
+            if grad[0].hypot(grad[1]) > 0.7 {
+                continue;
+            }
+            let size = if rim { 0.65 + 0.65 * r(3) } else { 1.55 + 1.5 * ((bar - 0.36) * 1.5).clamp(0.0, 1.0) * (0.4 + 0.6 * r(3)) };
+            push(out, Flora::Shingle, d, h - 0.012 * size, size, r(4) * 6.3, hue(&[[1.0, 1.0, 1.0], [1.06, 1.0, 0.92], [0.94, 0.98, 1.02]], r(5), 0.3 + 0.4 * r(6)), r(7), grad, east, north);
+        }
+    }
 }
 
 /// What does not follow from the country alone: lotus on pools, rocks and ice in the sea.
@@ -375,6 +518,7 @@ fn extras(out: &mut Patch, sites: &[(Biome, Site)], coarse: usize, land: &dyn La
     let r = |k: i32, n: i32| hash3a((key.ix as i32) * 31 + k, key.iy as i32, n, salt);
     let warm = warmth(mid.y, 0.0);
     if key.level == SMALL {
+        beds(out, land, east, north);
         // Old arms of the great rivers of the jungle lie full of lilies, larger than elsewhere
         let arms = crate::basin::hold(mid) > 0.9;
         for (c, (b, s)) in sites.iter().enumerate() {
@@ -567,9 +711,9 @@ mod tests {
                 for (i, kind) in a.items.chunks_exact(WILD_STRIDE).zip(&a.kinds) {
                     let p = a.center.add(DVec3::new(i[0] as f64, i[1] as f64, i[2] as f64));
                     let q = p.normalize();
-                    let off = p.len() - R_EARTH - height(q);
+                    let off = p.len() - R_EARTH - drawn_height(q);
                     let size = i[3] as f64;
-                    assert!(*kind == Flora::Iceberg || off.abs() < 0.8 + size * 0.4, "{kind:?} of {size} m lies {off} m off");
+                    assert!(*kind == Flora::Iceberg || (-0.8 - size * 0.9..0.8 + size * 0.4).contains(&off), "{kind:?} of {size} m lies {off} m off");
                     assert!(size > 0.0 && i[7] < 32768.0);
                 }
             }
@@ -593,5 +737,34 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod standing {
+    use super::*;
+    /// Rocks on ridges and slopes: none of them hangs in the air above the ground as it is drawn.
+    #[test]
+    fn rocks_lie_on_the_drawn_ground() {
+        let (mut rocks, mut worst) = (0, 0.0f64);
+        for (lat, lon) in [(61.72f64, -169.54f64), (62.2, -155.2), (62.8, -155.2), (44.76, -156.22)] {
+            let (la, lo) = (lat.to_radians(), lon.to_radians());
+            let mid = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());
+            for key in cells_around(mid, LARGE, 2_500.0) {
+                let p = patch(key, &Open);
+                for (v, _) in p.items.chunks_exact(WILD_STRIDE).zip(&p.kinds).filter(|(_, k)| **k == Flora::Boulder) {
+                    let q = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64).add(p.center);
+                    let (e, n) = hub_frame(q.normalize());
+                    for a in 0..8 {
+                        let (s, c) = (a as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                        let foot = q.add(e.scale(c * v[3] as f64 * 0.4)).add(n.scale(s * v[3] as f64 * 0.4));
+                        worst = worst.max((q.len() - R_EARTH - drawn_height(foot.normalize())) / v[3] as f64);
+                    }
+                    rocks += 1;
+                }
+            }
+        }
+        println!("{rocks} rocks, the worst hangs {worst:.2} of its height");
+        assert!(rocks > 1_000 && worst < 0.12, "{rocks} {worst}");
     }
 }
