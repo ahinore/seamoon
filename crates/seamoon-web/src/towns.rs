@@ -178,7 +178,9 @@ impl Towns {
 
     /// Is the spot built over? Parks and open country are not.
     pub fn built(&self, d: DVec3) -> bool {
-        self.list.iter().any(|t| {
+        // A big city whose sheet is still on its way is no meadow
+        let coming = |h: &CityHubInfo| h.is_neon() && h.dir.dist(d) * R_EARTH < h.radius && !self.has(h);
+        self.keep.iter().any(coming) || self.list.iter().any(|t| {
             let e = t.sheet.extent;
             if t.hub.dir.dist(d) * R_EARTH > e * 1.45 {
                 return false;

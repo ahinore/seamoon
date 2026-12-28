@@ -114,7 +114,8 @@ pub fn add_to_cell(
     };
     let mut segments = Vec::new();
     let mut b = LmBuilder { verts, indices, lights, origin: DVec3::ZERO, right: east, up, fwd: north };
-    let (steel, dark) = ([0.13, 0.14, 0.17], [0.07, 0.075, 0.09]);
+    let plain = crate::room_shapes::is_plain();
+    let (steel, dark) = if plain { ([0.13, 0.14, 0.17], [0.07, 0.075, 0.09]) } else { ([0.36, 0.37, 0.38], [0.30, 0.31, 0.32]) };
     for (li, line) in lines.iter().enumerate() {
         let n = line.pts.len();
         let count = if line.closed { n } else { n - 1 };
@@ -163,7 +164,16 @@ pub fn add_to_cell(
             });
 
             let out = side.normalize();
-            b.push_quad(l0.sub(d0.scale(1.3)), r0.sub(d0.scale(1.3)), r1.sub(d1.scale(1.3)), l1.sub(d1.scale(1.3)), up.neg(), dark, 0.0);
+            if plain || !raised {
+                b.push_quad(l0.sub(d0.scale(1.3)), r0.sub(d0.scale(1.3)), r1.sub(d1.scale(1.3)), l1.sub(d1.scale(1.3)), up.neg(), dark, 0.0);
+            } else {
+                // A box girder: thin at the edges, deep in the middle
+                let at = |t: f64, y: f64| (l0.add(r0.sub(l0).scale(t)).sub(d0.scale(y)), l1.add(r1.sub(l1).scale(t)).sub(d1.scale(y)));
+                let prof = [(0.0, 0.55), (0.14, 1.45), (0.86, 1.45), (1.0, 0.55)].map(|(t, y)| at(t, y));
+                for (k, n) in [up.neg().sub(out.scale(0.5)), up.neg(), up.neg().add(out.scale(0.5))].into_iter().enumerate() {
+                    b.push_quad(prof[k].0, prof[k + 1].0, prof[k + 1].1, prof[k].1, n.normalize(), dark, 0.0);
+                }
+            }
             for (e0, e1, o) in [(l0, l1, out.neg()), (r0, r1, out)] {
                 let quad = |b: &mut LmBuilder, y0: f64, y1: f64, off: f64, n: DVec3, col, emis| {
                     let s = o.scale(off);
@@ -177,12 +187,18 @@ pub fn add_to_cell(
                     d < w + 1.0 && (h - mh).abs() < 1.0
                 });
                 let wall = raised && !joins;
-                quad(&mut b, -1.3, if wall { 1.1 } else { -0.05 }, 0.0, o, steel, 0.0);
+                quad(&mut b, if plain || !raised { -1.3 } else { -0.55 }, if wall { 1.1 } else { -0.05 }, 0.0, o, steel, 0.0);
                 if raised {
-                    quad(&mut b, -0.75, -0.45, 0.06, o, glow, 9.0);
+                    if plain { quad(&mut b, -0.75, -0.45, 0.06, o, glow, 9.0) } else { quad(&mut b, -0.42, -0.30, 0.05, o, glow, 9.0) }
                 }
                 if wall {
-                    quad(&mut b, 0.0, 1.1, 0.0, o.neg(), steel, 0.0);
+                    // The parapet has a thickness, and a rail on top
+                    let t = if plain { 0.0 } else { -0.22 };
+                    quad(&mut b, 0.0, 1.1, t, o.neg(), steel, 0.0);
+                    if !plain {
+                        let (i0, i1) = (e0.add(o.scale(t)), e1.add(o.scale(t)));
+                        b.push_quad(e0.add(d0.scale(1.1)), e1.add(d1.scale(1.1)), i1.add(d1.scale(1.1)), i0.add(d0.scale(1.1)), up, steel, 0.0);
+                    }
                 }
             }
             // Slip roads begin and end in the air
@@ -220,8 +236,21 @@ pub fn add_to_cell(
                     let spot = [0.0, 4.0, -4.0, 8.0, -8.0, 12.0].iter().flat_map(|&a| sides.map(|s| (a, s))).map(|(a, s)| place(a, s)).find(|&(c, x, z)| free(c, x, z));
                     let Some((c, px, pz)) = spot else { continue };
                     let mut col = LmBuilder { verts: b.verts, indices: b.indices, lights: b.lights, origin: c, right: across, up: d0, fwd };
-                    col.add_box(-0.75, 0.75, -clear - 3.0, 0.0, -0.75, 0.75, steel, 0.0);
-                    col.add_box(-0.8, 0.8, -clear * 0.5, -clear * 0.5 + 0.22, -0.8, 0.8, glow, 9.0);
+                    if plain {
+                        col.add_box(-0.75, 0.75, -clear - 3.0, 0.0, -0.75, 0.75, steel, 0.0);
+                        col.add_box(-0.8, 0.8, -clear * 0.5, -clear * 0.5 + 0.22, -0.8, 0.8, glow, 9.0);
+                    } else {
+                        let foot = 1.2 - clear;
+                        col.add_post(&[
+                            (foot - 4.2, 0.92, 0.92, 0.26), (foot + 0.62, 0.92, 0.92, 0.26), (foot + 0.74, 0.72, 0.68, 0.22),
+                            (-1.75, 0.66, 0.62, 0.20), (-0.75, 1.20, 0.74, 0.20), (0.25, 1.20, 0.74, 0.20),
+                        ], steel);
+                        // A slim band of light in the shaft
+                        let y = foot + (-1.75 - foot) * 0.72;
+                        for (x0, x1, z0, z1) in [(-0.49, 0.49, 0.60, 0.72), (-0.49, 0.49, -0.72, -0.60), (0.64, 0.75, -0.45, 0.45), (-0.75, -0.64, -0.45, 0.45)] {
+                            col.add_box(x0, x1, y, y + 0.10, z0, z1, glow, 7.0);
+                        }
+                    }
                     piers.push(CylinderCollider {
                         x: px as f32, z: pz as f32, radius: 0.95,
                         base_h: (p0.2 - 1.0) as f32, top_h: (p0.1 - 1.4) as f32,

@@ -12,6 +12,10 @@ pub fn set_plain(on: bool) {
     PLAIN.store(on, Ordering::Relaxed);
 }
 
+pub fn is_plain() -> bool {
+    PLAIN.load(Ordering::Relaxed)
+}
+
 /// Wood of furniture rather than of a floor.
 pub const JOINERY: f32 = 9.05;
 

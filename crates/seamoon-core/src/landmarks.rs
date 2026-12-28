@@ -137,6 +137,24 @@ impl<'a> LmBuilder<'a> {
         self.push_quad(p000, p100, p101, p001, u.scale(-1.0), col, emis);
     }
 
+    /// A post with its corners cut off, from ring to ring: `(y, half width, half depth, cut)`.
+    pub(crate) fn add_post(&mut self, rings: &[(f64, f64, f64, f64)], col: [f32; 3]) {
+        let ring = |&(y, w, d, c): &(f64, f64, f64, f64)| {
+            [(w, c - d), (w, d - c), (w - c, d), (c - w, d), (-w, d - c), (-w, c - d), (c - w, -d), (w - c, -d)].map(|(x, z)| (x, y, z))
+        };
+        for k in rings.windows(2) {
+            let (a, b) = (ring(&k[0]), ring(&k[1]));
+            for i in 0..8 {
+                let j = (i + 1) % 8;
+                let [p, q, s, t] = [a[i], a[j], b[j], b[i]].map(|v| self.pt(v.0, v.1, v.2));
+                let mid = (a[i].0 + a[j].0 + b[i].0 + b[j].0, a[i].2 + a[j].2 + b[i].2 + b[j].2);
+                let n = s.sub(p).cross(t.sub(q)).normalize();
+                let out = self.right.scale(mid.0).add(self.fwd.scale(mid.1));
+                self.push_quad(p, q, s, t, if n.dot(out) < 0.0 { n.neg() } else { n }, col, 0.0);
+            }
+        }
+    }
+
     /// Two-sided flat ribbon from `a` to `b` (cables: a tenth of the vertices of a boxed strut).
     pub(crate) fn add_ribbon(&mut self, a: [f64; 3], b: [f64; 3], hw: f64, col: [f32; 3]) {
         let (pa, pb) = (self.pt(a[0], a[1], a[2]), self.pt(b[0], b[1], b[2]));
