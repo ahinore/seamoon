@@ -1425,18 +1425,20 @@ void main() {
   // How well things grow, from 1 in the valleys to 0 below the lasting snow: up there the ground is bare rock and splinters
   float overSnow = aboveSnowLine(elev, absLat, moist);
   float grows = elev > 0.0 ? 1.0 - smoothstep(-430.0, -90.0, overSnow + (n64.x - 0.5) * 260.0 * w64 + (n16.x - 0.5) * 160.0 * w16 + slope * 130.0) : 1.0;
-  float arid = max(1.0 - smoothstep(-0.22, 0.0, moist), clamp(cover.z + cover.w, 0.0, 1.0)) * (1.0 - cover.x);
+  // Where the wind heaps up sand it has buried all stones, long before the dunes are at their highest
+  float drifted = smoothstep(0.03, 0.28, cover.x);
+  float arid = max(1.0 - smoothstep(-0.22, 0.0, moist), clamp(cover.z + cover.w, 0.0, 1.0)) * (1.0 - drifted);
   float strewn = 0.0;
   vec4 look = vec4(0.0);
   if (elev > 9.0 && w4 > 0.05 && mobile < 0.5) {
     float open = (1.0 - vFeature.z) * (1.0 - bankW);
-    strewn = max(max((1.0 - grows), 0.42 * arid), max(0.62 * forestW * (1.0 - cover.y), 0.10 + 0.14 * (1.0 - smoothstep(0.14, 0.30, warm)))) * open * w1 * smoothstep(0.02, 0.30, w025);
+    strewn = max(max((1.0 - grows), 0.42 * arid * smoothstep(0.52, 0.66, n64.x * 0.6 + n16.x * 0.4)), max(0.62 * forestW * (1.0 - cover.y), (0.10 + 0.14 * (1.0 - smoothstep(0.14, 0.30, warm))) * (1.0 - arid))) * (1.0 - drifted) * open * w1 * smoothstep(0.02, 0.30, w025);
     // On walls only the clefts hold any, and those far off are not seen
     strewn *= 1.0 - smoothstep(0.55, 0.85, slope) * (1.0 - w025 * w006);
     // Nor does any scree lie on a beach
     strewn *= smoothstep(3.0, 9.0, elev + (n16.x - 0.5) * 3.0);
     if (strewn < 0.04) strewn = 0.0;
-    look = mix(vec4(0.44, 0.30, 0.19, 0.6 * arid), vec4(0.215, 0.130, 0.060, 0.93), forestW * grows);
+    look = mix(vec4(0.44, 0.30, 0.19, 0.85 * arid), vec4(0.215, 0.130, 0.060, 0.93), forestW * grows);
     look = mix(look, vec4(0.265, 0.257, 0.240, 0.88), 1.0 - grows);
   }
   vec4 stones = vec4(0.0, 0.0, 0.0, 1.0);
@@ -1552,7 +1554,7 @@ void main() {
     float hotDry = clamp(cover.x + cover.z + cover.w, 0.0, 1.0);
     float desertW = max(1.0 - smoothstep(-0.22, 0.02, moist), hotDry) * (1.0 - snowW) * (1.0 - beachW)
                   * (1.0 - forestW) * (1.0 - urbanW) * detailBiomeW;
-    float cliffW = max(canyonW, smoothstep(0.24, 0.56, slope) * detailBiomeW * (1.0 - cover.x) * (1.0 - beachW)) * (1.0 - urbanW * 0.6);
+    float cliffW = max(canyonW, smoothstep(0.24, 0.56, slope) * detailBiomeW * (1.0 - drifted) * (1.0 - beachW)) * (1.0 - urbanW * 0.6);
 
     // Coastal plains behind the beach: the vertex palette stays sand-coloured up to 40 m, so vegetate it here
     float coastVeg = (1.0 - beachW) * (1.0 - smoothstep(28.0, 64.0, elev)) * (1.0 - smoothstep(0.16, 0.34, slope))
@@ -1562,10 +1564,10 @@ void main() {
     albedo = mix(albedo, coastCol, coastVeg * 0.88);
     albedo *= mix(vec3(1.0), clamp(vec3(1.0) + kmVar * vec3(0.46, 0.26, 0.40), 0.62, 1.45), 1.0 - snowW);
 
-    softW = 0.45 * max(beachW, cover.x);
+    softW = 0.45 * max(beachW, drifted);
 
 #ifndef FAR_GROUND
-    sandy = max(beachW * (1.0 - clamp(cover.y + cover.z + cover.w, 0.0, 1.0)), cover.x) * step(mobile, 0.5);
+    sandy = max(beachW * (1.0 - clamp(cover.y + cover.z + cover.w, 0.0, 1.0)), drifted) * step(mobile, 0.5);
     g002 *= 1.0 - sandy;
 #endif
     // 1. Broad natural land mottling + crisp multi-scale micro-grain
@@ -1752,8 +1754,8 @@ void main() {
       float rip = 0.5 + 0.5 * sin(surfXY.x * 5.2 + surfXY.y * 2.1 + n4.x * 5.0 + n16.x * 6.0);
       vec3 sand = mix(vec3(0.62, 0.38, 0.19), vec3(0.80, 0.57, 0.33), clamp(0.5 + (n64.x - 0.5) * 1.2 + (N0.x + N0.z) * 0.6, 0.0, 1.0));
       sand *= 1.0 + (rip - 0.5) * 0.20 * w1 + (n006.x - 0.5) * 0.16 * w006 + g002 * 0.3;
-      albedo = mix(albedo, sand, cover.x);
-      normalGain = mix(normalGain, 0.30, cover.x);
+      albedo = mix(albedo, sand, max(cover.x, 0.9 * drifted));
+      normalGain = mix(normalGain, 0.30, max(cover.x, 0.9 * drifted));
       microSparkle += cover.x * pow(max(0.0, n006.x - 0.66) / 0.34, 6.0) * w006 * 0.5;
     }
     if (cover.w > 0.01) {
@@ -1842,7 +1844,9 @@ void main() {
         b = mix(vec3(0.50, 0.21, 0.12), vec3(0.74, 0.55, 0.38), b * b);
         redRock = mix(redRock, mix(b, a, edge), 0.66) * (0.86 + 0.24 * strata);
       }
-      vec3 rockCol = mix(alpineRock, redRock, canyonW);
+      // Hot deserts have sandstone
+      float sandstone = (1.0 - smoothstep(-0.22, -0.06, moist)) * smoothstep(0.34, 0.48, warm);
+      vec3 rockCol = mix(alpineRock, mix(redRock, vec3(0.56, 0.42, 0.27) * (0.75 + 0.4 * strata), 0.6 * (1.0 - canyonW)), max(canyonW, 0.85 * sandstone));
       // Moss & lichen clinging to flatter horizontal rock ledges below snowline
       float ledgeMoss = smoothstep(0.62, 0.86, dot(N0, up)) * (1.0 - snowW) * smoothstep(-0.18, 0.22, moist) * grows * grows;
       rockCol = mix(rockCol, vec3(0.13, 0.21, 0.085), ledgeMoss * 0.48 * w16);
@@ -1855,6 +1859,7 @@ void main() {
       rockCol = mix(rockCol, vec3(0.46, 0.19, 0.06), smoothstep(0.66, 0.72, n025.x) * smoothstep(0.56, 0.66, n006.x) * 0.26 * w006 * (1.0 - canyonW));
       vec3 earth = mix(vec3(0.135, 0.112, 0.080), vec3(0.205, 0.178, 0.130), n1.x) * mix(1.0, 0.72 + 0.56 * n025.x, w025);
       vec3 turf = mix(vec3(0.225, 0.225, 0.095), vec3(0.090, 0.165, 0.048), clamp(moist * 1.3 + 0.45 + (n16.x - 0.5) * 0.7, 0.0, 1.0)) * (0.70 + 0.60 * mix(n025.x, n006.x, 0.5 * w006));
+      earth = mix(earth, vec3(0.47, 0.35, 0.21) * (0.75 + 0.5 * n1.x), 0.85 * sandstone);
       earth = mix(earth, turf, smoothstep(0.28, 0.50, n4.x * 0.55 + n1.x * 0.45) * smoothstep(-0.18, 0.05, moist) * (1.0 - snowW) * grows);
       earth = mix(earth * stones.w + stones.rgb, redRock * 0.72, canyonW);
       // From afar the two are one mean colour
@@ -1977,7 +1982,7 @@ void main() {
   // Not on the stones that lie in it
   sandy *= smoothstep(0.55, 0.95, stones.w);
   if (sandy > 0.01) {
-    float wet = cover.x > 0.5 ? 0.0 : 1.0 - smoothstep(0.45, 1.15, elev + (n4.x - 0.5) * 0.35);
+    float wet = drifted > 0.5 ? 0.0 : 1.0 - smoothstep(0.45, 1.15, elev + (n4.x - 0.5) * 0.35);
     // The wind has drawn fine ripples in what is dry, a hand apart, steeper on their lee side, and not everywhere
     float drawn = smoothstep(0.030, 0.012, pxM) * (1.0 - wet) * smoothstep(0.40, 0.62, n16.x * 0.55 + n4.x * 0.45);
     if (drawn > 0.01) {

@@ -223,7 +223,8 @@ pub fn ground(d: DVec3, h: f64, slope: f64, moist: f64) -> [f64; 4] {
 /// What of `ground_if_level` holds on ground this steep.
 pub fn on_slope(mut g: [f64; 4], slope: f64) -> [f64; 4] {
     let flat = 1.0 - smoothstep(0.05, 0.12, slope);
-    g[0] *= 1.0 - smoothstep(0.42, 0.62, slope);
+    // Sand slides at 34 degrees; the lee of a dune, rough as the mesh is, may measure steeper
+    g[0] *= 1.0 - smoothstep(0.85, 1.20, slope);
     g[1] *= flat;
     g[3] *= flat;
     g
