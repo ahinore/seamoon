@@ -440,6 +440,22 @@ pub const PAVING_GLSL: &str = r#"
     albedo = mix(vec3(0.13, 0.12, 0.105), concrete * (0.88 + 0.24 * k.y), k.x);
     rN = normalize(rN + (e * slope.x + s * slope.y) * 0.35 * (1.0 - smoothstep(30.0, 90.0, camDist)));
   }
+  vec3 flatN = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+  if (abs(dot(flatN, uPlanetUpTime.xyz)) < 0.60 && camDist < 220.0) {
+    // What holds the road up on a slope: courses of rough stone, darker and mossy towards the ground
+    vec3 up = uPlanetUpTime.xyz, s = normalize(cross(up, flatN));
+    // Measured along the nearer of two fixed directions: one that wavers would shake the joints this far from the middle
+    vec3 e = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up)), o = cross(e, up);
+    e = abs(dot(s, e)) > abs(dot(s, o)) ? e * sign(dot(s, e)) : o * sign(dot(s, o));
+    vec2 q = vec2(dot(dp, e), dot(dp, up)), pv = max(fwidth(vec2(dot(vWorld, e), dot(vWorld, up))), vec2(1e-4)), slope;
+    vec4 k = laid(q, vec2(0.62, 0.28), 0.016, 0.5, 0.030, pv, slope);
+    float near_ = 1.0 - smoothstep(25.0, 80.0, camDist);
+    vec3 lump = near_ > 0.0 ? tNoise(q * 7.0) : vec3(0.5, 0.0, 0.0), big = tNoise(q * 0.7);
+    vec3 stone = mix(vec3(0.300, 0.285, 0.255), vec3(0.235, 0.225, 0.210), k.y) * (0.72 + 0.32 * lump.x + 0.22 * big.x);
+    stone = mix(stone, vec3(0.115, 0.130, 0.060), 0.55 * smoothstep(0.56, 0.80, big.x * 0.7 + lump.x * 0.4) * (1.0 - 0.5 * k.x));
+    albedo = mix(vec3(0.095, 0.088, 0.076), stone, k.x);
+    rN = normalize(rN + (s * slope.x + up * slope.y) * 0.55 * near_ - (s * lump.y + up * lump.z) * 0.10 * near_);
+  }
   if (kind <= 1 || kind == 8) {
     float hw = kind == 0 ? 4.9 : (kind == 1 ? 7.4 : 1.6), from = kind == 0 ? 0.665 : (kind == 1 ? 0.745 : 0.0), upto = kind == 8 ? 0.82 : 1.0;
     float on = smoothstep(from, from + 0.004, au) * (1.0 - smoothstep(upto - 0.004, upto, au));
@@ -490,7 +506,7 @@ pub const PROP_GLSL: &str = r#"
     t = side > 0.35 ? t / side : e;
     vec3 b = normalize(cross(N, t));
     vec2 uv = vec2(dot(dp, t), dot(dp, b));
-    float lum = dot(baseCol, vec3(0.30, 0.59, 0.11)), green = step(max(baseCol.r, baseCol.b) * 1.12, baseCol.g) * step(lum, 0.45);
+    float lum = dot(baseCol, vec3(0.30, 0.59, 0.11)), green = step(max(baseCol.r, baseCol.b) * 1.12, baseCol.g) * step(baseCol.b, baseCol.g * 0.5) * step(lum, 0.45);
     float fine = 1.0 - smoothstep(12.0, 45.0, camP);
     vec3 calm = vec3(0.5, 0.0, 0.0), big = tNoise(uv * 0.41), mid = camP < 160.0 ? tNoise(uv * 2.7) : calm, tiny = fine > 0.0 ? tNoise(uv * 31.0) : calm;
     if (green > 0.5) {
@@ -515,7 +531,7 @@ pub const PROP_GLSL: &str = r#"
     if (pane > 0.5) { albedo = vec3(0.030, 0.036, 0.040) + 0.10 * baseCol * tHash(floor(uv * vec2(0.6, 0.4))); pShine = 0.09; pRough = 0.06; face = normalize(N + t * (tHash(floor(uv * 0.7)) - 0.5) * 0.02); }
     vec3 R = reflect(-V, face);
     float F = pShine + (1.0 - pRough) * pow(1.0 - max(dot(face, V), 0.0), 5.0);
-    if (camP < 220.0 && F > 0.05) pMirror = aroundTown(R, upP, sunDir, vAmbSky, vSunLit, pRough, 3.0) * F;
+    if (camP < 220.0 && F > 0.05) pMirror = aroundTown(R, upP, sunDir, vAmbSky, vSunLit, pRough, 3.0) * F * smoothstep(0.05, 0.11, F) * (1.0 - smoothstep(150.0, 220.0, camP));
   }
 "#;
 
@@ -577,6 +593,25 @@ pub const PICTURE_GLSL: &str = r#"
         albedo = mix(b * 0.8, vec3(0.72, 0.70, 0.64), smoothstep(0.24, 0.26, leaf));
       }
       albedo *= 0.92 + 0.10 * g;
+"#;
+
+/// Goes into `earth_fs` where towns have lawns: mown grass, clover and worn patches.
+pub const LAWN_GLSL: &str = r#"
+      float stony = smoothstep(0.80, 0.90, urbanPlanetary);
+      if (dist < 140.0 && stony < 1.0) {
+        float nearL = 1.0 - smoothstep(60.0, 140.0, dist), blade = 1.0 - smoothstep(0.008, 0.030, pxM), clump = 1.0 - smoothstep(0.03, 0.10, pxM);
+        vec3 patchy = tNoise(surfXY * 0.55), tuft = tNoise(surfXY * 5.3 + 11.0);
+        float cut = blade > 0.0 ? tNoise(surfXY * vec2(61.0, 47.0) + tuft.yz * 1.3).x * 0.6 + tNoise(surfXY.yx * vec2(97.0, 83.0) + 5.0).x * 0.4 : 0.5;
+        vec3 fresh = mix(vec3(0.074, 0.112, 0.034), vec3(0.128, 0.158, 0.058), clamp(tuft.x * 0.55 + patchy.x * 0.45, 0.0, 1.0));
+        fresh = mix(fresh, vec3(0.185, 0.165, 0.092), smoothstep(0.60, 0.90, patchy.x) * 0.45);
+        vec3 heap = clump > 0.0 ? tNoise(surfXY * 19.0 + tuft.yz * 0.8) : vec3(0.5, 0.0, 0.0);
+        fresh *= mix(1.0, 0.48 + 1.04 * smoothstep(0.15, 0.85, cut), blade) * mix(1.0, 0.68 + 0.64 * heap.x, clump) * (0.80 + 0.40 * tuft.x);
+        // Clover, and stalks gone dry
+        fresh = mix(fresh, fresh * vec3(0.72, 0.90, 0.80), smoothstep(0.52, 0.86, tNoise(surfXY * 1.7 + 71.0).x + 0.35 * (heap.x - 0.5)));
+        fresh = mix(fresh, vec3(0.25, 0.225, 0.13), 0.45 * blade * smoothstep(0.74, 0.90, cut));
+        nearUCol = mix(nearUCol, fresh, nearL * (1.0 - stony));
+        lawnW = nearL * (1.0 - stony);
+      }
 "#;
 
 /// Goes into `hero_glass_fs`: clear panes that mirror the street.

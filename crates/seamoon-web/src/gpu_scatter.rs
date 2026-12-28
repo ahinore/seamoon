@@ -786,7 +786,7 @@ impl GpuScatterSystem {
             bldg_lod: Self::near_bldg_lod_dist(mobile, 1),
             actors,
             people: Some(crate::gpu_people::People::new(gl, mobile)?),
-            items: crate::gpu_items::ItemLayer::new(gl)?,
+            items: crate::gpu_items::ItemLayer::new(gl, mobile)?,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
             player_ped: None,
             posts_at: DVec3::ZERO,

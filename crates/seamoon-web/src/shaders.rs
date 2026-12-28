@@ -1017,7 +1017,8 @@ pub fn earth_fs(far: bool) -> String {
          uniform sampler2D uSkyViewLut;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vColor;\nin vec4 vBiome;\nin vec4 vFeature;\nin vec4 vGround;\nin vec4 vFlow;\nin float vPxPerM;\nin float vCoarse;\nin vec3 vFine;\nuniform float uMeshM;\nuniform vec4 uTread[5];\nuniform highp sampler2DArray uTreads;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PATCH_GLSL}\n{RIVER_WATER_GLSL}\n{DEEP_GLSL}\n{CREST_GLSL}\n{SNOW_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PATCH_GLSL}\n{RIVER_WATER_GLSL}\n{DEEP_GLSL}\n{CREST_GLSL}\n{SNOW_GLSL}\n{}\n{}",
+        town_shaders::either(town_shaders::PATTERN_GLSL, ""),
         r#"
 // Painted plans of the nearest towns (`CityPlan::picture`): what is left of a town once its houses are too small
 uniform highp sampler2DArray uTownMap;
@@ -1927,8 +1928,9 @@ void main() {
                     * (1.0 + (n4.x - 0.5) * 0.16 * w4);
       float corePave = smoothstep(0.45, 0.80, urbanPlanetary);
       vec3 nearUCol = mix(mix(yardLawn, concrete, 0.24), concrete, corePave);
-      nearUCol = mix(nearUCol, cityGround, uCity.x * step(0.001, cityGround.r));
-      albedo = mix(albedo, nearUCol, urbanW * 0.82);
+      float lawnW = 0.0;
+/*LAWN*/      nearUCol = mix(nearUCol, cityGround, uCity.x * step(0.001, cityGround.r));
+      albedo = mix(albedo, nearUCol, mix(urbanW * 0.82, smoothstep(0.02, 0.30, urbanW), lawnW));
 
       // Aerial 2D City Map Far-View (dissolves seamlessly from 3D skyline -> crisp 2D metropolitan plan!)
       float aerialCityW = smoothstep(1200.0, 5200.0, dist) * (1.0 - smoothstep(260000.0, 950000.0, dist));
@@ -2235,6 +2237,7 @@ void main() {
 }
 "#
     )
+    .replace("/*LAWN*/", town_shaders::either(town_shaders::LAWN_GLSL, ""))
 }
 
 /// The square of running water of `gpu_river.rs`, and ripples to lay over any water.

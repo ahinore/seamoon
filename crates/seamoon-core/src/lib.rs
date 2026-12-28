@@ -57,6 +57,7 @@ pub mod skyway;
 pub mod structures;
 pub mod vehicle;
 pub mod vehicle_body;
+pub mod street_shapes;
 pub mod far_shape;
 pub mod person;
 pub mod figure;

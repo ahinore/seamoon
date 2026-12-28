@@ -337,6 +337,8 @@ impl GpuGrassField {
         let moved = cam_abs.dist(self.last_build_cam);
         // The ground of a big city is paved
         let bare = (1.0 - 1.5 * scatter.city[0] as f64).max(0.0);
+        // The last few tufts go, too, rather than stay on the pavement for good
+        let bare = if bare < 0.12 { 0.0 } else { bare };
         let paved = (bare - self.bare).abs() > 0.08 || (bare == 0.0 && self.bare > 0.0);
         if self.has_built && !origin_changed && moved < 5.5 && self.eco_cells == known && !paved {
             return;
