@@ -15,6 +15,9 @@ pub fn set_plain(on: bool) {
 /// Wood of furniture rather than of a floor.
 pub const JOINERY: f32 = 9.05;
 
+/// Painted iron out of doors.
+pub const RAILING: f32 = 6.05;
+
 /// Corners with their normals, and triangles.
 #[derive(Default)]
 pub struct Solid {
@@ -152,6 +155,76 @@ impl Solid {
             s.tri([c[0], c[i], c[i + 1]]);
             if axis != 1 || q.a[1] > 0.6 {
                 s.tri([d[0], d[i], d[i + 1]]);
+            }
+        }
+        s
+    }
+
+    /// A round bar from `a` to `b`, thinner or thicker at its end.
+    pub fn rod(a: [f64; 3], b: [f64; 3], r0: f64, r1: f64) -> Solid {
+        let mut s = Solid::default();
+        let unit = |v: [f64; 3]| {
+            let l = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-9);
+            v.map(|x| x / l)
+        };
+        let cross = |u: [f64; 3], v: [f64; 3]| [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let d = unit(std::array::from_fn(|k| b[k] - a[k]));
+        let u = unit(cross(d, if d[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+        let v = cross(d, u);
+        let n = if r0.max(r1) > 0.07 { 14 } else { 7 };
+        let mut ring = |p: [f64; 3], r: f64, cap: Option<f64>| -> Vec<u32> {
+            (0..n).map(|i| {
+                let (sn, cs) = (TAU * i as f64 / n as f64).sin_cos();
+                let o: [f64; 3] = std::array::from_fn(|k| u[k] * cs + v[k] * sn);
+                s.vert(std::array::from_fn(|k| p[k] + o[k] * r), cap.map_or(o, |c| d.map(|x| x * c)))
+            }).collect()
+        };
+        let (p, q, c0, c1) = (ring(a, r0, None), ring(b, r1, None), ring(a, r0, Some(-1.0)), ring(b, r1, Some(1.0)));
+        for i in 0..n {
+            let j = (i + 1) % n;
+            s.quad([p[i], p[j], q[j], q[i]]);
+        }
+        for i in 1..n - 1 {
+            s.tri([c0[0], c0[i], c0[i + 1]]);
+            s.tri([c1[0], c1[i], c1[i + 1]]);
+        }
+        s
+    }
+
+    /// Cloth over a shop window: it comes down from the wall and hangs over at the front in scallops.
+    pub fn awning(x0: f64, x1: f64, y: f64, drop: f64, z: f64, reach: f64) -> Solid {
+        let mut s = Solid::default();
+        let l = (drop * drop + reach * reach).sqrt();
+        let (ny, nz) = (reach / l, drop / l);
+        // The slope sags a little; seen from above and from below
+        let n = 5;
+        for side in [1.0, -1.0] {
+            let mut last: Option<[u32; 2]> = None;
+            for i in 0..=n {
+                let t = i as f64 / n as f64;
+                let (yy, zz) = (y - drop * t - 0.05 * (t * std::f64::consts::PI).sin() - if side < 0.0 { 0.012 } else { 0.0 }, z + reach * t);
+                let row = [s.vert([x0, yy, zz], [0.0, ny * side, nz * side]), s.vert([x1, yy, zz], [0.0, ny * side, nz * side])];
+                if let Some(p) = last {
+                    s.quad([p[0], p[1], row[1], row[0]]);
+                }
+                last = Some(row);
+            }
+            // The valance
+            let m = (((x1 - x0) / 0.36).round() as usize).max(2);
+            let zz = z + reach + 0.006 * side;
+            for i in 0..m {
+                let (a, b) = (x0 + (x1 - x0) * i as f64 / m as f64, x0 + (x1 - x0) * (i + 1) as f64 / m as f64);
+                let at = |s: &mut Solid, x: f64, y: f64| s.vert([x, y, zz], [0.0, 0.0, side]);
+                let c = [at(&mut s, a, y - drop), at(&mut s, b, y - drop), at(&mut s, b, y - drop - 0.16), at(&mut s, (a + b) * 0.5, y - drop - 0.25), at(&mut s, a, y - drop - 0.16)];
+                for k in 1..4 {
+                    s.tri([c[0], c[k], c[k + 1]]);
+                }
+            }
+            // The cheeks
+            for (x, w) in [(x0, -1.0), (x1, 1.0)] {
+                let at = |s: &mut Solid, y: f64, z: f64| s.vert([x + 0.006 * w * side, y, z], [w * side, 0.0, 0.0]);
+                let c = [at(&mut s, y, z), at(&mut s, y - drop, z), at(&mut s, y - drop, z + reach)];
+                s.tri(c);
             }
         }
         s

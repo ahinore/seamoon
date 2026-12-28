@@ -620,20 +620,67 @@ impl MeshBuilder {
             }
             return;
         };
-        let base = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
-        let tall = (q.b[1] - q.a[1]).max(1e-3);
         let mat = if q.mat == 9.0 { crate::room_shapes::JOINERY } else if q.mat == 8.0 { 8.05 } else if q.mat == 16.0 { 16.05 } else { q.mat };
+        self.add_solid(&s, mat, q.a[1], q.b[1] - q.a[1]);
+    }
+
+    /// Shaded from its lower end `low` over `tall` metres.
+    fn add_solid(&mut self, s: &crate::room_shapes::Solid, mat: f32, low: f64, tall: f64) {
+        let base = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
         for (p, n) in &s.verts {
             let (w, m) = (self.to_world(p[0], p[1], p[2]), self.norm_to_world(n[0], n[1], n[2]));
             let a = n.map(f64::abs);
             let k = if a[1] >= a[0] && a[1] >= a[2] { 1 } else if a[0] >= a[2] { 0 } else { 2 };
             let axis = (k * 2) as f32 + if n[k] < 0.0 { 1.0 } else { 0.0 };
-            let ao = 0.80 + 0.18 * ((p[1] - q.a[1]) / tall).clamp(0.0, 1.0);
+            let ao = 0.80 + 0.18 * ((p[1] - low) / tall.max(1e-3)).clamp(0.0, 1.0);
             self.opaque_verts.extend_from_slice(&[
                 w[0], w[1], w[2], m[0], m[1], m[2], mat, ao as f32, p[0] as f32, p[1] as f32, p[2] as f32, 0.0, 0.0, 0.0, self.seed, self.style_zone, axis,
             ]);
         }
         self.opaque_indices.extend(s.tris.iter().flatten().map(|i| base + i));
+    }
+
+    fn add_rod(&mut self, a: [f64; 3], b: [f64; 3], r: f64, mat: f32) {
+        self.add_solid(&crate::room_shapes::Solid::rod(a, b, r, r), mat, a[1].min(b[1]), 1.0);
+    }
+
+    /// Handrails on both sides of the steps in front of a door, from the porch at `y` down to the street.
+    fn add_handrails(&mut self, x: f64, y: f64, z: f64, drop: f64, run: f64) {
+        for sx in [-1.0, 1.0] {
+            let x = sx * x;
+            let at = |t: f64, h: f64| [x + sx * 0.2 * t, y - drop * t + h, z + run * t];
+            let n = (run / 1.3).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let t = (i as f64 / n as f64) * 0.96 + 0.01;
+                self.add_rod(at(t, -0.25), at(t, 0.90), 0.018, crate::room_shapes::RAILING);
+            }
+            self.add_rod(at(-0.0, 0.90), at(1.0, 0.90), 0.024, crate::room_shapes::RAILING);
+            self.add_rod(at(0.01, 0.48), at(0.97, 0.48), 0.012, crate::room_shapes::RAILING);
+            // Bent down at its ends
+            let e = at(1.0, 0.90);
+            self.add_rod(e, [e[0], e[1] - 0.02, e[2] + 0.18], 0.024, crate::room_shapes::RAILING);
+            self.add_rod([e[0], e[1] - 0.02, e[2] + 0.18], [e[0], e[1] - 0.22, e[2] + 0.22], 0.024, crate::room_shapes::RAILING);
+        }
+    }
+
+    /// Pickets between posts, along X.
+    fn add_fence(&mut self, x0: f64, x1: f64, foot: f64, top: f64, z: f64) {
+        const W: f32 = 9.3;
+        let bays = ((x1 - x0) / 1.9).ceil().max(1.0) as usize;
+        for i in 0..=bays {
+            let x = x0 + (x1 - x0) * i as f64 / bays as f64;
+            self.add_box(x - 0.05, foot, z - 0.05, x + 0.05, top + 0.08, z + 0.05, W, 0.80, 0.98);
+            self.add_box(x - 0.065, top + 0.08, z - 0.065, x + 0.065, top + 0.11, z + 0.065, W, 0.95, 0.98);
+        }
+        for y in [top - 0.68, top - 0.20] {
+            self.add_box(x0, y - 0.04, z - 0.030, x1, y + 0.04, z + 0.005, W, 0.86, 0.96);
+        }
+        let n = ((x1 - x0) / 0.135) as usize;
+        for i in 0..n {
+            let x = x0 + (x1 - x0) * (i as f64 + 0.5) / n as f64;
+            let y = top - 0.03 * (i % 2) as f64;
+            self.add_box_faces(x - 0.042, top - 0.92, z + 0.005, x + 0.042, y, z + 0.025, [W, W, W, -1.0, W, W], 0.82, 0.98);
+        }
     }
 
     /// Glass on all four sides. The shader puts rooms behind it, so it is told where they are: the storey goes where
@@ -773,6 +820,10 @@ impl MeshBuilder {
             self.add_box(wx0, trans_y - 0.04, z_mid - 0.05, wx1, trans_y + 0.04, z_mid + 0.05, trim_mat, 0.90, 0.95);
             // Real translucent glass pane!
             self.add_glass_z(wx0 + 0.02, wy0 + 0.04, wx1 - 0.02, wy1 - 0.04, z_mid);
+            for (a, c) in [(wx0, wx0 + 0.055), (wx1 - 0.055, wx1)] {
+                self.add_box_faces(a, wy0 + 0.04, z_mid - 0.045, c, wy1 - 0.04, z_mid + 0.045, [trim_mat, trim_mat, -1.0, -1.0, trim_mat, trim_mat], 0.90, 0.95);
+            }
+            self.add_box_faces(wx0, wy1 - 0.10, z_mid - 0.045, wx1, wy1 - 0.04, z_mid + 0.045, [-1.0, -1.0, -1.0, trim_mat, trim_mat, trim_mat], 0.90, 0.95);
             cur_x = wx1;
         }
         // Final pier
@@ -829,6 +880,10 @@ impl MeshBuilder {
             let trans_y = wy0 + (wy1 - wy0) * 0.72;
             self.add_box(x_mid - 0.05, trans_y - 0.04, wz0, x_mid + 0.05, trans_y + 0.04, wz1, trim_mat, 0.90, 0.95);
             self.add_glass_x(wz0 + 0.02, wy0 + 0.04, wz1 - 0.02, wy1 - 0.04, x_mid);
+            for (a, c) in [(wz0, wz0 + 0.055), (wz1 - 0.055, wz1)] {
+                self.add_box_faces(x_mid - 0.045, wy0 + 0.04, a, x_mid + 0.045, wy1 - 0.04, c, [trim_mat, trim_mat, -1.0, -1.0, trim_mat, trim_mat], 0.90, 0.95);
+            }
+            self.add_box_faces(x_mid - 0.045, wy1 - 0.10, wz0, x_mid + 0.045, wy1 - 0.04, wz1, [trim_mat, trim_mat, -1.0, trim_mat, -1.0, -1.0], 0.90, 0.95);
             cur_z = wz1;
         }
         self.add_box_faces(xb0, wy0, cur_z, xb1, wy1, z1, mats, 0.88, 0.96);
@@ -963,9 +1018,48 @@ impl MeshBuilder {
                     let bx1 = -hw + ((bi + 1) as f64) * bay_w_x - pil_w * 0.45;
                     if bx1 - bx0 < 1.3 { continue; }
                     self.add_box(bx0, bal_y, bz0, bx1, bal_y + 0.18, bz1, 2.0, 0.82, 0.96);
-                    self.add_box(bx0, bal_y + 0.18, rz0, bx1, bal_y + 0.18 + rail_h, rz1, trim_mat, 0.88, 0.98);
-                    self.add_box(bx0, bal_y + 0.18, bz0, bx0 + 0.10, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
-                    self.add_box(bx1 - 0.10, bal_y + 0.18, bz0, bx1, bal_y + 0.18 + rail_h, bz1, trim_mat, 0.88, 0.98);
+                    let (y, m) = (bal_y + 0.18, crate::room_shapes::RAILING);
+                    // A top rail over thin bars, or panels; now and then washing or plants
+                    let what = ((self.seed as f64 * 37.0 + bi as f64 * 2.3 + s as f64 * 5.1).sin() * 91.7).abs().fract();
+                    self.add_box(bx0, y + rail_h - 0.05, rz0 + 0.02, bx1, y + rail_h, rz1, m, 0.94, 0.98);
+                    for x in [bx0, bx1 - 0.05] {
+                        self.add_box(x, y + rail_h - 0.05, bz0, x + 0.05, y + rail_h, bz1, m, 0.94, 0.98);
+                    }
+                    if (self.seed * 7.0).fract() < 0.55 {
+                        let n = ((bx1 - bx0) / 0.13) as usize;
+                        for i in 0..=n {
+                            let x = bx0 + 0.02 + (bx1 - bx0 - 0.04) * i as f64 / n as f64;
+                            self.add_box_faces(x - 0.009, y, rz1 - 0.045, x + 0.009, y + rail_h - 0.05, rz1 - 0.027, [m, m, -1.0, -1.0, m, m], 0.90, 0.96);
+                        }
+                        let n = ((bz1 - bz0) / 0.13) as usize;
+                        for i in 0..n {
+                            let z = bz0 + 0.06 + (bz1 - bz0 - 0.12) * i as f64 / n as f64;
+                            for x in [bx0 + 0.016, bx1 - 0.034] {
+                                self.add_box_faces(x, y, z, x + 0.018, y + rail_h - 0.05, z + 0.018, [m, m, -1.0, -1.0, m, m], 0.90, 0.96);
+                            }
+                        }
+                    } else {
+                        self.add_box(bx0 + 0.03, y + 0.07, rz1 - 0.045, bx1 - 0.03, y + rail_h - 0.09, rz1 - 0.025, trim_mat, 0.88, 0.98);
+                        for x in [bx0 + 0.015, bx1 - 0.035] {
+                            self.add_box(x, y + 0.07, bz0 + 0.03, x + 0.02, y + rail_h - 0.09, bz1 - 0.05, trim_mat, 0.88, 0.98);
+                        }
+                    }
+                    if what < 0.35 {
+                        let x = bx0 + 0.35 + (bx1 - bx0 - 0.7) * (what * 2.8).fract();
+                        self.add_solid(&crate::room_shapes::Solid::rod([x, y, rz0 - 0.22], [x, y + 0.30, rz0 - 0.22], 0.12, 0.16), 0.0, y, 0.4);
+                        self.add_brick(&crate::interior::Brick { a: [x - 0.24, y + 0.28, rz0 - 0.46], b: [x + 0.24, y + 1.05, rz0 + 0.02], mat: 22.3 }, 99.0);
+                    } else if what < 0.6 && bz1 - bz0 > 0.8 {
+                        // Sheets and shirts on a line
+                        self.add_box(bx0 + 0.1, y + 1.60, bz0 + 0.42, bx1 - 0.1, y + 1.615, bz0 + 0.435, m, 0.95, 0.98);
+                        let mut x = bx0 + 0.2;
+                        let mut k = 0.0;
+                        while x < bx1 - 0.7 {
+                            let w = 0.34 + 0.26 * ((what * 71.0 + k) * 3.7f64).sin().abs();
+                            self.add_box(x, y + 0.95 - 0.25 * ((k + what * 9.0) * 5.1f64).sin().abs(), bz0 + 0.42, x + w, y + 1.61, bz0 + 0.434, 17.3, 0.9, 0.98);
+                            x += w + 0.10;
+                            k += 1.0;
+                        }
+                    }
                 }
             }
         }
@@ -1065,7 +1159,7 @@ pub fn build_hero_building_mesh(
         [0.0, 0.0, floor_mat, -1.0, 0.0, 0.0],
         0.74, 0.98,
     );
-    let porch_mat = if is_house { 9.0 } else { 0.0 };
+    let porch_mat = if is_house { 9.3 } else { 0.0 };
     let (entry_drop, ramp_len) = compute_entry_ramp(bldg_abs, rot_y, hd, fy);
     let porch_z = hd + PORCH_M;
     // Top entrance landing flush with interior floor
@@ -1081,6 +1175,9 @@ pub fn build_hero_building_mesh(
         let ty = fy + (y_bottom - fy) * t1;
         let half_step_w = dw + 0.95 + t1 * 0.35;
         b.add_box(-half_step_w, (y_bottom - 2.2).min(-4.4), z0, half_step_w, ty, z1, 0.0, 0.82, 0.96);
+    }
+    if entry_drop > 0.45 {
+        b.add_handrails(dw + 0.82, fy, porch_z, entry_drop, ramp_len);
     }
     // Flanking low architectural cheek walls along the sloped ramp
     if entry_drop > 0.65 {
@@ -1105,7 +1202,8 @@ pub fn build_hero_building_mesh(
         for &sx in &[-1.0, 1.0] {
             let (fx0, fx1) = if sx < 0.0 { (-hw - 0.8, -dw - 1.25) } else { (dw + 1.25, hw + 0.8) };
             if fx1 - fx0 > 0.8 {
-                b.add_box(fx0, -2.4, fz - 0.08, fx1, fy + 0.72, fz + 0.08, 9.0, 0.84, 0.98);
+                b.add_box(fx0, -2.4, fz - 0.09, fx1, fy - 0.30, fz + 0.09, 0.0, 0.84, 0.98);
+                b.add_fence(fx0 + 0.15, fx1 - 0.15, fy - 0.30, fy + 0.72, fz);
                 b.add_box(fx0 - 0.06, -2.4, fz - 0.14, fx0 + 0.14, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
                 b.add_box(fx1 - 0.14, -2.4, fz - 0.14, fx1 + 0.06, fy + 0.92, fz + 0.14, 2.0, 0.86, 0.98);
             }
@@ -1142,12 +1240,38 @@ pub fn build_hero_building_mesh(
     b.add_box(-dw - 0.14, fy, hd - wt - 0.04, -dw + 0.04, trans_y0 + 0.14, hd + 0.12, trim_mat, 0.84, 0.96);
     b.add_box(dw - 0.04, fy, hd - wt - 0.04, dw + 0.14, trans_y0 + 0.14, hd + 0.12, trim_mat, 0.84, 0.96);
 
+    // What stands and hangs about a door: a mat, lamps on both sides, shrubs in tubs
+    b.add_box(-dw * 0.55, fy, hd + 0.16, dw * 0.55, fy + 0.014, hd + 0.74, 21.0, 0.9, 0.95);
+    if !is_shop && !is_arcade && zone != 3 {
+        for sx in [-1.0, 1.0] {
+            let (x, y, z) = (sx * (dw + 0.30), fy + 1.92, hd + 0.12);
+            b.add_rod([x, y + 0.16, hd - 0.02], [x, y + 0.16, z + 0.02], 0.014, crate::room_shapes::RAILING);
+            b.add_solid(&crate::room_shapes::Solid::rod([x, y - 0.10, z + 0.02], [x, y + 0.10, z + 0.02], 0.045, 0.060), 31.0, y - 0.3, 0.3);
+            b.add_solid(&crate::room_shapes::Solid::rod([x, y + 0.10, z + 0.02], [x, y + 0.17, z + 0.02], 0.085, 0.025), crate::room_shapes::RAILING, y, 0.2);
+        }
+    }
+    if !is_shop && zone != 3 {
+        for sx in [-1.0, 1.0] {
+            let x = sx * (dw + 0.66);
+            b.add_solid(&crate::room_shapes::Solid::rod([x, fy, hd + 0.32], [x, fy + 0.36, hd + 0.32], 0.15, 0.20), 0.0, fy, 0.4);
+            b.add_brick(&crate::interior::Brick { a: [x - 0.26, fy + 0.34, hd + 0.06], b: [x + 0.26, fy + 1.15, hd + 0.58], mat: 22.3 }, 99.0);
+        }
+    }
+
     // Archetype-specific Entrance Portico, Striped Shop Awning, Glowing Signboard, or Industrial Loading Canopy!
     let canopy_y = canopy_height(&spec);
     if is_shop || is_arcade {
         // Full-width colorful striped storefront awning (`matId = 5`) + glowing shop fascia signboard (`matId = 10`)!
         let awn_w = hw + 0.30;
-        b.add_box(-awn_w, canopy_y - 0.10, hd, awn_w, canopy_y + 0.30, hd + 1.85, 5.0, 0.86, 0.98);
+        if is_arcade || seed < 0.35 {
+            b.add_box(-awn_w, canopy_y - 0.10, hd, awn_w, canopy_y + 0.30, hd + 1.85, 5.0, 0.86, 0.98);
+        } else {
+            b.add_solid(&crate::room_shapes::Solid::awning(-awn_w, awn_w, canopy_y + 0.36, 0.42, hd, 1.60), 5.05, canopy_y - 0.5, 0.4);
+            for x in [-awn_w + 0.08, awn_w - 0.08] {
+                b.add_rod([x, canopy_y - 0.35, hd], [x, canopy_y - 0.04, hd + 1.55], 0.016, 6.0);
+            }
+            b.add_rod([-awn_w, canopy_y - 0.05, hd + 1.58], [awn_w, canopy_y - 0.05, hd + 1.58], 0.018, 6.0);
+        }
         // Illuminated commercial storefront fascia signboard above awning!
         let sign_w = (hw * 0.72).clamp(3.2, 8.5);
         b.add_box(-sign_w, canopy_y + 0.38, hd, sign_w, (canopy_y + 1.25).min(gf_top + 0.35), hd + 0.26, 2.0, 0.88, 0.98);
@@ -1171,7 +1295,7 @@ pub fn build_hero_building_mesh(
         let col_z = hd + canopy_d - 0.42;
         for &sx in &[-1.0, 1.0] {
             let cx = sx * (dw + 0.54);
-            let col_m = if is_house { 9.0 } else { trim_mat };
+            let col_m = if is_house { 9.3 } else { trim_mat };
             b.add_box(cx - 0.18, fy, col_z - 0.18, cx + 0.18, canopy_y, col_z + 0.18, col_m, 0.82, 0.96);
             b.add_box(cx - 0.26, fy, col_z - 0.26, cx + 0.26, fy + 0.22, col_z + 0.26, 0.0, 0.80, 0.94);
         }

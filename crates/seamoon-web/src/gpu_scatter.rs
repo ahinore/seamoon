@@ -510,7 +510,8 @@ impl HeroBuildings {
         let (key, j) = *all.get(k)?;
         let zone = (((j.style_zone + 0.5) as i32) / 8).rem_euclid(4) as u8;
         let spec = EnterableSpec::from_dims(j.width, j.height, zone, key.1);
-        let plan = seamoon_core::interior::cached(&spec, j.height, zone, key.1, j.seed, floor);
+        let outside = floor > 90;
+        let plan = seamoon_core::interior::cached(&spec, j.height, zone, key.1, j.seed, if outside { 0 } else { floor });
         let up = j.abs.normalize();
         let (o, x, z) = (local_in_building(j.abs, j.rot_y, j.abs), DVec3::X, DVec3::Z);
         let _ = o;
@@ -520,6 +521,12 @@ impl HeroBuildings {
         let (rx, rz) = (DVec3::new(ax[0], ay[0], az[0]), DVec3::new(ax[2], ay[2], az[2]));
         let y = plan.bricks.iter().map(|b| b.a[1]).fold(f64::MAX, f64::min);
         let front = plan.spots.iter().map(|s| s.p[2]).fold(f64::MIN, f64::max).min(spec.half_d - 0.9);
+        if outside {
+            // In front of the door, a little to the side
+            let away = (floor - 90) as f64;
+            let p = j.abs.add(rz.scale(spec.half_d + away)).add(rx.scale(away * 0.4));
+            return Some((p, rz.scale(-1.0).sub(rx.scale(0.35)).normalize(), format!("{:?} arch {} zone {zone}", plan.facility, key.1)));
+        }
         Some((j.abs.add(up.scale(y + 0.05)).add(rz.scale(front)).add(rx.scale(0.0)), rz.scale(-1.0), format!("{:?} {} bricks", plan.facility, plan.bricks.len())))
     }
 

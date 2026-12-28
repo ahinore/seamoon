@@ -160,10 +160,27 @@ vec3 roomBehind(vec2 at, vec3 size, vec3 ray, float seed, vec3 day, float night,
 
 /// Goes into `building_fs` after the plain materials of walls have been worked out, and has its variables.
 pub const WALL_GLSL: &str = r#"
+  // Wood, plants and washing out in the open get no light from a ceiling
+  if (matId >= 9 && matId <= 22 && fract(vMatAo.x) > 0.25 && fract(vMatAo.x) < 0.35 && matId != 12 && matId != 15) indoorBounce = 0.0;
+  // Steps and plinths of the neon cities are of dark granite, not of coal
+  if (style == 6 && matId == 0) albedo = albedo * 1.7 + vec3(0.035, 0.034, 0.032);
+  bool painted = matId == 6 && vMatAo.x > 6.02 || matId == 5 && vMatAo.x > 5.02 && vMatAo.x < 5.10;
+  if (painted && matId == 6) {
+    // Railings: dark paint, or galvanised
+    float k = fract(vSeed * 41.7);
+    albedo = k < 0.55 ? vec3(0.030, 0.032, 0.034) : k < 0.75 ? vec3(0.035, 0.060, 0.048) : vec3(0.33, 0.34, 0.35);
+    metalMask = 0.35;
+    glossMask = 0.25;
+  } else if (painted) {
+    // Awning cloth in broad stripes, or plain
+    float k = fract(vSeed * 23.9), s = step(0.5, fract(vLocal.x / 0.36));
+    vec3 c = mix(vec3(dot(colTrim, vec3(0.33))), colTrim, 0.80) * 0.62;
+    albedo = (k < 0.6 ? mix(c, vec3(0.62, 0.59, 0.52), s) : c) * (0.93 + 0.12 * tNoise(surfUv * 1.9).x);
+  }
   float rough = 0.85, shine0 = 0.04;
   vec3 mirrored = vec3(0.0), behindGlass = vec3(0.0), wN = N;
   float isGlass = 0.0;
-  bool outside = matId <= 6 && indoorBounce < 0.5;
+  bool outside = matId <= 6 && indoorBounce < 0.5 && !painted;
   if (outside) {
     vec2 uv = surfUv;
     float up_ = ln.y;
