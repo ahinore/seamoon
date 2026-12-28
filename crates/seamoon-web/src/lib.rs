@@ -17,6 +17,8 @@ mod cloud_shaders;
 mod gpu_clouds;
 mod gpu_trees;
 mod gpu_wild;
+mod gpu_people;
+mod figure_shaders;
 mod grass;
 mod nature;
 mod jobs;
@@ -320,6 +322,18 @@ impl SeamoonEngine {
 
     /// Light in clouds by the quick sum instead of the network.
     pub fn plain_clouds(&mut self) { self.renderer.plain_clouds = true; }
+
+    /// People made of boxes, as they were before they had bodies.
+    pub fn simple_people(&mut self) { self.renderer.scatter.people = None; }
+
+    /// Line up people, or animals `beasts..beasts + n`, `dist` metres ahead to judge the models by. `pose` as in `personPose`,
+    /// 7 for one of each; `turn` 0 to see them from the front, 1 from the side, 2 from behind.
+    pub fn parade(&mut self, people: u32, beasts: i32, n: u32, dist: f64, seed: u32, pose: f32, turn: f64) {
+        let (up, f) = (self.sim.local_up(), self.sim.cam_fwd());
+        let ahead = f.sub(up.scale(f.dot(up))).normalize();
+        let beasts = if beasts < 0 { 0..0 } else { beasts as usize..beasts as usize + n as usize };
+        self.renderer.scatter.parade = Some(crate::gpu_scatter::Parade { middle: self.sim.cam_abs.add(ahead.scale(dist)), up, ahead, people, beasts, seed, pose, turn });
+    }
 
     pub fn on_moon(&self) -> bool {
         self.sim.on_moon

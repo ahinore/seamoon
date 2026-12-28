@@ -50,6 +50,8 @@ pub struct ShadowCascades {
     u_hero_offset: Option<WebGlUniformLocation>,
     actor_prog: WebGlProgram,
     u_actor_vp: Option<WebGlUniformLocation>,
+    people_prog: WebGlProgram,
+    u_people_vp: Option<WebGlUniformLocation>,
     item_prog: WebGlProgram,
     wild_prog: WebGlProgram,
     u_wild_vp: Option<WebGlUniformLocation>,
@@ -157,6 +159,9 @@ impl ShadowCascades {
         let hero_prog = link_program(gl, &hero_shadow_vs(), &fs, "shadow_hero")?;
         let actor_prog = link_program(gl, &shadow_actor_vs(), &fs, "shadow_actor")?;
         bind_ubo_block(gl, &actor_prog, "FrameUBO", 0);
+        let people_prog = link_program(gl, &crate::figure_shaders::shadow_figure_vs(), &fs, "shadow_people")?;
+        bind_ubo_block(gl, &people_prog, "FrameUBO", 0);
+        let u_people_vp = gl.get_uniform_location(&people_prog, "uLightVP");
         let item_prog = link_program(gl, &shadow_item_vs(), &fs, "shadow_items")?;
         bind_ubo_block(gl, &item_prog, "FrameUBO", 0);
         let wild_prog = link_program(gl, &shadow_wild_vs(), &fs, "shadow_wild")?;
@@ -199,6 +204,8 @@ impl ShadowCascades {
             u_hero_offset,
             actor_prog,
             u_actor_vp,
+            people_prog,
+            u_people_vp,
             item_prog,
             wild_prog,
             u_wild_vp,
@@ -564,6 +571,13 @@ impl ShadowCascades {
                             draw_calls += 1;
                         }
                     }
+                    gl.enable(GL::CULL_FACE);
+                }
+                if let Some(p) = scatter.people.as_ref().filter(|p| c == 0 && p.casts()) {
+                    gl.disable(GL::CULL_FACE);
+                    gl.use_program(Some(&self.people_prog));
+                    gl.uniform_matrix4fv_with_f32_array(self.u_people_vp.as_ref(), false, &l_vp_draw.0);
+                    draw_calls += p.draw(gl, true);
                     gl.enable(GL::CULL_FACE);
                 }
             }

@@ -229,6 +229,7 @@ pub struct WebGlRenderer {
     u_item_fade: Option<WebGlUniformLocation>,
     pub structures: crate::gpu_structures::GpuStructures,
     actor_prog: WebGlProgram,
+    people_prog: WebGlProgram,
     dust_prog: WebGlProgram,
     grass_prog: WebGlProgram,
     cloud_prog: WebGlProgram,
@@ -272,7 +273,7 @@ pub struct WebGlRenderer {
     sea_gpu: GpuTileLayer,
     moon_gpu: GpuTileLayer,
     earth_centers: HashMap<TileKey, DVec3>,
-    scatter: GpuScatterSystem,
+    pub scatter: GpuScatterSystem,
     pub jobs: JobQueue,
     grass: GpuGrassField,
     pub towns: Towns,
@@ -447,6 +448,7 @@ impl WebGlRenderer {
         let wild = crate::gpu_wild::Wild::new(&gl)?;
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
+        let people_prog = link_program(&gl, &crate::figure_shaders::figure_vs(), &crate::figure_shaders::figure_fs(), "people")?;
         let dust_prog = link_program(&gl, &dust_vs(), &dust_fs(), "tire_dust")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
         let cloud_prog = link_program(&gl, FULLSCREEN_TRI_VS, &clouds_fs(), "clouds")?;
@@ -459,15 +461,15 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog, &people_prog] {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
@@ -494,6 +496,7 @@ impl WebGlRenderer {
             set_samplers(p, &[("uSignAtlas", 9), ("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         }
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        set_samplers(&people_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         for p in [&wild_prog, nature.program(), falls.program(), falls.drops_program(), river.stone_program()] {
@@ -688,6 +691,7 @@ impl WebGlRenderer {
             u_sky_show,
             structures,
             actor_prog,
+            people_prog,
             dust_prog,
             grass_prog,
             cloud_prog,
@@ -1359,6 +1363,13 @@ impl WebGlRenderer {
                     draw_calls += 1;
                 }
             }
+        }
+
+        if let Some(p) = self.scatter.people.as_ref().filter(|p| p.any()) {
+            gl.use_program(Some(&self.people_prog));
+            gl.disable(GL::CULL_FACE);
+            draw_calls += p.draw(gl, false);
+            gl.enable(GL::CULL_FACE);
         }
 
         // 4d. 3-Tier Procedural Cities with Silky Complementary IGN Dithered Crossfades:

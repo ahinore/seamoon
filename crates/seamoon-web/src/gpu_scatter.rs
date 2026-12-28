@@ -290,6 +290,33 @@ impl StaticMesh {
     }
 }
 
+/// A line-up in the open to judge models by (`SeamoonEngine::parade`).
+pub struct Parade {
+    pub middle: DVec3,
+    pub up: DVec3,
+    /// From the eye to the line.
+    pub ahead: DVec3,
+    pub people: u32,
+    pub beasts: std::ops::Range<usize>,
+    pub seed: u32,
+    pub pose: f32,
+    /// Way they look: 0 at the eye, 1 to the side, 2 away.
+    pub turn: f64,
+}
+
+impl Parade {
+    pub fn at(&self, i: u32, n: u32, gap: f64) -> DVec3 {
+        let side = self.ahead.cross(self.up);
+        let p = self.middle.add(side.scale((i as f64 - (n as f64 - 1.0) * 0.5) * gap)).normalize();
+        p.scale(R_EARTH + seamoon_core::terrain::terrain_height(p.x, p.y, p.z, seamoon_core::road_bed::FINE_M))
+    }
+
+    pub fn face(&self, i: u32) -> DVec3 {
+        let a = self.turn * std::f64::consts::FRAC_PI_2 + (i % 3) as f64 * 0.12;
+        self.ahead.scale(-a.cos()).add(self.ahead.cross(self.up).scale(a.sin()))
+    }
+}
+
 /// Instanced 3D Voxel Actor Mesh (Cars, Buses, Trucks, Trains, Pedestrians, Player Buggy & Airplane).
 pub struct BatchedActorMesh {
     pub vao: WebGlVertexArrayObject,
@@ -674,6 +701,8 @@ pub struct GpuScatterSystem {
     bldg_lod: (f32, f32),
     /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
+    /// Draws the people in place of the actor made of boxes.
+    pub people: Option<crate::gpu_people::People>,
     pub items: crate::gpu_items::ItemLayer,
     actor_scratch: [Vec<f32>; NUM_ACTOR_KINDS],
     /// The player's own figure among the pedestrians.
@@ -683,6 +712,8 @@ pub struct GpuScatterSystem {
     posts_due: u64,
     actors_origin: DVec3,
     has_actors_origin: bool,
+    /// People lined up to be looked at: what they do, how large the first number of them is, and where.
+    pub parade: Option<Parade>,
     cache: HashMap<TileKey, CachedCell>,
     mobile: bool,
     frame: u64,
@@ -742,6 +773,7 @@ impl GpuScatterSystem {
             city: [0.0; 2],
             bldg_lod: Self::near_bldg_lod_dist(mobile, 1),
             actors,
+            people: Some(crate::gpu_people::People::new(gl, mobile)?),
             items: crate::gpu_items::ItemLayer::new(gl)?,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
             player_ped: None,
@@ -749,6 +781,7 @@ impl GpuScatterSystem {
             posts_due: 0,
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
+            parade: None,
             cache: HashMap::with_capacity(320),
             mobile,
             frame: 0,
@@ -1141,6 +1174,13 @@ impl GpuScatterSystem {
             }
         }
         self.player_ped = None;
+        if let Some(p) = self.parade.as_ref().filter(|p| p.people > 0) {
+            for i in 0..p.people {
+                let l = seamoon_core::person::dress(p.seed + i * 7919, i % 3 == 1, i % 8 == 7);
+                let pose = if p.pose > 6.5 { [-1.0, 0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0][i as usize % 8] } else { p.pose };
+                push_actor_instance_full(&mut self.actor_scratch[ActorKind::Pedestrian as usize], p.at(i, p.people, 0.95).sub(sim.origin), l.height, p.face(i), i as f32 * 0.7, p.up, l.code, l.top, pose);
+            }
+        }
         space.emit(sim.cam_abs, sim.cam_fwd(), sim.origin, sim.moon_center, &mut self.actor_scratch);
         let feet = sim.walker.pos_abs;
         let roofed = !sim.on_moon && lives.indoors(feet) || space.indoors(feet, sim.moon_center);
@@ -1226,9 +1266,17 @@ impl GpuScatterSystem {
                 }
             }
         }
+        if let Some(p) = &mut self.people {
+            p.upload(gl, &self.actor_scratch[ActorKind::Pedestrian as usize], sim.cam_abs.sub(sim.origin).to_f32(), sim.cam_fwd().to_f32(), {
+                let aspect = gl.drawing_buffer_width() as f32 / gl.drawing_buffer_height().max(1) as f32;
+                (crate::renderer::FOV_Y as f32 * 0.5).tan() * (1.0 + aspect * aspect).sqrt()
+            });
+        }
         for i in 0..NUM_ACTOR_KINDS {
             self.actors[i].scratch.clear();
-            self.actors[i].scratch.extend_from_slice(&self.actor_scratch[i]);
+            if i != ActorKind::Pedestrian as usize || self.people.is_none() {
+                self.actors[i].scratch.extend_from_slice(&self.actor_scratch[i]);
+            }
             self.actors[i].upload(gl);
         }
     }

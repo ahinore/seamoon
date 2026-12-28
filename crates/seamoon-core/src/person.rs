@@ -37,7 +37,7 @@ const F_SUIT: u32 = 5;
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Look {
     pub top: [f32; 3],
-    /// See `pack`; a whole number below 2^21, so exact in an `f32`.
+    /// See `pack`; a whole number below 2^24, so exact in an `f32`.
     pub code: f32,
     /// 1 for the 1.74 m of the mesh.
     pub height: f32,
@@ -62,12 +62,14 @@ pub struct Style {
     pub short_sleeves: bool,
     /// Slim to stout, 0..=3.
     pub build: u32,
+    /// Build and features of a woman.
+    pub woman: bool,
 }
 
 impl Style {
     pub fn pack(&self) -> f32 {
         (self.skin | self.hair_colour << 3 | self.hair << 6 | self.bottom << 9 | self.legs << 12 | self.hat << 14
-            | self.bag << 16 | (self.short_sleeves as u32) << 18 | self.build << 19) as f32
+            | self.bag << 16 | (self.short_sleeves as u32) << 18 | self.build << 19 | (self.woman as u32) << 23) as f32
     }
 }
 
@@ -94,6 +96,7 @@ pub fn dress(seed: u32, worker: bool, child: bool) -> Look {
         ..Default::default()
     };
     let womanly = pick(2) == 0;
+    s.woman = womanly;
     s.hair = if womanly { [1, 1, 2, 4, 0][pick(5) as usize] } else { [0, 0, 0, 0, 3, 1][pick(6) as usize] };
     let mut top = TOPS[pick(TOPS.len() as u32) as usize];
     s.bottom = pick(8);
@@ -139,7 +142,7 @@ pub const SUIT: f32 = 4194304.0;
 
 /// The player on foot: a red jacket, jeans, a cap and a rucksack.
 pub fn player_look() -> Look {
-    let s = Style { skin: 1, hair_colour: 1, hair: 0, bottom: 2, legs: 0, hat: 1, bag: 1, short_sleeves: false, build: 1 };
+    let s = Style { skin: 1, hair_colour: 1, hair: 0, bottom: 2, legs: 0, hat: 1, bag: 1, short_sleeves: false, build: 1, woman: false };
     Look { top: [0.86, 0.15, 0.13], code: s.pack(), height: 1.0 }
 }
 
@@ -219,7 +222,7 @@ mod tests {
     fn people_look_different() {
         let mut looks: Vec<(u32, [u32; 3])> = (0..400).map(|i| {
             let l = dress(i * 7919, i % 2 == 0, i % 9 == 0);
-            assert!(l.code >= 0.0 && l.code < (1 << 21) as f32 && l.code.fract() == 0.0);
+            assert!(l.code >= 0.0 && l.code < (1 << 24) as f32 && l.code.fract() == 0.0);
             assert!((0.55..1.1).contains(&l.height));
             (l.code as u32, l.top.map(f32::to_bits))
         }).collect();

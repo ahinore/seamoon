@@ -10,7 +10,7 @@ use seamoon_core::moon::R_MOON;
 use seamoon_core::ruins::on_moon_if_known;
 use seamoon_core::terrain::R_EARTH;
 use seamoon_core::tiles::TileKey;
-use seamoon_core::wild::{cells_around, cells_on, moon_patch, patch, reach, Land, Patch, LARGE, MOON_LARGE, MOON_SMALL, SMALL, WILD_STRIDE};
+use seamoon_core::wild::{cells_around, cells_on, moon_patch, patch, reach, tint, Land, NO_TINT, Patch, LARGE, MOON_LARGE, MOON_SMALL, SMALL, WILD_STRIDE};
 use seamoon_core::wild_mesh::{beasts, flora, Flora, Shapes};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
 
@@ -237,6 +237,19 @@ impl Wild {
         self.gather(gl, sim, view);
 
         self.fauna.step(sim.cam_abs, sim.origin, sim.agl_m, dt, self.frame, scale, &land);
+        if let Some(p) = scatter.parade.as_ref().filter(|p| !p.beasts.is_empty()) {
+            let n = p.beasts.len() as u32;
+            let kinds = self.fauna.lists.len();
+            for (i, k) in p.beasts.clone().enumerate().filter(|(_, k)| *k < kinds) {
+                let (at, f) = (p.at(i as u32, n, 3.4).sub(sim.origin).to_f32(), p.face(0).to_f32());
+                let small = k >= seamoon_core::wild_mesh::Beast::Eagle as usize;
+                let lift = if small { 1.2 } else { 0.0 };
+                let u = p.up.to_f32();
+                let act = if p.pose == 0.0 { 1.0 } else { 0.0 };
+                self.fauna.lists[k].extend_from_slice(&[at[0] + u[0] * lift, at[1] + u[1] * lift, at[2] + u[2] * lift, if small { 2.0 } else { 1.0 }, f[0], f[1], f[2], tint(NO_TINT) + 32768.0 * act, u[0], u[1], u[2], sim.sim_time as f32 * 4.0 + i as f32]);
+                self.fauna.count += 1;
+            }
+        }
         if self.fauna.count > 0 || self.beasts.count > 0 {
             let cam = sim.cam_abs.sub(sim.origin).to_f32();
             for (list, [near, far]) in self.fauna.lists.iter().zip(&mut self.split) {

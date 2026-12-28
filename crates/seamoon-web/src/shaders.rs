@@ -37,7 +37,7 @@ const vec3 NIGHT_AMB = vec3(0.0040, 0.0068, 0.0140);
 /// Distant terrain is coarser than the ground that roads and rails were laid on and would bury
 /// them. Slides a point along its line of sight, so that only its depth changes. Roads, rails and
 /// the traffic on them must share this, or the traffic would sink into the road.
-const OVER_GROUND_GLSL: &str = r#"
+pub const OVER_GROUND_GLSL: &str = r#"
 vec3 overCoarseGround(vec3 p) {
   vec3 toCam = uCamPosAlt.xyz - p;
   float d = length(toCam);
@@ -47,7 +47,7 @@ vec3 overCoarseGround(vec3 p) {
 "#;
 
 /// 3-Cascade World-Anchored Sun Shadow Map Sampling (Hardware PCF + Grazing Lift + Smooth Cascade Fade).
-const SHADOW_COMMON_GLSL: &str = r#"
+pub const SHADOW_COMMON_GLSL: &str = r#"
 layout(std140) uniform ShadowUBO {
   mat4 uShadowVP[3];
   vec4 uShadowParams; // x = enabled, y = invMapSize, z = r0, w = r2
@@ -165,7 +165,7 @@ float sampleSunShadow(vec3 wPos, vec3 N, vec3 sunDir) {
 
 /// Dynamic Nighttime 3D City Lights UBO (binding = 2, up to 16 nearest streetlamps & commercial neon signs).
 /// Zero cost during daytime (`uCityLightMeta.x < 0.5`).
-const CITY_LIGHT_COMMON_GLSL: &str = r#"
+pub const CITY_LIGHT_COMMON_GLSL: &str = r#"
 layout(std140) uniform CityLightUBO {
   vec4 uCityLightPosRad[16]; // xyz = origin-relative world pos, w = influence radius (m)
   vec4 uCityLightCol[16];    // rgb = linear HDR color, w = intensity * nightStrength * edgeFade
@@ -418,7 +418,7 @@ float evalOrbitalCloudCover(vec3 up, float timeSec) {
 /// - PROSPECT/LOPEX leaf transmission spectrum & multi-bounce colored AO (Jimenez 2016)
 /// - Ghost-of-Tsushima flowing downwind meadow gust fronts (`evalWindGust`)
 /// - Real-time drifting cumulus cloud shadow projection (`evalCloudShadow`) synced 1:1 with `clouds_fs`!
-const NATURE_COMMON_GLSL: &str = r#"
+pub const NATURE_COMMON_GLSL: &str = r#"
 const vec3 kLeafTransmission = vec3(1.30, 1.20, 0.05);
 const vec3 kFoliageAlbedo = vec3(0.16, 0.235, 0.04);
 

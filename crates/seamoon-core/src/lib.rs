@@ -55,6 +55,8 @@ pub mod skyway;
 pub mod structures;
 pub mod vehicle;
 pub mod person;
+pub mod figure;
+pub mod skin;
 pub mod hop;
 pub mod rural;
 pub mod walker;
