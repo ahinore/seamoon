@@ -45,6 +45,7 @@ interface Item {
 /** Camera distances offered in the menu, relative to the usual one. */
 const ZOOMS: [string, number][] = [['近い', 0.7], ['標準', 1], ['遠い', 1.7], ['とても遠い', 3]];
 const ZOOM_KEY = 'seamoon.camera';
+const MARKERS_KEY = 'seamoon-markers';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] => {
@@ -93,6 +94,8 @@ export class Ui {
   private readonly places = new Map<number, Row & { world: World }>();
   private readonly ruins = new Map<number, Row & { found: boolean }>();
   private world: World = 'earth';
+  /** Whether stations, lunar cities and ruins are pointed out in the view. */
+  markers = new URLSearchParams(location.search).get('markers') === '1';
   private open: 'menu' | 'towns' | 'lift' | null = null;
   /** Kind of town or place to show, or all. */
   private group = '';
@@ -118,6 +121,9 @@ export class Ui {
     try {
       host.engine.restore_ruins(localStorage.getItem(RUINS_KEY) ?? '');
     } catch { /* nothing found yet */ }
+    try {
+      if (localStorage.getItem(MARKERS_KEY) === '1') this.markers = true;
+    } catch { /* they stay hidden */ }
     document.body.classList.toggle('show-pad', this.pad);
     this.buildMenu();
     for (const b of document.querySelectorAll<HTMLButtonElement>('#modes button')) {
@@ -270,6 +276,12 @@ export class Ui {
         { label: '画質', key: 'V', code: 'KeyV', cycle: () => h.setQuality((h.quality() + 1) % 3), choices: ['軽い', '標準', '高い'].map((label, i) => ({
           label, on: () => h.quality() === i, run: () => h.setQuality(i),
         })) },
+        { label: '施設・遺跡のマーカー', choices: onOff(() => this.markers, () => {
+          this.markers = !this.markers;
+          try {
+            localStorage.setItem(MARKERS_KEY, this.markers ? '1' : '0');
+          } catch { /* for this visit only */ }
+        }) },
         { label: '画面の操作ボタン', choices: onOff(() => this.pad, () => {
           this.pad = !this.pad;
           document.body.classList.toggle('show-pad', this.pad);

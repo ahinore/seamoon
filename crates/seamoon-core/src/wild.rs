@@ -483,7 +483,9 @@ fn beds(out: &mut Patch, land: &dyn Land, east: DVec3, north: DVec3) {
             let k = R_EARTH / 17.0;
             let bar = 0.5 + 0.9 * crate::noise::grad_fbm3(d.x * k, d.y * k, d.z * k, SEED + 5_411, 2, 0.0, 0.0);
             // Thinner towards the meadow, but none out in the stream
-            if bar < 0.36 + 0.10 * r(8) || g < 0.22 + 0.45 * r(2) || crate::rivers::running(d) || land.built(d) {
+            // Round the bars lie smaller ones by themselves, so that these do not end like a carpet
+            let rim = bar < 0.36 + 0.10 * r(8);
+            if rim && (bar < 0.22 || r(9) < 0.35 + 3.0 * (0.36 - bar).max(0.0)) || g < 0.22 + 0.45 * r(2) || crate::rivers::running(d) || land.built(d) {
                 continue;
             }
             let mut high = |i: usize, j: usize| *known.entry((i, j)).or_insert_with(|| drawn_height(sample(key, i as f64, j as f64, n as f64)));
@@ -501,7 +503,7 @@ fn beds(out: &mut Patch, land: &dyn Land, east: DVec3, north: DVec3) {
             if grad[0].hypot(grad[1]) > 0.7 {
                 continue;
             }
-            let size = 1.55 + 1.5 * ((bar - 0.36) * 1.5).clamp(0.0, 1.0) * (0.4 + 0.6 * r(3));
+            let size = if rim { 0.65 + 0.65 * r(3) } else { 1.55 + 1.5 * ((bar - 0.36) * 1.5).clamp(0.0, 1.0) * (0.4 + 0.6 * r(3)) };
             push(out, Flora::Shingle, d, h - 0.012 * size, size, r(4) * 6.3, hue(&[[1.0, 1.0, 1.0], [1.06, 1.0, 0.92], [0.94, 0.98, 1.02]], r(5), 0.3 + 0.4 * r(6)), r(7), grad, east, north);
         }
     }

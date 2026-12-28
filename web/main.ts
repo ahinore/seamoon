@@ -374,6 +374,10 @@ async function boot() {
   let markerTick = 0;
   const ruinEl = document.getElementById('ruin-marker')!;
   function updateMarker() {
+    if (!ui.markers) {
+      markerEl.style.display = ruinEl.style.display = 'none';
+      return;
+    }
     if (markerTick++ % 30 === 0) markerName = engine.nearest_structure_label();
     const [rx, ry, rd, seen] = engine.ruin_marker(canvas.width / canvas.height);
     ruinEl.style.display = seen > 0 ? 'block' : 'none';

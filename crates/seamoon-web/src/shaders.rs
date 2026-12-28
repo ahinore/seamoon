@@ -1120,9 +1120,10 @@ vec2 groundCells(vec2 p) {
 // it faces, level parts of a direction of length 1. They are solid: the eye's ray is followed into half-buried ellipsoids, so
 // they hide each other and shift as one walks. `many`: the share of places that have one, `v` and `l`: towards the eye and
 // the sun (the last number upwards), `dark`: how much of the sun they keep from the ground here
-// `edge`: broken pieces with flat faces and corners
-vec4 cobbles(vec2 p, float many, bool edge, vec3 v, vec3 l, out float dark) {
+// `edge`: broken pieces with flat faces and corners, `at`: where the eye meets the stone
+vec4 cobbles(vec2 p, float many, bool edge, vec3 v, vec3 l, out float dark, out vec3 at) {
   dark = 0.0;
+  at = vec3(p, 0.0);
   vec2 c = floor(p), f = p - c;
   vec4 best = vec4(0.0);
   float top = -1.0;
@@ -1137,13 +1138,13 @@ vec4 cobbles(vec2 p, float many, bool edge, vec3 v, vec3 l, out float dark) {
     if (s > many) continue;
     float a = j.z * 6.2831853, r = 0.30 + 0.38 * fract(j.y * 91.7 + j.z);
     vec2 d = o + 0.1 + 0.8 * j.xy - f;
-    float slim = 1.15 + 0.6 * j.x, ca = cos(a), sa = sin(a);
+    float slim = edge ? 1.15 + 0.6 * j.x : 1.05 + 0.42 * j.x, ca = cos(a), sa = sin(a);
     vec2 e = vec2(d.x * ca + d.y * sa, (d.y * ca - d.x * sa) * slim) / r;
     float h = 0.0;
     vec2 lean = vec2(0.0);
     if (!edge) {
       // In a space where the stone is a ball of radius 1 whose middle lies a little above the ground
-      float c0 = r * (0.42 + 0.22 * j.y);
+      float c0 = r * (0.52 + 0.28 * j.y);
       vec3 o3 = vec3(-e, -0.22);
       vec3 w = vec3(vec2(v.x * ca + v.y * sa, (v.y * ca - v.x * sa) * slim) / r, v.z / c0);
       float A = dot(w, w), B = dot(o3, w), C = dot(o3, o3) - 1.0, D = B * B - A * C;
@@ -1154,6 +1155,7 @@ vec4 cobbles(vec2 p, float many, bool edge, vec3 v, vec3 l, out float dark) {
       float way = (sqrt(D) - B) / A;
       if (way <= 0.0 || way <= top) continue;
       top = way;
+      at = vec3(p + v.xy * way, v.z * way);
       vec3 n = o3 + w * way;
       n = normalize(vec3(n.xy * vec2(1.0, slim) / r, n.z / c0));
       best = vec4(max(way * v.z, 0.01 * r) + 0.02, fract(j.y * 31.7 + j.x), n.x * ca - n.y * sa, n.x * sa + n.y * ca);
@@ -1180,21 +1182,37 @@ vec4 gravel(vec2 p, float many, float drift, float fine, float px, vec3 v, vec3 
   float sunny = smoothstep(0.03, 0.20, l.z);
   int layers = px < 0.42 && many > 0.0 ? 3 : 0;
   for (int i = 0; i < layers; i++) {
-    float size = i == 0 ? 15.0 : i == 1 ? 6.1 : 1.9;
+    float size = i == 0 ? 15.0 : i == 1 ? 6.6 : broken ? 1.9 : 3.3;
     float seen = 1.0 - smoothstep(0.25, 0.8, px * size);
     if (seen <= 0.0) continue;
     float share = i == 0 ? 0.85 : i == 1 ? 0.15 + 0.85 * smoothstep(0.38, 0.62, drift) : 0.06 + 0.45 * smoothstep(0.52, 0.72, drift);
     float dark;
-    vec4 s = cobbles(p * size + float(i) * 7.3 + 0.18 * sin(p.yx * size * 0.7), share * many, broken, v, l, dark);
+    vec3 at;
+    vec4 s = cobbles(p * size + float(i) * 7.3 + 0.18 * sin(p.yx * size * 0.7), share * many, broken, v, l, dark, at);
     all *= vec4(vec3(1.0), 1.0 - 0.50 * dark * seen * sunny);
     if (s.x <= 0.0) continue;
-    vec3 stone = s.y < 0.45 ? vec3(0.255, 0.245, 0.225) : s.y < 0.70 ? vec3(0.360, 0.310, 0.235) : s.y < 0.88 ? vec3(0.150, 0.155, 0.155) : s.y < 0.96 ? vec3(0.300, 0.205, 0.150) : vec3(0.520, 0.500, 0.460);
-    stone = mix(stone, look.rgb * (0.55 + 0.9 * fract(s.y * 7.3)), look.a);
-    stone *= (0.80 + 0.35 * fract(s.y * 37.0)) * (0.88 + 0.24 * fine);
     // Lit as something round, against level ground which the light after this is meant for
     vec3 n = vec3(s.zw, sqrt(max(1.0 - dot(s.zw, s.zw), 0.0)));
+    // Uneven and speckled, of the same colours as the solid ones of `splat_things::shingle` that lie among them
+    float t = 0.5;
+    float close = broken ? 0.0 : 1.0 - smoothstep(0.03, 0.16, px * size);
+    if (close > 0.0) {
+      vec3 q = at * 3.1 + s.y * 91.0;
+      vec4 a = pNoise3Grad(q, 4096.0), b = pNoise3Grad(q * 4.3 + 3.7, 16384.0);
+      t += (0.75 * (a.x - 0.5) + 0.70 * (b.x - 0.5)) * close;
+      vec3 g = (a.yzw * 0.30 + b.yzw * 0.26) * close;
+      n = normalize(n - (g - n * dot(g, n)));
+    }
+    vec3 stone = s.y < 0.42 ? mix(vec3(0.185, 0.180, 0.170), vec3(0.385, 0.375, 0.350), t) : s.y < 0.68 ? mix(vec3(0.235, 0.195, 0.145), vec3(0.450, 0.390, 0.300), t)
+      : s.y < 0.86 ? mix(vec3(0.085, 0.088, 0.092), vec3(0.200, 0.205, 0.210), t) : s.y < 0.94 ? mix(vec3(0.200, 0.115, 0.080), vec3(0.400, 0.255, 0.185), t) : mix(vec3(0.430, 0.415, 0.385), vec3(0.680, 0.665, 0.625), t);
+    stone = mix(stone, look.rgb * (0.55 + 0.9 * fract(s.y * 7.3)), look.a);
+    stone *= (0.80 + 0.35 * fract(s.y * 37.0)) * (0.88 + 0.24 * fine);
     if (broken) stone *= 1.0 + dot(s.zw, l.xy) * 0.55;
-    else stone *= mix(0.45 + 0.60 * n.z, (max(dot(n, l), 0.0) + 0.22 * (0.4 + 0.6 * n.z)) / (max(l.z, 0.12) + 0.22), 0.8 * sunny);
+    else {
+      // The eye meets them higher up than it would, see `cobbles`: they face it a little more. Their dark side has only the blue of the sky
+      n = normalize(vec3(n.xy + v.xy * 0.45 * (1.0 - v.z), n.z));
+      stone *= mix(vec3(0.45 + 0.60 * n.z), (max(dot(n, l), 0.0) + vec3(0.09, 0.125, 0.18) * (0.4 + 0.6 * n.z)) / (max(l.z, 0.12) + 0.13), (look.a > 0.001 ? 0.50 : 0.95) * sunny);
+    }
     if (i == 2) stone = mix(stone, vec3(0.105, 0.120, 0.050), mossy * smoothstep(0.45, 0.65, fine));
     // Dark round its foot, where it lies on the others
     stone *= mix(0.45, 1.0, smoothstep(0.0, 0.13, s.x));
@@ -1337,6 +1355,8 @@ void main() {
   float wetBed = mix(smoothstep(0.34, 0.56, rEdge), smoothstep(0.015, 0.075, nearWater.w), patchW);
   float bedW = elev > -4.0 && wetBed > 0.005 ? w025 * (1.0 - smoothstep(1.5, 4.0, deep)) : 0.0;
   float banked = smoothstep(0.16, 0.21, rEdge);
+  // Bars of stones that the river has left, and all of its bed
+  float gritty = max(0.62 + 0.38 * smoothstep(0.38, 0.54, n16.x * 0.8 + n4.x * 0.2), wetBed);
   float strand = elev < 14.0 ? smoothstep(0.47, 0.60, n64.x * 0.62 + n4.x * 0.38 + 0.10 * smoothstep(2.6, 0.7, elev)) * w4 : 0.0;
   // Gravel beside rivers, torn at its edge, with tongues of green in it
   float bankW = elev > 0.3 && vFeature.y < 0.0 ? smoothstep(0.24, 0.50, -vFeature.y * featDistW + (n16.x - 0.5) * 0.55 * w16 + (n4.x - 0.5) * 0.35 * w4) : 0.0;
@@ -1369,8 +1389,8 @@ void main() {
     fine = askew(ASKEW_A, stoneP, 4096.0).x;
   }
   if (w4 > 0.05 && pxM < 0.42 && elev > -4.0 && max(max(bedW, banked), max(strand, strewn)) > 0.01) {
-    stones = gravel(vec2(dot(stoneP, east), dot(stoneP, north)), max(max(banked, smoothstep(0.0, 0.7, strand)), strewn), drift, fine, pxM,
-      vec3(dot(V, east), dot(V, north), dot(V, up)), vec3(dot(sunDir, east), dot(sunDir, north), dot(sunDir, up)), 0.45 * banked, look * step(max(max(bedW, banked), strand), 0.01));
+    stones = gravel(vec2(dot(stoneP, east), dot(stoneP, north)), max(max(banked * gritty, smoothstep(0.0, 0.7, strand)), strewn), drift, fine, pxM,
+      vec3(dot(V, east), dot(V, north), dot(V, up)), vec3(dot(sunDir, east), dot(sunDir, north), dot(sunDir, up)), 0.12 * banked, look * step(max(max(bedW, banked), strand), 0.01));
   }
 #endif
 
@@ -1860,14 +1880,17 @@ void main() {
       float bankW = smoothstep(0.16, 0.36, rEdge) * (1.0 - smoothstep(0.36, 0.58, rEdge) * (1.0 - patchW));
       vec3 wetBank = mix(vec3(0.24, 0.21, 0.15), vec3(0.12, 0.11, 0.08), smoothstep(2.0, 16.0, elev));
       vec3 bankC = wetBank * (1.0 + (n1.x - 0.5) * 0.28 * w1);
-      if (bankW > 0.05 && w4 > 0.05) {
-        // Gravel that the river has left, darker where it is wet
-        float gritty = smoothstep(0.40, 0.56, n16.x) * w4;
-        bankC = mix(bankC, (bankC * 1.25 * stones.w + stones.rgb) * mix(1.0, 0.70, smoothstep(0.28, 0.40, rEdge)), gritty);
-        normalGain *= 1.0 - 0.6 * bankW * gritty;
+      float bars = gritty * w4 * smoothstep(0.16, 0.22, rEdge);
+      // Sand and grit between the stones that the river has left
+      bankC = mix(bankC, vec3(0.215, 0.185, 0.140) * (0.75 + 0.30 * n1.x + 0.20 * n025.x), 0.75 * bars);
+      albedo = mix(albedo, bankC, max(bankW * 0.82, 0.9 * bars * (1.0 - smoothstep(0.36, 0.58, rEdge) * (1.0 - patchW))));
+      rough = mix(rough, mix(0.34, 0.80, bars * (1.0 - smoothstep(0.28, 0.40, rEdge))), bankW);
+      if (bars > 0.0) {
+        // The stones are whole up to the edge: fewer of them there, but none half seen through. Darker where it is wet
+        float whole = w4 * smoothstep(0.0, 0.03, bankW);
+        albedo = mix(albedo, (albedo * stones.w + stones.rgb) * mix(1.0, 0.70, smoothstep(0.28, 0.40, rEdge)), whole);
+        normalGain *= 1.0 - 0.6 * bankW * bars;
       }
-      albedo = mix(albedo, bankC, bankW * 0.82);
-      rough = mix(rough, 0.34, bankW);
     }
   }
 

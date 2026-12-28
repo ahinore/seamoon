@@ -159,6 +159,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=buggy` | Start in Surface Buggy mode |
 | `?mode=ship` / `?mode=sub` / `?mode=space` | Start in the ship, submarine or spaceship (for the first two give `lat` / `lon` near the sea) |
 | `?mode=walk` | Start on foot (in the air you fall and land) |
+| `?markers=1` | Start with markers over stations, lunar cities and ruins (hidden by default; also in the menu under 見え方 → 施設・遺跡のマーカー, which is remembered) |
 | `?details=1` | Start with detailed numbers shown |
 | `?quality=high` | Open with this picture quality (`low`, `standard` or `high`) |
 | `?grass=near` | Draw grass close by only (to make high quality with `?gpu=1` lighter) |
