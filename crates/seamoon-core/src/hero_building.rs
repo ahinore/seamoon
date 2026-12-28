@@ -601,6 +601,41 @@ impl MeshBuilder {
         }
     }
 
+    /// A piece of furniture. Undersides are hardly ever seen, except above `y`.
+    fn add_brick(&mut self, q: &crate::interior::Brick, y: f64) {
+        let Some(s) = crate::room_shapes::solid(q) else {
+            let from = self.opaque_verts.len();
+            let m = q.mat;
+            self.add_box_faces(q.a[0], q.a[1], q.a[2], q.b[0], q.b[1], q.b[2], [m, m, m, if q.a[1] > y { m } else { -1.0 }, m, m], 0.84, 0.98);
+            if m == 17.0 {
+                self.opaque_verts[from..].chunks_exact_mut(HERO_VERTEX_STRIDE).for_each(|v| v[6] = 17.05);
+            }
+            if m == 9.0 {
+                self.opaque_verts[from..].chunks_exact_mut(HERO_VERTEX_STRIDE).for_each(|v| v[6] = crate::room_shapes::JOINERY);
+            }
+            if matches!(m as i32, 12 | 15 | 24) {
+                for v in self.opaque_verts[from..].chunks_exact_mut(HERO_VERTEX_STRIDE) {
+                    v[6] = crate::room_shapes::told(q, v[9] as f64);
+                }
+            }
+            return;
+        };
+        let base = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
+        let tall = (q.b[1] - q.a[1]).max(1e-3);
+        let mat = if q.mat == 9.0 { crate::room_shapes::JOINERY } else if q.mat == 8.0 { 8.05 } else if q.mat == 16.0 { 16.05 } else { q.mat };
+        for (p, n) in &s.verts {
+            let (w, m) = (self.to_world(p[0], p[1], p[2]), self.norm_to_world(n[0], n[1], n[2]));
+            let a = n.map(f64::abs);
+            let k = if a[1] >= a[0] && a[1] >= a[2] { 1 } else if a[0] >= a[2] { 0 } else { 2 };
+            let axis = (k * 2) as f32 + if n[k] < 0.0 { 1.0 } else { 0.0 };
+            let ao = 0.80 + 0.18 * ((p[1] - q.a[1]) / tall).clamp(0.0, 1.0);
+            self.opaque_verts.extend_from_slice(&[
+                w[0], w[1], w[2], m[0], m[1], m[2], mat, ao as f32, p[0] as f32, p[1] as f32, p[2] as f32, 0.0, 0.0, 0.0, self.seed, self.style_zone, axis,
+            ]);
+        }
+        self.opaque_indices.extend(s.tris.iter().flatten().map(|i| base + i));
+    }
+
     /// Glass on all four sides. The shader puts rooms behind it, so it is told where they are: the storey goes where
     /// other faces have their shade, and the width of the bays into the fraction of the axis.
     #[allow(clippy::too_many_arguments)]
@@ -1245,8 +1280,7 @@ pub fn build_hero_building_mesh(
     // 4. ZONE-THEMED 3D INTERIOR FURNITURE & ARCHITECTURE DETAILS!
     // =========================================================================
     for q in &plan.bricks {
-        // Undersides are hardly ever seen
-        b.add_box_faces(q.a[0], q.a[1], q.a[2], q.b[0], q.b[1], q.b[2], [q.mat, q.mat, q.mat, if q.a[1] > spec.floor_y + 1.2 { q.mat } else { -1.0 }, q.mat, q.mat], 0.84, 0.98);
+        b.add_brick(q, spec.floor_y + 1.2);
     }
     if zone == 3 {
         // Overhead steel truss beams
@@ -1497,7 +1531,7 @@ pub fn build_storey_mesh(bldg_abs: DVec3, width: f64, height: f64, rot_y: f64, s
         b.add_box(if z < t.front + 0.4 { -0.8 } else { -lw }, s.top - 0.05, z - 0.22, lw, s.top, z + 0.22, 31.0, 1.0, 1.0);
     }
     for q in &plan.bricks {
-        b.add_box_faces(q.a[0], q.a[1], q.a[2], q.b[0], q.b[1], q.b[2], [q.mat, q.mat, q.mat, if q.a[1] > s.y + 1.2 { q.mat } else { -1.0 }, q.mat, q.mat], 0.84, 0.98);
+        b.add_brick(q, s.y + 1.2);
     }
     Some(b.done())
 }

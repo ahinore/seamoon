@@ -137,7 +137,7 @@ const GAME: f32 = 30.0;
 
 /// Half the width of the lane kept free.
 const LANE: f64 = 0.85;
-const MAX_BRICKS: usize = 560;
+const MAX_BRICKS: usize = 900;
 
 /// Colour and material of a brick in the shader of the space stations, which knows less of them.
 pub fn paint(m: f32, n: usize) -> ([f32; 3], f32) {
@@ -388,11 +388,27 @@ impl Planner {
     }
 
     fn chair(&mut self, f: &Frame, u: f64, v: f64, back: (f64, f64), mat: f32) {
-        self.brick(f, (u - 0.22, u + 0.22), (0.40, 0.47), (v - 0.22, v + 0.22), mat);
         let (bu, bv) = (u + back.0 * 0.22, v + back.1 * 0.22);
-        let (hu, hv) = (0.03 + 0.19 * back.1.abs(), 0.03 + 0.19 * back.0.abs());
-        self.brick(f, (bu - hu, bu + hu), (0.47, 0.92), (bv - hv, bv + hv), mat);
-        self.brick(f, (u - 0.04, u + 0.04), (0.0, 0.40), (v - 0.04, v + 0.04), BLACK);
+        let (hu, hv) = (0.028 + 0.18 * back.1.abs(), 0.028 + 0.18 * back.0.abs());
+        if mat == BLACK {
+            // On castors, with a gap under the back
+            self.brick(f, (u - 0.23, u + 0.23), (0.41, 0.48), (v - 0.23, v + 0.23), FABRIC);
+            self.brick(f, (bu - hu, bu + hu), (0.58, 1.00), (bv - hv, bv + hv), FABRIC);
+            let (su, sv) = (0.02 + 0.02 * back.1.abs(), 0.02 + 0.02 * back.0.abs());
+            self.brick(f, (bu - su, bu + su), (0.44, 0.60), (bv - sv, bv + sv), BLACK);
+            self.brick(f, (u - 0.03, u + 0.03), (0.06, 0.41), (v - 0.03, v + 0.03), STEEL);
+            self.brick(f, (u - 0.26, u + 0.26), (0.03, 0.07), (v - 0.02, v + 0.02), BLACK);
+            self.brick(f, (u - 0.02, u + 0.02), (0.03, 0.07), (v - 0.26, v + 0.26), BLACK);
+            return;
+        }
+        self.brick(f, (u - 0.22, u + 0.22), (0.42, 0.47), (v - 0.22, v + 0.22), mat);
+        self.brick(f, (bu - hu, bu + hu), (0.66, 0.90), (bv - hv, bv + hv), mat);
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            // The legs at the back go on to hold it
+            let top = if a * back.0 + b * back.1 > 0.5 { 0.88 } else { 0.42 };
+            let (x, z) = (u + 0.19 * a, v + 0.19 * b);
+            self.brick(f, (x - 0.017, x + 0.017), (0.0, top), (z - 0.017, z + 0.017), if mat == OAK { STEEL } else { OAK });
+        }
     }
 
     fn desk(&mut self, f: Frame) -> bool {
@@ -406,7 +422,12 @@ impl Planner {
         self.brick(&f, (-0.31, 0.31), (0.86, 1.22), (-0.22, -0.18), BLACK);
         self.brick(&f, (-0.29, 0.29), (0.88, 1.20), (-0.18, -0.175), SCREEN);
         self.brick(&f, (-0.05, 0.05), (0.75, 0.86), (-0.22, -0.16), BLACK);
-        self.brick(&f, (-0.22, 0.22), (0.75, 0.77), (0.08, 0.24), WHITE);
+        self.brick(&f, (-0.22, 0.22), (0.75, 0.77), (0.08, 0.22), BLACK);
+        self.brick(&f, (0.28, 0.34), (0.75, 0.78), (0.11, 0.20), BLACK);
+        self.brick(&f, (-0.52, -0.44), (0.75, 0.85), (-0.06, 0.02), WHITE);
+        self.brick(&f, (-0.62, -0.41), (0.75, 0.754), (0.06, 0.34), WHITE);
+        self.brick(&f, (0.40, 0.71), (0.46, 0.468), (0.34, 0.352), STEEL);
+        self.brick(&f, (0.40, 0.71), (0.22, 0.228), (0.34, 0.352), STEEL);
         self.brick(&f, (0.45, 0.66), (0.75, 0.80), (-0.10, 0.18), BOOKS);
         self.chair(&f, 0.0, 0.70, (0.0, 1.0), BLACK);
         self.spot(&f, 0.0, 0.66, (0.0, -1.0), (0.0, 1.32), Act::Type, true);
@@ -490,13 +511,22 @@ impl Planner {
             return false;
         }
         self.brick(&f, (-w, w), (0.70, 0.75), (-0.42, 0.42), OAK);
-        self.brick(&f, (-0.05, 0.05), (0.0, 0.70), (-0.05, 0.05), BLACK);
+        if big {
+            for (u, v) in [(-w + 0.07, -0.34), (w - 0.07, -0.34), (-w + 0.07, 0.34), (w - 0.07, 0.34)] {
+                self.brick(&f, (u - 0.03, u + 0.03), (0.0, 0.70), (v - 0.03, v + 0.03), OAK);
+            }
+        } else {
+            self.brick(&f, (-0.03, 0.03), (0.03, 0.70), (-0.03, 0.03), STEEL);
+            self.brick(&f, (-0.22, 0.22), (0.0, 0.03), (-0.22, 0.22), BLACK);
+        }
+        self.brick(&f, (-0.03, 0.03), (0.75, 0.84), (-0.03, 0.03), GOODS);
         let n = if big { 2 } else { 1 };
         for i in 0..n {
             let u = if big { -0.42 + 0.84 * i as f64 } else { 0.0 };
             for s in [-1.0, 1.0] {
                 self.brick(&f, (u - 0.12, u + 0.12), (0.75, 0.775), (0.24 * s - 0.11, 0.24 * s + 0.11), WHITE);
                 self.brick(&f, (u - 0.07, u + 0.07), (0.775, 0.81), (0.24 * s - 0.07, 0.24 * s + 0.07), FRUIT);
+                self.brick(&f, (u + 0.16 * s - 0.03, u + 0.16 * s + 0.03), (0.75, 0.86), (0.16 * s - 0.03, 0.16 * s + 0.03), WHITE);
                 self.chair(&f, u, 0.74 * s, (0.0, s), FABRIC);
                 self.spot(&f, u, 0.70 * s, (0.0, -s), (u, 1.28 * s), Act::Eat, false);
             }
@@ -509,7 +539,21 @@ impl Planner {
         if !self.claim(&f, (-hw, hw), (-0.32, 0.32), 2.0) {
             return false;
         }
-        self.brick(&f, (-hw, hw - 0.72), (0.0, 0.88), (-0.32, 0.28), WHITE);
+        self.brick(&f, (-hw, hw - 0.72), (0.08, 0.88), (-0.32, 0.26), WHITE);
+        self.brick(&f, (-hw, hw - 0.72), (0.0, 0.08), (-0.32, 0.22), BLACK);
+        let doors = ((w - 0.72) / 0.55).round().max(1.0) as usize;
+        for i in 0..doors {
+            let (a, d) = (-hw + (w - 0.72) * i as f64 / doors as f64, (w - 0.72) / doors as f64);
+            self.brick(&f, (a + 0.006, a + d - 0.006), (0.10, 0.70), (0.26, 0.28), WHITE);
+            self.brick(&f, (a + 0.006, a + d - 0.006), (0.712, 0.86), (0.26, 0.28), WHITE);
+            self.brick(&f, (a + d * 0.3, a + d * 0.7), (0.65, 0.665), (0.28, 0.30), STEEL);
+        }
+        // Sink and tap
+        let su = hw - 1.05;
+        self.brick(&f, (su - 0.22, su + 0.22), (0.93, 0.936), (-0.18, 0.18), STEEL);
+        self.brick(&f, (su - 0.015, su + 0.015), (0.93, 1.20), (-0.25, -0.22), STEEL);
+        self.brick(&f, (su - 0.015, su + 0.015), (1.17, 1.20), (-0.25, -0.02), STEEL);
+        self.brick(&f, (hw - 0.70, hw), (1.28, 1.29), (0.318, 0.322), BLACK);
         self.brick(&f, (-hw, hw - 0.72), (0.88, 0.93), (-0.32, 0.32), MARBLE);
         self.brick(&f, (hw - 0.70, hw), (0.0, 1.90), (-0.32, 0.32), STEEL);
         self.brick(&f, (hw - 0.68, hw - 0.64), (0.8, 1.3), (0.32, 0.35), BLACK);
@@ -529,15 +573,23 @@ impl Planner {
         if !self.claim(&f, (-hw, hw), (-0.42, 0.10), 0.85) {
             return false;
         }
-        self.brick(&f, (-hw, hw), (0.10, 0.42), (-0.40, 0.42), FABRIC);
-        self.brick(&f, (-hw, hw), (0.42, 0.86), (-0.42, -0.20), FABRIC);
+        self.brick(&f, (-hw + 0.02, hw - 0.02), (0.10, 0.28), (-0.40, 0.40), FABRIC);
+        self.brick(&f, (-hw, hw), (0.12, 0.74), (-0.42, -0.27), FABRIC);
         for u in [-hw, hw - 0.16] {
             self.brick(&f, (u, u + 0.16), (0.10, 0.60), (-0.40, 0.42), FABRIC);
+            for v in [-0.36, 0.33] {
+                self.brick(&f, (u + 0.06, u + 0.10), (0.0, 0.10), (v, v + 0.04), BLACK);
+            }
         }
         let n = ((w - 0.3) / 0.75) as usize;
         for i in 0..n {
             let u = (hw - 0.16) * (2.0 * (i as f64 + 0.5) / n as f64 - 1.0);
-            self.brick(&f, (u - 0.18, u + 0.18), (0.44, 0.76), (-0.20, -0.10), CLOTHES);
+            let half = (hw - 0.16) / n as f64 - 0.004;
+            self.brick(&f, (u - half, u + half), (0.27, 0.43), (-0.27, 0.41), FABRIC);
+            self.brick(&f, (u - half, u + half), (0.42, 0.86), (-0.32, -0.14), FABRIC);
+            if i % 2 == 0 {
+                self.brick(&f, (u - 0.18, u + 0.18), (0.43, 0.75), (-0.15, -0.03), CLOTHES);
+            }
             self.spot(&f, u, 0.12, (0.0, 1.0), (u, 0.66), Act::Rest, false);
         }
         true
@@ -1281,8 +1333,19 @@ impl Planner {
     /// Doors to the storeys above and the back rooms, open on a dark lobby.
     fn lift_doors(&mut self, z: f64, y: f64, metal: bool) {
         let f = Frame { x: 0.0, z, y, q: 0 };
-        self.brick(&f, (-0.60, 0.60), (0.0, 2.15), (0.0, 0.02), BLACK);
+        self.brick(&f, (-0.60, 0.60), (0.0, 2.15), (0.0, 0.015), BLACK);
         let m = if metal { STEEL } else { OAK };
+        if metal {
+            for (a, b) in [(-0.60, -0.004), (0.004, 0.60)] {
+                self.brick(&f, (a, b), (0.01, 2.14), (0.0, 0.03), STEEL);
+            }
+        } else {
+            self.brick(&f, (-0.595, 0.595), (0.01, 2.14), (0.0, 0.03), OAK);
+            for y in [(0.18, 0.92), (1.08, 1.98)] {
+                self.brick(&f, (-0.42, 0.42), y, (0.0, 0.042), OAK);
+            }
+            self.brick(&f, (0.47, 0.51), (0.94, 1.06), (0.03, 0.075), STEEL);
+        }
         for u in [-0.72, 0.60] {
             self.brick(&f, (u, u + 0.12), (0.0, 2.27), (0.0, 0.08), m);
         }
@@ -1300,10 +1363,9 @@ impl Planner {
     fn pot(&mut self, x: f64, z: f64, y: f64) {
         let f = Frame { x, z, y, q: 0 };
         if self.claim(&f, (-0.25, 0.25), (-0.25, 0.25), 1.4) {
-            self.brick(&f, (-0.20, 0.20), (0.0, 0.42), (-0.20, 0.20), CARDBOARD);
-            self.brick(&f, (-0.03, 0.03), (0.42, 0.80), (-0.03, 0.03), OAK);
-            self.brick(&f, (-0.25, 0.25), (0.70, 1.15), (-0.25, 0.25), LEAF);
-            self.brick(&f, (-0.17, 0.17), (1.15, 1.42), (-0.17, 0.17), LEAF);
+            self.brick(&f, (-0.20, 0.20), (0.0, 0.42), (-0.20, 0.20), WHITE);
+            self.brick(&f, (-0.17, 0.17), (0.415, 0.425), (-0.17, 0.17), BLACK);
+            self.brick(&f, (-0.25, 0.25), (0.40, 1.52), (-0.25, 0.25), LEAF);
         }
     }
 
@@ -1575,7 +1637,7 @@ mod tests {
                 let spec = EnterableSpec::from_dims(width, height, zone, arch);
                 let r = Interior::plan(&spec, height, zone, arch, (i as f32 * 0.317).fract());
                 let what = format!("{:?} {width:.1} x {height:.1}", r.facility);
-                assert!(r.bricks.len() > 14 && r.bricks.len() < 820, "{what}: {} bricks", r.bricks.len());
+                assert!(r.bricks.len() > 14 && r.bricks.len() < 1300, "{what}: {} bricks", r.bricks.len());
                 assert!(r.spots.len() >= 4, "{what}: {} places", r.spots.len());
                 assert!(r.facility.hours().is_none() || r.spots.iter().any(|s| s.staff), "{what}: no staff");
                 for b in &r.bricks {

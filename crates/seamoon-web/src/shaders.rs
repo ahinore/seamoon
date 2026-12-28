@@ -4649,7 +4649,7 @@ void main() {
     vec3 marble = mix(vec3(0.76, 0.74, 0.70), vec3(0.64, 0.63, 0.61), checker * 0.35 + vein * 0.25);
     albedo = mix(vec3(0.44, 0.43, 0.41), marble, grout);
     glossMask = 0.52 * grout;
-    indoorBounce = 1.0;
+/*STONE*/    indoorBounce = 1.0;
   } else if (matId == 9) {
     // Hero Interior: Warm oak hardwood floor planks, staircases, reception desks & timber doors!
     vec2 pUv = vec2(surfUv.x * 4.2, surfUv.y * 0.65);
@@ -4663,6 +4663,7 @@ void main() {
     vec3 oak = (wt < 0.45 ? vec3(0.46, 0.30, 0.17) : wt < 0.65 ? vec3(0.27, 0.16, 0.10) : wt < 0.85 ? vec3(0.62, 0.47, 0.30) : vec3(0.42, 0.38, 0.34)) * grain * plankTone;
     albedo = mix(oak * 0.42, oak, seam);
     glossMask = 0.28 * seam;
+/*WOOD*/
     indoorBounce = 1.0;
   } else if (matId == 10) {
     if (absLn.y > 0.55) {
@@ -4692,7 +4693,7 @@ void main() {
     // Everything on the shelves and desks: patterns in the plane of the face, plain on top
     vec2 q = surfUv + vec2(vSeed * 7.0, 0.0);
     bool side = absLn.y < 0.55;
-    if (matId == 12) {
+    /*GOODS*/if (matId == 12) {
       // Packets, tins and bottles
       float shelf = floor(vLocal.y / 0.36);
       float w = 0.09 + 0.07 * bHash(vec2(floor(q.x / 1.3), shelf));
@@ -4792,7 +4793,7 @@ void main() {
     } else if (matId == 29) {
       // Floors: planks, stone tiles, chequers, carpet squares or straw mats
       float fk = fract(vSeed * 29.3 + 0.07);
-      if (fk < 0.26) {
+/*MATS*/      if (fk < 0.26) {
         float id = floor(q.x * 6.0);
         float along = q.y * 0.7 + bHash(vec2(id, 1.0)) * 3.0;
         vec3 w = mix(vec3(0.50, 0.35, 0.21), vec3(0.24, 0.16, 0.11), step(0.13, fk));
@@ -4848,7 +4849,7 @@ void main() {
     vec3 dye = 0.5 + 0.5 * cos(6.2832 * (fract(vSeed * 43.1) + vec3(0.0, 0.30, 0.58)));
     furnCol = mix(furnCol, dye * 0.42 + 0.03, 0.75);
     albedo = furnCol * (0.94 + 0.12 * bVal2(surfUv * 5.0));
-    indoorBounce = 1.0;
+/*CLOTH*/    indoorBounce = 1.0;
   }
 
 /*WALL*/
@@ -4894,7 +4895,7 @@ void main() {
   vec3 cityDirect = (uFarMode < 0.5 && camDist < 240.0)
     ? evalCityLights(vWorld, N, V, mix(0.84, 0.24, max(glassMask, glossMask)), albedo)
     : vec3(0.0);
-  float lowFloorBounce = (1.0 - smoothstep(2.0, 22.0, vLocal.y)) * (1.0 - indoorBounce) * nightCity;
+/*WALLED*/  float lowFloorBounce = (1.0 - smoothstep(2.0, 22.0, vLocal.y)) * (1.0 - indoorBounce) * nightCity;
   vec3 streetGlow = albedo * vec3(0.34, 0.22, 0.10) * lowFloorBounce * (zone == 0 ? 0.65 : 0.36);
   if (style == 6) {
     // Coloured sky-glow from the neon canyon instead of sodium-orange bounce
@@ -4908,6 +4909,12 @@ void main() {
         .replace("/*PICTURE*/", if town_shaders::real() { "{\n/*NEW*/}\nif (false) {" } else { "{" })
         .replace("/*NEW*/", town_shaders::PICTURE_GLSL)
         .replace("/*PICTURE_END*/", "}\n")
+        .replace("/*STONE*/", town_shaders::either(town_shaders::STONE_GLSL, ""))
+        .replace("/*MATS*/", town_shaders::either("      // Straw mats are for the houses of the east\n      if (fk >= 0.86 && (culture != 1 || zone == 0)) fk -= 0.60;\n      if (zone == 0 && fk > 0.46 && fk < 0.62) fk += 0.20;\n", ""))
+        .replace("/*WALLED*/", town_shaders::either("  // Walls keep the lamps of the street outside\n  cityDirect *= 1.0 - 0.90 * indoorBounce;\n", ""))
+        .replace("/*WOOD*/", town_shaders::either(town_shaders::WOOD_GLSL, ""))
+        .replace("/*CLOTH*/", town_shaders::either(town_shaders::CLOTH_GLSL, ""))
+        .replace("/*GOODS*/", town_shaders::either(town_shaders::GOODS_GLSL, ""))
         .replace("/*WALL*/", town_shaders::either(town_shaders::WALL_GLSL, ""))
         .replace("/*LIGHT*/", town_shaders::either(town_shaders::LIGHT_GLSL, ""))
     )

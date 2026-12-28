@@ -355,6 +355,14 @@ impl SeamoonEngine {
         self.renderer.scatter.parade = Some(crate::gpu_scatter::Parade { middle: self.sim.cam_abs.add(ahead.scale(dist)), up, ahead, people, beasts, seed, pose, turn });
     }
 
+    /// Stand inside the `k`-th building of those one can enter, counted from the nearest, on storey `floor`: to judge the rooms by.
+    pub fn visit(&mut self, k: usize, floor: usize) -> String {
+        let Some((p, look, what)) = self.renderer.scatter.hero_buildings.room(self.sim.cam_abs, k, floor) else { return String::new() };
+        let renderer = &self.renderer;
+        self.sim.appear_at(p, look, &|p, alt| renderer.query_earth_foothold(p, alt));
+        what
+    }
+
     /// Kind, latitude, longitude and height above the sea of the nearest of each kind of animal, and its size, to look them up.
     pub fn herds(&self) -> Vec<f64> {
         self.renderer.wild.nearest(self.sim.cam_abs).iter().flat_map(|(k, p, size)| {

@@ -638,6 +638,173 @@ pub const SLABS_GLSL: &str = r#"
       }
 "#;
 
+/// Goes into `building_fs` before the old patterns of the shelves: every packet, bottle, garment and book by itself.
+pub const GOODS_GLSL: &str = r#"
+    float toldM = vMatAo.x - float(matId);
+    bool laidOut = side && toldM > 0.05 && (matId == 12 || matId == 15 || matId == 24);
+    if (laidOut) {
+      float sort = floor(toldM * 10.0 + 0.001), t = clamp((toldM * 10.0 - sort) / 0.92, 0.0, 1.0);
+      float tall = sort < 1.5 ? 0.86 : sort < 2.5 ? 0.27 : 0.08, y = t * tall;
+      float pxM = camDist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0), one = 1.0 - smoothstep(0.012, 0.040, pxM), aa = pxM * 0.7 + 0.0008;
+      float row = floor(vLocal.y / 0.30);
+      vec3 behind = vec3(0.045, 0.043, 0.040);
+      if (matId == 12) {
+        // A kind of product fills some forty centimetres
+        float g = floor(q.x / 0.42), k = tHash(vec2(g, row)), k2 = tHash(vec2(g + 17.0, row));
+        float kind = floor(tHash(vec2(g + 3.0, row + 9.0)) * 5.0);
+        vec3 hue = 0.5 + 0.5 * cos(6.2832 * (k + vec3(0.0, 0.33, 0.67)));
+        vec3 main_ = mix(vec3(dot(hue, vec3(0.33))), hue, 0.55) * (0.28 + 0.35 * k2);
+        main_ = mix(main_, vec3(0.62, 0.59, 0.53), step(0.70, k2) * 0.85);
+        vec3 second = mix(vec3(0.70, 0.68, 0.62), 1.0 - hue, 0.35) * 0.8;
+        float w = kind < 0.5 ? 0.082 : kind < 1.5 ? 0.074 : kind < 2.5 ? 0.135 : kind < 3.5 ? 0.092 : 0.160;
+        float h = kind < 0.5 ? 0.245 : kind < 1.5 ? 0.118 : kind < 2.5 ? 0.185 + 0.05 * k : kind < 3.5 ? 0.125 : 0.200;
+        float item = floor(q.x / w), lx = (fract(q.x / w) - 0.5) * w, ly = kind > 0.5 && kind < 1.5 || kind > 2.5 && kind < 3.5 ? mod(y, h + 0.004) : y;
+        float half_ = w * 0.47;
+        if (kind < 0.5) half_ = mix(0.036, 0.013, smoothstep(0.135, 0.185, ly));
+        if (kind > 3.5) half_ *= 1.0 - 0.10 * smoothstep(0.5, 1.0, ly / h);
+        // Now and then one has been taken away
+        float there = step(0.07, tHash(vec2(item, row + 31.0)));
+        float in_ = (1.0 - smoothstep(half_ - aa, half_ + aa, abs(lx))) * (1.0 - smoothstep(h - aa, h + aa, ly)) * there;
+        float nx = clamp(lx / max(half_, 0.001), -1.0, 1.0), round_ = sqrt(max(1.0 - nx * nx, 0.0));
+        bool tube = kind < 1.5 || kind > 2.5 && kind < 3.5;
+        float shade = tube ? 0.42 + 0.62 * round_ : 0.94 - 0.10 * nx;
+        float band = step(0.30, ly / h) * step(ly / h, kind < 0.5 ? 0.52 : 0.72);
+        vec3 c = mix(main_, second, band * 0.8);
+        // Lines of print, and a mark in the middle of the label
+        float print_ = step(0.45, fract(ly * 95.0)) * step(0.35, tHash(vec2(floor(lx * 160.0), floor(ly * 95.0) + item))) * band * (1.0 - smoothstep(0.002, 0.006, pxM));
+        c = mix(c, main_ * 0.35, print_ * 0.7);
+        c = mix(c, main_, (1.0 - smoothstep(0.010, 0.012, length(vec2(lx, ly - h * 0.60)))) * band);
+        if (kind < 0.5) c = mix(c, second * 0.9, step(0.222, ly));
+        if (kind > 0.5 && kind < 1.5) c = mix(c, vec3(0.45, 0.46, 0.47), step(0.92, ly / h) + step(ly / h, 0.06));
+        c *= shade;
+        c += (tube ? smoothstep(0.16, 0.02, abs(nx + 0.38)) : 0.25 * step(2.5, kind) * smoothstep(0.5, 0.0, abs(nx + 0.2 * sin(ly * 60.0)))) * 0.16;
+        albedo = mix(mix(main_, second, 0.35) * 0.55, mix(behind, c, in_), one);
+        glossMask = 0.22 * in_;
+      } else if (matId == 15 && sort < 1.5) {
+        // On hangers, seen from the side: every garment as long as it likes
+        float id = floor(q.x / 0.048), h1 = tHash(vec2(id, 3.0)), h2 = tHash(vec2(floor(id / 3.0), 8.0));
+        float hem = 0.30 * tHash(vec2(floor(id / 3.0), 21.0)) + 0.05 * h1;
+        if (t < hem) discard;
+        vec3 hue = 0.5 + 0.5 * cos(6.2832 * (h2 + vec3(0.05, 0.38, 0.70)));
+        vec3 c = mix(vec3(dot(hue, vec3(0.33))), hue, 0.38) * (0.16 + 0.42 * tHash(vec2(floor(id / 3.0), 5.0)));
+        float f = fract(q.x / 0.048), fold = sin(q.x * 210.0 + t * 5.0 + h1 * 9.0) * (1.0 - t);
+        albedo = c * mix(0.62, mix(0.35, 1.0, smoothstep(0.0, 0.35, f) * smoothstep(1.0, 0.75, f)) * (0.95 + 0.14 * fold), one);
+        albedo *= 0.75 + 0.35 * t;
+      } else if (matId == 15) {
+        // Folded, one on the other
+        float pile = floor(q.x / 0.29), layer = floor(y / 0.030), k = tHash(vec2(pile, row));
+        float many = 3.0 + floor(5.0 * tHash(vec2(pile, row + 4.0)));
+        float lx = (fract(q.x / 0.29) - 0.5) * 0.29, ly = fract(y / 0.030);
+        vec3 hue = 0.5 + 0.5 * cos(6.2832 * (k + 0.07 * layer + vec3(0.05, 0.38, 0.70)));
+        vec3 c = mix(vec3(dot(hue, vec3(0.33))), hue, 0.24) * (0.16 + 0.55 * tHash(vec2(layer, pile)));
+        float in_ = (1.0 - smoothstep(0.128 - aa, 0.128 + aa, abs(lx) + 0.006 * tHash(vec2(layer, pile + 3.0)))) * (sort > 2.5 ? 1.0 : 1.0 - step(many, layer));
+        albedo = mix(c * 0.6, mix(behind, c * (0.45 + 0.75 * sin(3.1416 * ly)), in_), one);
+      } else {
+        // Books: of all thicknesses and heights, some leaning into the gap
+        float slot = floor(q.x / 0.17), k = tHash(vec2(slot, row)), n = 4.0 + floor(3.0 * k);
+        float id = floor(fract(q.x / 0.17) * n) + slot * 8.0, f = fract(fract(q.x / 0.17) * n), h1 = tHash(vec2(id, row + 2.0)), h2 = tHash(vec2(id, row + 13.0));
+        float high = sort > 2.5 ? 1.0 : 0.62 + 0.34 * h1;
+        vec3 hue = 0.5 + 0.5 * cos(6.2832 * (h2 + vec3(0.0, 0.22, 0.42)));
+        vec3 c = mix(vec3(dot(hue, vec3(0.33))), hue, 0.42) * (0.14 + 0.42 * tHash(vec2(id, 40.0)));
+        c = mix(c, vec3(0.60, 0.56, 0.47), step(0.78, h1));
+        float v = t / high;
+        c = mix(c, vec3(0.62, 0.52, 0.30), 0.7 * step(abs(v - 0.80), 0.012) + 0.7 * step(abs(v - 0.16), 0.012));
+        c = mix(c, vec3(0.70, 0.66, 0.56), 0.6 * step(abs(v - 0.55), 0.13) * step(0.25, f) * step(f, 0.75) * step(0.4, fract(v * 40.0)) * one);
+        c *= 0.50 + 0.55 * sin(3.1416 * f);
+        float in_ = step(v, 1.0) * step(0.06, tHash(vec2(id, row + 60.0)));
+        albedo = mix(c * 0.72, mix(behind, c, in_), one);
+      }
+    } else if (toldM > 0.05 && (matId == 12 || matId == 15 || matId == 24)) {
+      // From above, between the shelves
+      float k = tHash(vec2(floor(q.x / 0.29), floor(vLocal.y / 0.30)));
+      albedo = mix(vec3(0.16, 0.15, 0.14), vec3(0.42, 0.40, 0.36), k) * (matId == 24 ? 0.6 : 1.0);
+    } else if (matId == 12) {
+      // A jar, a vase, a cup of pens
+      float k = tHash(floor(vLocal.xz * 1.9) + 3.0);
+      albedo = k < 0.35 ? vec3(0.52, 0.50, 0.46) : k < 0.6 ? vec3(0.10, 0.17, 0.20) : k < 0.8 ? vec3(0.32, 0.12, 0.08) : vec3(0.15, 0.22, 0.12);
+      glossMask = 0.45;
+    } else if (matId == 15 && toldM < 0.05) {
+      // Cushions and covers: one cloth, plain, striped or checked
+      vec2 at = side ? q : vec2(vLocal.x, vLocal.z);
+      vec2 piece = floor(at / 1.7);
+      float k = tHash(piece + floor(vSeed * 50.0)), kind = tHash(piece + 5.0);
+      vec3 hue = 0.5 + 0.5 * cos(6.2832 * (k + vec3(0.05, 0.36, 0.66)));
+      vec3 c = mix(vec3(dot(hue, vec3(0.33))), hue, 0.38) * 0.55 + 0.05;
+      float s = kind < 0.35 ? 0.0 : kind < 0.7 ? step(0.62, fract(at.x * 9.0)) : 0.5 * (step(0.5, fract(at.x * 6.0)) + step(0.5, fract(at.y * 6.0)));
+      albedo = mix(c, mix(c, vec3(0.72, 0.68, 0.60), 0.65), s * microFade) * (0.90 + 0.18 * tNoise(at * 9.0).x);
+    } else if (matId == 16 && toldM > 0.02) {
+      // What is on the plate
+      vec2 dish = floor(vLocal.xz / 0.30);
+      float k = tHash(dish + 11.0), n = tNoise(vLocal.xz * 55.0).x, m = tNoise(vLocal.xz * 21.0 + 7.0).x;
+      vec3 a = k < 0.3 ? vec3(0.36, 0.19, 0.08) : k < 0.6 ? vec3(0.52, 0.40, 0.20) : vec3(0.42, 0.13, 0.06);
+      vec3 b = k < 0.5 ? vec3(0.14, 0.24, 0.05) : vec3(0.58, 0.50, 0.34);
+      albedo = mix(a, b, smoothstep(0.52, 0.62, m)) * (0.65 + 0.6 * n);
+      glossMask = 0.25;
+    } else if (matId == 17 && toldM > 0.02) {
+      // A curtain in folds
+      float fold = sin(q.x * 62.0 + 1.5 * sin(q.x * 13.0)), k = fract(vSeed * 15.7);
+      albedo = (k < 0.4 ? vec3(0.42, 0.55, 0.50) : k < 0.7 ? vec3(0.44, 0.52, 0.60) : vec3(0.60, 0.55, 0.46)) * (0.82 + 0.20 * fold);
+    } else if (matId == 26) {
+      // A woven runner with a border
+      vec2 c = vec2(vLocal.x, vLocal.z);
+      float hue = fract(vSeed * 17.9), pxC = camDist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0), seen = 1.0 - smoothstep(0.01, 0.05, pxC);
+      vec3 ground = hue < 0.3 ? vec3(0.200, 0.055, 0.048) : hue < 0.55 ? vec3(0.055, 0.085, 0.145) : hue < 0.8 ? vec3(0.190, 0.175, 0.150) : vec3(0.070, 0.115, 0.085);
+      vec2 g = abs(fract(c / 0.24) - 0.5);
+      float lozenge = smoothstep(0.02, 0.05, abs(g.x + g.y - 0.5)), eye = smoothstep(0.10, 0.13, max(g.x, g.y));
+      float edge = smoothstep(0.50, 0.505, abs(c.x)) - smoothstep(0.55, 0.555, abs(c.x));
+      albedo = mix(ground * 1.15, mix(ground * 2.1 + 0.04, ground, lozenge * eye), seen);
+      albedo = mix(albedo, ground * 2.4 + 0.06, edge);
+      albedo *= 0.86 + 0.28 * tNoise(c * 210.0).x * (1.0 - smoothstep(0.001, 0.004, pxC)) + 0.10 * tNoise(c * 1.7).x;
+    } else if (matId == 22) {
+      // Leaves with a pale rib
+      float n = tNoise(vLocal.xz * 31.0 + vLocal.y * 17.0).x;
+      albedo = mix(vec3(0.030, 0.095, 0.028), vec3(0.105, 0.215, 0.060), n * 0.8 + 0.2 * tNoise(vLocal.xy * 6.0).x);
+      glossMask = 0.20;
+    } else "#;
+
+/// Goes into `building_fs`: polished slabs with fine joints, and the tops of counters in one piece.
+pub const STONE_GLSL: &str = r#"
+    {
+      float pxS = camDist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0), kS = fract(vSeed * 19.3);
+      vec2 tS = surfUv / 0.80, fS = abs(fract(tS) - 0.5) * 0.80;
+      vec2 idS = floor(tS);
+      float jointS = smoothstep(0.396 - pxS * 0.6, 0.3985, max(fS.x, fS.y)) * (1.0 - smoothstep(0.006, 0.03, pxS)) * step(0.55, ln.y) * step(vMatAo.x, 8.02);
+      vec2 veinP = surfUv * 1.3 + idS * 3.7 * step(vMatAo.x, 8.02);
+      vec3 bendS = tNoise(veinP * 1.7);
+      float veinS = pow(1.0 - abs(2.0 * tNoise(veinP + bendS.yz * 0.35).x - 1.0), 9.0);
+      vec3 baseS = kS < 0.35 ? vec3(0.56, 0.53, 0.48) : kS < 0.65 ? vec3(0.47, 0.46, 0.45) : kS < 0.85 ? vec3(0.50, 0.44, 0.36) : vec3(0.36, 0.37, 0.37);
+      float speck = pxS < 0.006 ? tNoise(surfUv * 140.0).x : 0.5;
+      albedo = baseS * (0.93 + 0.10 * tHash(idS + 2.0) * step(vMatAo.x, 8.02) + 0.10 * (bendS.x - 0.5) + 0.12 * (speck - 0.5)) * (1.0 - 0.16 * veinS);
+      albedo = mix(albedo, baseS * 0.55, jointS);
+      glossMask = 0.55 * (1.0 - jointS);
+    }
+"#;
+
+/// Goes into `building_fs`: furniture is veneered or of wide boards, not of floor planks.
+pub const WOOD_GLSL: &str = r#"
+    if (vMatAo.x > 9.02 || absLn.y < 0.55) {
+      // Along the longer way: level on tops, upright on doors and legs
+      vec2 g = absLn.y > 0.55 ? surfUv.yx : surfUv;
+      float board = floor(g.x / 0.62 + 0.31), near9 = 1.0 - smoothstep(6.0, 22.0, camDist);
+      vec2 in9 = vec2(g.x * 9.0 + board * 3.7, g.y * 0.9 + board * 1.9);
+      float wave9 = tNoise(in9).x, ring9 = 0.5 + 0.5 * sin((wave9 * 2.4 + g.x * 5.0) * 9.0), pore9 = tNoise(vec2(g.x * 260.0, g.y * 9.0)).x;
+      vec3 tone9 = wt < 0.45 ? vec3(0.37, 0.235, 0.130) : wt < 0.65 ? vec3(0.185, 0.108, 0.066) : wt < 0.85 ? vec3(0.49, 0.365, 0.230) : vec3(0.330, 0.290, 0.245);
+      albedo = tone9 * (0.92 + 0.10 * tHash(vec2(board, 4.0)));
+      albedo *= mix(1.0, 0.86 + 0.20 * ring9, near9) * mix(1.0, 0.90 + 0.16 * pore9, 1.0 - smoothstep(1.5, 6.0, camDist));
+      glossMask = 0.30;
+    }
+"#;
+
+/// Goes into `building_fs`: upholstery, woven when seen from near.
+pub const CLOTH_GLSL: &str = r#"
+    float greyC = dot(albedo, vec3(0.33)), weaveC = 1.0 - smoothstep(1.5, 5.0, camDist);
+    albedo = mix(vec3(greyC), albedo, 0.62) * (0.92 + 0.16 * tNoise(surfUv * 2.3).x);
+    if (weaveC > 0.0) {
+      vec2 th = surfUv * 420.0;
+      albedo *= 1.0 + weaveC * 0.22 * (sin(th.x) * sin(th.y) + 0.6 * (tNoise(surfUv * 160.0).x - 0.5));
+    }
+"#;
+
 /// Goes into `hero_glass_fs`: clear panes that mirror the street.
 pub const GLASS_GLSL: &str = r#"
   vec3 upG = uPlanetUpTime.xyz;

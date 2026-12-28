@@ -18,6 +18,7 @@ pub mod flight;
 pub mod furniture;
 pub mod voxel_city;
 pub mod habitat;
+pub mod room_shapes;
 pub mod hero_building;
 pub mod indoors;
 pub mod interior;

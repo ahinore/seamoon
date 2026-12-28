@@ -503,6 +503,26 @@ impl HeroBuildings {
         }
     }
 
+    /// Just inside the door of the `k`-th building from `p`, or at the front of one of its storeys, the way in, and what is there.
+    pub fn room(&self, p: DVec3, k: usize, floor: usize) -> Option<(DVec3, DVec3, String)> {
+        let mut all: Vec<(&HeroKey, &HeroJob)> = self.active.iter().filter_map(|(k, _)| Some((k, &self.meshes.get(k)?.job))).collect();
+        all.sort_by(|a, b| a.1.abs.dist(p).total_cmp(&b.1.abs.dist(p)));
+        let (key, j) = *all.get(k)?;
+        let zone = (((j.style_zone + 0.5) as i32) / 8).rem_euclid(4) as u8;
+        let spec = EnterableSpec::from_dims(j.width, j.height, zone, key.1);
+        let plan = seamoon_core::interior::cached(&spec, j.height, zone, key.1, j.seed, floor);
+        let up = j.abs.normalize();
+        let (o, x, z) = (local_in_building(j.abs, j.rot_y, j.abs), DVec3::X, DVec3::Z);
+        let _ = o;
+        let axis = |v: DVec3| local_in_building(j.abs, j.rot_y, j.abs.add(v));
+        let (ax, az, ay) = (axis(x), axis(z), axis(DVec3::Y));
+        // The frame of the building, read off the other way round
+        let (rx, rz) = (DVec3::new(ax[0], ay[0], az[0]), DVec3::new(ax[2], ay[2], az[2]));
+        let y = plan.bricks.iter().map(|b| b.a[1]).fold(f64::MAX, f64::min);
+        let front = plan.spots.iter().map(|s| s.p[2]).fold(f64::MIN, f64::max).min(spec.half_d - 0.9);
+        Some((j.abs.add(up.scale(y + 0.05)).add(rz.scale(front)).add(rx.scale(0.0)), rz.scale(-1.0), format!("{:?} {} bricks", plan.facility, plan.bricks.len())))
+    }
+
     /// The nearest front door, and how far it stands open.
     pub fn door_near(&self, p: DVec3) -> Option<(DVec3, f32)> {
         let door = |h: &GpuHero| h.job.abs.add(DVec3::new(h.door[0] as f64, h.door[1] as f64, h.door[2] as f64));
@@ -748,6 +768,7 @@ impl GpuScatterSystem {
             let (v, i) = build_far_shape(k);
             far_shapes.push(BatchedInstMesh::new(gl, &v, &i, false, 256)?);
         }
+        seamoon_core::room_shapes::set_plain(!crate::town_shaders::real());
         let actor_meshes = build_all_actor_meshes(!crate::town_shaders::real());
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
