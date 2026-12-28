@@ -104,7 +104,7 @@ struct Look {
     gait: f32,
 }
 
-fn curve<const N: usize>(rows: &[[f32; N]], x: f32) -> [f32; N] {
+pub(crate) fn curve<const N: usize>(rows: &[[f32; N]], x: f32) -> [f32; N] {
     // Smooth through all rows by their first number
     let n = rows.len();
     let i = rows.iter().position(|r| r[0] > x).unwrap_or(n).clamp(1, n - 1);

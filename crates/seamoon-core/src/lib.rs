@@ -65,6 +65,7 @@ pub mod cloud_net;
 pub mod convection;
 pub mod craft;
 pub mod creature;
+pub mod critter;
 pub mod craft_mesh;
 pub mod hull;
 pub mod waves;

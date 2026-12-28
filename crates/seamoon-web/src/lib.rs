@@ -22,6 +22,7 @@ mod gpu_wild;
 mod gpu_people;
 mod gpu_creatures;
 mod creature_shaders;
+mod critter_shaders;
 mod figure_shaders;
 mod grass;
 mod grass_far;
@@ -346,11 +347,11 @@ impl SeamoonEngine {
         self.renderer.scatter.parade = Some(crate::gpu_scatter::Parade { middle: self.sim.cam_abs.add(ahead.scale(dist)), up, ahead, people, beasts, seed, pose, turn });
     }
 
-    /// Kind, latitude, longitude and height above the sea of the nearest band of each kind of animal, to look them up.
+    /// Kind, latitude, longitude and height above the sea of the nearest of each kind of animal, and its size, to look them up.
     pub fn herds(&self) -> Vec<f64> {
-        self.renderer.wild.heard(self.sim.cam_abs).iter().flat_map(|(k, p)| {
+        self.renderer.wild.nearest(self.sim.cam_abs).iter().flat_map(|(k, p, size)| {
             let d = p.normalize();
-            [*k as u8 as f64, d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees(), p.len() - R_EARTH]
+            [*k as u8 as f64, d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees(), p.len() - R_EARTH, *size]
         }).collect()
     }
 

@@ -255,11 +255,13 @@ impl Wild {
                 let (at, f) = (p.at(i as u32, n, 3.4).sub(sim.origin).to_f32(), p.face(0).to_f32());
                 let small = k >= seamoon_core::wild_mesh::Beast::Eagle as usize;
                 // Animals have no use for the seed: it holds them up to the eye, in tenths of a metre
-                let lift = if small { 1.2 } else { p.seed.saturating_sub(1) as f32 * 0.1 };
+                let lift = if small { 1.2 } else { 0.0 } + p.seed.saturating_sub(1) as f32 * 0.1;
                 let u = p.up.to_f32();
-                let body = self.creatures.is_some() && seamoon_core::creature::made(seamoon_core::wild_mesh::Beast::ALL[k]);
-                let act = if body { (p.pose * 16.0).round() } else if p.pose == 0.0 { 1.0 } else { 0.0 };
-                let beat = if body { let v = p.pose as f64; (std::f64::consts::TAU * v / seamoon_core::creature::stride(v, seamoon_core::creature::facts(seamoon_core::wild_mesh::Beast::ALL[k]).hip as f64)) as f32 } else { 4.0 };
+                let kind = seamoon_core::wild_mesh::Beast::ALL[k];
+                let hip = self.creatures.as_ref().and_then(|_| if seamoon_core::creature::made(kind) { Some(seamoon_core::creature::facts(kind).hip) } else { seamoon_core::critter::traits(kind).hip });
+                let afloat = self.creatures.is_some() && hip.is_none();
+                let act = if afloat { 256.0 } else if hip.is_some() { (p.pose * 16.0).round() } else if p.pose == 0.0 { 1.0 } else { 0.0 };
+                let beat = if let Some(hip) = hip { let v = p.pose as f64; (std::f64::consts::TAU * v / seamoon_core::creature::stride(v, hip as f64)) as f32 } else { 4.0 };
                 self.fauna.lists[k].extend_from_slice(&[at[0] + u[0] * lift, at[1] + u[1] * lift, at[2] + u[2] * lift, if small { 2.0 } else { 1.0 }, f[0], f[1], f[2], tint(NO_TINT) + 32768.0 * act, u[0], u[1], u[2], sim.sim_time as f32 * beat + i as f32]);
                 self.fauna.count += 1;
             }
@@ -411,6 +413,11 @@ impl Wild {
     /// Kinds of animals within earshot, and where the nearest of each is.
     pub fn heard(&self, p: DVec3) -> Vec<(seamoon_core::wild_mesh::Beast, DVec3)> {
         self.fauna.heard(p)
+    }
+
+    /// The nearest of every kind around, where it is and its size.
+    pub fn nearest(&self, p: DVec3) -> Vec<(seamoon_core::wild_mesh::Beast, DVec3, f64)> {
+        self.fauna.nearest(p, 32)
     }
 
     /// Asks for what is missing of the animals in sight.

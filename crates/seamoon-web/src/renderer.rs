@@ -225,6 +225,8 @@ pub struct WebGlRenderer {
     pub wild: crate::gpu_wild::Wild,
     creature_prog: WebGlProgram,
     creature_at: crate::gpu_creatures::Slots,
+    critter_prog: WebGlProgram,
+    critter_at: crate::gpu_creatures::Slots,
     pub nature: crate::nature::Nature,
     falls: crate::falls::Falls,
     river: crate::gpu_river::GpuRiver,
@@ -461,6 +463,8 @@ impl WebGlRenderer {
         let wild = crate::gpu_wild::Wild::new(&gl, mobile)?;
         let creature_prog = link_program(&gl, &crate::creature_shaders::creature_vs(), &crate::creature_shaders::creature_fs(), "creatures")?;
         let creature_at = crate::gpu_creatures::Slots::of(&gl, &creature_prog);
+        let critter_prog = link_program(&gl, &crate::critter_shaders::critter_vs(), &crate::critter_shaders::critter_fs(), "critters")?;
+        let critter_at = crate::gpu_creatures::Slots::of(&gl, &critter_prog);
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
         let people_prog = link_program(&gl, &crate::figure_shaders::figure_vs(), &crate::figure_shaders::figure_fs(), "people")?;
@@ -476,15 +480,15 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &actor_prog, &people_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, &actor_prog, &people_prog] {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
@@ -514,7 +518,7 @@ impl WebGlRenderer {
         set_samplers(&people_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        for p in [&wild_prog, &creature_prog, nature.program(), falls.program(), falls.drops_program(), river.stone_program()] {
+        for p in [&wild_prog, &creature_prog, &critter_prog, nature.program(), falls.program(), falls.drops_program(), river.stone_program()] {
             set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uDepthTex", 4)]);
         }
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
@@ -706,6 +710,8 @@ impl WebGlRenderer {
             wild,
             creature_prog,
             creature_at,
+            critter_prog,
+            critter_at,
             nature,
             falls,
             river,
@@ -1397,11 +1403,15 @@ impl WebGlRenderer {
             draw_calls += self.wild.beasts.draw(gl, false, None);
             gl.enable(GL::CULL_FACE);
         }
-        if let Some(c) = self.wild.creatures.as_ref().filter(|c| c.any()) {
-            gl.disable(GL::CULL_FACE);
-            gl.use_program(Some(&self.creature_prog));
-            draw_calls += c.draw(gl, &self.creature_at, false);
-            gl.enable(GL::CULL_FACE);
+        if let Some(c) = self.wild.creatures.as_ref() {
+            for (other, prog, at) in [(false, &self.creature_prog, &self.creature_at), (true, &self.critter_prog, &self.critter_at)] {
+                if c.any(other) {
+                    gl.disable(GL::CULL_FACE);
+                    gl.use_program(Some(prog));
+                    draw_calls += c.draw(gl, at, false, other);
+                    gl.enable(GL::CULL_FACE);
+                }
+            }
         }
 
         self.falls.update(gl, sim);

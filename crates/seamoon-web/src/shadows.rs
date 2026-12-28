@@ -64,6 +64,9 @@ pub struct ShadowCascades {
     creature_prog: WebGlProgram,
     u_creature_vp: Option<WebGlUniformLocation>,
     creature_at: crate::gpu_creatures::Slots,
+    critter_prog: WebGlProgram,
+    u_critter_vp: Option<WebGlUniformLocation>,
+    critter_at: crate::gpu_creatures::Slots,
     u_item_vp: Option<WebGlUniformLocation>,
 
     saved_snap_body: [DVec3; CASCADE_COUNT],
@@ -180,6 +183,10 @@ impl ShadowCascades {
         bind_ubo_block(gl, &creature_prog, "FrameUBO", 0);
         let u_creature_vp = gl.get_uniform_location(&creature_prog, "uLightVP");
         let creature_at = crate::gpu_creatures::Slots::of(gl, &creature_prog);
+        let critter_prog = link_program(gl, &crate::critter_shaders::shadow_critter_vs(), &fs, "shadow_critters")?;
+        bind_ubo_block(gl, &critter_prog, "FrameUBO", 0);
+        let u_critter_vp = gl.get_uniform_location(&critter_prog, "uLightVP");
+        let critter_at = crate::gpu_creatures::Slots::of(gl, &critter_prog);
         let u_item_vp = gl.get_uniform_location(&item_prog, "uLightVP");
 
         let u_terrain_vp = gl.get_uniform_location(&terrain_prog, "uLightVP");
@@ -225,6 +232,9 @@ impl ShadowCascades {
             creature_prog,
             u_creature_vp,
             creature_at,
+            critter_prog,
+            u_critter_vp,
+            critter_at,
             u_item_vp,
             saved_snap_body: [DVec3::ZERO; CASCADE_COUNT],
             saved_sun: [DVec3::Y; CASCADE_COUNT],
@@ -509,12 +519,16 @@ impl ShadowCascades {
                         draw_calls += wild.flora.draw(gl, true, shrubs.filter(|_| self.leaf.is_some())) + wild.beasts.draw(gl, true, None);
                         gl.enable(GL::CULL_FACE);
                     }
-                    if let Some(a) = wild.creatures.as_ref().filter(|a| c == 0 && a.any()) {
-                        gl.disable(GL::CULL_FACE);
-                        gl.use_program(Some(&self.creature_prog));
-                        gl.uniform_matrix4fv_with_f32_array(self.u_creature_vp.as_ref(), false, &l_vp_draw.0);
-                        draw_calls += a.draw(gl, &self.creature_at, true);
-                        gl.enable(GL::CULL_FACE);
+                    if let Some(a) = wild.creatures.as_ref().filter(|_| c == 0) {
+                        for (other, prog, vp, at) in [(false, &self.creature_prog, &self.u_creature_vp, &self.creature_at), (true, &self.critter_prog, &self.u_critter_vp, &self.critter_at)] {
+                            if a.any(other) {
+                                gl.disable(GL::CULL_FACE);
+                                gl.use_program(Some(prog));
+                                gl.uniform_matrix4fv_with_f32_array(vp.as_ref(), false, &l_vp_draw.0);
+                                draw_calls += a.draw(gl, at, true, other);
+                                gl.enable(GL::CULL_FACE);
+                            }
+                        }
                     }
                     let near_trees = scatter.total_tree_count() > 0;
                     let has_near_bldgs = scatter.near_building_count() > 0;

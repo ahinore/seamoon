@@ -1,7 +1,8 @@
 //! Four-legged animals on the GPU: three nets for each kind, made by a worker when the first of a kind comes into sight,
 //! and shells of hair for those close by.
 
-use seamoon_core::creature::{build, facts, made, Facts, CREATURE_FLOATS, FACT_ROWS, LEVELS};
+use seamoon_core::creature::{build, facts, made, CREATURE_FLOATS, LEVELS};
+use seamoon_core::critter::{self, CRITTER_FLOATS};
 use seamoon_core::tiles::TileKey;
 use seamoon_core::wild::WILD_STRIDE;
 use seamoon_core::wild_mesh::Beast;
@@ -18,7 +19,11 @@ struct Net {
 }
 
 struct Kind {
-    facts: Facts,
+    /// Drawn by the second program, for all that do not go on four legs.
+    other: bool,
+    size: f32,
+    hair: f32,
+    rows: Vec<f32>,
     nets: [Option<Net>; LEVELS.len()],
 }
 
@@ -50,7 +55,8 @@ pub struct Creatures {
 
 /// Net as bytes, for the way from a worker.
 pub fn encode(key: TileKey) -> Vec<u8> {
-    let (v, i) = build(Beast::ALL[key.ix as usize], LEVELS[key.iy as usize]);
+    let (k, q) = (Beast::ALL[key.ix as usize], LEVELS[key.iy as usize]);
+    let (v, i) = if made(k) { build(k, q) } else { critter::build(k, q) };
     let mut out = Vec::with_capacity(4 + v.len() * 4 + i.len() * 2);
     out.extend((v.len() as u32).to_le_bytes());
     v.iter().for_each(|x| out.extend(x.to_le_bytes()));
@@ -60,7 +66,16 @@ pub fn encode(key: TileKey) -> Vec<u8> {
 
 impl Creatures {
     pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
-        let kinds = Beast::ALL.iter().map(|k| made(*k).then(|| Kind { facts: facts(*k), nets: [None, None, None] })).collect();
+        let kinds = Beast::ALL.iter().map(|k| {
+            let nets = [None, None, None];
+            Some(if made(*k) {
+                let f = facts(*k);
+                Kind { other: false, size: f.size, hair: f.hair, rows: f.pack().to_vec(), nets }
+            } else {
+                let f = critter::traits(*k);
+                Kind { other: true, size: f.size, hair: 0.0, rows: f.rows.as_flattened().to_vec(), nets }
+            })
+        }).collect();
         Ok(Self { kinds, inst: gl.create_buffer().ok_or("creatures")?, all: Vec::new(), runs: Vec::new(), shade: Vec::new(), missing: Vec::new(), mobile, layers: 0 })
     }
 
@@ -73,9 +88,10 @@ impl Creatures {
         gl.bind_vertex_array(Some(&vao));
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &v, GL::STATIC_DRAW);
         upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &i, GL::STATIC_DRAW);
-        for (loc, n, at) in [(0, 3, 0), (1, 3, 12), (2, 4, 24), (6, 4, 40)] {
+        let wide = if kind.other { CRITTER_FLOATS } else { CREATURE_FLOATS } as i32 * 4;
+        for (loc, n, at) in [(0, 3, 0), (1, 3, 12), (2, 4, 24), (6, 4, 40), (7, 2, 56)].into_iter().take(4 + kind.other as usize) {
             gl.enable_vertex_attrib_array(loc);
-            gl.vertex_attrib_pointer_with_i32(loc, n, GL::FLOAT, false, CREATURE_FLOATS as i32 * 4, at);
+            gl.vertex_attrib_pointer_with_i32(loc, n, GL::FLOAT, false, wide, at);
         }
         for loc in 3..6 {
             gl.enable_vertex_attrib_array(loc);
@@ -108,7 +124,7 @@ impl Creatures {
             if near.is_empty() && far.is_empty() {
                 continue;
             }
-            let size = kind.facts.size;
+            let size = kind.size;
             let steps = if self.mobile { [3.0, 11.0] } else { [6.5, 22.0] };
             // By distance in their own sizes
             let d = |i: &[f32]| (0..3).map(|c| (i[c] - eye[c]).powi(2)).sum::<f32>().sqrt() / (i[3] * size);
@@ -122,7 +138,7 @@ impl Creatures {
                 continue;
             }
             let have = |l: usize| (l..3).chain((0..l).rev()).find(|l| kind.nets[*l].is_some()).unwrap();
-            let hairy = self.hairy(&kind.facts);
+            let hairy = self.hairy(kind.hair);
             for f in &found {
                 let l = have(f.0);
                 let first = (self.all.len() / WILD_STRIDE) as i32;
@@ -145,14 +161,16 @@ impl Creatures {
     }
 
     /// Up to where hair is drawn (m).
-    fn hairy(&self, f: &Facts) -> f32 { if self.layers == 0 || f.hair < 0.0045 { 0.0 } else { (f.hair * 330.0).clamp(3.0, 14.0) } }
+    fn hairy(&self, hair: f32) -> f32 { if self.layers == 0 || hair < 0.0045 { 0.0 } else { (hair * 330.0).clamp(3.0, 14.0) } }
 
-    pub fn any(&self) -> bool { !self.runs.is_empty() }
+    /// Whether there are any of the kinds with four legs, or of the others.
+    pub fn any(&self, other: bool) -> bool { self.runs.iter().any(|r| self.kinds[r.kind].as_ref().is_some_and(|k| k.other == other)) }
 
-    pub fn draw(&self, gl: &GL, at: &Slots, shadow: bool) -> usize {
+    pub fn draw(&self, gl: &GL, at: &Slots, shadow: bool, other: bool) -> usize {
         let mut calls = 0;
         for r in if shadow { &self.shade } else { &self.runs } {
             let Some(kind) = &self.kinds[r.kind] else { continue };
+            if kind.other != other { continue }
             let Some(net) = &kind.nets[r.level] else { continue };
             if r.count == 0 {
                 continue;
@@ -162,10 +180,10 @@ impl Creatures {
             for k in 0..3 {
                 gl.vertex_attrib_pointer_with_i32(3 + k, 4, GL::FLOAT, false, WILD_STRIDE as i32 * 4, r.first * WILD_STRIDE as i32 * 4 + k as i32 * 16);
             }
-            gl.uniform4fv_with_f32_array(at.facts.as_ref(), &kind.facts.pack()[..FACT_ROWS * 4]);
+            gl.uniform4fv_with_f32_array(at.facts.as_ref(), &kind.rows);
             if !shadow {
                 gl.uniform1f(at.shell.as_ref(), 0.0);
-                gl.uniform1f(at.hairy.as_ref(), if r.level == 0 { self.hairy(&kind.facts) } else { 0.0 });
+                gl.uniform1f(at.hairy.as_ref(), if r.level == 0 { self.hairy(kind.hair) } else { 0.0 });
             }
             gl.draw_elements_instanced_with_i32(GL::TRIANGLES, net.indices, GL::UNSIGNED_SHORT, 0, r.count);
             calls += 1;

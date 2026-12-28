@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::biome::{realm, warmth, Biome, Realm, Site};
 use crate::creature::{facts, made, stride};
+use crate::critter;
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_bed::FINE_M;
@@ -190,6 +191,8 @@ fn crowd(b: Biome, big: bool) -> f64 {
 struct Member {
     /// Where the feet were last known to be dry.
     dry: [f64; 2],
+    /// Where it was last drawn.
+    seen: Option<DVec3>,
     /// Metres east and north of the home, height above sea level.
     p: [f64; 2],
     h: f64,
@@ -323,7 +326,7 @@ impl Band {
                 // A shoal is of one colour
                 let hue = if matches!(sp.life, Life::Shoal(..)) && !sp.hues.is_empty() { sp.hues[(r(6) * sp.hues.len() as f64) as usize % sp.hues.len()] } else { hue };
                 let p = [a.cos() * d, a.sin() * d];
-                Member { dry: p, p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, going: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
+                Member { dry: p, p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, going: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], seen: None, push: [0.0; 3] }
             })
             .collect();
         if sp.life == Life::Land {
@@ -590,7 +593,7 @@ impl Fauna {
         self.time += dt;
         if self.lists.is_empty() {
             self.lists = Beast::ALL.iter().map(|_| Vec::new()).collect();
-            self.hips = Beast::ALL.iter().map(|k| made(*k).then(|| facts(*k).hip as f64)).collect();
+            self.hips = Beast::ALL.iter().map(|k| if made(*k) { Some(facts(*k).hip as f64) } else { critter::traits(*k).hip.map(|h| h as f64) }).collect();
         }
         self.lists.iter_mut().for_each(Vec::clear);
         self.count = 0;
@@ -686,9 +689,14 @@ impl Fauna {
                     }
                     (x, z, y) = (p[0], p[1], p[2]);
                     ahead = if matches!(b.sp.life, Life::Drift(_)) { [m.yaw.cos(), m.yaw.sin(), 0.0] } else { f };
-                    act = 5.0;
+                    // For the new bodies: at home in water or air
+                    act = if self.bodies { 256.0 } else { 5.0 };
                     tilt = if matches!(b.sp.life, Life::Soar(_)) { 0.45 } else { 0.0 };
                     let beat = match b.sp.beast {
+                        Beast::Butterfly if self.bodies => 34.0,
+                        Beast::Bat if self.bodies => 42.0,
+                        Beast::Parrot if self.bodies => 26.0,
+                        Beast::Eagle if self.bodies => 13.0,
                         Beast::Butterfly => 15.0,
                         Beast::Dragonfly => 60.0,
                         Beast::Bat | Beast::Parrot => 11.0,
@@ -707,6 +715,7 @@ impl Fauna {
                 if pos.dist(eye) > see {
                     continue;
                 }
+                b.members[i].seen = Some(pos);
                 let m = &b.members[i];
                 let l = ahead[0].hypot(ahead[1]).max(1e-6);
                 let (fx, fz) = (ahead[0] / l, ahead[1] / l);
@@ -732,19 +741,23 @@ impl Fauna {
     /// The kinds of animal that live around, for the tests and the notes on a place.
     /// Kinds of animals within earshot, and where the nearest band of each is; the closest eight.
     pub fn heard(&self, p: DVec3) -> Vec<(Beast, DVec3)> {
-        let mut near: Vec<(Beast, DVec3)> = Vec::new();
-        for b in self.cells.values().flatten() {
-            let Some(m) = b.members.first() else { continue };
+        self.nearest(p, 8).into_iter().map(|(k, at, _)| (k, at)).collect()
+    }
+
+    /// The nearest of each kind, where it is and its size.
+    pub fn nearest(&self, p: DVec3, most: usize) -> Vec<(Beast, DVec3, f64)> {
+        let mut near: Vec<(Beast, DVec3, f64)> = Vec::new();
+        for (b, m) in self.cells.values().flatten().flat_map(|b| b.members.iter().map(move |m| (b, m))) {
             let h = if m.h.is_nan() { b.h } else { m.h };
-            let at = b.dir(m.p[0], m.p[1]).scale(R_EARTH + h);
+            let at = m.seen.unwrap_or_else(|| b.dir(m.p[0], m.p[1]).scale(R_EARTH + h));
             match near.iter_mut().find(|n| n.0 == b.sp.beast) {
                 Some(n) if n.1.dist(p) <= at.dist(p) => {}
-                Some(n) => n.1 = at,
-                None => near.push((b.sp.beast, at)),
+                Some(n) => (n.1, n.2) = (at, m.size),
+                None => near.push((b.sp.beast, at, m.size)),
             }
         }
         near.sort_by(|a, b| a.1.dist(p).total_cmp(&b.1.dist(p)));
-        near.truncate(8);
+        near.truncate(most);
         near
     }
 
