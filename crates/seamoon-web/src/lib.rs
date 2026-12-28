@@ -33,6 +33,7 @@ mod shaders;
 mod shadows;
 mod sound;
 mod splat_models;
+mod town_shaders;
 mod towns;
 mod tree_impostors;
 
@@ -81,6 +82,13 @@ const NEAR_GROUND_M: f64 = 900.0;
 /// How close a car must be to get in.
 const REACH_M: f64 = 1.6;
 const TRAIN_REACH_M: f64 = 3.5;
+
+/// Towns with the plain walls of before, for engines made from now on.
+#[wasm_bindgen]
+pub fn plain_towns() {
+    town_shaders::keep_old();
+    seamoon_core::roofs::keep_stepped();
+}
 
 #[wasm_bindgen]
 impl SeamoonEngine {

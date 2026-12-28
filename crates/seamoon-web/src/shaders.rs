@@ -1,6 +1,8 @@
 //! Clean GLSL ES 3.00 (#version 300 es) shaders for Seamoon's Raw WebGL2 engine.
 //! Shared FrameUBO (std140, 52 floats = 208 bytes) eliminates per-mesh uniform uploads!
 
+use crate::town_shaders;
+
 pub const FULLSCREEN_TRI_VS: &str = r#"#version 300 es
 precision highp float;
 out vec2 vUv;
@@ -3173,10 +3175,11 @@ pub fn voxel_bldg_vs() -> String {
          uniform sampler2D uMultiScatterLut;\n\
          uniform vec4 uBldgLod;\n\
          uniform vec2 uHeroFade;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\nflat out vec2 vBay;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
+  vBay = vec2(0.0);
   vec3 toBldg = iPosScaleXZ.xyz - uCamPosAlt.xyz;
   float instDist = length(toBldg);
   if (instDist > 75.0 && dot(toBldg, uCamFwdFov.xyz) < -55.0) {
@@ -3211,7 +3214,9 @@ void main() {
 
   vec3 localScaled = vec3(aPos.x * scaleXZ, aPos.y * iScaleYRotSeedKind.x, aPos.z * scaleXZ);
   vec3 wPos = iPosScaleXZ.xyz + rx * localScaled.x + up * localScaled.y + rz * localScaled.z;
-  vec3 wNorm = normalize(rx * aNormal.x + up * aNormal.y + rz * aNormal.z);
+  // (houses are not as high as they are wide)
+  vec3 slopeN = normalize(aNormal / vec3(scaleXZ, iScaleYRotSeedKind.x, scaleXZ));
+  vec3 wNorm = normalize(rx * slopeN.x + up * slopeN.y + rz * slopeN.z);
 
   float camAltKm = uCamPosAlt.w;
   vec3 sunDir = uSunDirInt.xyz;
@@ -3227,7 +3232,7 @@ void main() {
   vWorld = wPos;
   vNormal = wNorm;
   vLocal = localScaled;
-  vLocalNorm = aNormal;
+  vLocalNorm = slopeN;
   vMatAo = aMatAo;
   vSunLit = sunIrrad * cloudVis;
   vAmbSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.08 + 0.92 * dayAmt) + nightLight(normalize(vNormal), dayAmt);
@@ -3255,7 +3260,7 @@ pub fn hero_bldg_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform vec2 uHeroFade;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nout vec3 vLocalNorm;\nout vec2 vMatAo;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vSeed;\nout float vStyleZone;\nout vec2 vLodFar;\nflat out vec2 vBay;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
         r#"
 void main() {
@@ -3280,6 +3285,9 @@ void main() {
   float cloudVis = evalCloudShadow(roKm, up, sunDir, uPlanetUpTime.w, uFlags.y, camAltKm);
 
   int ax = int(floor(aMeta.z + 0.5));
+  // Panes carry the width of their bays: from a quarter on for an odd number of them
+  float bays = fract(aMeta.z + 0.25) - 0.25;
+  vBay = bays < 0.001 ? vec2(0.0) : bays < 0.25 ? vec2(bays * 50.0, 1.0) : vec2((bays - 0.25) * -50.0, 1.0);
   vec3 lNorm = (ax == 0) ? vec3(1.0, 0.0, 0.0)
              : ((ax == 1) ? vec3(-1.0, 0.0, 0.0)
              : ((ax == 2) ? vec3(0.0, 1.0, 0.0)
@@ -3315,10 +3323,11 @@ pub fn hero_shadow_vs() -> String {
 /// Translucent Architectural Glass Window Shader for Tier-0 Enterable Hero Buildings (1-draw-call blended glass!).
 pub fn hero_glass_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
          out vec4 fragColor;\n",
-    ) + r#"
+        town_shaders::either(town_shaders::PATTERN_GLSL, ""),
+    ) + &r#"
 void main() {
   vec3 N = normalize(vNormal);
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
@@ -3332,9 +3341,11 @@ void main() {
   vec3 skyRefl = vAmbSky * (0.45 + 1.35 * fresnel);
   vec3 col = glassTint + skyRefl + vSunLit * spec;
   float alpha = clamp(0.14 + 0.34 * fresnel + min(spec * 0.25, 0.25), 0.14, 0.52) * vLodFar.x;
+/*GLASS*/
   fragColor = vec4(max(col, vec3(0.0)), alpha);
 }
 "#
+    .replace("/*GLASS*/", town_shaders::either(town_shaders::GLASS_GLSL, ""))
 }
 
 /// Forest Tree Vertex Shader (vertices as `tree_growth` has them):
@@ -4243,9 +4254,11 @@ pub fn building_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          uniform float uFarMode;\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\nflat in vec2 vBay;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{}\n{}\n{}",
+        town_shaders::either(town_shaders::PATTERN_GLSL, ""),
+        town_shaders::either(town_shaders::ROOM_GLSL, ""),
         r#"
 float bHash(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -4735,7 +4748,7 @@ void main() {
       metalMask = 0.5;
       glossMask = 0.3;
     } else if (matId == 25) {
-      // Pictures and posters: fields of colour, a landscape or rings, in a dark frame
+/*PICTURE*/      // Pictures and posters: fields of colour, a landscape or rings, in a dark frame
       vec2 c = vec2(floor(q.x / 1.3), floor(vLocal.y / 3.0));
       float h = bHash(c + 2.1), k = bHash(c + 8.4);
       vec3 a = 0.5 + 0.5 * cos(6.2832 * (h + vec3(0.0, 0.18, 0.42)));
@@ -4743,7 +4756,7 @@ void main() {
       float wave = bVal2(q * vec2(3.0, 1.0) + h * 40.0);
       float m = k < 0.35 ? step(wave, fract(vLocal.y / 1.1)) : k < 0.7 ? step(0.5, fract(length(fract(q / 1.3) - 0.5) * 6.0)) : bVal2(q * 5.0 + h * 9.0);
       albedo = mix(a, b, m) * 0.75;
-    } else if (matId == 26) {
+/*PICTURE_END*/    } else if (matId == 26) {
       float hue = fract(vSeed * 17.9);
       vec3 a = hue < 0.3 ? vec3(0.42, 0.12, 0.12) : hue < 0.55 ? vec3(0.14, 0.22, 0.36) : hue < 0.8 ? vec3(0.34, 0.33, 0.30) : vec3(0.18, 0.32, 0.24);
       float d = step(0.5, fract((abs(fract(q.x * 1.6) - 0.5) + q.y * 1.6) * 2.0));
@@ -4820,6 +4833,7 @@ void main() {
     indoorBounce = 1.0;
   }
 
+/*WALL*/
   if (style == 6 && matId <= 5 && absLn.y < 0.55) {
     float pxM = camDist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0);
     bool farT = uFarMode > 0.5;
@@ -4869,9 +4883,15 @@ void main() {
     streetGlow = albedo * mix(vec3(0.10, 0.28, 0.52), vec3(0.46, 0.10, 0.44), s2) * (0.18 + 0.55 * lowFloorBounce) * nightCity * (1.0 - indoorBounce);
   }
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky * ao + warmIndoor) + vSunLit * spec + skyRefl + cityDirect + streetGlow + emissive;
+/*LIGHT*/
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
+        .replace("/*PICTURE*/", if town_shaders::real() { "{\n/*NEW*/}\nif (false) {" } else { "{" })
+        .replace("/*NEW*/", town_shaders::PICTURE_GLSL)
+        .replace("/*PICTURE_END*/", "}\n")
+        .replace("/*WALL*/", town_shaders::either(town_shaders::WALL_GLSL, ""))
+        .replace("/*LIGHT*/", town_shaders::either(town_shaders::LIGHT_GLSL, ""))
     )
 }
 
@@ -4928,7 +4948,9 @@ pub fn road_fs() -> String {
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vUvKind;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}\n{}\n{}",
+        town_shaders::either(town_shaders::PATTERN_GLSL, ""),
+        town_shaders::either(town_shaders::BOUNCE_GLSL, ""),
         r#"
 void main() {
   if (vFarAlpha < 0.01) discard;
@@ -4952,6 +4974,7 @@ void main() {
   vec3 paintY = vec3(0.86, 0.68, 0.16);
   vec3 paintW = vec3(0.86, 0.87, 0.85);
 
+/*ROAD*/
   vec3 albedo = asphalt;
   float rough = 0.58;
 
@@ -5141,12 +5164,13 @@ void main() {
     float dirt = smoothstep(0.62, 0.78, soil);
     albedo *= 1.0 - 0.14 * dirt * wearW * (1.0 - road);
   }
+/*PAVING*/
   float ndl = max(dot(N, sunDir), 0.0);
   // Skip shadow-map lookup on distant roads (> 1.15 km, outside C0/C1 shadow cascades!)
   float sunVis = (ndl > 0.001 && camDist < 1150.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
-  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec;
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky/*BOUNCE*/) + vSunLit * spec;
 
   // Dynamic 3D streetlamp pools + Kabukicho / Hong Kong rain-damp wet asphalt neon mirror reflections at dusk/night!
   float night = smoothstep(0.18, -0.06, dot(uPlanetUpTime.xyz, sunDir));
@@ -5222,6 +5246,9 @@ void main() {
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
+        .replace("/*ROAD*/", town_shaders::either(town_shaders::ROAD_GLSL, ""))
+        .replace("/*PAVING*/", town_shaders::either(town_shaders::PAVING_GLSL, ""))
+        .replace("/*BOUNCE*/", town_shaders::either(" * vec3(0.96, 0.92, 0.86) + offTheStreet(N, uPlanetUpTime.xyz, sunDir, vSunLit) * 0.7", ""))
     )
 }
 
@@ -5357,6 +5384,14 @@ void craftPart(inout vec3 p, inout vec3 n, float flag, float pack) {
   else nod(p, n, vec2(3.42, 1.25), door * -1.9);
 }
 
+// Saloons and estate cars share a mesh: which parts this one has follows from its paint
+bool carPart(float flag, vec3 paint) {
+  if (flag < -1.5 || flag > 2.5) return true;
+  float k = flag - floor(flag + 0.5);
+  bool estate = fract(sin(dot(paint, vec3(127.1, 311.7, 74.7))) * 4375.85) > 0.56;
+  return abs(k - 0.2) < 0.02 ? !estate : abs(k - 0.4) < 0.02 ? estate : true;
+}
+
 // `code` = 10 x number of the vehicle (1 car .. 5 spaceship) + how far it is unfolded. At 0 all of them are the same
 // compact body; from there first the length grows, then the height, then everything that sticks out.
 float craftFold(inout vec3 p, vec3 n, float code) {
@@ -5397,7 +5432,7 @@ pub fn actor_vs() -> String {
          {FRAME_UBO_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
-         out vec3 vWorld;\nout vec3 vNormal;\nout vec4 vColFlag;\nout float vPhase;\nout float vMorphGlow;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
+         out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vLocal;\nflat out vec3 vEye;\nout vec4 vColFlag;\nout float vPhase;\nout float vMorphGlow;\nout vec3 vSunLit;\nout vec3 vAmbSky;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{PERSON_GLSL}\n{CRAFT_GLSL}\n{OVER_GROUND_GLSL}\n{}",
         r#"
 void main() {
@@ -5410,7 +5445,7 @@ void main() {
   vec3 ln = aNormal;
   float flag = aColFlag.a;
   bool person = flag < -19.5;
-  if (person && !personPart(aColFlag.g, iUpPad.w)) {
+  if (person && !personPart(aColFlag.g, iUpPad.w) || !carPart(flag, iTintPad.rgb)) {
     gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     return;
   }
@@ -5541,6 +5576,9 @@ void main() {
 
   vWorld = wPos;
   vNormal = wNorm;
+  vLocal = lp;
+  vec3 eye = (uCamPosAlt.xyz - iPosScale.xyz) / sc;
+  vEye = vec3(dot(eye, right), dot(eye, trueUp), dot(eye, fwd));
   vColFlag = vec4(col, flag);
   vPhase = iFwdPhase.w;
   vMorphGlow = morphGlow;
@@ -5567,8 +5605,11 @@ void main() {
 pub fn actor_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
-         in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vColFlag;\nin float vPhase;\nin float vMorphGlow;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
-         out vec4 fragColor;\n{}",
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nflat in vec3 vEye;\nin vec4 vColFlag;\nin float vPhase;\nin float vMorphGlow;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
+         out vec4 fragColor;\n{}\n{}\n{}\n{}",
+        town_shaders::either(town_shaders::PATTERN_GLSL, ""),
+        town_shaders::either(town_shaders::SEATS_GLSL, ""),
+        town_shaders::either(town_shaders::BOUNCE_GLSL, ""),
         r#"
 void main() {
   vec3 N = normalize(vNormal);
@@ -5600,6 +5641,7 @@ void main() {
     emissive += vec3(0.24, 0.78, 1.0) * vMorphGlow * (0.14 + 1.15 * rim);
   }
 
+/*PAINT*/
   float ndl = max(dot(N, sunDir), 0.0);
   float camDist = distance(uCamPosAlt.xyz, vWorld);
   float sunVis = (ndl > 0.001 && camDist < 900.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
@@ -5607,9 +5649,12 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
   vec3 cityDirect = (night > 0.005 && camDist < 320.0) ? evalCityLights(vWorld, N, V, 0.42, albedo) : vec3(0.0);
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + cityDirect + emissive;
+/*SHINE*/
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
+        .replace("/*PAINT*/", town_shaders::either(town_shaders::PAINT_GLSL, ""))
+        .replace("/*SHINE*/", town_shaders::either("  if (uCamPosAlt.w < 100.0) col += albedo * offTheStreet(N, upA, sunDir, vSunLit) + mirror + vSunLit * (hotA * sunVis - spec);", ""))
     )
 }
 
@@ -6797,7 +6842,10 @@ pub fn prop_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nuniform sampler2D uSignAtlas;\nin vec4 vColEmis;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
-         out vec4 fragColor;\n{SIGN_GLSL}\n{}",
+         out vec4 fragColor;\n{SIGN_GLSL}\n{}\n{}\n{}\n{}",
+        town_shaders::either(town_shaders::PATTERN_GLSL, ""),
+        town_shaders::either(town_shaders::ROOM_GLSL, ""),
+        town_shaders::either(town_shaders::BOUNCE_GLSL, ""),
         r#"
 void main() {
   if (vFarAlpha < 0.01) discard;
@@ -6938,6 +6986,7 @@ void main() {
     emissive = baseCol * emisFlag * (0.14 + 2.4 * night);
   }
 
+/*PROP*/
   float ndl = max(dot(N, sunDir), 0.0);
   float camDist = distance(uCamPosAlt.xyz, vWorld);
   float sunVis = (ndl > 0.001 && camDist < 1200.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
@@ -6945,9 +6994,13 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * ndl * sunVis;
   vec3 cityDirect = (night > 0.005 && camDist < 320.0) ? evalCityLights(vWorld, N, V, 0.55, albedo) : vec3(0.0);
   vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky) + vSunLit * spec + cityDirect + emissive;
+/*SHINE*/
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
+        .replace("/*PROP*/", town_shaders::either(town_shaders::PROP_GLSL, ""))
+        .replace("/*SHINE*/", town_shaders::either("  if (emisFlag < 0.5) { ndl = max(dot(face, sunDir), 0.0); col = albedo * (vSunLit * ndl * sunVis + vAmbSky * vec3(0.96, 0.92, 0.86) * (0.66 + 0.34 * dot(N, upP)) + offTheStreet(N, upP, sunDir, vSunLit)) + vSunLit * gleam(face, V, sunDir, pRough, pShine) * sunVis + pMirror + cityDirect + emissive; }\n/*SHOP*/", ""))
+        .replace("/*SHOP*/", town_shaders::SHOP_GLSL)
     )
 }
 
@@ -8340,7 +8393,7 @@ pub fn shadow_actor_vs() -> String {
          uniform mat4 uLightVP;\n{PERSON_GLSL}\n{CRAFT_GLSL}\n{}",
         r#"
 void main() {
-  if (aColFlag.a < -19.5 && !personPart(aColFlag.g, iUpPad.w)) {
+  if (aColFlag.a < -19.5 && !personPart(aColFlag.g, iUpPad.w) || !carPart(aColFlag.a, iTintPad.rgb)) {
     gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     return;
   }

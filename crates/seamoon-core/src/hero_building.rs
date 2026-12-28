@@ -585,6 +585,42 @@ impl MeshBuilder {
         }
     }
 
+    fn add_roof(&mut self, r: crate::roofs::Roof) {
+        for f in r.0 {
+            let base = (self.opaque_verts.len() / HERO_VERTEX_STRIDE) as u32;
+            for (p, n) in f.p.iter().zip(f.n) {
+                let (w, m) = (self.to_world(p[0], p[1], p[2]), self.norm_to_world(n[0], n[1], n[2]));
+                let a = n.map(f64::abs);
+                let k = if a[1] >= a[0] && a[1] >= a[2] { 1 } else if a[0] >= a[2] { 0 } else { 2 };
+                let axis = (k * 2) as f32 + if n[k] < 0.0 { 1.0 } else { 0.0 };
+                self.opaque_verts.extend_from_slice(&[
+                    w[0], w[1], w[2], m[0], m[1], m[2], f.mat, 0.96, p[0] as f32, p[1] as f32, p[2] as f32, 0.0, 0.0, 0.0, self.seed, self.style_zone, axis,
+                ]);
+            }
+            self.opaque_indices.extend(f.order().map(|k| base + k as u32));
+        }
+    }
+
+    /// Glass on all four sides. The shader puts rooms behind it, so it is told where they are: the storey goes where
+    /// other faces have their shade, and the width of the bays into the fraction of the axis.
+    #[allow(clippy::too_many_arguments)]
+    fn add_panes(&mut self, w: f64, d: f64, y0: f64, y1: f64, storeys: usize, x: (usize, f64), z: (usize, f64)) {
+        let s = 1.0 + storeys as f32;
+        for (pts, ln, (n, bay)) in [
+            ([[w, y0, d], [w, y0, -d], [w, y1, -d], [w, y1, d]], [1.0, 0.0, 0.0], z),
+            ([[-w, y0, -d], [-w, y0, d], [-w, y1, d], [-w, y1, -d]], [-1.0, 0.0, 0.0], z),
+            ([[-w, y0, d], [w, y0, d], [w, y1, d], [-w, y1, d]], [0.0, 0.0, 1.0], x),
+            ([[w, y0, -d], [-w, y0, -d], [-w, y1, -d], [w, y1, -d]], [0.0, 0.0, -1.0], x),
+        ] {
+            let from = self.opaque_verts.len();
+            self.push_quad(false, pts, ln, 3.0, [1.0, 1.0, s, s]);
+            let told = (bay.min(11.9) / 50.0) as f32 + if n % 2 == 1 { 0.25 } else { 0.0 };
+            for v in self.opaque_verts[from..].chunks_exact_mut(HERO_VERTEX_STRIDE) {
+                v[HERO_VERTEX_STRIDE - 1] += told;
+            }
+        }
+    }
+
     /// A slab round the opening `hole` (`x0, z0, x1, z1`).
     fn add_slab(&mut self, a: [f64; 3], b: [f64; 3], mats: [f32; 6], hole: Option<[f64; 4]>, ao: (f32, f32)) {
         let Some([x0, z0, x1, z1]) = hole else {
@@ -801,18 +837,13 @@ impl MeshBuilder {
         }
         let recess = if facade_mode == 1 { 0.18 } else { 0.28 };
         // Inner reflective glass core recessed behind outer facade piers -> true 3D window depth on EVERY floor!
-        self.add_box_faces(
-            -hw + recess, y0, -hd + recess,
-            hw - recess, y1, hd - recess,
-            [3.0, 3.0, -1.0, -1.0, 3.0, 3.0],
-            0.84, 0.98,
-        );
         self.add_slab([-hw + recess, y1 - 0.02, -hd + recess], [hw - recess, y1, hd - recess], [-1.0, -1.0, 4.0, -1.0, -1.0, -1.0], hole, (0.84, 0.98));
 
         let n_stories = ((total_h / story_h).round() as usize).max(1);
         let sh = total_h / (n_stories as f64);
         let bay_w_x = (hw * 2.0) / (n_bays_x as f64);
         let bay_w_z = (hd * 2.0) / (n_bays_z as f64);
+        self.add_panes(hw - recess, hd - recess, y0, y1, n_stories, (n_bays_x, bay_w_x), (n_bays_z, bay_w_z));
         let pil_w = if facade_mode == 1 {
             0.22 // sleek aluminum curtain-wall vertical fins!
         } else {
@@ -1312,7 +1343,15 @@ pub fn build_hero_building_mesh(
 
     // Archetype-specific Rooftop Crown strictly bounded inside `roof_y .. height` (matches Voxel top 1:1!)
     let rem_h = (height - roof_y).max(0.4);
-    if pitched_roof {
+    let over = if pitched_roof { (width * 0.5 - roof_hw).clamp(0.45, 1.25) } else { 0.15 };
+    let seat = crate::roofs::Seat { eave: [roof_hw + over, roof_hd + over], wall: [roof_hw, roof_hd], y0: roof_y, y1: roof_y + rem_h };
+    let sloped = Some(arch as usize).filter(|_| crate::roofs::sloped()).and_then(|a| crate::roofs::roof(a, &seat, 1.0));
+    if let Some(r) = sloped {
+        if is_silo_plant || is_factory || is_warehouse {
+            b.add_box_faces(-roof_hw, roof_y - 0.02, -roof_hd, roof_hw, roof_y + 0.04, roof_hd, [trim_mat, trim_mat, 4.0, -1.0, trim_mat, trim_mat], 0.86, 0.98);
+        }
+        b.add_roof(r);
+    } else if pitched_roof {
         let tiers = 4usize;
         let roof_h = rem_h;
         let th = roof_h / (tiers as f64);

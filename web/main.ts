@@ -1,4 +1,4 @@
-import init, { SeamoonEngine } from './pkg/seamoon_web.js';
+import init, { SeamoonEngine, plain_towns } from './pkg/seamoon_web.js';
 import { NavMapOverlay } from './navMap';
 import { Sound } from './sound';
 import { MODE, Ui } from './ui';
@@ -84,6 +84,7 @@ async function boot() {
   applyCanvasSize();
 
   await loading.before('plan');
+  if (params.get('town') === 'old') plain_towns();
   const rehearse = () => {
     const e = new SeamoonEngine(canvas, isPhone, forceForwardZ);
     if (level >= 0) e.set_quality(quality);

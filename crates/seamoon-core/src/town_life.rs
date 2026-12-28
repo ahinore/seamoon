@@ -44,6 +44,12 @@ pub const HOUR_S: f64 = 150.0;
 /// How far from the player the buildings have people in them.
 const ROOM_M: f64 = 38.0;
 const WALK_MAX_M: f64 = 460.0;
+/// Colour of somebody's car, never quite the same twice: the shaders take the body shape from it as well.
+fn car_paint(look: u32) -> [f32; 3] {
+    let age = 0.94 + 0.12 * ((look >> 15) % 97) as f32 / 97.0;
+    CAR_COLORS[(look >> 12) as usize % 8].map(|c| c * age)
+}
+
 const CAR_COLORS: [[f32; 3]; 8] = [
     [0.86, 0.20, 0.18], [0.18, 0.44, 0.84], [0.92, 0.93, 0.94], [0.64, 0.68, 0.72],
     [0.94, 0.76, 0.14], [0.16, 0.56, 0.42], [0.24, 0.26, 0.30], [0.88, 0.46, 0.14],
@@ -2963,7 +2969,7 @@ impl TownLife {
             let me = &self.people[m as usize];
             let trip = me.trip.as_ref().unwrap();
             let (coat, code, tall) = (me.dress.top, me.dress.code, me.dress.height as f64);
-            let paint = CAR_COLORS[(me.look >> 12) as usize % 8];
+            let paint = car_paint(me.look);
             let phase = (me.look % 628) as f32 * 0.01;
             match trip.legs.front() {
                 Some(Leg::Board { into, u }) => {
@@ -3125,7 +3131,7 @@ impl TownLife {
             let boarding = self.people[id as usize].trip.as_ref().is_some_and(|t| matches!(t.legs.front(), Some(Leg::Board { .. })));
             let q = &self.sheet.bays[b];
             if !boarding && near(&[q.x, q.z, q.h], car_d) {
-                let paint = CAR_COLORS[(self.people[id as usize].look >> 12) as usize % 8];
+                let paint = car_paint(self.people[id as usize].look);
                 put(ActorKind::Sedan, [q.x, q.z, q.h], self.parked_dir(b as u32, id), 0.0, 1.0, 0.0, paint, 0.0, 0.0);
             }
         }
@@ -3153,7 +3159,7 @@ impl TownLife {
                         let k = if r < 0.12 { ActorKind::Truck } else { ActorKind::Sedan };
                         // Ramps end in the streets below
                         let edge = if closed { 99.0 } else { s.min(len - s) };
-                        put(k, p, (tx * sg, tz * sg), (ahead - y) / 6.0, (edge / 10.0).clamp(0.0, 1.0), 0.0, CAR_COLORS[(r * 997.0) as usize % 8], 0.0, 0.0);
+                        put(k, p, (tx * sg, tz * sg), (ahead - y) / 6.0, (edge / 10.0).clamp(0.0, 1.0), 0.0, car_paint((r * 4.0e6) as u32), 0.0, 0.0);
                     }
                 }
             }

@@ -539,7 +539,37 @@ pub fn build_all_voxel_archetypes() -> Vec<(Vec<f32>, Vec<u16>)> {
     (0..NUM_VOXEL_ARCHETYPES).map(build_voxel_archetype).collect()
 }
 
+/// Seat of the sloped roof of an archetype in widths and heights of the building, and how many of those are a metre.
+fn roof_seat(arch: usize) -> Option<(crate::roofs::Seat, f64)> {
+    let (eave, wall, y0, m) = match arch {
+        3 => ([0.5, 0.5], [0.4, 0.4], 0.625, 1.0 / 16.0),
+        5 => ([0.5, 0.5], [0.4, 0.4], 0.5, 1.0 / 14.0),
+        8 => ([0.5, 0.5], [0.333, 0.333], 0.6, 1.0 / 14.0),
+        9 => ([0.5, 0.36], [0.5, 0.36], 5.0 / 11.0, 1.0 / 32.0),
+        10 => ([0.505, 0.365], [0.5, 0.357], 4.0 / 6.0, 1.0 / 32.0),
+        11 => ([0.5, 0.417], [0.5, 0.417], 9.0 / 13.0, 1.0 / 32.0),
+        _ => return None,
+    };
+    Some((crate::roofs::Seat { eave, wall, y0: y0 - 0.004, y1: 1.0 }, m))
+}
+
 pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
+    let (mut v, mut i) = build_blocks(archetype);
+    if let Some((seat, metre)) = roof_seat(archetype).filter(|_| crate::roofs::sloped()) {
+        for f in crate::roofs::roof(archetype, &seat, metre).into_iter().flat_map(|r| r.0) {
+            let base = (v.len() / VOXEL_VERTEX_STRIDE) as u16;
+            for (p, n) in f.p.iter().zip(f.n) {
+                v.extend([p[0], p[1], p[2], n[0], n[1], n[2], f.mat.floor() as f64, 0.96].map(|x| x as f32));
+            }
+            i.extend(f.order().map(|k| base + k as u16));
+        }
+    }
+    (v, i)
+}
+
+fn build_blocks(archetype: usize) -> (Vec<f32>, Vec<u16>) {
+    // The roofs of `roofs` take the place of the steps
+    let steps = !crate::roofs::sloped();
     match archetype {
         // 0: Stepped Art-Deco / Modern Setback Skyscraper (CBD)
         0 => {
@@ -629,10 +659,12 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill(8, 5, 9, 9, 7, 10, VoxelMat::Trim);
             g.set(9, 5, 4, VoxelMat::MetalStack);
             // Stepped pitched roof with generous overhanging eaves
-            g.fill(0, 7, 0, 10, 8, 10, VoxelMat::Roof);
-            g.fill(1, 8, 1, 9, 9, 9, VoxelMat::Roof);
-            g.fill(2, 9, 2, 8, 10, 8, VoxelMat::Roof);
-            g.fill(7, 8, 6, 8, 10, 7, VoxelMat::WallAccent); // chimney
+            if steps {
+                g.fill(0, 7, 0, 10, 8, 10, VoxelMat::Roof);
+                g.fill(1, 8, 1, 9, 9, 9, VoxelMat::Roof);
+                g.fill(2, 9, 2, 8, 10, 8, VoxelMat::Roof);
+                g.fill(7, 8, 6, 8, 10, 7, VoxelMat::WallAccent); // chimney
+            }
             g.to_mesh(2)
         }
 
@@ -669,12 +701,14 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             for step in 0..4usize {
                 let z0 = step;
                 let z1 = 10 - step;
-                if z0 < z1 {
+                if z0 < z1 && steps {
                     g.fill(0, 6 + step, z0, 10, 7 + step, z1, VoxelMat::Roof);
                 }
             }
             // Brick chimney poking through rear-right roof
-            g.fill(7, 6, 3, 8, 10, 4, VoxelMat::WallAccent);
+            if steps {
+                g.fill(7, 6, 3, 8, 10, 4, VoxelMat::WallAccent);
+            }
             g.to_mesh(2)
         }
 
@@ -719,10 +753,12 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill(0, 5, 0, 12, 6, 12, VoxelMat::Roof);
             g.fill_story_box(2, 6, 2, 10, 8, 10, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 0);
             // Prominent upper pitched roof with flared eaves (`y=8..12` = 60%..100%)
-            g.fill(0, 8, 0, 12, 9, 12, VoxelMat::Roof);
-            g.fill(1, 9, 1, 11, 10, 11, VoxelMat::Roof);
-            g.fill(2, 10, 2, 10, 11, 10, VoxelMat::Roof);
-            g.fill(4, 11, 3, 8, 12, 9, VoxelMat::Roof);
+            if steps {
+                g.fill(0, 8, 0, 12, 9, 12, VoxelMat::Roof);
+                g.fill(1, 9, 1, 11, 10, 11, VoxelMat::Roof);
+                g.fill(2, 10, 2, 10, 11, 10, VoxelMat::Roof);
+                g.fill(4, 11, 3, 8, 12, 9, VoxelMat::Roof);
+            }
             g.to_mesh(2)
         }
 
@@ -735,7 +771,7 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             // Loading dock canopy on front (+Z)
             g.fill(4, 4, 11, 10, 5, 12, VoxelMat::Trim);
             // 3 iconic angled sawtooth skylight roof bays!
-            for bay in 0..3usize {
+            for bay in (0..3usize).filter(|_| steps) {
                 let x0 = bay * 4 + 1;
                 g.fill(x0, 7, 1, x0 + 4, 8, 11, VoxelMat::Roof);
                 g.fill(x0, 8, 1, x0 + 3, 9, 11, VoxelMat::Roof);
@@ -743,8 +779,10 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
                 g.fill(x0, 7, 2, x0 + 1, 10, 10, VoxelMat::Window);
             }
             // Tall industrial smokestack on rear-right corner (matches Hero arch 9!)
-            g.fill(11, 2, 2, 13, 12, 4, VoxelMat::MetalStack);
-            g.fill(11, 12, 2, 13, 13, 4, VoxelMat::Trim);
+            if steps {
+                g.fill(11, 2, 2, 13, 12, 4, VoxelMat::MetalStack);
+                g.fill(11, 12, 2, 13, 13, 4, VoxelMat::Trim);
+            }
             g.to_mesh(2)
         }
 
@@ -761,10 +799,12 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             // Freight bay canopy on front (+Z)
             g.fill(3, 4, 11, 11, 5, 12, VoxelMat::Trim);
             // Gently gabled low metal roof + exhaust vents
-            g.fill(0, 6, 1, 14, 7, 11, VoxelMat::Roof);
-            g.fill(1, 7, 3, 13, 8, 9, VoxelMat::Roof);
-            g.fill(4, 7, 5, 5, 8, 7, VoxelMat::MetalStack);
-            g.fill(9, 7, 5, 10, 8, 7, VoxelMat::MetalStack);
+            if steps {
+                g.fill(0, 6, 1, 14, 7, 11, VoxelMat::Roof);
+                g.fill(1, 7, 3, 13, 8, 9, VoxelMat::Roof);
+                g.fill(4, 7, 5, 5, 8, 7, VoxelMat::MetalStack);
+                g.fill(9, 7, 5, 10, 8, 7, VoxelMat::MetalStack);
+            }
             g.to_mesh(2)
         }
 
@@ -849,11 +889,13 @@ pub fn build_voxel_archetype(archetype: usize) -> (Vec<f32>, Vec<u16>) {
             g.fill_story_box(0, 2, 1, 12, 10, 11, VoxelMat::WallPrimary, VoxelMat::WallAccent, 2, 2, 1);
             g.fill(0, 10, 1, 12, 11, 11, VoxelMat::Roof);
             // Twin silos rising cleanly from rear half (`z=2..6`) matching Hero arch 11!
-            for &cx in &[3usize, 9usize] {
+            for &cx in [3usize, 9usize].iter().filter(|_| steps) {
                 g.fill(cx - 2, 10, 2, cx + 1, 14, 6, VoxelMat::MetalStack);
                 g.fill(cx - 2, 14, 2, cx + 1, 15, 6, VoxelMat::Roof);
             }
-            g.fill(3, 13, 3, 9, 14, 5, VoxelMat::Trim);
+            if steps {
+                g.fill(3, 13, 3, 9, 14, 5, VoxelMat::Trim);
+            }
             g.to_mesh(2)
         }
     }

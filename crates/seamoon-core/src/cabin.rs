@@ -13,13 +13,13 @@ use std::sync::OnceLock;
 type Mesh = (Vec<f32>, Vec<u16>);
 type Col = [f32; 3];
 
-const PAINT: Col = [1.0, 1.0, 1.0];
-const GLASS: Col = [0.16, 0.24, 0.34];
-const DARK: Col = [0.15, 0.16, 0.19];
-const STEEL: Col = [0.80, 0.82, 0.85];
-const HEAD: Col = [1.0, 0.96, 0.82];
-const TAIL: Col = [1.0, 0.14, 0.10];
-const WARM: Col = [1.0, 0.91, 0.68];
+pub(crate) const PAINT: Col = [1.0, 1.0, 1.0];
+pub(crate) const GLASS: Col = [0.16, 0.24, 0.34];
+pub(crate) const DARK: Col = [0.15, 0.16, 0.19];
+pub(crate) const STEEL: Col = [0.80, 0.82, 0.85];
+pub(crate) const HEAD: Col = [1.0, 0.96, 0.82];
+pub(crate) const TAIL: Col = [1.0, 0.14, 0.10];
+pub(crate) const WARM: Col = [1.0, 0.91, 0.68];
 const SCREEN: Col = [0.35, 0.80, 1.0];
 
 /// Dashboard with lit instruments, a wheel in front of the driver at `dx`, and what stands between the seats.
@@ -185,11 +185,27 @@ pub(crate) fn build_bus() -> Mesh {
     }
     b.add_pane([0.0, 0.0, -1.0], [-0.98, 0.98, 1.52, 2.40, z0, z0], GLASS, 0.0);
 
+    bus_inside(&mut b);
+    for x in [-1.02, -0.62] {
+        b.add_box(x, x + 0.40, 0.62, 0.92, 4.64, 4.72, HEAD, 1.0);
+        b.add_box(x, x + 0.36, 0.68, 1.05, -4.72, -4.64, TAIL, 2.0);
+        b.add_box(-x - 0.40, -x, 0.62, 0.92, 4.64, 4.72, HEAD, 1.0);
+        b.add_box(-x - 0.36, -x, 0.68, 1.05, -4.72, -4.64, TAIL, 2.0);
+    }
+    for (wx, wz, os) in [(-1.16, 2.95, -1.0), (1.16, 2.95, 1.0), (-1.16, -2.85, -1.0), (1.16, -2.85, 1.0)] {
+        b.add_round_wheel(wx, 0.44, wz, 0.44, 0.25, 0.18, os, [0.76, 0.78, 0.80], 0.0);
+    }
+    b.finish()
+}
+
+/// What stands in a bus: the driver's place, seats, rails and lamps.
+pub(crate) fn bus_inside(b: &mut VoxelActorBuilder) {
+    let lining = [0.80, 0.80, 0.76];
     // Driver's place on the left, behind a low wall
     b.add_box(-1.08, -0.10, BUS_FLOOR, 1.25, 4.05, 4.50, DARK, 0.0);
     b.add_box(-1.08, 1.08, BUS_FLOOR, 1.18, 4.36, 4.55, DARK, 0.0);
-    dashboard(&mut b, 1.05, -0.62, 1.36, 4.30);
-    bucket_seat(&mut b, -0.62, 1.10, 3.48, [0.22, 0.30, 0.44]);
+    dashboard(b, 1.05, -0.62, 1.36, 4.30);
+    bucket_seat(b, -0.62, 1.10, 3.48, [0.22, 0.30, 0.44]);
     b.add_box(-0.80, -0.44, BUS_FLOOR, 0.94, 3.30, 3.66, DARK, 0.0);
     b.add_box(-1.08, -0.20, BUS_FLOOR, 1.75, 2.88, 2.93, lining, 0.0);
     // Fare box, next stop
@@ -226,16 +242,6 @@ pub(crate) fn build_bus() -> Mesh {
         }
         b.add_box(x * 1.9 - 0.10, x * 1.9 + 0.10, 2.58, 2.62, -4.2, 3.6, WARM, 1.0);
     }
-    for x in [-1.02, -0.62] {
-        b.add_box(x, x + 0.40, 0.62, 0.92, 4.64, 4.72, HEAD, 1.0);
-        b.add_box(x, x + 0.36, 0.68, 1.05, -4.72, -4.64, TAIL, 2.0);
-        b.add_box(-x - 0.40, -x, 0.62, 0.92, 4.64, 4.72, HEAD, 1.0);
-        b.add_box(-x - 0.36, -x, 0.68, 1.05, -4.72, -4.64, TAIL, 2.0);
-    }
-    for (wx, wz, os) in [(-1.16, 2.95, -1.0), (1.16, 2.95, 1.0), (-1.16, -2.85, -1.0), (1.16, -2.85, 1.0)] {
-        b.add_round_wheel(wx, 0.44, wz, 0.44, 0.25, 0.18, os, [0.76, 0.78, 0.80], 0.0);
-    }
-    b.finish()
 }
 
 pub(crate) fn build_truck() -> Mesh {
@@ -285,7 +291,7 @@ const TRAIN_FLOOR: f32 = 1.04;
 const TRAIN_ROOM: f32 = 4.35;
 const TRAIN_DOOR: f32 = 2.40;
 
-pub(crate) fn build_train_car() -> Mesh {
+pub(crate) fn build_train_car(plain: bool) -> Mesh {
     let mut b = VoxelActorBuilder::new();
     let body = [0.92, 0.94, 0.96];
     let lining = [0.86, 0.85, 0.81];
@@ -341,7 +347,11 @@ pub(crate) fn build_train_car() -> Mesh {
     for (z, col) in [(-1.2f32, [0.95, 0.72, 0.30]), (1.2, [0.95, 0.72, 0.30]), (-2.4, [0.42, 0.70, 0.88]), (2.4, [0.42, 0.70, 0.88])] {
         b.add_box(-0.30, 0.30, 2.72, 3.10, z - 0.01, z + 0.01, col, 0.0);
     }
-    b.add_box(-1.26, 1.26, 3.42, 3.68, -5.25, 5.25, [0.64, 0.68, 0.72], 0.0);
+    if plain {
+        b.add_box(-1.26, 1.26, 3.42, 3.68, -5.25, 5.25, [0.64, 0.68, 0.72], 0.0);
+    } else {
+        crate::vehicle_body::train_roof(&mut b, 1.40, 3.42, 3.74, 5.35);
+    }
     b.add_box(-0.78, 0.78, 3.68, 3.92, -2.4, 2.4, [0.76, 0.78, 0.80], 0.0);
 
     for m in [-1.0f32, 1.0] {
@@ -359,7 +369,13 @@ pub(crate) fn build_train_car() -> Mesh {
             for z in if mid { vec![z0, -0.05, z1 - 0.10] } else { vec![z0, z1 - 0.10] } {
                 b.add_box(i0.min(o0), i1.max(o1), 1.90, 2.78, z, z + 0.10, body, 0.0);
             }
-            b.add_pane([m, 0.0, 0.0], [m * 1.385, m * 1.385, 1.90, 2.78, z0, z1], WARM, 1.0);
+            b.add_pane([m, 0.0, 0.0], [m * 1.385, m * 1.385, 1.90, 2.78, z0, z1], WARM, if plain { 1.0 } else { crate::vehicle_body::SEATS_TRAIN });
+            if !plain {
+                // Rubber round the panes
+                for (y0, y1) in [(1.86, 1.92), (2.76, 2.82)] {
+                    b.add_box(o0.min(m * 1.392), o1.max(m * 1.392), y0, y1, z0, z1, [0.05, 0.05, 0.06], 0.0);
+                }
+            }
             // Bench, backrest, partition towards the door, rack and posters above
             let (p, q) = x(0.74, 1.22);
             b.add_box(p, q, 1.32, 1.48, z0 + 0.06, z1 - 0.06, cloth, 0.0);

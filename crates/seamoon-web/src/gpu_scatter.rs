@@ -375,6 +375,11 @@ impl BatchedActorMesh {
     }
 }
 
+/// Cars, buses, trucks and the two kinds of railway cars have lighter shapes from this many metres on,
+/// made to be right at so many pixels.
+const FAR_VEHICLES: usize = 5;
+const FAR_VEHICLE_M: [(f32, usize); 2] = [(45.0, 100), (130.0, 36)];
+
 /// Which static layer of a cell to draw.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CellLayer {
@@ -743,10 +748,17 @@ impl GpuScatterSystem {
             let (v, i) = build_far_shape(k);
             far_shapes.push(BatchedInstMesh::new(gl, &v, &i, false, 256)?);
         }
-        let actor_meshes = build_all_actor_meshes();
+        let actor_meshes = build_all_actor_meshes(!crate::town_shaders::real());
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
             actors.push(BatchedActorMesh::new(gl, av, ai, 384)?);
+        }
+        // The vehicles once more, for those far away
+        for (_, pixels) in FAR_VEHICLE_M {
+            for m in actor_meshes.iter().take(FAR_VEHICLES) {
+                let (v, i) = seamoon_core::far_shape::from_afar(m, pixels);
+                actors.push(BatchedActorMesh::new(gl, &v, &i, 384)?);
+            }
         }
         let (mut trees, mut close_trees) = (Vec::new(), Vec::new());
         for (shape, variant) in seamoon_core::trees::ALL.iter().flat_map(|s| (0..VARIANTS).map(move |v| (*s, v))) {
@@ -1274,7 +1286,24 @@ impl GpuScatterSystem {
         }
         for i in 0..NUM_ACTOR_KINDS {
             self.actors[i].scratch.clear();
-            if i != ActorKind::Pedestrian as usize || self.people.is_none() {
+            if i < FAR_VEHICLES {
+                let (near, far) = self.actors.split_at_mut(NUM_ACTOR_KINDS);
+                for tier in 0..FAR_VEHICLE_M.len() {
+                    far[tier * FAR_VEHICLES + i].scratch.clear();
+                }
+                let cam = sim.cam_abs.sub(sim.origin).to_f32();
+                for one in self.actor_scratch[i].chunks_exact(ACTOR_INSTANCE_STRIDE) {
+                    let d2: f32 = (0..3).map(|k| (one[k] - cam[k]).powi(2)).sum();
+                    let to = match FAR_VEHICLE_M.iter().rposition(|m| d2 > m.0 * m.0) {
+                        Some(tier) => &mut far[tier * FAR_VEHICLES + i],
+                        None => &mut near[i],
+                    };
+                    to.scratch.extend_from_slice(one);
+                }
+                for tier in 0..FAR_VEHICLE_M.len() {
+                    far[tier * FAR_VEHICLES + i].upload(gl);
+                }
+            } else if i != ActorKind::Pedestrian as usize || self.people.is_none() {
                 self.actors[i].scratch.extend_from_slice(&self.actor_scratch[i]);
             }
             self.actors[i].upload(gl);

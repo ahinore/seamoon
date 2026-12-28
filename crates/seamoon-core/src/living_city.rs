@@ -86,6 +86,27 @@ impl VoxelActorBuilder {
             .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
     }
 
+    /// A facet of a curved sheet, with the slope at each corner; the last two corners may be the same.
+    pub(crate) fn push_smooth(&mut self, p: [[f32; 3]; 4], n: [[f32; 3]; 4], col: [f32; 3], flag: f32) {
+        let base = (self.verts.len() / ACTOR_VERTEX_STRIDE) as u16;
+        for (p, n) in p.iter().zip(n) {
+            self.verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], col[0], col[1], col[2], flag]);
+        }
+        for t in [[0usize, 1, 2], [0, 2, 3]] {
+            let [a, b, c] = t.map(|k| p[k]);
+            let (e, f) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let x = [e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]];
+            if x[0] * x[0] + x[1] * x[1] + x[2] * x[2] < 1e-14 {
+                continue;
+            }
+            let m = [0, 1, 2].map(|i| t.iter().map(|&k| n[k][i]).sum::<f32>());
+            let t = t.map(|k| base + k as u16);
+            // Mirrored in `actor_vs`, like the boxes
+            let out = x[0] * m[0] + x[1] * m[1] + x[2] * m[2] < 0.0;
+            self.indices.extend_from_slice(&if out { t } else { [t[0], t[2], t[1]] });
+        }
+    }
+
     /// Add an axis-aligned voxel box in local `(right = +X, up = +Y, forward = +Z)` meters!
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_box(&mut self, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32, col: [f32; 3], flag: f32) {
@@ -158,7 +179,7 @@ impl VoxelActorBuilder {
         rim_col: [f32; 3],
         flag: f32,
     ) {
-        const SIDES: usize = 12;
+        const SIDES: usize = 16;
         let x0 = cx - half_w;
         let x1 = cx + half_w;
         let tread_dark = [0.08, 0.09, 0.10];
@@ -504,12 +525,13 @@ fn build_voxel_sailboat() -> (Vec<f32>, Vec<u16>) {
 }
 
 /// Build all voxel actor unit meshes once at startup.
-pub fn build_all_actor_meshes() -> Vec<(Vec<f32>, Vec<u16>)> {
+/// With `plain` the vehicles are the boxes of before.
+pub fn build_all_actor_meshes(plain: bool) -> Vec<(Vec<f32>, Vec<u16>)> {
     vec![
-        crate::cabin::build_sedan(),
-        crate::cabin::build_bus(),
-        crate::cabin::build_truck(),
-        crate::cabin::build_train_car(),
+        if plain { crate::cabin::build_sedan() } else { crate::vehicle_body::sedan() },
+        if plain { crate::cabin::build_bus() } else { crate::vehicle_body::bus() },
+        if plain { crate::cabin::build_truck() } else { crate::vehicle_body::truck() },
+        crate::cabin::build_train_car(plain),
         build_voxel_freight_car(),
         crate::person::build_person(),
         build_voxel_player_buggy(),
@@ -1118,8 +1140,15 @@ mod tests {
 
     #[test]
     fn test_all_8_voxel_actor_meshes_valid() {
-        let meshes = build_all_actor_meshes();
-        assert_eq!(meshes.len(), NUM_ACTOR_KINDS);
+        let meshes = [build_all_actor_meshes(true), build_all_actor_meshes(false)].concat();
+        assert_eq!(meshes.len(), 2 * NUM_ACTOR_KINDS);
+        println!("TRIANGLES {:?}", meshes.iter().map(|m| m.1.len() / 3).collect::<Vec<_>>());
+        if let Ok(dir) = std::env::var("MESH_DUMP") {
+            for (i, m) in meshes.iter().enumerate() {
+                let bytes: Vec<u8> = m.1.iter().flat_map(|&k| m.0[k as usize * 10..k as usize * 10 + 10].iter().flat_map(|f| f.to_le_bytes())).collect();
+                std::fs::write(format!("{dir}/m{i}.bin"), bytes).unwrap();
+            }
+        }
         // Verify exact shader transform `wPos = right * x + trueUp * y + fwd * z` produces
         // 100% outward-facing CCW triangles (dot(cross(v1-v0, v2-v0), n_world) > 0)!
         let fwd = DVec3::new(0.0, 0.0, -1.0);
