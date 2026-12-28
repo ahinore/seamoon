@@ -370,10 +370,21 @@ impl TownSheet {
                 t.lawns.push(Lawn { len, h });
             }
             let steps = ((wx - dx).hypot(wz - dz) / 1.6).ceil() as usize;
-            for i in 1..steps {
-                let f = i as f64 / steps as f64;
+            // The pavement lies as high as the road, whatever the ground does under it, and ends in a wall or a kerb
+            let edge = link.kind.half_width();
+            let grade = (t.on_link(l.edge, l.s + 2.0).2 - t.on_link(l.edge, l.s - 2.0).2) / 4.0;
+            let aside = |x: f64, z: f64| ((x - kx) * -tz + (z - kz) * tx) * l.side;
+            let (a0, a1) = (aside(wx, wz), aside(dx, dz));
+            let mut at: Vec<f64> = (1..steps).map(|i| i as f64 / steps as f64).collect();
+            if a1 > edge + 0.4 && link.kind != RoadKind::Highway {
+                at.extend([edge - 0.02, edge + 0.22].map(|e| (e - a0) / (a1 - a0)).into_iter().filter(|f| *f > 0.01 && *f < 0.99));
+                at.sort_by(f64::total_cmp);
+            }
+            for f in at {
                 let (x, z) = (wx + (dx - wx) * f, wz + (dz - wz) * f);
-                t.vias.push([x, z, foot(x, z) + 0.05]);
+                let paved = link.kind != RoadKind::Highway && aside(x, z).abs() < edge;
+                let h = if paved { foot(x, z).max(kh + grade * ((x - kx) * tx + (z - kz) * tz) - 0.01) } else { foot(x, z) };
+                t.vias.push([x, z, h + 0.05]);
             }
             if let LotKind::Parking(bays) = l.kind {
                 // As painted by `add_parking_lot`

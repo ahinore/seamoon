@@ -1409,14 +1409,37 @@ impl GpuScatterSystem {
                 }
             }
         }
+        // The light over a front door falls on the steps and whoever stands there
+        let real = crate::town_shaders::real();
+        if real {
+            for h in self.hero_buildings.active.iter().filter_map(|(k, _)| self.hero_buildings.meshes.get(k)) {
+                let up = h.job.abs.normalize();
+                let door = DVec3::new(h.door[0] as f64, h.door[1] as f64, h.door[2] as f64);
+                let out = door.sub(up.scale(door.dot(up)));
+                if out.len_sq() < 1.0 {
+                    continue;
+                }
+                let p = h.job.abs.add(door).add(up.scale(2.5)).add(out.normalize().scale(1.3));
+                let d2 = p.sub(cam_abs).len_sq();
+                if d2 < 90.0 * 90.0 {
+                    cands.push((d2, p.sub(origin).to_f32(), -1.0));
+                }
+            }
+        }
         cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         // Lamps and signs have places of their own, or a row of lamps would put out all the neon.
         // Each group fades towards its first light left out, so none of them pops.
-        let places = if self.mobile { [4, 6] } else { [7, if beam.is_some() { 7 } else { 9 }] };
-        let mut taken = [0usize; 2];
-        let mut reach = [max_light_d; 2];
+        let places = match (self.mobile, real) {
+            (true, false) => [4, 6, 0],
+            (true, true) => [3, 5, 2],
+            (false, false) => [7, if beam.is_some() { 7 } else { 9 }, 0],
+            (false, true) => [6, if beam.is_some() { 5 } else { 7 }, 3],
+        };
+        let mut taken = [0usize; 3];
+        let mut reach = [max_light_d, max_light_d, 90.0];
+        let group = |kind: f32| if kind < -0.5 { 2 } else { (kind > 2.5) as usize };
         cands.retain(|c| {
-            let g = (c.2 > 2.5) as usize;
+            let g = group(c.2);
             taken[g] += 1;
             if taken[g] == places[g] + 1 {
                 reach[g] = c.0.sqrt();
@@ -1436,25 +1459,27 @@ impl GpuScatterSystem {
             let (d2, pos, kind) = cands[i];
             let ki = kind.round() as i32;
             let (radius, col, intensity) = match ki {
+                -1 => (15.0f32, [1.00f32, 0.76, 0.48], 1.5f32), // over a door
                 0 => (34.0f32, [1.00f32, 0.62, 0.26], 1.7f32), // warm sodium residential streetlamp
                 1 => (44.0f32, [1.00f32, 0.74, 0.42], 1.8f32), // crisp warm-white arterial / boulevard LED lamp
                 2 => (28.0f32, [0.96f32, 0.80, 0.58], 1.1f32), // intersection overhead ambient wash
                 n => {
                     let nc = neon_cols[((n - 3).rem_euclid(6)) as usize];
-                    (24.0f32, nc, 3.6f32) // colorful commercial neon sign wash
+                    // Light off a sign is paler than the sign
+                    if real { (24.0, nc.map(|c| c * 0.62 + 0.30), 2.3) } else { (24.0f32, nc, 3.6f32) } // colorful commercial neon sign wash
                 }
             };
             // Lamps crowded round a junction share their light
-            let crowd = if ki > 2 {
+            let crowd = if ki > 2 || ki < 0 {
                 0.0
             } else {
                 let near = |q: &[f32; 3]| (0..3).map(|k| (q[k] - pos[k]).powi(2)).sum::<f32>();
-                cands.iter().filter(|c| c.2 < 2.5).map(|c| (1.0 - near(&c.1) / 900.0).max(0.0)).sum::<f32>() - 1.0
+                cands.iter().filter(|c| c.2 < 2.5 && c.2 > -0.5).map(|c| (1.0 - near(&c.1) / 900.0).max(0.0)).sum::<f32>() - 1.0
             };
             let intensity = intensity / (1.0 + 0.9 * crowd);
             // Smooth edge fadeout near `max_light_d` so distant lights never pop as camera moves!
             let d = d2.sqrt() as f32;
-            let far = reach[(ki > 2) as usize] as f32;
+            let far = reach[group(kind)] as f32;
             let edge_fade = 1.0 - ((d - far * 0.7) / (far * 0.3)).clamp(0.0, 1.0);
             let p_off = i * 4;
             out_ubo[p_off] = pos[0];
