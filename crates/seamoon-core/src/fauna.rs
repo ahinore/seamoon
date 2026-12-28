@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::biome::{realm, warmth, Biome, Realm, Site};
+use crate::creature::{facts, made, stride};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::road_bed::FINE_M;
@@ -187,6 +188,8 @@ fn crowd(b: Biome, big: bool) -> f64 {
 }
 
 struct Member {
+    /// Where the feet were last known to be dry.
+    dry: [f64; 2],
     /// Metres east and north of the home, height above sea level.
     p: [f64; 2],
     h: f64,
@@ -229,7 +232,11 @@ pub struct Fauna {
     pub count: usize,
     /// Somebody whom the animals notice, and how much they mind (1 is usual).
     pub threat: Option<(DVec3, f64)>,
+    /// Whether `creature` makes those with four legs: they are told how fast they go (m/s, in sixteenths).
+    pub bodies: bool,
     rng: u32,
+    /// Heights of the hips of those that `creature` makes.
+    hips: Vec<Option<f64>>,
 }
 
 const BIG_REACH: f64 = 1_000.0;
@@ -238,6 +245,9 @@ const SMALL_REACH: f64 = 120.0;
 fn height(d: DVec3) -> f64 {
     crate::tiles::drawn_height(d)
 }
+
+/// Whether a lake, pool or river covers the ground.
+fn wet(d: DVec3) -> bool { crate::rivers::running(d) || crate::terrain::still_water(d, height(d)) > 0.25 }
 
 fn terrain_height_of(k: &TileKey) -> f64 {
     let s = 2.0 / (1u32 << k.level) as f64;
@@ -313,9 +323,12 @@ impl Band {
                 // A shoal is of one colour
                 let hue = if matches!(sp.life, Life::Shoal(..)) && !sp.hues.is_empty() { sp.hues[(r(6) * sp.hues.len() as f64) as usize % sp.hues.len()] } else { hue };
                 let p = [a.cos() * d, a.sin() * d];
-                Member { p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, going: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
+                Member { dry: p, p, h: f64::NAN, yaw: q(3) * 6.28, goal: p, rest: q(4) * 8.0, speed: 0.0, going: 0.0, phase: q(5) * 6.28, pitch: 0.0, size: sp.size[0] + (sp.size[1] - sp.size[0]) * q(6), hue: tint(hue.map(|v| v * (0.88 + 0.24 * q(7)))), rnd: [q(0), q(1), q(5), q(7)], push: [0.0; 3] }
             })
             .collect();
+        if sp.life == Life::Land {
+            members.retain(|m| !wet(home.add(east.scale(m.p[0] / R_EARTH)).add(north.scale(m.p[1] / R_EARTH)).normalize()));
+        }
         if matches!(sp.life, Life::Drift(_)) {
             // The sea may be deep enough in their middle and end a few steps away: those by the shore move in, or are not there
             let deep = |p: [f64; 2], size: f64| {
@@ -353,7 +366,7 @@ impl Band {
     }
 
     /// Walkers: choose, turn, step, keep the feet on the ground.
-    fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], fear: Option<([f64; 3], f64)>, land: &dyn Land, dice: &mut impl FnMut() -> f64) {
+    fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], fear: Option<([f64; 3], f64)>, land: &dyn Land, hip: Option<f64>, dice: &mut impl FnMut() -> f64) {
         let sp = self.sp;
         for i in 0..self.members.len() {
             let m = &self.members[i];
@@ -385,7 +398,7 @@ impl Band {
                     let (a, d) = (dice() * std::f64::consts::TAU, self.range * dice().sqrt());
                     let g = [a.cos() * d, a.sin() * d];
                     let q = self.dir(g[0], g[1]);
-                    if self.may_stand(height(q)) && !land.built(q) {
+                    if self.may_stand(height(q)) && !land.built(q) && !(sp.life == Life::Land && wet(q)) {
                         goal = g;
                         speed = sp.pace[0] * (0.8 + 0.4 * dice());
                         rest = 40.0;
@@ -415,7 +428,10 @@ impl Band {
                 let near = self.members.iter().enumerate().any(|(j, o)| j != i && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < size * 0.9 && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < (o.p[0] - p[0]).hypot(o.p[1] - p[1]));
                 if !near || scared {
                     p = q;
-                    phase += v / (0.36 * size * long_leg(sp.beast)) ;
+                    phase += match hip {
+                        Some(h) => v / stride(going, h * size) * std::f64::consts::TAU,
+                        None => v / (0.36 * size * long_leg(sp.beast)),
+                    };
                 } else {
                     yaw += 1.5 * dt;
                 }
@@ -441,7 +457,17 @@ impl Band {
                     h = y;
                 }
             }
+            let mut dry = self.members[i].dry;
+            if sp.life == Life::Land && going > 0.0 && (frame + i as u32) % 6 == 0 {
+                // Back to the shore from a lake
+                if wet(self.dir(p[0], p[1])) {
+                    (goal, rest, speed) = (dry, 5.0, speed.max(sp.pace[0]));
+                } else {
+                    dry = p;
+                }
+            }
             let m = &mut self.members[i];
+            m.dry = dry;
             (m.p, m.yaw, m.phase, m.h, m.pitch, m.goal, m.rest, m.speed, m.going) = (p, yaw, phase, h, pitch, goal, rest, speed, going);
         }
     }
@@ -564,6 +590,7 @@ impl Fauna {
         self.time += dt;
         if self.lists.is_empty() {
             self.lists = Beast::ALL.iter().map(|_| Vec::new()).collect();
+            self.hips = Beast::ALL.iter().map(|k| made(*k).then(|| facts(*k).hip as f64)).collect();
         }
         self.lists.iter_mut().for_each(Vec::clear);
         self.count = 0;
@@ -602,8 +629,9 @@ impl Fauna {
                 ([v.dot(b.east), v.dot(b.north), p.len() - R_EARTH], daunt)
             });
             let walks = matches!(b.sp.life, Life::Land | Life::Shore | Life::Floor);
+            let hip = self.hips.get(b.sp.beast as usize).copied().flatten().filter(|_| self.bodies);
             if walks {
-                b.walk(dt, frame, me, fear, land, &mut dice);
+                b.walk(dt, frame, me, fear, land, hip, &mut dice);
             }
             for i in 0..b.members.len() {
                 let m = &b.members[i];
@@ -614,7 +642,7 @@ impl Fauna {
                     // Crabs go sideways
                     let yaw = m.yaw + if b.sp.beast == Beast::Crab { 1.57 } else { 0.0 };
                     ahead = [yaw.cos(), yaw.sin(), if b.sp.beast == Beast::Crab { 0.0 } else { m.pitch.tan() }];
-                    act = (m.going / b.sp.pace[0].max(0.1)).min(3.0) * 5.0;
+                    act = if hip.is_some() { (m.going * 16.0).min(255.0) } else { (m.going / b.sp.pace[0].max(0.1)).min(3.0) * 5.0 };
                     tilt = 0.0;
                 } else {
                     if (b.home.scale(R_EARTH + b.h).dist(eye) - b.range * 1.6 - 60.0) > see && !matches!(b.sp.life, Life::Shoal(..) | Life::Breathe | Life::Drift(_)) {
@@ -851,5 +879,33 @@ mod tests {
             }
         }
         assert!(met.len() > 22, "met only {met:?}");
+    }
+
+    #[test]
+    fn herds_keep_out_of_lakes() {
+        struct Bare;
+        impl Land for Bare {
+            fn built(&self, _: DVec3) -> bool { false }
+            fn shaped(&self, _: DVec3, raw: f64) -> (f64, f64) { (raw, 0.0) }
+        }
+        let (lat, lon) = (44.616f64.to_radians(), 103.2397f64.to_radians());
+        let d = DVec3::new(lat.cos() * lon.cos(), lat.sin(), lat.cos() * lon.sin());
+        let eye = d.scale(R_EARTH + height(d) + 20.0);
+        let mut f = Fauna::default();
+        let (mut seen, mut bathing) = (0, 0);
+        for k in 0..3600 {
+            f.step(eye, eye, 20.0, 1.0 / 30.0, k, 1.0, &Bare);
+            if k % 60 == 59 {
+                for kind in [Beast::Deer, Beast::Horse] {
+                    for i in f.lists[kind as usize].chunks_exact(WILD_STRIDE) {
+                        seen += 1;
+                        bathing += wet(eye.add(DVec3::new(i[0] as f64, i[1] as f64, i[2] as f64)).normalize()) as u32;
+                    }
+                }
+            }
+        }
+        println!("{bathing} of {seen}");
+        // A step or two into the shallows may be
+        assert!(seen > 50 && bathing * 50 < seen, "{bathing} of {seen} in the water");
     }
 }

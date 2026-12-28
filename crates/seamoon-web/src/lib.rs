@@ -20,6 +20,8 @@ mod gpu_clouds;
 mod gpu_trees;
 mod gpu_wild;
 mod gpu_people;
+mod gpu_creatures;
+mod creature_shaders;
 mod figure_shaders;
 mod grass;
 mod grass_far;
@@ -332,6 +334,9 @@ impl SeamoonEngine {
     /// People made of boxes, as they were before they had bodies.
     pub fn simple_people(&mut self) { self.renderer.scatter.people = None; }
 
+    /// Animals of tubes and balls, as they were before they had bones.
+    pub fn simple_beasts(&mut self) { self.renderer.wild.creatures = None; }
+
     /// Line up people, or animals `beasts..beasts + n`, `dist` metres ahead to judge the models by. `pose` as in `personPose`,
     /// 7 for one of each; `turn` 0 to see them from the front, 1 from the side, 2 from behind.
     pub fn parade(&mut self, people: u32, beasts: i32, n: u32, dist: f64, seed: u32, pose: f32, turn: f64) {
@@ -339,6 +344,14 @@ impl SeamoonEngine {
         let ahead = f.sub(up.scale(f.dot(up))).normalize();
         let beasts = if beasts < 0 { 0..0 } else { beasts as usize..beasts as usize + n as usize };
         self.renderer.scatter.parade = Some(crate::gpu_scatter::Parade { middle: self.sim.cam_abs.add(ahead.scale(dist)), up, ahead, people, beasts, seed, pose, turn });
+    }
+
+    /// Kind, latitude, longitude and height above the sea of the nearest band of each kind of animal, to look them up.
+    pub fn herds(&self) -> Vec<f64> {
+        self.renderer.wild.heard(self.sim.cam_abs).iter().flat_map(|(k, p)| {
+            let d = p.normalize();
+            [*k as u8 as f64, d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees(), p.len() - R_EARTH]
+        }).collect()
     }
 
     pub fn on_moon(&self) -> bool {

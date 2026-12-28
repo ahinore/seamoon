@@ -137,6 +137,8 @@ pub struct Wild {
     patches: HashMap<TileKey, (Patch, u64)>,
     pub flora: WildLayer,
     pub beasts: WildLayer,
+    /// Those with four legs, with bones and hair.
+    pub creatures: Option<crate::gpu_creatures::Creatures>,
     fauna: Fauna,
     lists: Vec<[Vec<f32>; 2]>,
     split: Vec<[Vec<f32>; 2]>,
@@ -170,10 +172,11 @@ fn sunk(origin: DVec3, p: [f32; 3], size: f32) -> bool {
 }
 
 impl Wild {
-    pub fn new(gl: &GL) -> Result<Self, String> {
+    pub fn new(gl: &GL, mobile: bool) -> Result<Self, String> {
+        let creatures = Some(crate::gpu_creatures::Creatures::new(gl, mobile)?);
         let (f, b) = (WildLayer::new(gl, flora())?, WildLayer::new(gl, beasts())?);
         let empty = |n: usize| (0..n).map(|_| [Vec::new(), Vec::new()]).collect::<Vec<_>>();
-        Ok(Self { patches: HashMap::new(), lists: empty(f.parts.len()), split: empty(b.parts.len()), flora: f, beasts: b, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
+        Ok(Self { patches: HashMap::new(), lists: empty(f.parts.len()), split: empty(b.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
     }
 
     /// Plant what has come near and move the animals.
@@ -243,6 +246,7 @@ impl Wild {
             FlightMode::Walk => Some((sim.player_pos(), 0.6)),
             _ => Some((sim.player_pos(), 1.0)),
         };
+        self.fauna.bodies = self.creatures.is_some();
         self.fauna.step(sim.cam_abs, sim.origin, sim.agl_m, dt, self.frame, scale, &land);
         if let Some(p) = scatter.parade.as_ref().filter(|p| !p.beasts.is_empty()) {
             let n = p.beasts.len() as u32;
@@ -250,10 +254,13 @@ impl Wild {
             for (i, k) in p.beasts.clone().enumerate().filter(|(_, k)| *k < kinds) {
                 let (at, f) = (p.at(i as u32, n, 3.4).sub(sim.origin).to_f32(), p.face(0).to_f32());
                 let small = k >= seamoon_core::wild_mesh::Beast::Eagle as usize;
-                let lift = if small { 1.2 } else { 0.0 };
+                // Animals have no use for the seed: it holds them up to the eye, in tenths of a metre
+                let lift = if small { 1.2 } else { p.seed.saturating_sub(1) as f32 * 0.1 };
                 let u = p.up.to_f32();
-                let act = if p.pose == 0.0 { 1.0 } else { 0.0 };
-                self.fauna.lists[k].extend_from_slice(&[at[0] + u[0] * lift, at[1] + u[1] * lift, at[2] + u[2] * lift, if small { 2.0 } else { 1.0 }, f[0], f[1], f[2], tint(NO_TINT) + 32768.0 * act, u[0], u[1], u[2], sim.sim_time as f32 * 4.0 + i as f32]);
+                let body = self.creatures.is_some() && seamoon_core::creature::made(seamoon_core::wild_mesh::Beast::ALL[k]);
+                let act = if body { (p.pose * 16.0).round() } else if p.pose == 0.0 { 1.0 } else { 0.0 };
+                let beat = if body { let v = p.pose as f64; (std::f64::consts::TAU * v / seamoon_core::creature::stride(v, seamoon_core::creature::facts(seamoon_core::wild_mesh::Beast::ALL[k]).hip as f64)) as f32 } else { 4.0 };
+                self.fauna.lists[k].extend_from_slice(&[at[0] + u[0] * lift, at[1] + u[1] * lift, at[2] + u[2] * lift, if small { 2.0 } else { 1.0 }, f[0], f[1], f[2], tint(NO_TINT) + 32768.0 * act, u[0], u[1], u[2], sim.sim_time as f32 * beat + i as f32]);
                 self.fauna.count += 1;
             }
         }
@@ -274,6 +281,9 @@ impl Wild {
                         far.extend_from_slice(i);
                     }
                 }
+            }
+            if let Some(c) = &mut self.creatures {
+                c.take(gl, &mut self.split, cam);
             }
             self.beasts.upload(gl, self.split.iter().map(|[a, b]| (a.as_slice(), b.as_slice())));
         }
@@ -401,6 +411,14 @@ impl Wild {
     /// Kinds of animals within earshot, and where the nearest of each is.
     pub fn heard(&self, p: DVec3) -> Vec<(seamoon_core::wild_mesh::Beast, DVec3)> {
         self.fauna.heard(p)
+    }
+
+    /// Asks for what is missing of the animals in sight.
+    pub fn fetch(&mut self, gl: &GL, jobs: &mut crate::jobs::JobQueue, layers: u32) {
+        if let Some(c) = &mut self.creatures {
+            c.layers = layers;
+            c.fetch(gl, jobs);
+        }
     }
 
     pub fn around(&self) -> String {

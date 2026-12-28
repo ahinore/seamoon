@@ -18,12 +18,14 @@ pub enum JobKind {
     Air,
     /// A tree as splats; the key's `ix` and `iy` are shape and variant.
     Splats,
+    /// The net of an animal; the key's `ix` and `iy` are kind and fineness.
+    Creature,
 }
 
 impl JobKind {
     /// Built by the slower workers, delivered one per frame.
     fn slow(self) -> bool {
-        matches!(self, JobKind::Cell | JobKind::Town | JobKind::Air | JobKind::Splats)
+        matches!(self, JobKind::Cell | JobKind::Town | JobKind::Air | JobKind::Splats | JobKind::Creature)
     }
 }
 
@@ -46,7 +48,7 @@ pub struct JobQueue {
 }
 
 fn parse(job: &[u32]) -> (JobKind, TileKey, usize) {
-    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell, JobKind::Town, JobKind::Air, JobKind::Splats][job[0] as usize];
+    let kind = [JobKind::Earth, JobKind::Sea, JobKind::Moon, JobKind::Cell, JobKind::Town, JobKind::Air, JobKind::Splats, JobKind::Creature][job[0] as usize];
     (kind, TileKey { face: job[1] as u8, level: job[2] as u8, ix: job[3], iy: job[4] }, job[5] as usize)
 }
 
@@ -68,7 +70,7 @@ impl JobQueue {
         let queued = self.pending.iter().filter(|(p, later)| if kind.slow() { p.0 == kind } else { !p.0.slow() && !**later }).count();
         let max = match kind {
             JobKind::Cell => MAX_CELLS * self.builders,
-            JobKind::Town | JobKind::Air | JobKind::Splats => MAX_TOWNS,
+            JobKind::Town | JobKind::Air | JobKind::Splats | JobKind::Creature => MAX_TOWNS,
             // What only flies past must not hold up the goal
             _ if self.pending.values().any(|later| *later) => MAX_TILES / 3,
             _ => MAX_TILES,
@@ -127,6 +129,7 @@ pub fn run(job: &[u32], mobile: bool) -> Vec<u8> {
         JobKind::Town => return encode_town(&build_town(key).unwrap_or_default()),
         JobKind::Air => return next_air(),
         JobKind::Splats => return splats(key),
+        JobKind::Creature => return crate::gpu_creatures::encode(key),
         JobKind::Earth => BodyKind::Earth,
         JobKind::Sea => BodyKind::Sea,
         JobKind::Moon => BodyKind::Moon,

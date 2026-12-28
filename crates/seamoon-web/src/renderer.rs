@@ -223,6 +223,8 @@ pub struct WebGlRenderer {
     u_wild_moon: Option<WebGlUniformLocation>,
     u_wild_reach: Option<WebGlUniformLocation>,
     pub wild: crate::gpu_wild::Wild,
+    creature_prog: WebGlProgram,
+    creature_at: crate::gpu_creatures::Slots,
     pub nature: crate::nature::Nature,
     falls: crate::falls::Falls,
     river: crate::gpu_river::GpuRiver,
@@ -456,7 +458,9 @@ impl WebGlRenderer {
         for p in space.programs() {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        let wild = crate::gpu_wild::Wild::new(&gl)?;
+        let wild = crate::gpu_wild::Wild::new(&gl, mobile)?;
+        let creature_prog = link_program(&gl, &crate::creature_shaders::creature_vs(), &crate::creature_shaders::creature_fs(), "creatures")?;
+        let creature_at = crate::gpu_creatures::Slots::of(&gl, &creature_prog);
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
         let people_prog = link_program(&gl, &crate::figure_shaders::figure_vs(), &crate::figure_shaders::figure_fs(), "people")?;
@@ -472,15 +476,15 @@ impl WebGlRenderer {
 
         for p in [
             &sky_prog, &earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog,
-            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog, &cloud_prog,
+            &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &actor_prog, &people_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &actor_prog, &people_prog] {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
@@ -510,7 +514,7 @@ impl WebGlRenderer {
         set_samplers(&people_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
-        for p in [&wild_prog, nature.program(), falls.program(), falls.drops_program(), river.stone_program()] {
+        for p in [&wild_prog, &creature_prog, nature.program(), falls.program(), falls.drops_program(), river.stone_program()] {
             set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6), ("uDepthTex", 4)]);
         }
         set_samplers(&cloud_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uDepthTex", 4)]);
@@ -700,6 +704,8 @@ impl WebGlRenderer {
             u_wild_moon,
             u_wild_reach,
             wild,
+            creature_prog,
+            creature_at,
             nature,
             falls,
             river,
@@ -781,6 +787,12 @@ impl WebGlRenderer {
                 }
                 continue;
             }
+            if kind == JobKind::Creature {
+                if let Some(c) = self.wild.creatures.as_mut() {
+                    c.accept(gl, k, &bytes);
+                }
+                continue;
+            }
             if kind == JobKind::Town {
                 // SAFETY: only this binary's `run_job` produces results
                 unsafe { self.towns.accept(gl, k, &bytes, cam_abs)? };
@@ -795,7 +807,7 @@ impl WebGlRenderer {
                 JobKind::Earth => (&mut self.earth_gpu, &mut self.earth_lod),
                 JobKind::Sea => (&mut self.sea_gpu, &mut self.sea_lod),
                 JobKind::Moon => (&mut self.moon_gpu, &mut self.moon_lod),
-                JobKind::Town | JobKind::Air | JobKind::Splats => unreachable!(),
+                JobKind::Town | JobKind::Air | JobKind::Splats | JobKind::Creature => unreachable!(),
             };
             // SAFETY: as above
             let built = unsafe { decode_tile(&bytes) };
@@ -1188,6 +1200,7 @@ impl WebGlRenderer {
         let under_roof = walking.is_some_and(|p| self.towns.lives.indoors(p)) || sim.ride.is_some();
         self.wild.fine = self.quality > 0 && self.splats.is_some();
         self.wild.update(gl, sim, &view, &self.towns, &self.scatter, if self.mobile { 0.6 } else { 1.0 }, !in_voyage && !hopping);
+        self.wild.fetch(gl, &mut self.jobs, if self.mobile { 0 } else { [0, 7, 12][self.quality.min(2) as usize] });
         self.nature.update(sim, sun_h_cam as f64, under_roof);
 
         // The waves of this moment, if any can be told apart
@@ -1382,6 +1395,12 @@ impl WebGlRenderer {
             draw_calls += self.wild.flora.draw(gl, false, splats.map(|s| s.shrubs()));
             gl.uniform2f(self.u_wild_reach.as_ref(), 0.0, 1.0);
             draw_calls += self.wild.beasts.draw(gl, false, None);
+            gl.enable(GL::CULL_FACE);
+        }
+        if let Some(c) = self.wild.creatures.as_ref().filter(|c| c.any()) {
+            gl.disable(GL::CULL_FACE);
+            gl.use_program(Some(&self.creature_prog));
+            draw_calls += c.draw(gl, &self.creature_at, false);
             gl.enable(GL::CULL_FACE);
         }
 

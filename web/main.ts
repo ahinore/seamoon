@@ -109,6 +109,7 @@ async function boot() {
   if (params.get('tree') === 'old') engine.simple_trees();
   if (params.get('tree') === 'old' || params.get('tree') === 'mesh') engine.without_splats();
   if (params.get('people') === 'old') engine.simple_people();
+  if (params.get('animals') === 'old') engine.simple_beasts();
   if (params.get('grass') === 'near') engine.near_grass();
   if (params.get('cloud') === 'sum') engine.plain_clouds();
   if (params.get('cloud') === 'old' || params.get('workers') === '0') engine.simple_clouds();

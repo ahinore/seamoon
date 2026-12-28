@@ -5760,7 +5760,7 @@ vec3 place(out vec3 n, out vec4 c) {
 "#;
 
 /// Light that is left under water, and the lamp a diver carries where the sun does not reach.
-const DEEP_GLSL: &str = r#"
+pub const DEEP_GLSL: &str = r#"
 // What is left of the light from `down` metres under the surface for an eye above it: red goes first
 vec3 seaThrough(float down) {
   return uFlags.z > 0.01 || down <= 0.0 ? vec3(1.0) : exp(-down * vec3(0.60, 0.15, 0.115));

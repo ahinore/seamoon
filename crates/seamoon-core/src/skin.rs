@@ -94,6 +94,7 @@ pub struct Vert {
     pub open: f32,
 }
 
+#[derive(Clone)]
 pub struct Net {
     pub verts: Vec<Vert>,
     pub indices: Vec<u16>,
