@@ -4911,7 +4911,7 @@ void main() {
         .replace("/*PICTURE_END*/", "}\n")
         .replace("/*STONE*/", town_shaders::either(town_shaders::STONE_GLSL, ""))
         .replace("/*MATS*/", town_shaders::either("      // Straw mats are for the houses of the east\n      if (fk >= 0.86 && (culture != 1 || zone == 0)) fk -= 0.60;\n      if (zone == 0 && fk > 0.46 && fk < 0.62) fk += 0.20;\n", ""))
-        .replace("/*WALLED*/", town_shaders::either("  // Walls keep the lamps of the street outside\n  cityDirect *= 1.0 - 0.90 * indoorBounce;\n", ""))
+        .replace("/*WALLED*/", town_shaders::either("  // Walls keep the lamps of the street outside, also from the pillars within\n  if (matId <= 2 && uFarMode < -0.5 && vMatAo.x - float(matId) > 0.02) indoorBounce = 1.0;\n  cityDirect *= 1.0 - 0.90 * indoorBounce;\n", ""))
         .replace("/*WOOD*/", town_shaders::either(town_shaders::WOOD_GLSL, ""))
         .replace("/*CLOTH*/", town_shaders::either(town_shaders::CLOTH_GLSL, ""))
         .replace("/*GOODS*/", town_shaders::either(town_shaders::GOODS_GLSL, ""))

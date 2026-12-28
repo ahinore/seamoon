@@ -6,6 +6,49 @@
 type Mesh = (Vec<f32>, Vec<u16>);
 const STRIDE: usize = 10;
 
+/// Corners closer together than `cell` metres become one, each with its own light and colour, and what shrinks to a line goes.
+fn melt(mesh: Mesh, cell: f32) -> Mesh {
+    let (mut v, idx) = mesh;
+    let mut heaps: std::collections::HashMap<([i32; 3], i32), ([f32; 3], f32)> = std::collections::HashMap::new();
+    // Parts that move or belong to one make only stay by themselves
+    let key = |c: &[f32]| ([0, 1, 2].map(|k| (c[k] / cell).round() as i32), if (-1.6..=2.6).contains(&c[9]) { ((c[9] - (c[9] + 0.5).floor()) * 10.0).round() as i32 } else { (c[9] * 10.0).round() as i32 });
+    for c in v.chunks_exact(STRIDE) {
+        let h = heaps.entry(key(c)).or_insert(([0.0; 3], 0.0));
+        (0..3).for_each(|k| h.0[k] += c[k]);
+        h.1 += 1.0;
+    }
+    let keys: Vec<_> = v.chunks_exact(STRIDE).map(key).collect();
+    for (c, k) in v.chunks_exact_mut(STRIDE).zip(&keys) {
+        let h = &heaps[k];
+        (0..3).for_each(|i| c[i] = h.0[i] / h.1);
+    }
+    let mut out = Vec::with_capacity(idx.len());
+    let mut had = std::collections::HashSet::new();
+    for t in idx.chunks_exact(3) {
+        let k = [t[0], t[1], t[2]].map(|i| keys[i as usize]);
+        if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {
+            continue;
+        }
+        // Two that have come to lie on each other: the first will do
+        let mut same = k;
+        same.sort();
+        let n = v[t[0] as usize * STRIDE + 3..][..3].iter().map(|x| x.round() as i32).collect::<Vec<_>>();
+        if had.insert((same, n)) {
+            out.extend_from_slice(t);
+        }
+    }
+    let (mut verts, mut new) = (Vec::new(), vec![u16::MAX; v.len() / STRIDE]);
+    for i in &mut out {
+        let o = *i as usize;
+        if new[o] == u16::MAX {
+            new[o] = (verts.len() / STRIDE) as u16;
+            verts.extend_from_slice(&v[o * STRIDE..(o + 1) * STRIDE]);
+        }
+        *i = new[o];
+    }
+    (verts, out)
+}
+
 /// `mesh` without what cannot be seen when it is `side` pixels large. The parts of each make of car (`carPart` in the shaders) are looked at apart.
 pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
     let (v, idx) = mesh;
@@ -96,7 +139,7 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
             out.push(new[i]);
         }
     }
-    (verts, out)
+    melt((verts, out), reach * 2.0 / side as f32 * 0.8)
 }
 
 #[cfg(test)]
@@ -105,13 +148,13 @@ mod tests {
 
     #[test]
     fn vehicles_get_lighter_from_afar() {
-        for (k, m, side) in build_all_actor_meshes(false).iter().take(5).enumerate().flat_map(|(k, m)| [(k, m, 100), (k, m, 36)]) {
+        for (k, m, side) in build_all_actor_meshes(false).iter().take(5).enumerate().flat_map(|(k, m)| [(k, m, 100), (k, m, 40), (k, m, 20)]) {
             let t = std::time::Instant::now();
             let far = super::from_afar(m, side);
             println!("FAR {k}: {} -> {} in {:?}", m.1.len() / 3, far.1.len() / 3, t.elapsed());
             assert!(far.1.len() <= m.1.len() && far.1.len() > 60);
             let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
-            assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.12), "vehicle {k} changed its size");
+            assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.03 + reach(m).into_iter().fold(0.0, f32::max) / side as f32), "vehicle {k} changed its size");
         }
     }
 }

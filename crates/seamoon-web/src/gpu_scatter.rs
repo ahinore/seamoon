@@ -378,7 +378,7 @@ impl BatchedActorMesh {
 /// Cars, buses, trucks and the two kinds of railway cars have lighter shapes from this many metres on,
 /// made to be right at so many pixels.
 const FAR_VEHICLES: usize = 5;
-const FAR_VEHICLE_M: [(f32, usize); 2] = [(45.0, 100), (130.0, 36)];
+const FAR_VEHICLE_M: [(f32, usize); 3] = [(32.0, 100), (95.0, 40), (240.0, 20)];
 
 /// Which static layer of a cell to draw.
 #[derive(Clone, Copy, PartialEq, Eq)]

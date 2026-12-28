@@ -1252,10 +1252,10 @@ pub fn build_hero_building_mesh(
         let col_x_span = spec.stair_x0 - (-hw + wt);
         if col_x_span > 5.0 {
             let cx = -hw + wt + col_x_span * 0.45;
-            b.add_box(cx - 0.24, fy, mz_z - 0.48, cx + 0.24, mz_y, mz_z, 2.0, 0.80, 0.94);
-            b.add_box(cx - 0.34, fy, mz_z - 0.58, cx + 0.34, fy + 0.28, mz_z + 0.08, 0.0, 0.78, 0.92);
+            b.add_box(cx - 0.24, fy, mz_z - 0.48, cx + 0.24, mz_y, mz_z, 2.05, 0.80, 0.94);
+            b.add_box(cx - 0.34, fy, mz_z - 0.58, cx + 0.34, fy + 0.28, mz_z + 0.08, 0.05, 0.78, 0.92);
         }
-        b.add_box(spec.stair_x0 - 0.22, fy, mz_z - 0.44, spec.stair_x0 + 0.22, mz_y, mz_z, 2.0, 0.80, 0.94);
+        b.add_box(spec.stair_x0 - 0.22, fy, mz_z - 0.44, spec.stair_x0 + 0.22, mz_y, mz_z, 2.05, 0.80, 0.94);
 
         let under_z = 0.5 * (-hd + wt + mz_z);
         b.add_box(-hw * 0.48, mz_y - 0.06, under_z - 0.55, -hw * 0.12, mz_y, under_z + 0.55, 31.0, 1.0, 1.0);
