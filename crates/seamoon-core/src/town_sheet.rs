@@ -3,6 +3,7 @@
 //!
 //! Everything is in metres in the hub's `(east, north)` plane; heights are above sea level.
 
+use crate::lot_pad::LotPad;
 use crate::city_plan::{gate_trunk, plan_of, ArmTo, LotKind, PARKING_HALF_DEPTH};
 use crate::hero_building::{compute_entry_ramp, EnterableSpec, Tower};
 use crate::living_city::Timetable;
@@ -376,29 +377,22 @@ impl TownSheet {
             }
             if let LotKind::Parking(bays) = l.kind {
                 // As painted by `add_parking_lot`
-                let g = p.ground_at(l.x, l.z).unwrap_or_default();
-                let back = ground(l.x, l.z) + 0.12 + (g.slope * 2.2).min(0.35);
-                let gap = 5.6 - PARKING_HALF_DEPTH + link.kind.half_width() * (1.0 - link.kind.asphalt_frac());
-                let w = (1.0 - gap / 16.0).clamp(0.25, 0.85);
-                let front = back * (1.0 - w) + (kh + 0.018) * w;
+                let pad = LotPad::fit(l.x, l.z, fwd, l.width * 0.5, PARKING_HALF_DEPTH, kh, &ground);
                 let n = (bays as usize).clamp(1, 10);
                 for i in 0..n {
                     let r = l.width * 0.5 * (2.0 * (i as f64 + 0.5) / n as f64 - 1.0);
-                    let (x, z) = (l.x + fwd.1 * r - fwd.0 * 0.24 * PARKING_HALF_DEPTH, l.z - fwd.0 * r - fwd.1 * 0.24 * PARKING_HALF_DEPTH);
-                    t.bays.push(SheetBay { x, z, h: (front * 0.38 + back * 0.62).max(ground(x, z) + 0.08) + 0.04, lot: id });
+                    let (x, z) = pad.at(r, -0.24 * PARKING_HALF_DEPTH);
+                    t.bays.push(SheetBay { x, z, h: pad.height(r, -0.24 * PARKING_HALF_DEPTH) + 0.02, lot: id });
                 }
             }
             if l.kind == LotKind::Mall {
                 // Eight bays in front of it, as painted by the scatter pass
                 let (cx, cz) = out(10.3);
-                let g = p.ground_at(cx, cz).unwrap_or_default();
-                let back = ground(cx, cz) + 0.12 + (g.slope * 2.2).min(0.35);
-                let w = 0.6;
-                let front = back * (1.0 - w) + (kh + 0.018) * w;
+                let pad = LotPad::fit(cx, cz, fwd, 13.0, 6.8, kh, &ground);
                 for i in 0..8 {
                     let r = 13.0 * (2.0 * (i as f64 + 0.5) / 8.0 - 1.0);
-                    let (x, z) = (cx + fwd.1 * r - fwd.0 * 1.6, cz - fwd.0 * r - fwd.1 * 1.6);
-                    t.bays.push(SheetBay { x, z, h: (front * 0.38 + back * 0.62).max(ground(x, z) + 0.08) + 0.04, lot: id });
+                    let (x, z) = pad.at(r, -1.6);
+                    t.bays.push(SheetBay { x, z, h: pad.height(r, -1.6) + 0.02, lot: id });
                 }
             }
             let mut via = (first_via, t.vias.len() as u32 - first_via);

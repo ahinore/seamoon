@@ -434,7 +434,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     if let Some(k) = Kerb::near(&road_net, bx, bz, 40.0) {
                         let (sx, sz) = k.lane();
                         road_net.add_parking_lot(
-                            &terrain_cache, cell_center, cd, bx, bz, width * 0.5, PARKING_HALF_DEPTH, fwd_x, fwd_z,
+                            cell_center, cd, bx, bz, width * 0.5, PARKING_HALF_DEPTH, fwd_x, fwd_z,
                             sx, sz, k.h, k.tx, k.tz, k.slope, n as usize,
                         );
                         placed_footprints.push((bx, bz, width * 0.5 + 0.6));
@@ -481,7 +481,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     );
                     let (sx, sz) = k.lane();
                     road_net.add_parking_lot(
-                        &terrain_cache, cell_center, cd, px, pz, 13.0, 6.8, fwd_x, fwd_z, sx, sz, k.h, k.tx, k.tz, k.slope, 8,
+                        cell_center, cd, px, pz, 13.0, 6.8, fwd_x, fwd_z, sx, sz, k.h, k.tx, k.tz, k.slope, 8,
                     );
                     extra_oboxes.push(OrientedBoxCollider {
                         x: mx as f32, z: mz as f32, half_w: 17.3, half_d: 9.3, cos_r: fwd_z as f32, sin_r: fwd_x as f32,
@@ -864,6 +864,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         up: road_net.up,
         segments: road_net.segments,
         junction_pads: road_net.junction_pads,
+        lot_pads: road_net.lot_pads,
         buildings: bldg_colliders,
         cylinders: cyl_colliders,
         oriented_boxes: oboxes,

@@ -199,6 +199,7 @@ pub fn encode_cell(b: &CellBuild) -> Vec<u8> {
     w.one([c.center, c.east, c.north, c.up]);
     w.slice(&c.segments);
     w.slice(&c.junction_pads);
+    w.slice(&c.lot_pads);
     w.slice(&c.buildings);
     w.slice(&c.cylinders);
     w.slice(&c.oriented_boxes);
@@ -238,6 +239,7 @@ pub unsafe fn decode_cell(bytes: &[u8]) -> CellBuild {
         up,
         segments: r.vec(),
         junction_pads: r.vec(),
+        lot_pads: r.vec(),
         buildings: r.vec(),
         cylinders: r.vec(),
         oriented_boxes: r.vec(),

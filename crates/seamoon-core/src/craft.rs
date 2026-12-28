@@ -66,7 +66,7 @@ impl Craft {
     pub fn rest(self) -> f64 {
         match self {
             Buggy => 0.0,
-            Plane => 0.85,
+            Plane => 1.15,
             Ship => 0.0,
             Sub => -0.35,
             Space => 2.4,
@@ -96,7 +96,7 @@ impl Craft {
                 [-1.52, -1.0, 0.0, 1.0, 1.25, 2.25], [1.0, 1.52, 0.0, 1.0, 1.25, 2.25], [-1.52, -1.0, 0.0, 1.0, -3.3, -1.22], [1.0, 1.52, 0.0, 1.0, -3.3, -1.22],
             ],
             Buggy => &[[-1.05, 1.05, 0.0, 0.98, -2.3, 2.3], [-0.85, 0.85, 0.9, 1.56, -1.2, 0.64]],
-            Plane => &[[-0.8, 0.8, -0.85, 0.68, -5.6, 5.6], [-6.2, 6.2, -0.2, 0.14, -2.4, 1.3]],
+            Plane => &[[-0.8, 0.8, -1.15, 0.68, -5.6, 5.6], [-2.6, 2.6, -0.25, 0.05, -1.7, 1.0], [-6.2, 6.2, -0.1, 0.25, -2.5, 0.2]],
             Ship => &[[-2.15, 2.15, -0.8, 1.1, -7.0, 5.2], [-1.3, 1.3, -0.6, 1.1, 5.2, 7.6], [-1.45, 1.45, 1.1, 3.35, -1.7, 3.4], [-1.9, 1.9, -0.4, 0.5, -8.3, -7.0]],
             Sub => &[[-0.95, 0.95, -1.6, 1.72, -6.2, 6.4], [-0.62, 0.62, 1.7, 3.4, -0.5, 2.5]],
             Space => &[[-2.1, 2.1, -0.55, 1.5, -5.6, 6.6], [-5.3, -3.0, -0.7, 0.9, -5.4, 1.6], [3.0, 5.3, -0.7, 0.9, -5.4, 1.6]],
@@ -108,7 +108,7 @@ impl Craft {
         let s = side;
         match self {
             Buggy => vec![[1.95, 0.0, -0.05], [1.30, 0.05, -0.05], [0.40, 0.12, -0.22]],
-            Plane => vec![[-1.75, -0.85, 2.3], [-1.05, -0.05, 2.0], [-0.60, 0.55, 1.75], [0.0, -0.10, 1.35]],
+            Plane => vec![[-1.75, -1.15, 2.4], [-1.05, -0.25, 2.2], [-0.60, 0.45, 2.0], [0.0, -0.12, 1.72]],
             Ship => vec![[s * 3.1, -0.6, -4.2], [s * 2.35, 0.5, -4.2], [s * 1.55, 1.1, -4.0], [0.0, 1.1, -2.7], [0.0, 1.1, -0.7]],
             Sub => vec![[s * 2.7, -0.4, -2.4], [s * 1.45, 0.9, -2.4], [s * 0.35, 1.72, -2.2], [0.0, 1.72, -0.95], [0.0, 3.42, -0.45], [0.0, 3.42, 0.7], [0.0, 1.2, 0.95]],
             Space => vec![[0.0, -2.4, -6.7], [0.0, -2.4, -4.9], [0.0, -0.62, -1.9], [0.0, -0.60, -0.2]],
@@ -341,7 +341,7 @@ impl FlightSim {
     pub fn changing_shape(&self) -> bool { self.shift.is_some() }
 
     /// `(middle of the body, velocity, ahead, up)` of the vehicle in use.
-    fn motion(&self) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
+    pub fn motion(&self) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
         let (c, _) = self.body();
         Some(match self.craft()? {
             Buggy => {
@@ -914,7 +914,8 @@ impl FlightSim {
                     b.phase = Phase::Close;
                     b.t = 0.0;
                     if b.leaving {
-                        // Free to go while the door shuts by itself
+                        // Free to go while the door shuts by itself. From now on the camera keeps clear of the vehicle
+                        self.ease_camera(0.8);
                         self.boarding = None;
                         self.walker.step(dt, &Default::default(), true, self.on_moon, mc, surface, obstacle);
                         return true;
@@ -1151,7 +1152,12 @@ impl FlightSim {
         };
         let one = |craft: Craft, open: f64| Shown {
             craft, pos: mid.sub(up.scale(craft.mid())), fwd, up, open, glow, door: 0.0,
-            legs: if craft == Space && k == Space { self.hull.legs } else { 0.0 }, spin: self.hull.spin,
+            legs: match (craft, k) {
+                (Space, Space) => self.hull.legs,
+                // Down below 60 m unless it is fast
+                (Plane, Plane) => ((60.0 - self.aero.above) / 25.0).clamp(0.0, 1.0) * ((150.0 - self.aero.airspeed_mps) / 30.0).clamp(0.0, 1.0),
+                _ => 0.0,
+            }, spin: self.hull.spin,
         };
         match self.shift {
             Some((from, t)) => {

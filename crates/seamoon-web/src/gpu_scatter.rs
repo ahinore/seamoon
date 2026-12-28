@@ -1273,7 +1273,7 @@ impl GpuScatterSystem {
                         ab_glow,
                         up,
                         morph_pack,
-                        [0.14, 0.48, 0.96], // sleek cobalt-blue & white sport jet!
+                        [0.03, 0.17, 0.52], // sleek cobalt-blue & white sport jet!
                     );
                 }
             }
@@ -1312,7 +1312,7 @@ impl GpuScatterSystem {
 
     /// The car, or the rover on the Moon.
     fn car(sim: &FlightSim) -> (ActorKind, [f32; 3]) {
-        if sim.on_moon { (ActorKind::PlayerRover, [0.94, 0.42, 0.10]) } else { (ActorKind::PlayerBuggy, [0.92, 0.18, 0.16]) }
+        if sim.on_moon { (ActorKind::PlayerRover, [0.94, 0.42, 0.10]) } else { (ActorKind::PlayerBuggy, [0.50, 0.028, 0.022]) }
     }
 
     fn push_craft(&mut self, sim: &FlightSim, c: &Shown) {
@@ -1321,7 +1321,7 @@ impl GpuScatterSystem {
                 let (kind, paint) = Self::car(sim);
                 (kind, 1.0, paint)
             }
-            Craft::Plane => (ActorKind::PlayerAirplane, 2.0, [0.14, 0.48, 0.96]),
+            Craft::Plane => (ActorKind::PlayerAirplane, 2.0, [0.03, 0.17, 0.52]),
             Craft::Ship => (ActorKind::PlayerShip, 3.0, [0.05, 0.22, 0.46]),
             Craft::Sub => (ActorKind::PlayerSub, 4.0, [0.96, 0.66, 0.08]),
             Craft::Space => (ActorKind::PlayerSpaceship, 5.0, [0.90, 0.36, 0.10]),
@@ -1345,6 +1345,7 @@ impl GpuScatterSystem {
         cam_abs: DVec3,
         origin: DVec3,
         night_strength: f32,
+        beam: Option<(DVec3, DVec3)>,
         out_ubo: &mut [f32; 132],
     ) {
         if night_strength <= 0.005 {
@@ -1383,7 +1384,7 @@ impl GpuScatterSystem {
         cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         // Lamps and signs have places of their own, or a row of lamps would put out all the neon.
         // Each group fades towards its first light left out, so none of them pops.
-        let places = if self.mobile { [4, 6] } else { [7, 9] };
+        let places = if self.mobile { [4, 6] } else { [7, if beam.is_some() { 7 } else { 9 }] };
         let mut taken = [0usize; 2];
         let mut reach = [max_light_d; 2];
         cands.retain(|c| {
@@ -1440,7 +1441,13 @@ impl GpuScatterSystem {
         }
         out_ubo[128] = count as f32;
         out_ubo[129] = night_strength;
+        // The headlights of the player's car take the last two places: where they are, and where they shine
         out_ubo[130] = 0.0;
+        if let Some((at, to)) = beam {
+            out_ubo[130] = 1.0;
+            out_ubo[56..59].copy_from_slice(&at.to_f32());
+            out_ubo[60..63].copy_from_slice(&to.normalize().to_f32());
+        }
         out_ubo[131] = 0.0;
     }
 

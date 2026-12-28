@@ -990,7 +990,7 @@ mod tests {
                 kind: RoadKind::Highway,
                 is_bridge: true,
             }],
-            junction_pads: Vec::new(),
+            junction_pads: Vec::new(), lot_pads: Vec::new(),
             buildings: Vec::new(),
             ..Default::default()
         };
@@ -1143,7 +1143,7 @@ mod tests {
         }
         let col = CellRoadCollider {
             center, east, north, up, segments: segs,
-            junction_pads: Vec::new(), buildings: Vec::new(),
+            junction_pads: Vec::new(), lot_pads: Vec::new(), buildings: Vec::new(),
             ..Default::default()
         };
         let mut prev_h = 100.0f64;

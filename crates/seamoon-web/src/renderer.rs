@@ -1189,6 +1189,7 @@ impl WebGlRenderer {
                 sim.cam_abs,
                 sim.origin,
                 night_w,
+                sim.motion().filter(|_| sim.mode == FlightMode::Buggy).map(|(mid, _, fwd, up)| (mid.sub(sim.origin).add(fwd.scale(2.3)).sub(up.scale(0.05)), fwd.sub(up.scale(0.055)))),
                 &mut self.city_light_ubo_data,
             );
         } else {

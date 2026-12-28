@@ -4,6 +4,7 @@
 //! Ribbons share mitred vertices at every bend, every road meeting at a point takes the same height there, and
 //! ribbons end exactly at the sockets of the junction prefabs, so nothing gaps, overlaps or z-fights.
 
+use crate::lot_pad::LotPad;
 use crate::hero_building::{EnterableSpec, Tower};
 use crate::math::DVec3;
 use crate::city_plan::{dir_to_tangent, gate_trunk, plans_near, trunks_near, ArmTo, CityPlan, MapZone};
@@ -231,6 +232,7 @@ pub struct CellRoadCollider {
     pub segments: Vec<RoadSegment>,
     /// `[jx, jz, radius, pad_h]`
     pub junction_pads: Vec<[f64; 4]>,
+    pub lot_pads: Vec<LotPad>,
     pub buildings: Vec<BuildingCollider>,
     pub cylinders: Vec<CylinderCollider>,
     pub oriented_boxes: Vec<OrientedBoxCollider>,
@@ -313,6 +315,7 @@ impl CellRoadCollider {
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
             && self.junction_pads.is_empty()
+            && self.lot_pads.is_empty()
             && self.buildings.is_empty()
             && self.cylinders.is_empty()
             && self.oriented_boxes.is_empty()
@@ -324,7 +327,7 @@ impl CellRoadCollider {
     /// at the same vertical layer -> ZERO 25-40cm staircase steps when driving up/down sloped roads!
     /// Returns `(best_deck_h, is_bridge, centerline_dist, ceiling_under_bridge)`.
     pub fn query_road_deck(&self, pos_abs: DVec3, ref_alt_m: f64) -> (Option<(f64, bool, f64)>, Option<f64>) {
-        if self.segments.is_empty() && self.junction_pads.is_empty() {
+        if self.segments.is_empty() && self.junction_pads.is_empty() && self.lot_pads.is_empty() {
             return (None, None);
         }
         let rel = pos_abs.sub(self.center);
@@ -408,6 +411,10 @@ impl CellRoadCollider {
                     }
                 }
             }
+        }
+
+        if best.is_none() {
+            best = self.lot_pads.iter().filter_map(|p| p.under(px, pz)).filter(|h| ref_alt_m >= h - 4.5).map(|h| (h, false, 0.0)).next();
         }
 
         // Enterable Building Interior Floor, Grounded Sloped Entrance Ramp, Walkable Staircase & 2nd-Floor Mezzanine!
@@ -1002,6 +1009,7 @@ pub struct CellRoadNetwork {
     /// Roads just outside, which the cells around own.
     pub beyond: Vec<RoadSegment>,
     pub junction_pads: Vec<[f64; 4]>,
+    pub lot_pads: Vec<LotPad>,
     pub prop_junctions: Vec<PropJunctionArm>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
@@ -1047,6 +1055,7 @@ impl CellRoadNetwork {
             stretches: Vec::new(),
             beyond: Vec::new(),
             junction_pads: Vec::new(),
+            lot_pads: Vec::new(),
             prop_junctions: Vec::new(),
             verts: Vec::new(),
             indices: Vec::new(),
@@ -1422,7 +1431,6 @@ impl CellRoadNetwork {
     #[allow(clippy::too_many_arguments)]
     pub fn add_parking_lot(
         &mut self,
-        cache: &CellTerrainCache,
         cell_center: DVec3,
         cell_dir: DVec3,
         lot_cx: f64,
@@ -1443,45 +1451,26 @@ impl CellRoadNetwork {
         let east = self.east;
         let north = self.north;
         let up = self.up;
-        // Right axis along the lot width (`right_x, right_z`) perpendicular to `(fwd_x, fwd_z)`
         let rx = fwd_z;
         let rz = -fwd_x;
 
-        // Sample lot center elevation & blend gently toward street elevation near the front edge
-        let c_dir = tangent_to_dir(cell_dir, east, north, lot_cx, lot_cz);
-        let c_gh = self.ground(c_dir, lot_cx, lot_cz);
-        let c_gs = cache.sample(lot_cx, lot_cz);
-        let lot_h_back = c_gh + 0.12 + (c_gs.slope * 2.2).min(0.35);
-        // Smoothly tilt lot plane toward the street so cars glide smoothly into & out of every bay!
         let front_x = lot_cx + fwd_x * half_d;
         let front_z = lot_cz + fwd_z * half_d;
         let front_d = (street_x - front_x).hypot(street_z - front_z);
-        let lot_h_front = if front_d < 16.0 {
-            let w_st = (1.0 - front_d / 16.0).clamp(0.25, 0.85);
-            lot_h_back * (1.0 - w_st) + (street_deck_h + 0.018) * w_st
-        } else {
-            lot_h_back
-        };
+        let pad = LotPad::fit(lot_cx, lot_cz, (fwd_x, fwd_z), half_w, half_d, street_deck_h, |x, z| self.ground(tangent_to_dir(cell_dir, east, north, x, z), x, z));
+        let lot_h_front = pad.height(0.0, half_d);
+        self.lot_pads.push(pad);
 
-        // Build 3x3 terrain-conforming parking pad quad grid (`shader_id = 9.0` striped bays!)
         let nx = 2usize;
         let nz = 2usize;
         let mut grid_pts: Vec<DVec3> = Vec::with_capacity((nx + 1) * (nz + 1));
         for iz in 0..=nz {
-            // `v_lot = 0.0` at front street-facing drive aisle, `1.0` at back wheel-stop curb
-            let v_lot = (iz as f64) / (nz as f64);
-            let local_f = half_d * (1.0 - 2.0 * v_lot);
-            let base_h = lot_h_front * (1.0 - v_lot) + lot_h_back * v_lot;
+            // From the front, open to the street, to the back
+            let f = half_d * (1.0 - 2.0 * iz as f64 / nz as f64);
             for ix in 0..=nx {
-                let u_lot = (ix as f64) / (nx as f64);
-                let local_r = half_w * (2.0 * u_lot - 1.0);
-                let px = lot_cx + rx * local_r + fwd_x * local_f;
-                let pz = lot_cz + rz * local_r + fwd_z * local_f;
-                let pd = tangent_to_dir(cell_dir, east, north, px, pz);
-                let pgh = self.ground(pd, px, pz);
-                // Keep pad comfortably above grass while staying smooth and flat for parked cars
-                let ph = base_h.max(pgh + 0.08);
-                grid_pts.push(pd.scale(R_EARTH + ph).sub(cell_center));
+                let r = half_w * (2.0 * ix as f64 / nx as f64 - 1.0);
+                let (px, pz) = pad.at(r, f);
+                grid_pts.push(tangent_to_dir(cell_dir, east, north, px, pz).scale(R_EARTH + pad.height(r, f)).sub(cell_center));
             }
         }
 
@@ -1526,37 +1515,41 @@ impl CellRoadNetwork {
             }
         }
 
-        // Grounded perimeter curb skirts on the 3 non-driveway sides (back, left, right)
-        let emit_skirt = |verts: &mut Vec<f32>, indices: &mut Vec<u32>, p0: DVec3, p1: DVec3| {
-            let edge = p1.sub(p0);
-            let mut out_n = edge.cross(up);
-            let sl = out_n.len();
-            out_n = if sl > 1e-5 { out_n.scale(1.0 / sl) } else { up };
-            let shade_n = out_n.scale(0.50).add(up.scale(0.866)).normalize();
-            let b0 = p0.add(out_n.scale(0.24)).sub(up.scale(0.75));
-            let b1 = p1.add(out_n.scale(0.24)).sub(up.scale(0.75));
-            let sb = (verts.len() / ROAD_VERTEX_STRIDE) as u32;
-            let sn = [shade_n.x as f32, shade_n.y as f32, shade_n.z as f32];
-            for (sp, suv) in [(p0, [0.0f32, 0.0]), (b0, [1.0, 0.0]), (b1, [1.0, 1.0]), (p1, [0.0, 1.0])] {
-                verts.extend_from_slice(&[
-                    sp.x as f32, sp.y as f32, sp.z as f32,
-                    sn[0], sn[1], sn[2],
-                    suv[0], suv[1], k_curb,
-                ]);
+        // Low walls down to the ground at the back and the sides, and in front beside the way in
+        let ap_hw = (half_w * 0.72).clamp(2.2, 4.2);
+        let ends = [([-half_w, -half_d], [half_w, -half_d]), ([-half_w, half_d], [-half_w, -half_d]), ([half_w, -half_d], [half_w, half_d]),
+            ([-ap_hw, half_d], [-half_w, half_d]), ([half_w, half_d], [ap_hw, half_d])];
+        for (a, c) in ends {
+            let n = ((a[0] - c[0]).hypot(a[1] - c[1]) / 2.2).ceil().max(1.0) as usize;
+            let at = |i: usize| {
+                let u = i as f64 / n as f64;
+                let (r, f) = (a[0] + (c[0] - a[0]) * u, a[1] + (c[1] - a[1]) * u);
+                let (px, pz) = pad.at(r, f);
+                let d = tangent_to_dir(cell_dir, east, north, px, pz);
+                let top = pad.height(r, f);
+                let soil = self.ground(d, px, pz).min(top) - 0.45;
+                (d.scale(R_EARTH + top).sub(cell_center), d.scale(R_EARTH + soil).sub(cell_center))
+            };
+            let line: Vec<_> = (0..=n).map(at).collect();
+            for w in line.windows(2) {
+                let ((p0, b0), (p1, b1)) = (w[0], w[1]);
+                let out_n = p1.sub(p0).cross(up).normalize();
+                let shade_n = out_n.scale(0.50).add(up.scale(0.866)).normalize();
+                let out = out_n.scale(0.05);
+                let sb = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;
+                for (sp, suv) in [(p0, [0.0f32, 0.0]), (b0.add(out), [1.0, 0.0]), (b1.add(out), [1.0, 1.0]), (p1, [0.0, 1.0])] {
+                    self.verts.extend_from_slice(&[
+                        sp.x as f32, sp.y as f32, sp.z as f32,
+                        shade_n.x as f32, shade_n.y as f32, shade_n.z as f32,
+                        suv[0], suv[1], k_curb,
+                    ]);
+                }
+                self.indices.extend_from_slice(&[sb, sb + 1, sb + 2, sb, sb + 2, sb + 3]);
             }
-            indices.extend_from_slice(&[sb, sb + 1, sb + 2, sb, sb + 2, sb + 3]);
-        };
-        let fl = grid_pts[0];
-        let fr = grid_pts[nx];
-        let bl = grid_pts[nz * (nx + 1)];
-        let br = grid_pts[nz * (nx + 1) + nx];
-        emit_skirt(&mut self.verts, &mut self.indices, bl, br);
-        emit_skirt(&mut self.verts, &mut self.indices, fl, bl);
-        emit_skirt(&mut self.verts, &mut self.indices, br, fr);
+        }
 
         // Flush asphalt driveway apron (`shader_id = 4.0`) bridging smoothly from lot front right onto the street!
         if front_d > 0.3 && front_d < 34.0 {
-            let ap_hw = (half_w * 0.72).clamp(2.2, 4.2);
             let d_f = tangent_to_dir(cell_dir, east, north, front_x, front_z);
             let d_s = tangent_to_dir(cell_dir, east, north, street_x, street_z);
             let c_f = d_f.scale(R_EARTH + lot_h_front + 0.008).sub(cell_center);
@@ -1575,8 +1568,9 @@ impl CellRoadNetwork {
                 }
             }
             let st_t_3d = st_t.add(up.scale(st_sl));
-            let a0 = c_f.sub(lot_r.scale(ap_hw));
-            let a1 = c_f.add(lot_r.scale(ap_hw));
+            let tilt = lot_r.add(up.scale(pad.across)).scale(ap_hw);
+            let a0 = c_f.sub(tilt);
+            let a1 = c_f.add(tilt);
             let a2 = c_s.add(st_t_3d.scale(ap_hw + 0.5));
             let a3 = c_s.sub(st_t_3d.scale(ap_hw + 0.5));
             let base = (self.verts.len() / ROAD_VERTEX_STRIDE) as u32;

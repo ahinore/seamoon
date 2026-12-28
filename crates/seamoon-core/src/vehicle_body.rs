@@ -7,7 +7,7 @@
 use crate::cabin::{bucket_seat, bus_inside, dashboard, DARK, HEAD, PAINT, STEEL, TAIL, WARM};
 use crate::living_city::VoxelActorBuilder;
 
-type V3 = [f32; 3];
+pub(crate) type V3 = [f32; 3];
 type Mesh = (Vec<f32>, Vec<u16>);
 
 const GLASS: V3 = [0.10, 0.15, 0.20];
@@ -19,25 +19,25 @@ const ESTATE: f32 = 0.4;
 pub const SEATS_BUS: f32 = 1.30;
 pub const SEATS_TRAIN: f32 = 1.33;
 
-fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn unit(a: V3) -> V3 {
+pub(crate) fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub(crate) fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub(crate) fn unit(a: V3) -> V3 {
     let l = dot(a, a).sqrt().max(1e-9);
     [a[0] / l, a[1] / l, a[2] / l]
 }
-fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn ramp(a: f32, b: f32, x: f32) -> f32 { ((x - a) / (b - a)).clamp(0.0, 1.0) }
+pub(crate) fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub(crate) fn ramp(a: f32, b: f32, x: f32) -> f32 { ((x - a) / (b - a)).clamp(0.0, 1.0) }
 
 /// `n + 1` places from `a` to `b`.
-fn steps(a: f32, b: f32, n: usize) -> Vec<f32> {
+pub(crate) fn steps(a: f32, b: f32, n: usize) -> Vec<f32> {
     (0..=n).map(|k| a + (b - a) * k as f32 / n as f32).collect()
 }
 
 /// Look of a sheet: colour, flag, how far it lies above the surface.
-type Look = (V3, f32, f32);
+pub(crate) type Look = (V3, f32, f32);
 
 /// The surface `f` over the grid `us` x `vs`, facing `out`, without the cells for which `skip` holds.
-fn sheet(b: &mut VoxelActorBuilder, f: &dyn Fn(f32, f32) -> V3, us: &[f32], vs: &[f32], out: V3, (col, flag, off): Look, skip: &dyn Fn(f32, f32) -> bool) {
+pub(crate) fn sheet(b: &mut VoxelActorBuilder, f: &dyn Fn(f32, f32) -> V3, us: &[f32], vs: &[f32], out: V3, (col, flag, off): Look, skip: &dyn Fn(f32, f32) -> bool) {
     let at = |u: f32, v: f32| {
         // Towards the middle of the sheet, so that the slope at the rim is that of the sheet
         let (mu, mv) = (0.5 * (us[0] + us[us.len() - 1]), 0.5 * (vs[0] + vs[vs.len() - 1]));
@@ -58,10 +58,10 @@ fn sheet(b: &mut VoxelActorBuilder, f: &dyn Fn(f32, f32) -> V3, us: &[f32], vs: 
     }
 }
 
-fn all(_: f32, _: f32) -> bool { false }
+pub(crate) fn all(_: f32, _: f32) -> bool { false }
 
 /// A flat outline, fanned from its first corner.
-fn plate(b: &mut VoxelActorBuilder, p: &[V3], out: V3, col: V3, flag: f32) {
+pub(crate) fn plate(b: &mut VoxelActorBuilder, p: &[V3], out: V3, col: V3, flag: f32) {
     let n = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
     let n = if dot(n, out) < 0.0 { [-n[0], -n[1], -n[2]] } else { n };
     for k in 1..p.len() - 1 {
@@ -70,7 +70,7 @@ fn plate(b: &mut VoxelActorBuilder, p: &[V3], out: V3, col: V3, flag: f32) {
 }
 
 /// Lower edge of a flank: `sill`, or the arch of a wheel at one of `wheels` (place, height of the hub, radius).
-fn lower_edge(z: f32, sill: f32, wheels: &[(f32, f32, f32)]) -> f32 {
+pub(crate) fn lower_edge(z: f32, sill: f32, wheels: &[(f32, f32, f32)]) -> f32 {
     wheels.iter().fold(sill, |y, &(wz, hub, r)| {
         let d = r * r - (z - wz) * (z - wz);
         if d > 0.0 { y.max(hub + d.sqrt()) } else { y }
@@ -78,7 +78,7 @@ fn lower_edge(z: f32, sill: f32, wheels: &[(f32, f32, f32)]) -> f32 {
 }
 
 /// Places along a flank, close together over the wheels, with those in `cuts` among them.
-fn stations(z0: f32, z1: f32, wheels: &[(f32, f32, f32)], cuts: &[f32], n: usize) -> Vec<f32> {
+pub(crate) fn stations(z0: f32, z1: f32, wheels: &[(f32, f32, f32)], cuts: &[f32], n: usize) -> Vec<f32> {
     let mut z = steps(z0, z1, n);
     z.retain(|z| wheels.iter().all(|w| (z - w.0).abs() > w.2 + 0.05) && cuts.iter().all(|c| (z - c).abs() > 0.06 || *z == z0 || *z == z1));
     for w in wheels {
@@ -91,7 +91,7 @@ fn stations(z0: f32, z1: f32, wheels: &[(f32, f32, f32)], cuts: &[f32], n: usize
 }
 
 /// The dark room a wheel stands in, open below, between `x0` and `x1`.
-fn wheel_house(b: &mut VoxelActorBuilder, (wz, hub, r): (f32, f32, f32), x0: f32, x1: f32) {
+pub(crate) fn wheel_house(b: &mut VoxelActorBuilder, (wz, hub, r): (f32, f32, f32), x0: f32, x1: f32) {
     let a = steps(0.0, std::f32::consts::PI, 8);
     let f = move |t: f32, x: f32| [x, hub + r * t.sin(), wz + r * t.cos()];
     for k in a.windows(2) {

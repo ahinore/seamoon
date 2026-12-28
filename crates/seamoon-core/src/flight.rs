@@ -1934,7 +1934,7 @@ mod tests {
             sim.step(1.0 / 60.0, &brake);
         }
         assert!(sim.aero.on_ground, "height {:.1}", height(&sim));
-        assert!((height(&sim) - 0.85).abs() < 0.2, "height {:.2}", height(&sim));
+        assert!((height(&sim) - crate::craft::Craft::Plane.rest()).abs() < 0.2, "height {:.2}", height(&sim));
         assert!(along(&sim).abs() < st.bay_half_len + 240.0, "overran to {:.0}", along(&sim));
         assert!(sim.aero.airspeed_mps < 3.0, "still doing {:.1} m/s", sim.aero.airspeed_mps);
 

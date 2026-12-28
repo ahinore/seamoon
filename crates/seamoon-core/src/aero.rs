@@ -55,6 +55,8 @@ pub struct AeroAircraftState {
     pub pitch_deg: f64,     // Nose pitch above horizon (degrees)
     pub g_load: f64,        // Normal load factor (1.0 G in level flight)
     pub is_stalling: bool,
+    /// Height of the wheels over the ground (m).
+    pub above: f64,
     pub on_ground: bool,    // True while rolling on road/runway/terrain before liftoff!
 
     // Smooth 3rd-person chase camera state
@@ -83,6 +85,7 @@ impl Default for AeroAircraftState {
             pitch_deg: 0.0,
             g_load: 1.0,
             is_stalling: false,
+            above: 1.0e3,
             on_ground: false,
             chase_fwd: DVec3::new(0.0, 0.0, -1.0),
             chase_up: DVec3::Y,
@@ -186,8 +189,9 @@ impl AeroAircraftState {
         let up_p = rel.normalize();
         let cur_alt = rel.len() - planet_r;
         let hit = surface_fn(pos_abs, cur_alt);
-        let min_alt = hit.height_m + 0.85;
+        let min_alt = hit.height_m + 1.15;
         let clamped_alt = cur_alt.max(min_alt);
+        self.above = clamped_alt - min_alt;
         self.pos_abs = body_center.add(up_p.scale(planet_r + clamped_alt));
 
         // Build clean orthonormal aircraft attitude aligned with previous chassis heading & up
@@ -505,7 +509,7 @@ impl AeroAircraftState {
             let new_up = new_rel.normalize();
             let new_alt = new_rel.len() - planet_r;
             let hit = surface_fn(self.pos_abs, new_alt);
-            let min_r = planet_r + hit.height_m + 0.85;
+            let min_r = planet_r + hit.height_m + 1.15;
             let cur_r = new_rel.len();
             let vn = self.vel.dot(new_up);
 

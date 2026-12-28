@@ -196,8 +196,21 @@ layout(std140) uniform CityLightUBO {
 
 vec3 evalCityLights(vec3 wPos, vec3 N, vec3 V, float rough, vec3 albedo) {
   int cnt = int(uCityLightMeta.x + 0.5);
-  if (cnt <= 0) return vec3(0.0);
   vec3 sum = vec3(0.0);
+  if (uCityLightMeta.z > 0.5) {
+    // Headlights: a wide, flat beam with a sharp upper edge and two bright middles
+    vec3 to = wPos - uCityLightPosRad[14].xyz, ahead = uCityLightPosRad[15].xyz;
+    float far = dot(to, ahead);
+    if (far > 0.0 && far < 90.0) {
+      vec3 up = normalize(uPlanetUpTime.xyz), right = normalize(cross(ahead, up)), top = cross(right, ahead);
+      float x = dot(to, right) / (far + 0.3), y = dot(to, top) / (far + 0.3);
+      vec2 mid = vec2((abs(x) - 0.10) / 0.16, (y + 0.02) / 0.09);
+      float beam = exp(-x * x * 7.0 - max(-y, 0.0) * 3.5) * (1.0 - smoothstep(-0.01, 0.07, y)) + 1.6 * exp(-dot(mid, mid));
+      float facing = clamp((0.35 - dot(N, normalize(to))) / 1.35, 0.0, 1.0);
+      sum += vec3(1.0, 0.93, 0.80) * albedo * (beam * facing * 15.0 * uCityLightMeta.y * (1.0 - smoothstep(40.0, 90.0, far)) / (1.0 + far * far * 0.012) * smoothstep(0.0, 5.0, far));
+    }
+  }
+  if (cnt <= 0) return sum;
   float specPow = mix(42.0, 10.0, rough);
   float specStr = mix(0.36, 0.05, rough);
   for (int i = 0; i < 16; i++) {

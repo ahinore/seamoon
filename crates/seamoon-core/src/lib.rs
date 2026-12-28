@@ -56,6 +56,8 @@ pub mod jobs;
 pub mod skyway;
 pub mod structures;
 pub mod vehicle;
+pub mod lot_pad;
+pub mod player_body;
 pub mod vehicle_body;
 pub mod street_shapes;
 pub mod far_shape;
