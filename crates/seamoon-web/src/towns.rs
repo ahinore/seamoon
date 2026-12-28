@@ -194,7 +194,8 @@ impl Towns {
 
     /// Is this within a town, where the ground is paved between the houses?
     pub fn within(&self, d: DVec3) -> bool {
-        self.list.iter().any(|t| t.hub.dir.dist(d) * R_EARTH < t.hub.radius * 1.12)
+        let near = |h: &CityHubInfo| h.dir.dist(d) * R_EARTH < h.radius * 1.12;
+        self.list.iter().any(|t| near(&t.hub)) || self.keep.iter().any(near)
     }
 
     /// Is this a green spot between houses, a park or a garden, that somebody mows?

@@ -810,6 +810,9 @@ pub fn furnish(
     trees.iter().for_each(|t| w.block_circle(t.0, t.1, 0.7));
 
     junctions(&mut w, net, mobile);
+    if !crate::room_shapes::is_plain() {
+        net.islands.iter().for_each(|i| island(&mut w, i, seed, mobile));
+    }
     for (i, e) in net.lot_edges.iter().enumerate() {
         if !e.is_bridge && !matches!(e.kind, RoadKind::Highway | RoadKind::Alley) && e.len() > 16.0 {
             street(&mut w, net, e, i as i32, seed, mobile, zone_at, decked(i));
@@ -829,6 +832,64 @@ pub fn furnish(
         vacant(&mut w, seed, zone_at);
     }
     w.finish()
+}
+
+/// What grows and stands in the middle of a roundabout.
+fn island(w: &mut Furnisher, i: &crate::road_net::Island, seed: i32, mobile: bool) {
+    let r = |k: i32| hash3a((i.x * 2.0) as i32, (i.z * 2.0) as i32, k, seed);
+    let spot = |d: f64, turn: f64| {
+        let (s, c) = (turn * std::f64::consts::TAU).sin_cos();
+        (i.x + c * d, i.z + s * d, (-s, c))
+    };
+    let put = |w: &mut Furnisher, it: Item, d: f64, turn: f64, size: f64, tint: [f64; 3]| {
+        let (x, z, f) = spot(d, turn);
+        if (w.off_rails)(x, z, 1.0) && i.height(x, z) > 21.0 {
+            w.place(it, x, z, i.height(x, z), f, size, 0.0, size, tint);
+        }
+    };
+    // Flowers in one or two colours, round and round
+    let (one, two) = (PETALS[(r(1) * 6.0) as usize % 6], PETALS[(r(2) * 6.0) as usize % 6]);
+    let ring = |w: &mut Furnisher, it: Item, d: f64, gap: f64, size: f64| {
+        let n = ((d * std::f64::consts::TAU / gap) as i32).max(3);
+        for k in 0..n {
+            put(w, it, d, (k as f64 + 0.3 * r(20 + k)) / n as f64, size * (0.88 + 0.24 * r(60 + k)), if k % 2 == 0 { one } else { two });
+        }
+    };
+    let solid = |w: &mut Furnisher, x: f64, z: f64, radius: f64, tall: f64| {
+        let h = i.height(x, z);
+        w.out.colliders.push(CylinderCollider { x: x as f32, z: z as f32, radius: radius as f32, base_h: (h - 1.5) as f32, top_h: (h + tall) as f32 });
+    };
+    match i.plan {
+        0 => {
+            put(w, Item::Fountain, 0.0, r(3), 1.2, PAINT[0]);
+            solid(w, i.x, i.z, 2.3, 1.6);
+            if !mobile {
+                ring(w, Item::Flowers, i.r - 2.4, 1.15, 1.0);
+            }
+        }
+        1 => {
+            put(w, Item::Clock, 0.0, r(3), 1.25, PAINT[6]);
+            solid(w, i.x, i.z, 1.2, 1.2);
+            ring(w, Item::Shrub, 1.35, 1.5, 1.15);
+            ring(w, Item::Flowers, 2.6, if mobile { 2.2 } else { 1.05 }, 1.0);
+        }
+        _ => {
+            let n = 3 + (r(3) * 3.0) as i32;
+            for k in 0..n {
+                let (x, z, _) = spot(i.r * (0.36 + 0.22 * r(30 + k)), (k as f64 + 0.5 * r(40 + k)) / n as f64);
+                if (w.off_rails)(x, z, 2.5) && i.height(x, z) > 21.0 {
+                    w.out.trees.push([x, z, i.height(x, z), 5.0 + 3.0 * r(50 + k)]);
+                }
+                if !mobile {
+                    let t = (k as f64 + 0.55) / n as f64;
+                    for q in 0..5 {
+                        let it = if q % 2 == 0 { Item::Shrub } else { Item::Flowers };
+                        put(w, it, i.r * 0.60 + 0.9 * (q % 2) as f64, t + (q - 2) as f64 * 1.1 / (i.r * 3.8), 1.0 + 0.4 * r(70 + k * 5 + q), one);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Trees, bushes and odds and ends on the ground nobody uses.

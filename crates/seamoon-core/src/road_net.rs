@@ -977,6 +977,29 @@ pub struct PropJunctionArm {
     pub arm_count: u8,
 }
 
+/// The green middle of a roundabout.
+#[derive(Clone, Copy, Debug)]
+pub struct Island {
+    pub x: f64,
+    pub z: f64,
+    pub r: f64,
+    /// Height in the middle, and round the edge from the east over the north.
+    pub h: f64,
+    pub ring: [f64; 8],
+    /// 0 a fountain, 1 a bed of flowers, 2 trees.
+    pub plan: u8,
+}
+
+impl Island {
+    pub fn height(&self, x: f64, z: f64) -> f64 {
+        let (dx, dz) = (x - self.x, z - self.z);
+        let a = (dz.atan2(dx) / std::f64::consts::TAU).rem_euclid(1.0) * 8.0;
+        let i = a as usize % 8;
+        let edge = self.ring[i] + (self.ring[(i + 1) % 8] - self.ring[i]) * a.fract();
+        self.h + (edge - self.h) * (dx.hypot(dz) / self.r).min(1.0)
+    }
+}
+
 /// 4-Tier Settlement Classification (`村 / 小都市 / 中都市 / 大都市`) governing skyline height,
 /// building packing density, Kowloon-style downtown yokocho quarters, malls & inter-city links!
 #[repr(u8)]
@@ -1011,6 +1034,7 @@ pub struct CellRoadNetwork {
     pub junction_pads: Vec<[f64; 4]>,
     pub lot_pads: Vec<LotPad>,
     pub prop_junctions: Vec<PropJunctionArm>,
+    pub islands: Vec<Island>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub east: DVec3,
@@ -1055,6 +1079,7 @@ impl CellRoadNetwork {
             stretches: Vec::new(),
             beyond: Vec::new(),
             junction_pads: Vec::new(),
+            islands: Vec::new(),
             lot_pads: Vec::new(),
             prop_junctions: Vec::new(),
             verts: Vec::new(),
@@ -2046,6 +2071,16 @@ fn emit_roundabout_prefab(
 
     let (c_pos, c_nrm, c_h) = road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx, jz, deck_lift + ISLAND_CURB);
     net.junction_pads.push([jx, jz, setback + 3.0, c_h - ISLAND_CURB]);
+    let island = Island {
+        x: jx, z: jz, r: r_island, h: c_h, plan: if r_island > 9.5 { 2 } else { (crate::noise::hash3a((jx * 3.0) as i32, (jz * 3.0) as i32, 17, m as i32) > 0.5) as u8 },
+        ring: std::array::from_fn(|i| {
+            let (s, c) = (i as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+            road_pt_nrm_fast(cache, cell_center, cell_dir, east, north, jx + c * r_island, jz + s * r_island, deck_lift + ISLAND_CURB).2
+        }),
+    };
+    net.islands.push(island);
+    // For the paint: how wide the island is, and what is planted on it
+    let told = (r_island + 100.0 * island.plan as f64) as f32;
 
     // 1. Compute exact non-overlapping entry-mouth angular spans `[angle - phi_r, angle + phi_l]` on `r_asphalt`!
     let mut phi_r = vec![0.0f64; m];
@@ -2122,7 +2157,7 @@ fn emit_roundabout_prefab(
 
         isl_pts.push(pi_t);
         isl_nrms.push(ni_t);
-        isl_top_idx.push(push_road_vert(&mut net.verts, pi_t, ni_t, 1.0, a as f32, 7.0));
+        isl_top_idx.push(push_road_vert(&mut net.verts, pi_t, ni_t, 1.0, told, 7.0));
         r_in_pts.push(pr_i);
         r_out_pts.push(pr_o);
         r_out_nrms.push(nr_o);
@@ -2131,7 +2166,7 @@ fn emit_roundabout_prefab(
     }
 
     // 3. Emit Central Island + Circular 2-Lane Roadway (`kind = 6.0`) + Curbed Outer Sidewalk (`kind = 3.0`)
-    let c_idx = push_road_vert(&mut net.verts, c_pos, c_nrm, 0.0, 0.0, 7.0);
+    let c_idx = push_road_vert(&mut net.verts, c_pos, c_nrm, 0.0, told, 7.0);
     let r_mid = 0.5 * (r_island + r_asphalt);
     let a0_base = ring_angles[0];
 

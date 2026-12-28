@@ -448,6 +448,30 @@ pub const ROAD_GLSL: &str = r#"
 
 /// Paving with joints one can see, once the plain road has been worked out.
 pub const PAVING_GLSL: &str = r#"
+  if (kind == 7) {
+    // The middle of a roundabout: a kerb, a strip of setts one may drive over, a mown lawn and a bed
+    float plan = floor(vM / 100.0 + 0.001), wide = vM - plan * 100.0, r = au * wide;
+    vec3 up = uPlanetUpTime.xyz, e = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up)), s = cross(e, up);
+    vec2 q = vec2(dot(dp, e), dot(dp, s)), pv = max(fwidth(vec2(dot(vWorld, e), dot(vWorld, s))), vec2(1e-4)), slope;
+    float pxI = max(pv.x, pv.y), aa = pxI + 0.01, fine = 1.0 - smoothstep(0.008, 0.030, pxI), clump = 1.0 - smoothstep(0.03, 0.10, pxI);
+    vec3 patchy = tNoise(q * 0.55), tuft = tNoise(q * 5.3 + 11.0);
+    vec3 heap = clump > 0.0 ? tNoise(q * 19.0 + tuft.yz * 0.8) : vec3(0.5, 0.0, 0.0);
+    float cut = fine > 0.0 ? tNoise(q * vec2(61.0, 47.0) + tuft.yz * 1.3).x * 0.6 + tNoise(q.yx * vec2(97.0, 83.0) + 5.0).x * 0.4 : 0.5;
+    vec3 lawn = mix(vec3(0.074, 0.112, 0.034), vec3(0.128, 0.158, 0.058), clamp(tuft.x * 0.55 + patchy.x * 0.45, 0.0, 1.0));
+    lawn = lawn * mix(1.0, 0.48 + 1.04 * smoothstep(0.15, 0.85, cut), fine) * mix(1.0, 0.68 + 0.64 * heap.x, clump) * (0.80 + 0.40 * tuft.x);
+    vec3 soil = vec3(0.105, 0.072, 0.047) * (0.60 + 0.55 * heap.x + 0.35 * cut);
+    vec4 k = laid(q, vec2(0.125, 0.115), 0.014, 0.5, 0.008, pv, slope);
+    vec3 setts = mix(vec3(0.100, 0.096, 0.080), mix(vec3(0.225, 0.215, 0.205), vec3(0.300, 0.272, 0.240), k.y) * (0.85 + 0.3 * heap.x), k.x);
+    float beds = plan < 0.5 ? smoothstep(wide - 3.1 - aa, wide - 3.1, r) * (1.0 - smoothstep(wide - 1.8, wide - 1.8 + aa, r)) : plan < 1.5 ? 1.0 - smoothstep(3.3, 3.3 + aa, r) : 0.0;
+    vec3 c = mix(lawn, soil, beds);
+    float paved = smoothstep(wide - 1.45 - aa, wide - 1.45, r);
+    if (plan < 0.5) paved = max(paved, 1.0 - smoothstep(wide - 3.1, wide - 3.1 + aa, r));
+    c = mix(c, setts, paved);
+    c = mix(c, concrete, smoothstep(wide - 0.24 - aa, wide - 0.24, r));
+    albedo = c;
+    rough = 0.86;
+    rN = normalize(rN + (e * slope.x + s * slope.y) * 0.4 * paved * fine);
+  }
   bool corner = kind == 3 && dot(N, uPlanetUpTime.xyz) > 0.93;
   if (corner && camDist < 160.0) {
     // The rounded corners of pavements have no way of their own: slabs lie to the compass

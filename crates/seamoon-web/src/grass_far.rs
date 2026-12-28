@@ -93,7 +93,10 @@ impl FarGrass {
         }
         let place = |k: (i32, i32)| mid.add(east.scale((k.0 as f64 + 0.5) * SIDE / R_EARTH)).add(north.scale((k.1 as f64 + 0.5) * SIDE / R_EARTH)).normalize();
         let mark = |d: DVec3| (scatter.ground_known(d) as u64) << 32 | towns.revision as u64;
-        let mut todo: Vec<_> = self.want.iter().filter(|k| !self.squares.contains_key(k)).take(3).copied().collect();
+        // What lies near and has been overtaken by a street comes first
+        let stale = |k: &(i32, i32)| self.squares.get(k).is_some_and(|s| s.as_ref().is_some_and(|s| s.mark != mark(place(*k))));
+        let mut todo: Vec<_> = self.want.iter().take(32).filter(|k| stale(k)).take(2).copied().collect();
+        todo.extend(self.want.iter().filter(|k| !self.squares.contains_key(k)).take(3).copied());
         if todo.is_empty() && self.frame % 2 == 0 && !self.want.is_empty() {
             let from = self.frame / 2 * 12;
             todo.extend((0..12).map(|i| self.want[(from + i) % self.want.len()]).find(|k| self.squares[k].as_ref().is_some_and(|s| s.mark != mark(place(*k)))));

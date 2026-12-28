@@ -315,8 +315,9 @@ pub(crate) fn bus() -> Mesh {
     let cream = [0.86, 0.86, 0.83];
     let lining = [0.80, 0.80, 0.76];
     let (z0, z1) = (-4.68f32, 4.62f32);
-    let wheels = [(-2.85f32, 0.46f32, 0.56f32), (2.95, 0.46, 0.0), (2.95, 0.46, 0.0)];
-    // The door is over the front wheel on the right: no arch there
+    // The front wheels stand behind the door, as on any town bus
+    const FRONT: f32 = 1.72;
+    let wheels = [(-2.85f32, 0.46f32, 0.56f32), (FRONT, 0.46, 0.56)];
     let (sill, half, shoulder0, top) = (0.34f32, 1.23f32, 2.66f32, 3.02f32);
     let plan = |z: f32| 1.0 - 0.075 * ramp(3.95, 4.62, z).powf(2.4) - 0.05 * ramp(4.2, 4.68, -z).powf(2.4);
     let (d0, d1) = (2.45f32, 3.85f32);
@@ -327,9 +328,8 @@ pub(crate) fn bus() -> Mesh {
     b.add_box(-0.30, 0.30, 0.62, 0.628, z0 + 0.5, 2.3, [0.52, 0.54, 0.56], 0.0);
     b.add_box(-1.10, 1.10, 2.62, 2.66, z0 + 0.1, z1 - 0.1, cream, 0.0);
     for m in [-1.0f32, 1.0] {
-        let front = if m < 0.0 { 0.56 } else { 0.0 };
-        let arches = [wheels[0], (2.95, 0.46, front)];
-        let used = if m < 0.0 { 2 } else { 1 };
+        let arches = wheels;
+        let used = 2;
         let out = [m, 0.0, 0.0];
         let side = move |z: f32, y: f32| [m * plan(z) * shoulder(y, half, shoulder0, top, 0.40), y, z];
         let low = move |z: f32, v: f32| {
@@ -353,10 +353,10 @@ pub(crate) fn bus() -> Mesh {
             }
         }
         // Panels, reflectors, a flap for the fuel
-        for z in [-3.9f32, -1.7, -0.6, 0.5, 1.6] {
+        for z in [-3.9f32, -1.7, -0.6, 0.5] {
             sheet(&mut b, &side, &[z - 0.005, z + 0.005], &[0.36, 1.34], out, (BLACK, 0.0, 0.003), &all);
         }
-        for z in [-4.3f32, -1.15, 1.05] {
+        for z in [-4.3f32, -1.15, 0.85] {
             sheet(&mut b, &side, &[z, z + 0.09], &[0.52, 0.56], out, ([0.95, 0.45, 0.08], 0.0, 0.008), &all);
         }
         for w in &arches[..used] {
@@ -443,7 +443,7 @@ pub(crate) fn bus() -> Mesh {
         plate(&mut b, &[[x, 1.33, 4.80], [x + 0.03, 1.33, 4.80], [x + 0.03 + tilt, 1.72, 4.795], [x + tilt, 1.74, 4.795]], [0.0, 0.0, 1.0], BLACK, 0.0);
     }
     bus_inside(&mut b);
-    for (x, z, os) in [(-1.02, 2.95, -1.0), (1.02, 2.95, 1.0), (-1.02, -2.85, -1.0), (1.02, -2.85, 1.0)] {
+    for (x, z, os) in [(-1.02, FRONT, -1.0), (1.02, FRONT, 1.0), (-1.02, -2.85, -1.0), (1.02, -2.85, 1.0)] {
         b.add_round_wheel(x, 0.46, z, 0.46, 0.29, 0.14, os, [0.60, 0.62, 0.64], 0.0);
     }
     b.finish()
