@@ -614,6 +614,30 @@ pub const LAWN_GLSL: &str = r#"
       }
 "#;
 
+/// Goes into `earth_fs`: what the squares and courts of a big city are laid with, a different stone in each part.
+pub const SLABS_GLSL: &str = r#"
+      if (dist < 260.0) {
+        vec2 warp = tNoise(surfXY / 46.0).yz * 0.5, part = floor(surfXY / 46.0 + warp);
+        float kindS = tHash(part), turned = step(0.5, tHash(part + 3.7)), nearS = 1.0 - smoothstep(140.0, 260.0, dist);
+        vec2 qS = turned > 0.5 ? surfXY.yx : surfXY, slopeS;
+        bool setts = kindS < 0.30, plates = kindS > 0.68;
+        vec4 k = laid(qS, setts ? vec2(0.125, 0.115) : plates ? vec2(0.90, 0.90) : vec2(1.20, 0.60), setts ? 0.014 : 0.008, plates ? 0.0 : 0.5, 0.008, vec2(pxM), slopeS);
+        vec3 grainS = pxM < 0.05 ? tNoise(surfXY * 33.0) : vec3(0.5, 0.0, 0.0), wornS = tNoise(surfXY * 0.42);
+        vec3 toneS = setts ? mix(vec3(0.225, 0.215, 0.205), vec3(0.300, 0.272, 0.240), k.y)
+          : plates ? mix(vec3(0.330, 0.315, 0.290), vec3(0.300, 0.290, 0.272), k.y)
+          : mix(vec3(0.285, 0.278, 0.268), vec3(0.340, 0.318, 0.290), k.y);
+        // A darker course every few metres
+        vec2 course = abs(fract(qS / 7.2) - 0.5);
+        if (!setts) toneS = mix(toneS, vec3(0.165, 0.160, 0.156), (1.0 - smoothstep(0.040, 0.043, min(course.x, course.y))) * k.z * 0.8);
+        toneS *= (0.90 + 0.20 * grainS.x) * (0.80 + 0.34 * wornS.x);
+        // Spots of old chewing gum, and dirt with a little moss in the joints
+        float gum = pxM < 0.03 ? smoothstep(0.045, 0.030, length(fract(surfXY * 1.3) - 0.5 + 0.35 * (vec2(tHash(floor(surfXY * 1.3)), tHash(floor(surfXY * 1.3) + 5.0)) - 0.5)) / 1.3) * step(0.72, tHash(floor(surfXY * 1.3) + 9.0)) : 0.0;
+        toneS *= 1.0 - 0.35 * gum;
+        vec3 jointS = mix(vec3(0.115, 0.106, 0.094), vec3(0.090, 0.105, 0.052), 0.6 * smoothstep(0.55, 0.80, wornS.x));
+        paving = mix(paving, mix(jointS, toneS, k.x), nearS);
+      }
+"#;
+
 /// Goes into `hero_glass_fs`: clear panes that mirror the street.
 pub const GLASS_GLSL: &str = r#"
   vec3 upG = uPlanetUpTime.xyz;

@@ -1712,7 +1712,7 @@ void main() {
       paving *= 1.0 - 0.13 * smoothstep(0.62, 0.82, n4.x) * w4;
       float weeds = smoothstep(0.455, 0.49, max(slab.x, slab.y)) * smoothstep(0.52, 0.66, n4.x) * w1 * court;
       paving = mix(paving, vec3(0.115, 0.140, 0.075), weeds * 0.55);
-      float pv = smoothstep(0.03, 0.18, urbanW) * uCity.x;
+/*SLABS*/      float pv = smoothstep(0.03, 0.18, urbanW) * uCity.x;
       cityGround = paving;
       albedo = mix(albedo, paving, pv * 0.94);
       rough = mix(rough, 0.42, pv);
@@ -2135,7 +2135,7 @@ void main() {
   }
 
   vec3 ambSky = max(skyMs * 0.48, vec3(0.002, 0.004, 0.009)) * (0.07 + 0.93 * dayAmt) + nightLight(N0, dayAmt);
-  ambSky *= multiBounceAO(surfAo, albedo);
+/*BOUNCED*/  ambSky *= multiBounceAO(surfAo, albedo);
   vec3 directLit = sunIrrad * sunVis * (albedo * diffLit + albedo * kLeafTransmission * (vegTrans * 0.55));
   vec3 col = directLit + albedo * ambSky + sunIrrad * spec + lava;
   if (elev > 0.0 && camAltKm < 3.5) {
@@ -2250,6 +2250,8 @@ void main() {
 }
 "#
     )
+    .replace("/*SLABS*/", town_shaders::either(town_shaders::SLABS_GLSL, ""))
+    .replace("/*BOUNCED*/", town_shaders::either("  // Warm light off the walls and streets around\n  if (dist < 3000.0) ambSky = mix(ambSky, vec3(dot(ambSky, vec3(0.30, 0.59, 0.11))) * vec3(1.0, 0.99, 0.95), 0.35 * urbanW) + sunIrrad * max(sunH, 0.0) * vec3(0.095, 0.082, 0.066) * urbanW;\n", ""))
     .replace("/*LAWN*/", town_shaders::either(town_shaders::LAWN_GLSL, ""))
 }
 
