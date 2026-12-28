@@ -165,6 +165,7 @@ struct EarthLook {
     prog: WebGlProgram,
     patch: Option<WebGlUniformLocation>,
     center: Option<WebGlUniformLocation>,
+    fine: Option<WebGlUniformLocation>,
     scale: Option<WebGlUniformLocation>,
     morph: Option<WebGlUniformLocation>,
     towns: [Option<WebGlUniformLocation>; 3],
@@ -527,7 +528,7 @@ impl WebGlRenderer {
         let earth = earth_progs.map(|prog| {
             let at = |n: &str| gl.get_uniform_location(&prog, n);
             EarthLook {
-                patch: at("uPatch"), tread: at("uTread"), mesh: at("uMeshM"), center: at("uTileRelCenter"), scale: at("uTileScale"), morph: at("uTileMorph"), towns: ["uTownPos", "uTownEast", "uTownNorth"].map(at),
+                patch: at("uPatch"), tread: at("uTread"), mesh: at("uMeshM"), center: at("uTileRelCenter"), fine: at("uTileFine"), scale: at("uTileScale"), morph: at("uTileMorph"), towns: ["uTownPos", "uTownEast", "uTownNorth"].map(at),
                 prog,
             }
         });
@@ -1472,6 +1473,8 @@ impl WebGlRenderer {
                     if !view.sees(rel, tile.radius * earth_scale) || deep && rel.dist(cam_rel) > tile.radius * earth_scale + 900.0 { continue; }
                     if (rel.dist(cam_rel) - tile.radius * earth_scale > far_ground) != (far == 1) { continue; }
                     gl.uniform3f(look.center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
+                    let fine = |v: f64| v.rem_euclid(16.0) as f32;
+                    gl.uniform3f(look.fine.as_ref(), fine(tile.center.x), fine(tile.center.y), fine(tile.center.z));
                     let tm = earth_plan.draw_morph.get(idx).copied().unwrap_or(1.0);
                     let mr = earth_plan.draw_morph_range.get(idx).copied().unwrap_or([1e18, 2e18]);
                     gl.uniform1f(look.mesh.as_ref(), seamoon_core::tiles::mesh_spacing(key, self.earth_gpu.res) as f32);
