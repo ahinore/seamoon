@@ -34,6 +34,7 @@ pub mod sights;
 pub mod city_plan;
 pub mod town_sheet;
 pub mod town_life;
+mod track;
 pub mod town_shape;
 pub mod regional;
 pub mod street_props;

@@ -643,7 +643,32 @@ pub const PROP_GLSL: &str = r#"
         albedo = mix(albedo, vec3(0.52, 0.42, 0.20), straw * 0.8);
         slope = -(clod.yz * 0.35 + grit.yz * 0.25) + stone * o / size * 1.2;
         pRough = 0.85;
-      } else if (emisFlag > 0.001 && emisFlag < 0.013 && dot(N, upP) > 0.6) {
+      } else if (emisFlag > 0.0123 && emisFlag < 0.013) {
+        // Broken stone of a railway: each piece has its shade and its slant
+        float near_ = 1.0 - smoothstep(14.0, 60.0, camP);
+        vec3 lump = tNoise(uv * 5.0), shade = tNoise(uv * 13.0);
+        albedo *= 0.72 + 0.30 * big.x + 0.55 * (shade.x - 0.5) * (1.0 - smoothstep(60.0, 200.0, camP));
+        if (near_ > 0.0) {
+          vec2 q = uv * 17.0, c0 = floor(q);
+          float d1 = 9.0, d2 = 9.0;
+          vec2 who = c0;
+          for (int j = -1; j < 2; j++) {
+            for (int i = -1; i < 2; i++) {
+              vec2 c = c0 + vec2(float(i), float(j)), o = c + 0.15 + 0.7 * vec2(tHash(c), tHash(c + 19.0)) - q;
+              float dd = dot(o, o);
+              if (dd < d1) { d2 = d1; d1 = dd; who = c; } else if (dd < d2) { d2 = dd; }
+            }
+          }
+          float gap = smoothstep(0.02, 0.22, sqrt(d2) - sqrt(d1));
+          float h1 = tHash(who + 5.0), h2 = tHash(who + 23.0), h3 = tHash(who + 47.0);
+          vec3 one = albedo * (0.62 + 0.95 * h1) * mix(vec3(1.06, 0.98, 0.88), vec3(0.93, 0.99, 1.06), h2);
+          albedo = mix(albedo, mix(albedo * 0.22, one, gap), near_);
+          slope = (vec2(h2, h3) - 0.5) * 2.4 * near_;
+        }
+        // Rust and oil in the middle and beside the rails
+        albedo = mix(albedo, albedo * vec3(0.92, 0.72, 0.56), 0.5 * smoothstep(0.35, 0.75, lump.x));
+        pRough = 0.8;
+      } else if (emisFlag > 0.001 && emisFlag < 0.0123 && dot(N, upP) > 0.6) {
         // Paving of quays, along their own axes
         bool strolled = emisFlag > 0.007;
         float turn = (emisFlag - (strolled ? 0.008 : 0.002)) * 392.699, ct = cos(turn), st = sin(turn);

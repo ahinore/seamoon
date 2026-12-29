@@ -191,6 +191,6 @@ impl ItemLayer {
     }
 
     pub fn draw_shadow(&self, gl: &GL) -> usize {
-        self.draw_with(gl, |k| if Item::ALL[k] == Item::Wires { 0 } else { self.runs[k][2] })
+        self.draw_with(gl, |k| if matches!(Item::ALL[k], Item::Wires | Item::Catenary | Item::TrackBay) { 0 } else { self.runs[k][2] })
     }
 }

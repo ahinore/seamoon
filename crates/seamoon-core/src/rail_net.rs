@@ -75,6 +75,8 @@ pub struct CellRailNetwork {
     pub rail_barriers: Vec<RailBarrierCollider>,
     pub cylinders: Vec<CylinderCollider>,
     pub oriented_boxes: Vec<OrientedBoxCollider>,
+    /// Sleepers and wires.
+    pub items: Vec<crate::furniture::Placed>,
     /// Continuous 3D track polylines for running articulated multi-car voxel trains!
     pub tracks: Vec<RailTrackPath>,
 }
@@ -92,6 +94,7 @@ impl Default for CellRailNetwork {
             rail_barriers: Vec::new(),
             cylinders: Vec::new(),
             oriented_boxes: Vec::new(),
+            items: Vec::new(),
             tracks: Vec::new(),
         }
     }
@@ -286,7 +289,7 @@ const FLUSH_M: f64 = 0.24;
 /// - Twin alternating flashing red warning lamps (`警報灯`, `emis = 10.0 / 11.0`)
 /// - Yellow/black striped crossing gate mechanism box & raised barrier boom arm (`遮断機・遮断桿`)!
 /// Local frame: `+fwd` = along road, `+right` = across road, origin = crossing center at rail height.
-fn emit_railroad_crossing(b: &mut RailBuilder<'_>, road_hw: f64) {
+fn emit_railroad_crossing(b: &mut RailBuilder<'_>, road_hw: f64, fine: bool) {
     let board = [0.40, 0.40, 0.39];
     let apron = [0.17, 0.18, 0.20];
     let yellow = [0.96, 0.78, 0.08];
@@ -316,6 +319,13 @@ fn emit_railroad_crossing(b: &mut RailBuilder<'_>, road_hw: f64) {
     for &side in &[-1.0f64, 1.0f64] {
         let mx = side * (road_hw + 0.35);
         let mz = side * 4.15;
+        if fine {
+            let mut b = crate::landmarks::LmBuilder {
+                verts: &mut *b.verts, indices: &mut *b.indices, lights: &mut *b.lights, origin: b.origin, right: b.right, up: b.up, fwd: b.fwd,
+            };
+            crate::track::crossing_gear(&mut b, side, mx, mz, road_hw);
+            continue;
+        }
 
         b.add_box(mx - 0.34, mx + 0.34, -0.85, 0.32, mz - 0.34, mz + 0.34, [0.42, 0.43, 0.44], 0.0);
         for bi in 0..7 {
@@ -542,7 +552,43 @@ fn sample_rail_elevation_profile(
     let is_elevated: Vec<bool> = (0..n)
         .map(|i| is_river[i] || (h_rail[i] - h_raw[i] >= 1.65))
         .collect();
-    (pts_2d, h_rail, is_elevated, on_level_crossing)
+    round_bends(pts_2d, h_rail, is_elevated, on_level_crossing)
+}
+
+/// More points where the track bends, so that it does so without corners. Those there are stay where they are.
+#[allow(clippy::type_complexity)]
+fn round_bends(p: Vec<(f64, f64)>, h: Vec<f64>, bridge: Vec<bool>, level: Vec<bool>) -> (Vec<(f64, f64)>, Vec<f64>, Vec<bool>, Vec<bool>) {
+    let n = p.len();
+    let way = |i: usize, j: usize| { let l = (p[j].0 - p[i].0).hypot(p[j].1 - p[i].1).max(1e-6); ((p[j].0 - p[i].0) / l, (p[j].1 - p[i].1) / l) };
+    let bends = |i: usize| i > 0 && i + 1 < n && { let (u, v) = (way(i - 1, i), way(i, i + 1)); (u.0 * v.1 - u.1 * v.0).abs() > 0.02 };
+    // Direction at a point: between those of the pieces that meet there
+    let dir = |i: usize| {
+        let (u, v) = (way(i.saturating_sub(1), i.max(1)), way(i.min(n - 2), (i + 1).min(n - 1)));
+        let l = (u.0 + v.0).hypot(u.1 + v.1);
+        if l < 0.2 { u } else { ((u.0 + v.0) / l, (u.1 + v.1) / l) }
+    };
+    let mut out = (vec![], vec![], vec![], vec![]);
+    for i in 0..n {
+        out.0.push(p[i]);
+        out.1.push(h[i]);
+        out.2.push(bridge[i]);
+        out.3.push(level[i]);
+        if i + 1 == n || !(bends(i) || bends(i + 1)) {
+            continue;
+        }
+        let (a, b, u, v) = (p[i], p[i + 1], dir(i), dir(i + 1));
+        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        for k in 1..4 {
+            let t = k as f64 / 4.0;
+            let (t2, t3) = (t * t, t * t * t);
+            let (ha, hu, hb, hv) = (2.0 * t3 - 3.0 * t2 + 1.0, (t3 - 2.0 * t2 + t) * l, 3.0 * t2 - 2.0 * t3, (t3 - t2) * l);
+            out.0.push((ha * a.0 + hu * u.0 + hb * b.0 + hv * v.0, ha * a.1 + hu * u.1 + hb * b.1 + hv * v.1));
+            out.1.push(h[i] + (h[i + 1] - h[i]) * t);
+            out.2.push(bridge[i] || bridge[i + 1]);
+            out.3.push(level[i] || level[i + 1]);
+        }
+    }
+    out
 }
 
 /// Build a smooth, tangent-aligned railway polyline between `a` and `b` whose ends run strictly
@@ -634,6 +680,7 @@ fn emit_rail_geometry(
     raw_pts: &[(f64, f64)],
     is_freight: bool,
     mobile: bool,
+    ends: [bool; 2],
 ) {
     if raw_pts.len() < 2 {
         return;
@@ -648,7 +695,20 @@ fn emit_rail_geometry(
     let rail_col = [0.76, 0.80, 0.84];
     let pole_col = [0.46, 0.50, 0.54];
 
+    let fine = !mobile && !crate::room_shapes::is_plain();
     let mut acc_dist = 0.0f64;
+    // Distance along the whole route, the same for every cell
+    let mut far = vec![0.0f64; n];
+    for i in 1..n {
+        far[i] = far[i - 1] + (pts_2d[i].0 - pts_2d[i - 1].0).hypot(pts_2d[i].1 - pts_2d[i - 1].1);
+    }
+    let on_track = |s: f64| {
+        let i = far.partition_point(|&d| d <= s).clamp(1, n - 1);
+        let t = (s - far[i - 1]) / (far[i] - far[i - 1]).max(1e-6);
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let (x, z) = (mix(pts_2d[i - 1].0, pts_2d[i].0), mix(pts_2d[i - 1].1, pts_2d[i].1));
+        (x, z, tangent_to_dir(cell_dir, east, north, x, z).scale(R_EARTH + mix(h_rail[i - 1], h_rail[i])).sub(cell_center))
+    };
     let mut next_pole = 20.0f64;
     let excl_clip = (std::f64::consts::FRAC_PI_2 * R_EARTH / ((1u64 << key.level) as f64)) * 0.75;
 
@@ -710,6 +770,79 @@ fn emit_rail_geometry(
 
         let hw = if bridge { 2.45 } else { 2.05 };
         let bed_top = 0.14;
+        if fine {
+            let mut b = crate::landmarks::LmBuilder {
+                verts: &mut *rb.verts, indices: &mut *rb.indices, lights: &mut *rb.lights, origin: p0, right: right.neg(), up: true_up, fwd,
+            };
+            let level = |x: f64, z: f64| road_segments.iter().any(|s| !s.is_bridge && s.kind != RoadKind::Highway && s.dist_to_point(x, z) < s.half_w + 0.5);
+            // Mitres to the pieces before and behind; `b` has its x to the left
+            let half = |a: usize, m: usize, c: usize| {
+                let (u, v) = ((pts_2d[m].0 - pts_2d[a].0, pts_2d[m].1 - pts_2d[a].1), (pts_2d[c].0 - pts_2d[m].0, pts_2d[c].1 - pts_2d[m].1));
+                (0.5 * (u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1)).tan().clamp(-0.6, 0.6)
+            };
+            let flip = if right.dot(east) * fwd.dot(north) - right.dot(north) * fwd.dot(east) > 0.0 { 1.0 } else { -1.0 };
+            let cut = (if i > 0 { flip * half(i - 1, i, i + 1) } else { 0.0 }, if i + 2 < n { -flip * half(i, i + 1, i + 2) } else { 0.0 });
+            // Pieces on a road and off it
+            let steps = (len3 / 0.5).ceil().max(1.0) as usize;
+            let state = |k: usize| { let t = (k as f64 + 0.5) / steps as f64; !bridge && level(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t) };
+            let mut from = 0;
+            for k in 1..=steps {
+                if k == steps || state(k) != state(from) {
+                    let at = |k: usize| len3 * k as f64 / steps as f64;
+                    let c = (if from == 0 { cut.0 } else { 0.0 }, if k == steps { cut.1 } else { 0.0 });
+                    crate::track::piece(&mut b, (at(from), at(k)), c, bridge, state(from));
+                    from = k;
+                }
+            }
+            crate::track::sleepers(&mut out.items, p0, p1, bridge, |t| !bridge && level(x0 + (x1 - x0) * t, z0 + (z1 - z0) * t));
+            if bridge && (far[i] / 34.0).floor() != (far[i + 1] / 34.0).floor() && !near_any_station && !road_segments.iter().any(|s| s.dist_to_point(mx, mz) < s.half_w + 2.8) {
+                crate::track::pier(&mut b, len3 * 0.5);
+                let hm = 0.5 * (h_rail[i] + h_rail[i + 1]);
+                out.cylinders.push(CylinderCollider { x: mx as f32, z: mz as f32, radius: 1.30, base_h: (hm - 18.0) as f32, top_h: (hm + 0.5) as f32 });
+            }
+            for (end, z, s) in [(ends[0] && i == 0, 0.5, 0.0), (ends[1] && i == n - 2, len3 - 0.5, far[n - 1])] {
+                let (px, pz, _) = on_track(s);
+                if end && !out.footprints.iter().any(|&(sx, sz, _)| (px - sx).hypot(pz - sz) < 36.0) {
+                    crate::track::mast(&mut b, z, bridge);
+                }
+            }
+            for (end, z, look) in [(ends[0] && i == 0, 1.2, 1.0), (ends[1] && i == n - 2, len3 - 1.2, -1.0)] {
+                if end {
+                    crate::track::buffer(&mut b, z, look);
+                }
+            }
+            // Masts, and the wires on from them
+            let mut k = ((far[i] - 20.0) / crate::track::SPAN).ceil().max(0.0);
+            while 20.0 + k * crate::track::SPAN < far[i + 1] {
+                let s = 20.0 + k * crate::track::SPAN;
+                k += 1.0;
+                let (px, pz, p) = on_track(s);
+                let at_station = |x: f64, z: f64| out.footprints.iter().any(|&(sx, sz, _)| (x - sx).hypot(z - sz) < 36.0);
+                let on_road = road_segments.iter().any(|r| r.dist_to_point(px, pz) < r.half_w + 3.2);
+                if !on_road && !at_station(px, pz) {
+                    let z = (s - far[i]) / seg_l * len3;
+                    crate::track::mast(&mut b, z, bridge);
+                    let side = if bridge { -2.72 } else { -3.05 };
+                    let pole_h = h_rail[i] + (h_rail[i + 1] - h_rail[i]) * z / len3;
+                    out.cylinders.push(CylinderCollider {
+                        x: (px + right.dot(east) * side) as f32, z: (pz + right.dot(north) * side) as f32, radius: 0.35,
+                        base_h: (pole_h - 1.5) as f32, top_h: (pole_h + 6.6) as f32,
+                    });
+                }
+                // From the first mast back to the start as well, and on to the end
+                let mut spans = vec![(s + crate::track::SPAN).min(far[n - 1] - 0.5)];
+                if s < 21.0 {
+                    spans.push(0.5);
+                }
+                for to in spans {
+                    if (to - s).abs() < 2.0 { continue }
+                    let q = on_track(to);
+                    let mid = on_track(0.5 * (s + to));
+                    let low = at_station(px, pz) || at_station(q.0, q.1) || at_station(mid.0, mid.1);
+                    crate::track::wires(&mut out.items, p, q.2, low);
+                }
+            }
+        } else {
         rb.add_box(-hw, hw, bed_drop, bed_top, -0.25, len3 + 0.25, bed_col, 0.0);
         rb.add_box(-0.84, -0.66, bed_top, bed_top + 0.18, -0.15, len3 + 0.15, rail_col, 0.0);
         rb.add_box(0.66, 0.84, bed_top, bed_top + 0.18, -0.15, len3 + 0.15, rail_col, 0.0);
@@ -744,6 +877,8 @@ fn emit_rail_geometry(
             }
         }
 
+        }
+
         // Register solid track barrier collider OUTSIDE `踏切` level crossings (open for cars at crossings!)
         if !in_crossing {
             out.rail_barriers.push(RailBarrierCollider {
@@ -759,7 +894,7 @@ fn emit_rail_geometry(
         }
 
         // Skip catenary pole if it would fall inside any crossing asphalt roadway OR inside a station canopy!
-        if acc_dist + len3 >= next_pole && !mobile {
+        if acc_dist + len3 >= next_pole && !mobile && !fine {
             let local_z = (next_pole - acc_dist).clamp(0.5, (len3 - 0.5).max(0.5));
             let frac = local_z / len3;
             let px = x0 + (x1 - x0) * frac;
@@ -822,7 +957,7 @@ fn emit_rail_geometry(
                         up: rright.cross(rfwd).normalize(),
                         fwd: rfwd,
                     };
-                    emit_railroad_crossing(&mut cb, rseg.half_w);
+                    emit_railroad_crossing(&mut cb, rseg.half_w, fine);
                     // Register flanking crossing signal mast colliders (leaving the asphalt road lanes 100% open!)
                     let rrx = rright.dot(east);
                     let rrz = rright.dot(north);
@@ -1415,8 +1550,21 @@ pub fn build_cell_rail_network(
     }
 
     // 2. Intra-city and trunk lines. Each cell draws the rails inside it and registers the full route.
-    for route in plan_routes(city_hubs, cell_dir, east, north, half_cell_m * 1.5) {
-        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, &route.track(), false, mobile);
+    let routes = plan_routes(city_hubs, cell_dir, east, north, half_cell_m * 1.5);
+    let ways: Vec<_> = routes.iter().map(|r| r.track()).collect();
+    // Whether a line goes on beyond the end of another
+    let goes_on = |me: usize, p: (f64, f64)| ways.iter().enumerate().any(|(k, w)| {
+        let end = |q: &(f64, f64)| (q.0 - p.0).hypot(q.1 - p.1) < 6.0;
+        k != me && !end(&w[0]) && !end(&w[w.len() - 1]) && w.windows(2).any(|s| {
+            let (dx, dz) = (s[1].0 - s[0].0, s[1].1 - s[0].1);
+            let t = (((p.0 - s[0].0) * dx + (p.1 - s[0].1) * dz) / (dx * dx + dz * dz).max(1e-6)).clamp(0.0, 1.0);
+            (s[0].0 + dx * t - p.0).hypot(s[0].1 + dz * t - p.1) < 3.0
+        })
+    });
+    for (k, route) in routes.iter().enumerate() {
+        let w = &ways[k];
+        let ends = [!goes_on(k, w[0]), !goes_on(k, w[w.len() - 1])];
+        emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, w, false, mobile, ends);
         register_full_train_route(&mut out, route.id, road_segments, cell_dir, east, north, &route.pts, false, route.run);
     }
 
@@ -1623,7 +1771,7 @@ mod tests {
             up: DVec3::Y,
             fwd: DVec3::Z,
         };
-        emit_railroad_crossing(&mut rb, 6.6);
+        emit_railroad_crossing(&mut rb, 6.6, true);
         let vc = (verts.len() / PROP_VERTEX_STRIDE) as u32;
         assert!(vc > 150, "expected detailed crossing deck, crossbucks & gates, got {vc} verts");
         assert_eq!(verts.len() % PROP_VERTEX_STRIDE, 0);

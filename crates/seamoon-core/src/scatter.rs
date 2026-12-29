@@ -271,7 +271,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
     // Build Train Stations, Intra-City / Inter-City Railways, Grade-Separated Overpasses (`高架`),
     // Level Crossings (`踏切`) & Port Freight Rail Spurs!
     // (Trunk lines also cross cells without a single road)
-    let rail = if has_roads || !city_hubs.is_empty() {
+    let mut rail = if has_roads || !city_hubs.is_empty() {
         let r = build_cell_rail_network(
             key,
             &road_net.segments,
@@ -839,6 +839,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         );
         out.items = f.items;
         out.item_blocks = f.blocks;
+        crate::furniture::sort_blocks(std::mem::take(&mut rail.items), &mut out.items, &mut out.item_blocks);
         out.prop_lights.extend(f.lights);
         cyl_colliders.extend(f.colliders);
         for (i, &[x, z, h, tall]) in f.trees.iter().enumerate() {

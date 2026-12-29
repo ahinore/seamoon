@@ -37,6 +37,8 @@ items! {
     RoofUnit 420.0 1.4 1.6, WaterTank 600.0 1.5 3.4, Vent 300.0 0.5 1.4, Aerial 420.0 0.3 4.5, Solar 420.0 1.3 0.9, StairHut 600.0 1.9 2.7,
     // Of the big cities: bays one long (stretched to fit), the column of a deck, the mast on a tower
     DeckPost 380.0 0.35 6.2, DeckRail 260.0 0.05 1.1, DeckRibs 200.0 1.6 0.0, BridgeBay 420.0 1.8 3.2, Mast 1400.0 0.9 20.0,
+    // Of the railway: four sleepers with their fastenings, the wires from one mast to the next
+    TrackBay 240.0 1.3 0.2, Catenary 260.0 0.0 0.0,
 }
 
 impl Item {
@@ -581,6 +583,26 @@ impl ItemMeshes {
                 self.round(0.0, 0.0, 0.155, 0.155, 0.22, 5.8, 8, GIRDER, 0.0);
                 self.round(0.0, 0.0, 0.15, 0.50, 5.0, 5.78, 4, GIRDER, 0.0);
                 self.cube([-0.5, 5.76, -0.5], [0.5, 5.84, 0.5], GIRDER, 0.0);
+            }
+            TrackBay => {
+                for k in 0..4 {
+                    let z = (k as f32 + 0.5) * 0.25;
+                    self.cube([-1.28, 0.05, z - 0.05], [1.28, 0.205, z + 0.05], tint(1.0), 0.0);
+                    for x in [-0.75, 0.75] {
+                        self.cube([x - 0.17, 0.2, z - 0.032], [x + 0.17, 0.222, z + 0.032], [0.12, 0.085, 0.065], 0.0);
+                    }
+                }
+            }
+            Catenary => {
+                let y = |t: f32| 6.03 - 0.72 * 4.0 * t * (1.0 - t);
+                for (w, line) in [(0.012, (0..=8).map(|i| [0.0, y(i as f32 / 8.0), i as f32 / 8.0]).collect::<Vec<_>>()), (0.012, vec![[0.0, 4.90, 0.0], [0.0, 4.90, 1.0]])] {
+                    for p in line.windows(2) {
+                        let (p, q) = (p[0], p[1]);
+                        for s in [1.0f32, -1.0] {
+                            self.quad([[p[0], p[1] - w, p[2]], [q[0], q[1] - w, q[2]], [q[0], q[1] + w, q[2]], [p[0], p[1] + w, p[2]]], [s, 0.0, 0.0], [0.09, 0.07, 0.06], 0.0);
+                        }
+                    }
+                }
             }
             DeckRail => {
                 self.bar([0.0, 1.08, 0.0], [0.0, 1.08, 1.0], 0.06, GALV);
@@ -1395,7 +1417,9 @@ pub fn sort_blocks(mut raw: Vec<Placed>, items: &mut Vec<f32>, blocks: &mut Vec<
                 hi[k] = hi[k].max(p[k]);
             }
         }
-        let radius = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt() * 0.5 + if reach > 1000.0 { 34.0 } else { 9.0 };
+        // Spans of wire reach out of their block
+        let more = if g.iter().any(|(it, _)| *it == Item::Catenary) { 46.0 } else { 9.0 };
+        let radius = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt() * 0.5 + if reach > 1000.0 { 34.0 } else { more };
         blocks.push(ItemBlock { first, count: g.len() as u32, center: [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5), radius, reach });
     }
 }
@@ -1467,7 +1491,7 @@ mod tests {
                 let x = v(b).sub(v(a)).cross(v(c).sub(v(a)));
                 assert!((v(nr).len() - 1.0).abs() < 0.03, "{it:?}: normal {nr:?}");
                 assert!(x.dot(v(nr)) <= 1e-5, "{it:?}: face looks inwards");
-                assert!(a[1] <= it.height() + 1.0 || *it == Item::Wires, "{it:?} is taller than it says");
+                assert!(a[1] <= it.height() + 1.0 || matches!(it, Item::Wires | Item::Catenary), "{it:?} is taller than it says");
             }
         }
         // The code keeps kind and tint apart
