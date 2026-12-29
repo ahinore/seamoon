@@ -15,6 +15,7 @@ pub mod moon_orbit;
 mod mine_shapes;
 mod moon_shapes;
 mod rock_station;
+mod sky_land;
 mod spire_shapes;
 pub mod satellites;
 pub mod tiles;

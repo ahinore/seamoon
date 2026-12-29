@@ -7342,11 +7342,15 @@ void main() {
 
   float ndl = max(dot(N, sunDir), 0.0);
   float seen = uStruct.z;
+  // Inside the cylinder stations, lit by the line along their axis
+  bool lined = !city && abs(vMat - float(m) - 0.0625) < 0.02;
+  if (lined) seen *= 0.12;
   if (city && ndl * seen > 0.0) seen *= sampleSunShadow(vWorld, N, sunDir);
   float sun = ndl * seen;
   // uAir: light of the sky over a spaceport on the Earth
   vec3 shine = vec3(uNeon.w * (0.5 - 0.5 * n.y) + 0.004) + uAir.rgb * (0.62 + 0.38 * n.y);
   // Floodlights of the port after dark
+  if (lined) shine = vec3(0.86, 0.79, 0.66);
   shine += uAir.w * night * vec3(0.30, 0.27, 0.22) * (0.70 + 0.30 * n.y) * smoothstep(210.0, 60.0, length(p.xz));
   vec3 glow = vec3(0.0);
   float gloss = 0.15;
@@ -7694,7 +7698,7 @@ void main() {
     float v1 = 1.0 - smoothstep(0.10, 0.9, px), v2 = 1.0 - smoothstep(0.012, 0.09, px);
     if (vCol.g > vCol.r * 1.25 && vCol.g > vCol.b * 1.25) {
       vec3 far = vCol * (0.75 + 0.5 * soft2(uv / 23.0)) * (0.85 + 0.3 * soft2(uv / 6.0));
-      albedo = mix(far, lawn(uv, v1, v2) * (0.6 + 2.2 * vCol.g), 0.75);
+      albedo = mix(far, lawn(uv, v1, v2) * (0.6 + 2.2 * vCol.g), lined ? 0.30 : 0.75);
     } else {
       bool sand = vCol.r > vCol.b * 1.55, loose = vMat > 10.2;
       vec3 slope = vec3(0.0);

@@ -41,6 +41,9 @@ pub(crate) mod mat {
     /// Glass whose frame is modelled.
     pub const GLASS_PLAIN: f32 = 9.0;
     pub const ROCK: f32 = 10.0;
+    /// The same two inside the cylinder stations, in the light of the line along their axis.
+    pub const ROCK_LIT: f32 = 10.0625;
+    pub const PAINT_LIT: f32 = 11.0625;
     /// Loose soil, dug and tipped: no craters in it.
     pub const SPOIL: f32 = 10.3;
     /// Foliage: the shader cuts leaves, or needles, out of the sheets.
@@ -740,29 +743,6 @@ impl Structure {
                         let q = [p(i, w[0].1 - 6.0, w[0].0), p(i + 1, w[0].1 - 6.0, w[0].0), p(i + 1, w[1].1 - 6.0, w[1].0), p(i, w[1].1 - 6.0, w[1].0)].map(|v| b.pt(v[0], v[1], v[2]));
                         if !window && crate::habitat_shapes::plain() {
                             b.push_quad(q[0], q[1], q[2], q[3], out.neg(), land, mat::ROCK);
-                        } else if !window {
-                            // Fields, woods, a river along the valley, villages
-                            const D: usize = 5;
-                            for (x, y) in (0..D).flat_map(|x| (0..D).map(move |y| (x, y))) {
-                                let f = |i0: f64, z0: f64| { let v = p_at(i as f64 + i0 / D as f64, w[0].1 - 6.0, w[0].0 + (w[1].0 - w[0].0) * z0 / D as f64); b.pt(v[0], v[1], v[2]) };
-                                let (x0, y0) = (x as f64, y as f64);
-                                let q = [f(x0, y0), f(x0 + 1.0, y0), f(x0 + 1.0, y0 + 1.0), f(x0, y0 + 1.0)];
-                                let (cx, cz) = ((i % 6) as f64 + (x0 + 0.5) / D as f64, k as f64 + (y0 + 0.5) / D as f64);
-                                let side = (i / 6) as f64 * 17.0;
-                                let wood = crate::noise::fbm3(cx * 0.55 + side, cz * 0.8, s * 3.0, self.seed, 3);
-                                let river = (cx - 3.0 - 1.1 * (cz * 0.9 + side).sin()).abs();
-                                let tone = 0.85 + 0.3 * r.at(500 + (k * D + y) as i32, (i * D + x) as i32) as f32;
-                                let town = r.at(110 + k as i32, i as i32 / 2) > 0.72;
-                                let (col, m): ([f32; 3], f32) = if river < 0.10 { ([0.05, 0.16, 0.22], mat::PAINT) } else if river < 0.16 { ([0.42, 0.36, 0.26], mat::ROCK) } else if wood > 0.56 { ([0.045, 0.13, 0.05], mat::ROCK) }
-                                    else if town { ([0.27, 0.27, 0.26], mat::PAINT) } else { ([[0.20, 0.27, 0.08], [0.10, 0.25, 0.07], [0.34, 0.29, 0.12], [0.14, 0.21, 0.08]][(r.at(700 + (k * 3 + y / 2) as i32, (i * 3 + x / 2) as i32) * 4.0) as usize % 4], mat::ROCK) };
-                                b.push_quad(q[0], q[1], q[2], q[3], out.neg(), col.map(|c| c * tone), m);
-                                if town && river > 0.25 && wood <= 0.56 && r.at(900 + (k * D + y) as i32, (i * D + x) as i32) < 0.55 {
-                                    let g = |h: f64| p_at(i as f64 + (x0 + 0.5) / D as f64, w[0].1 - 6.0 - h, w[0].0 + (w[1].0 - w[0].0) * (y0 + 0.5) / D as f64);
-                                    let h = 7.0 + 26.0 * r.at(901 + (k * D + y) as i32, (i * D + x) as i32).powi(3);
-                                    b.add_strut(g(0.0), g(h), 3.0 + 1.6 * tone as f64, [0.62, 0.58, 0.52], mat::FACADE);
-                                    b.add_strut(g(h), g(h + 0.9), 4.9, [[0.44, 0.16, 0.10], [0.22, 0.26, 0.32]][(k + x) % 2], mat::PAINT);
-                                }
-                            }
                         }
                         if window && i % 6 == 3 {
                             b.add_strut(p(i, rad + 1.0, w[0].0), p(i, rad + 1.0, w[1].0), 1.6, dim, mat::HULL);
@@ -773,6 +753,13 @@ impl Structure {
                     if middle && k % 3 == 2 || k == 2 + cuts {
                         b.add_strut(p(i, rad + 2.0, w[0].0), p(i + 1, rad + 2.0, w[0].0), 3.0, if k % 2 == 0 { self.neon } else { dim }, if k % 2 == 0 { mat::GLOW } else { mat::HULL });
                     }
+                }
+            }
+            if !crate::habitat_shapes::plain() {
+                // Seen through the windows: a valley on each of the three strips between them
+                for i in 0..3 {
+                    let from = (12.0 * i as f64 + turn) * TAU / N as f64;
+                    crate::sky_land::Valley { from, wide: 6.0 * TAU / N as f64, axis: (s * far, yc), rad, half, seed: self.seed * 7 + i + 3 * s as i32 }.build(&mut b);
                 }
             }
             // A sun line through the middle
@@ -873,10 +860,24 @@ impl Structure {
                 let l = 380.0 + 160.0 * r.at(81 + d, s as i32);
                 let n = (l / 48.0) as i32;
                 let c = [[x - w, yc - h], [x + w, yc - h], [x + w, yc + h], [x - w, yc + h]];
+                let fine = !crate::habitat_shapes::plain();
                 for i in 0..=n {
                     let z = -l + 2.0 * l * i as f64 / n as f64;
                     for k in 0..4 {
                         let (p, q) = (c[k], c[(k + 1) % 4]);
+                        if fine {
+                            // Trusses instead of beams, their second rail towards the middle
+                            let to = |p: [f64; 2], k: f64| [(x - p[0]).signum() * k, (yc - p[1]).signum() * k, 0.0];
+                            let mut side = to(p, 5.0);
+                            side[if k % 2 == 0 { 0 } else { 1 }] = 0.0;
+                            crate::sky_land::truss(&mut b, [p[0], p[1], z], [q[0], q[1], z], side, 18.0, steel);
+                            if i < n {
+                                let z1 = z + 2.0 * l / n as f64;
+                                crate::sky_land::truss(&mut b, [p[0], p[1], z], [p[0], p[1], z1], to(p, 3.4), 17.0, steel);
+                                b.add_strut([p[0], p[1], z], [q[0], q[1], z1], 0.6, dim, mat::PAINT);
+                            }
+                            continue;
+                        }
                         b.add_strut([p[0], p[1], z], [q[0], q[1], z], 2.2, steel, mat::HULL);
                         if i < n {
                             let z1 = z + 2.0 * l / n as f64;
@@ -893,6 +894,9 @@ impl Structure {
                 let ribs = 26;
                 let size = |t: f64| 46.0 * (1.0 - (t * 2.0 - 1.0).abs().powf(3.0)).max(0.05).sqrt();
                 let col = HULLS[(r.at(86 + d, s as i32) * 6.0) as usize % 6];
+                if fine {
+                    crate::sky_land::builders(&mut b, (x, yc - 8.0), w, 47.0, l, (((done * ribs as f64).ceil() / ribs as f64) * 2.0 - 1.0) * l * 0.88, col, self.seed + 10 * d + s as i32);
+                }
                 for i in 0..ribs {
                     let (t0, t1) = (i as f64 / ribs as f64, (i + 1) as f64 / ribs as f64);
                     let p = |k: i32, t: f64| {
