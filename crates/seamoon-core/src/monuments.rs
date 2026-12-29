@@ -18,54 +18,54 @@ const PLINTH: Rgb = [0.38, 0.37, 0.35];
 const DARK: Rgb = [0.035, 0.032, 0.030];
 const OAK: Rgb = [0.17, 0.095, 0.050];
 
-fn mul(c: Rgb, k: f32) -> Rgb { c.map(|v| v * k) }
+pub(crate) fn mul(c: Rgb, k: f32) -> Rgb { c.map(|v| v * k) }
 
 /// An upright plane: `a` metres to its right, `d` out of it.
 #[derive(Clone, Copy)]
-struct Face {
-    x: f64,
-    z: f64,
-    nx: f64,
-    nz: f64,
+pub(crate) struct Face {
+    pub x: f64,
+    pub z: f64,
+    pub nx: f64,
+    pub nz: f64,
 }
 
 impl Face {
     /// The side `k` (front, right, back, left) of a block around `c`, `half` wide and deep.
-    fn of(c: (f64, f64), half: (f64, f64), k: usize) -> Face {
+    pub fn of(c: (f64, f64), half: (f64, f64), k: usize) -> Face {
         let (nx, nz) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][k & 3];
         Face { x: c.0 + nx * half.0, z: c.1 + nz * half.1, nx, nz }
     }
-    fn around(c: (f64, f64), r: f64, angle: f64) -> Face {
+    pub fn around(c: (f64, f64), r: f64, angle: f64) -> Face {
         let (nx, nz) = angle.sin_cos();
         Face { x: c.0 + nx * r, z: c.1 + nz * r, nx, nz }
     }
-    fn at(&self, a: f64, d: f64) -> (f64, f64) { (self.x + self.nz * a + self.nx * d, self.z - self.nx * a + self.nz * d) }
-    fn pt(&self, b: &LmBuilder, a: f64, y: f64, d: f64) -> DVec3 {
+    pub fn at(&self, a: f64, d: f64) -> (f64, f64) { (self.x + self.nz * a + self.nx * d, self.z - self.nx * a + self.nz * d) }
+    pub fn pt(&self, b: &LmBuilder, a: f64, y: f64, d: f64) -> DVec3 {
         let (x, z) = self.at(a, d);
         b.pt(x, y, z)
     }
-    fn out(&self, b: &LmBuilder) -> DVec3 { b.right.scale(self.nx).add(b.fwd.scale(self.nz)) }
+    pub fn out(&self, b: &LmBuilder) -> DVec3 { b.right.scale(self.nx).add(b.fwd.scale(self.nz)) }
     fn along(&self, b: &LmBuilder) -> DVec3 { b.right.scale(self.nz).sub(b.fwd.scale(self.nx)) }
     /// Only for planes square to the plan.
-    fn slab(&self, b: &mut LmBuilder, a: (f64, f64), y: (f64, f64), d: (f64, f64), col: Rgb, mark: f32) {
+    pub fn slab(&self, b: &mut LmBuilder, a: (f64, f64), y: (f64, f64), d: (f64, f64), col: Rgb, mark: f32) {
         let (p, q) = (self.at(a.0, d.0), self.at(a.1, d.1));
         b.add_box(p.0.min(q.0), p.0.max(q.0), y.0, y.1, p.1.min(q.1), p.1.max(q.1), col, mark);
     }
-    fn strut(&self, b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], r: f64, col: Rgb) {
+    pub fn strut(&self, b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], r: f64, col: Rgb) {
         let (u, v) = (self.at(p[0], p[2]), self.at(q[0], q[2]));
         b.add_strut([u.0, p[1], u.1], [v.0, q[1], v.1], r, col, 0.0);
     }
 }
 
 /// A flat piece looking towards `out`.
-fn sheet(b: &mut LmBuilder, p: [DVec3; 4], out: DVec3, col: Rgb, mark: f32) {
+pub(crate) fn sheet(b: &mut LmBuilder, p: [DVec3; 4], out: DVec3, col: Rgb, mark: f32) {
     let n = p[2].sub(p[0]).cross(p[3].sub(p[1]));
     let n = if n.len_sq() < 1e-9 { out } else { n.normalize() };
     b.push_quad(p[0], p[1], p[2], p[3], if n.dot(out) < 0.0 { n.neg() } else { n }, col, mark);
 }
 
 /// Turned on a lathe, round and smooth: rings `(height, radius)`; `ribs`: how many round it and how deep.
-fn lathe(b: &mut LmBuilder, c: (f64, f64), rings: &[(f64, f64)], segs: usize, ribs: (f64, f64), col: Rgb, emis: f32) {
+pub(crate) fn lathe(b: &mut LmBuilder, c: (f64, f64), rings: &[(f64, f64)], segs: usize, ribs: (f64, f64), col: Rgb, emis: f32) {
     let base = (b.verts.len() / PROP_VERTEX_STRIDE) as u32;
     let m = rings.len();
     for i in 0..m {
@@ -96,7 +96,7 @@ fn lathe(b: &mut LmBuilder, c: (f64, f64), rings: &[(f64, f64)], segs: usize, ri
 
 /// Pitched roof along `d` of the face, with its gable walls.
 #[allow(clippy::too_many_arguments)]
-fn gable(b: &mut LmBuilder, f: Face, half: f64, d: (f64, f64), y: (f64, f64), over: f64, roof: Rgb, wall: Rgb, mark: f32) {
+pub(crate) fn gable(b: &mut LmBuilder, f: Face, half: f64, d: (f64, f64), y: (f64, f64), over: f64, roof: Rgb, wall: Rgb, mark: f32) {
     let drop = (y.1 - y.0) / half * over;
     for s in [-1.0, 1.0] {
         let p = |b: &LmBuilder, a: f64, y: f64, d: f64| f.pt(b, s * a, y, d);
@@ -825,7 +825,7 @@ fn temple_tower(b: &mut LmBuilder, seed: i32) {
                 b.add_box(c.0 - w * px - 0.14, c.0 + w * px + 0.14, y, y + 0.22, c.1 - w * pz - 0.14, c.1 + w * pz + 0.14, trim, 0.0);
             }
         }
-        let n = 16;
+        let n = if w > 5.0 { 16 } else { 9 };
         for i in 0..n {
             let (t0, t1) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
             let r = |t: f64| w * (1.0 - 0.66 * t.powf(2.1));

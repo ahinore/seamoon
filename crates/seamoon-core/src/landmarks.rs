@@ -311,6 +311,9 @@ impl<'a> LmBuilder<'a> {
 /// 1. Container Port Wharf, Ship-to-Shore Gantry Cranes & Colorful Stacked Containers (`コンテナ港`).
 /// `+fwd` points directly OUT TO SEA!
 pub(crate) fn emit_container_port(b: &mut LmBuilder<'_>, seed: f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::container_port(b, seed);
+    }
     let concrete = [0.50, 0.50, 0.48];
     let tarmac = [0.22, 0.23, 0.25];
     let crane_red = [0.84, 0.16, 0.14];
@@ -395,6 +398,9 @@ pub(crate) fn emit_container_port(b: &mut LmBuilder<'_>, seed: f64) {
 /// 2. Moored Ocean Container Cargo Ship (`大型貨物船`) anchored right alongside the quay at sea level (`y = 0m`).
 /// Oriented parallel to the quay (`x` = ship length `-36..+36m`, `z` = beam `-8..+8m`).
 pub(crate) fn emit_cargo_ship(b: &mut LmBuilder<'_>, seed: f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::cargo_ship(b, seed);
+    }
     let hull_red = [0.56, 0.13, 0.11];
     let hull_navy = [0.11, 0.16, 0.24];
     let deck = [0.24, 0.27, 0.29];
@@ -449,6 +455,9 @@ pub(crate) fn emit_cargo_ship(b: &mut LmBuilder<'_>, seed: f64) {
 
 /// 3. Industrial Power Plant: Red/White Aviation Smokestacks, Steam Plumes & Hyperbolic Cooling Towers (`煙突・発電所`).
 pub(crate) fn emit_smokestack_plant(b: &mut LmBuilder<'_>, seed: f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::power_station(b, seed);
+    }
     let concrete = [0.48, 0.48, 0.46];
     let hall_steel = [0.32, 0.36, 0.41];
     let red = [0.86, 0.16, 0.14];
@@ -529,6 +538,9 @@ pub(crate) fn emit_smokestack_plant(b: &mut LmBuilder<'_>, seed: f64) {
 
 /// 4. Petrochemical Refinery: Crude Oil Tanks, Spherical LNG Gas Tanks & Blazing Flare Stack (`石油コンビナート`).
 pub(crate) fn emit_refinery_tanks(b: &mut LmBuilder<'_>, _seed: f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::refinery(b);
+    }
     let pad = [0.45, 0.45, 0.43];
     let tank_white = [0.88, 0.89, 0.87];
     let silver = [0.72, 0.75, 0.78];
@@ -582,6 +594,9 @@ pub(crate) fn emit_refinery_tanks(b: &mut LmBuilder<'_>, _seed: f64) {
 
 /// 5. Classic Red-and-White Striped Coastal Lighthouse (`海辺の灯台`) with HDR rotating white beacon!
 pub(crate) fn emit_coastal_lighthouse(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::lighthouse(b);
+    }
     let stone = [0.46, 0.44, 0.41];
     let white = [0.95, 0.95, 0.94];
     let red = [0.86, 0.14, 0.14];
@@ -621,6 +636,9 @@ pub(crate) fn emit_coastal_lighthouse(b: &mut LmBuilder<'_>) {
 /// 6. Iconic Curving 4-Legged Steel Lattice Tower (`エッフェル塔／東京タワー風`, `126 m` tall!).
 /// `tokyo_style = true` uses iconic crimson-and-white Japanese banding; `false` uses Eiffel bronze-iron & champagne gold!
 fn emit_lattice_tower(b: &mut LmBuilder<'_>, tokyo_style: bool) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::lattice_tower(b, tokyo_style);
+    }
     let iron = if tokyo_style { [0.88, 0.20, 0.14] } else { [0.36, 0.31, 0.27] };
     let alt = if tokyo_style { [0.95, 0.95, 0.93] } else { [0.42, 0.36, 0.31] };
     let gold_lit = [1.0, 0.82, 0.42];
@@ -706,6 +724,9 @@ fn emit_lattice_tower(b: &mut LmBuilder<'_>, tokyo_style: bool) {
 
 /// 7. Giant Waterfront Ferris Wheel (`大観覧車`, `66 m` tall) with 16 spokes, colorful gondolas & glowing neon rim!
 pub(crate) fn emit_ferris_wheel(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::big_wheel(b);
+    }
     let white = [0.94, 0.95, 0.97];
     let steel = [0.46, 0.50, 0.56];
     let plaza = [0.50, 0.49, 0.47];
@@ -780,6 +801,9 @@ pub(crate) fn emit_ferris_wheel(b: &mut LmBuilder<'_>) {
 
 /// 8. Grand Oval Sports Stadium (`大型サッカースタジアム`, `86 × 66 m`) with green pitch & 4 floodlight towers!
 fn emit_stadium(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::stadium(b);
+    }
     let wall = [0.76, 0.75, 0.72];
     let rib = [0.56, 0.57, 0.60];
     let roof = [0.88, 0.90, 0.93];
@@ -1002,6 +1026,9 @@ fn emit_civic_monument(b: &mut LmBuilder<'_>, is_arch: bool) {
 
 /// 11. Airport Air-Traffic Control Tower & Curved Aircraft Hangar (`空港管制塔・格納庫`).
 fn emit_control_tower_hangar(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::airfield(b);
+    }
     let concrete = [0.74, 0.75, 0.76];
     let steel = [0.38, 0.42, 0.46];
     let tarmac = [0.22, 0.23, 0.25];
@@ -1028,6 +1055,9 @@ fn emit_control_tower_hangar(b: &mut LmBuilder<'_>) {
 
 /// 12. Giant Parabolic Radio Telescope & Science Observatory (`巨大パラボラ電波望遠鏡`).
 fn emit_radar_observatory(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::telescope(b);
+    }
     let concrete = [0.68, 0.69, 0.70];
     let white = [0.94, 0.95, 0.96];
     let steel = [0.42, 0.45, 0.49];
@@ -1057,6 +1087,9 @@ fn emit_radar_observatory(b: &mut LmBuilder<'_>) {
 
 /// 13. Clean Energy Wind Turbine Cluster (`風力発電タービン群` — 2 tall `64 m` white turbines!).
 fn emit_wind_turbine_cluster(b: &mut LmBuilder<'_>, seed: f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::turbines(b, seed);
+    }
     let white = [0.95, 0.96, 0.97];
     let grey = [0.76, 0.78, 0.80];
 
@@ -1083,6 +1116,9 @@ fn emit_wind_turbine_cluster(b: &mut LmBuilder<'_>, seed: f64) {
 
 /// 14. Photovoltaic Solar Power Park (`太陽光発電ソーラーパーク`).
 fn emit_solar_farm(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return crate::works::solar_field(b);
+    }
     let panel_blue = [0.07, 0.16, 0.38];
     let frame = [0.76, 0.79, 0.82];
     let steel = [0.46, 0.49, 0.52];
@@ -1170,6 +1206,18 @@ pub fn build_cell_landmarks(
             let (lx, lz) = crate::city_plan::dir_to_tangent(cell_dir, east, north, ld);
             let lh = terrain_height(ld.x, ld.y, ld.z, 5.45);
             let (slot_id, fp_rad) = (site.slot, site.radius);
+            // Slabs lie on the highest ground under them, not in the hillside
+            let (mut top, mut low) = (lh, lh);
+            if !crate::room_shapes::is_plain() {
+                for k in 0..24 {
+                    let (s, c) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                    let r = fp_rad * [0.25, 0.5, 0.72][k / 8];
+                    let q = plan.dir_at(site.x + c * r, site.z + s * r);
+                    let h = terrain_height(q.x, q.y, q.z, 5.45);
+                    (top, low) = (top.max(h), low.min(h));
+                }
+            }
+            let (lh, sunk) = ((top - 0.25).max(lh).min(lh + 6.0), top - low);
             let yaw = hash3a(slot_id as i32, 0, 41, h_seed) * std::f64::consts::TAU;
             let (origin, right, up, fwd, _, _) =
                 make_lm_frame(cell_dir, cell_center, east, north, lx, lz, Some(lh), yaw);
@@ -1189,6 +1237,11 @@ pub fn build_cell_landmarks(
                 fwd,
             };
             let real = !crate::room_shapes::is_plain();
+            if sunk > 4.0 {
+                // A retaining wall where the slope falls away under the slab
+                let r = fp_rad * 0.62;
+                lb.add_box(-r, r, -sunk - 2.0, 0.05, -r * 0.72, r * 0.72, [0.38, 0.37, 0.35], crate::alley::ASHLAR);
+            }
             let own = (variant * 1e6) as i32;
             match slot_id {
                 0 if real && variant >= 0.58 => {
@@ -1203,7 +1256,8 @@ pub fn build_cell_landmarks(
                 0 => {
                     // Curated SINGLE signature tourist icon per city!
                     if variant < 0.34 {
-                        emit_lattice_tower(&mut lb, style == RegionStyle::EastAsian);
+                        let banded = if real { matches!(plan.hub.culture() as u8, 0 | 4) } else { style == RegionStyle::EastAsian };
+                        emit_lattice_tower(&mut lb, banded);
                     } else if variant < 0.58 {
                         emit_ferris_wheel(&mut lb);
                     } else if variant < 0.82 {
@@ -1798,6 +1852,7 @@ mod tests {
             };
             f(&mut b);
             let vc = (verts.len() / PROP_VERTEX_STRIDE) as u32;
+            println!("{name}: {vc} vertices, {} triangles", indices.len() / 3);
             assert!(vc > 20, "{name}: expected geometry, got {vc} verts");
             assert_eq!(verts.len() % PROP_VERTEX_STRIDE, 0, "{name}: stride mismatch");
             assert_eq!(indices.len() % 3, 0, "{name}: triangle mismatch");
@@ -1819,6 +1874,16 @@ mod tests {
         check("domed_mosque", |b| emit_regional_monument(b, RegionStyle::AridOasis));
         check("triumphal_arch", |b| emit_civic_monument(b, true));
         check("clock_tower", |b| emit_civic_monument(b, false));
+        check("culture 0", |b| crate::monuments::sanctuary(b, 0, 7));
+        check("culture 1", |b| crate::monuments::sanctuary(b, 1, 7));
+        check("culture 2", |b| crate::monuments::sanctuary(b, 2, 7));
+        check("culture 3", |b| crate::monuments::sanctuary(b, 3, 7));
+        check("culture 4", |b| crate::monuments::sanctuary(b, 4, 7));
+        check("culture 5", |b| crate::monuments::sanctuary(b, 5, 7));
+        check("culture 6", |b| crate::monuments::sanctuary(b, 6, 7));
+        check("culture 7", |b| crate::monuments::sanctuary(b, 7, 7));
+        check("arch", |b| crate::monuments::arch(b, 7));
+        check("clock", |b| crate::monuments::clock_tower(b, 7));
         check("control_tower_hangar", emit_control_tower_hangar);
         check("radar_observatory", emit_radar_observatory);
         check("wind_turbine_cluster", |b| emit_wind_turbine_cluster(b, 0.25));
