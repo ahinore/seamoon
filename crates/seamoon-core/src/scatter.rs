@@ -65,9 +65,10 @@ impl TileScatter {
             return Default::default();
         }
         let c = &self.collider;
-        let max_verts = if mobile { 45_000 } else { 150_000 };
+        let max_verts = if mobile { 45_000 } else if crate::room_shapes::is_plain() { 150_000 } else { 235_000 };
         let m = build_neon_megastructures(&self.neon_lots, c.up, cell_center, c.east, c.north, self.neon_seed, max_verts);
         self.prop_lights.extend(m.lights);
+        crate::furniture::sort_blocks(m.items, &mut self.items, &mut self.item_blocks);
         self.neon_lots = LotGrid::default();
         (m.verts, m.indices)
     }

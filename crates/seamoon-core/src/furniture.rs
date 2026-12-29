@@ -35,6 +35,8 @@ items! {
     Mailbox 110.0 0.2 1.2, Aircon 130.0 0.5 0.9, Shed 230.0 1.3 2.2,
     Fountain 260.0 2.1 1.6, Swing 220.0 1.6 2.3, Slide 220.0 1.6 2.0, Gazebo 300.0 1.9 3.2, Clock 240.0 0.25 3.6,
     RoofUnit 420.0 1.4 1.6, WaterTank 600.0 1.5 3.4, Vent 300.0 0.5 1.4, Aerial 420.0 0.3 4.5, Solar 420.0 1.3 0.9, StairHut 600.0 1.9 2.7,
+    // Of the big cities: bays one long (stretched to fit), the column of a deck, the mast on a tower
+    DeckPost 380.0 0.35 6.2, DeckRail 260.0 0.05 1.1, DeckRibs 200.0 1.6 0.0, BridgeBay 420.0 1.8 3.2, Mast 1400.0 0.9 20.0,
 }
 
 impl Item {
@@ -77,6 +79,8 @@ const DARK: Rgb = [0.14, 0.15, 0.17];
 const STEEL: Rgb = [0.60, 0.63, 0.66];
 const POLE: Rgb = [0.22, 0.25, 0.29];
 const CONCRETE: Rgb = [0.52, 0.51, 0.48];
+const GALV: Rgb = [0.36, 0.38, 0.41];
+const GIRDER: Rgb = [0.13, 0.14, 0.17];
 const WHITE: Rgb = [0.90, 0.91, 0.90];
 const WOOD: Rgb = [0.50, 0.31, 0.16];
 const LEAF: Rgb = [0.13, 0.27, 0.07];
@@ -572,6 +576,59 @@ impl ItemMeshes {
                 self.cube([-0.45, 0.0, 1.58], [0.45, 2.0, 1.64], [0.24, 0.32, 0.36], 0.0);
                 self.cube([-0.18, 2.12, 1.60], [0.18, 2.28, 1.70], [1.0, 0.90, 0.70], 1.0);
             }
+            DeckPost => {
+                self.round(0.0, 0.0, 0.34, 0.31, -2.0, 0.22, 8, CONCRETE, 0.0);
+                self.round(0.0, 0.0, 0.155, 0.155, 0.22, 5.8, 8, GIRDER, 0.0);
+                self.round(0.0, 0.0, 0.15, 0.50, 5.0, 5.78, 4, GIRDER, 0.0);
+                self.cube([-0.5, 5.76, -0.5], [0.5, 5.84, 0.5], GIRDER, 0.0);
+            }
+            DeckRail => {
+                self.bar([0.0, 1.08, 0.0], [0.0, 1.08, 1.0], 0.06, GALV);
+                for y in [0.30, 0.55, 0.80] {
+                    self.bar([0.0, y, 0.0], [0.0, y, 1.0], 0.022, GALV);
+                }
+                for z in [0.0, 0.5] {
+                    self.cube([-0.028, 0.0, z], [0.028, 1.08, z + 0.014], GALV, 0.0);
+                }
+            }
+            DeckRibs => {
+                for x in [-1.25, 1.15] {
+                    self.cube([x - 0.05, -0.80, 0.0], [x + 0.05, -0.44, 1.0], GIRDER, 0.0);
+                    self.quad([[x - 0.12, -0.81, 0.0], [x + 0.12, -0.81, 0.0], [x + 0.12, -0.81, 1.0], [x - 0.12, -0.81, 1.0]], [0.0, -1.0, 0.0], GIRDER, 0.0);
+                }
+                for z in [0.0, 0.5] {
+                    self.cube([-1.6, -0.62, z], [1.52, -0.45, z + 0.03], GIRDER, 0.0);
+                    self.quad([[-1.6, -0.62, z], [1.52, -0.62, z], [1.52, -0.62, z + 0.03], [-1.6, -0.62, z + 0.03]], [0.0, -1.0, 0.0], GIRDER, 0.0);
+                }
+            }
+            BridgeBay => {
+                for x in [-1.72f32, 1.72] {
+                    self.cube([x - 0.07, 0.5, 0.0], [x + 0.07, 3.15, 0.05], GALV, 0.0);
+                    self.bar([x, 0.6, 0.02], [x, 3.05, 0.5], 0.07, GIRDER);
+                    self.bar([x, 3.05, 0.5], [x, 0.6, 1.0], 0.07, GIRDER);
+                    self.bar([x, 1.8, 0.0], [x, 1.8, 1.0], 0.05, GALV);
+                }
+                self.cube([-1.75, -0.16, 0.0], [1.75, 0.01, 0.06], GIRDER, 0.0);
+                self.quad([[-1.75, -0.16, 0.0], [1.75, -0.16, 0.0], [1.75, -0.16, 0.06], [-1.75, -0.16, 0.06]], [0.0, -1.0, 0.0], GIRDER, 0.0);
+                self.bar([0.7, -0.20, 0.0], [0.7, -0.20, 1.0], 0.18, GALV);
+            }
+            Mast => {
+                let w = |y: f32| 0.75 - 0.5 * y / 12.6;
+                for i in 0..6 {
+                    let (a, b) = (i as f32 * 2.1, (i + 1) as f32 * 2.1);
+                    for (x, z) in [(1.0f32, 1.0f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+                        self.bar([x * w(a), a, z * w(a)], [x * w(b), b, z * w(b)], 0.11, GALV);
+                        self.bar([x * w(a), a, z * w(a)], [-z * w(b), b, x * w(b)], 0.06, GALV);
+                    }
+                }
+                self.round(0.0, 0.0, 0.11, 0.09, 12.0, 20.0, 5, GALV, 0.0);
+                for (y, x) in [(14.4, 0.55), (15.8, 0.75), (17.2, 0.9)] {
+                    self.bar([-x, y, 0.0], [x, y, 0.0], 0.06, GALV);
+                    for e in [-x, x] {
+                        self.cube([e - 0.03, y - 0.5, -0.03], [e + 0.03, y + 0.7, 0.03], GALV, 0.0);
+                    }
+                }
+            }
         }
     }
 
@@ -708,9 +765,7 @@ impl<'a> Furnisher<'a> {
         let p = up.scale(R_EARTH + h).sub(self.center);
         let v = self.east.scale(f.0).add(self.north.scale(f.1));
         let v = v.sub(up.scale(v.dot(up))).normalize().scale(stretch).add(up.scale(rise));
-        let q = |c: f64| (c.clamp(0.0, 1.0) * 31.0).round() as f32;
-        let code = it as u8 as f32 * TINTS + q(tint[0]) * 1024.0 + q(tint[1]) * 32.0 + q(tint[2]);
-        self.raw.push((it, [p.x as f32, p.y as f32, p.z as f32, size as f32, v.x as f32, v.y as f32, v.z as f32, code]));
+        self.raw.push(placed(it, p, size, v, tint));
         p
     }
 
@@ -1305,29 +1360,43 @@ fn around(w: &mut Furnisher, s: &Site, r: &dyn Fn(i32) -> f64) {
 }
 
 impl Furnisher<'_> {
-    /// Sort into blocks.
-    fn finish(mut self) -> Furnishing {
-        const BLOCK: f32 = 90.0;
-        let key = |p: &[f32; ITEM_STRIDE]| [0, 1, 2].map(|k| (p[k] / BLOCK).floor() as i16);
-        self.raw.sort_by_key(|i| key(&i.1));
+    fn finish(self) -> Furnishing {
         let mut out = self.out;
-        out.items.reserve(self.raw.len() * ITEM_STRIDE);
-        for g in self.raw.chunk_by(|a, b| key(&a.1) == key(&b.1)) {
-            let first = (out.items.len() / ITEM_STRIDE) as u32;
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            let mut reach = 0.0f32;
-            for (it, p) in g {
-                out.items.extend_from_slice(p);
-                reach = reach.max(it.reach());
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-            }
-            let radius = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt() * 0.5 + 9.0;
-            out.blocks.push(ItemBlock { first, count: g.len() as u32, center: [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5), radius, reach });
-        }
+        sort_blocks(self.raw, &mut out.items, &mut out.blocks);
         out
+    }
+}
+
+/// An item and its instance.
+pub type Placed = (Item, [f32; ITEM_STRIDE]);
+
+/// Instance at `p` from the cell centre; `v` is the direction of its z axis, as long as it is stretched.
+pub fn placed(it: Item, p: DVec3, size: f64, v: DVec3, tint: [f64; 3]) -> Placed {
+    let q = |c: f64| (c.clamp(0.0, 1.0) * 31.0).round() as f32;
+    let code = it as u8 as f32 * TINTS + q(tint[0]) * 1024.0 + q(tint[1]) * 32.0 + q(tint[2]);
+    (it, [p.x as f32, p.y as f32, p.z as f32, size as f32, v.x as f32, v.y as f32, v.z as f32, code])
+}
+
+/// Sort into blocks, behind those already there. Things seen from far away have blocks of their own.
+pub fn sort_blocks(mut raw: Vec<Placed>, items: &mut Vec<f32>, blocks: &mut Vec<ItemBlock>) {
+    const BLOCK: f32 = 90.0;
+    let key = |i: &Placed| (i.0.reach() > 1000.0, [0, 1, 2].map(|k| (i.1[k] / BLOCK).floor() as i16));
+    raw.sort_by_key(|i| key(i));
+    items.reserve(raw.len() * ITEM_STRIDE);
+    for g in raw.chunk_by(|a, b| key(a) == key(b)) {
+        let first = (items.len() / ITEM_STRIDE) as u32;
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut reach = 0.0f32;
+        for (it, p) in g {
+            items.extend_from_slice(p);
+            reach = reach.max(it.reach());
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let radius = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt() * 0.5 + if reach > 1000.0 { 34.0 } else { 9.0 };
+        blocks.push(ItemBlock { first, count: g.len() as u32, center: [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5), radius, reach });
     }
 }
 

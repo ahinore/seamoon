@@ -15,6 +15,8 @@ use crate::interior::{facility, tenant_over, Facility};
 use crate::signs::{Form, Place, Sign};
 use crate::terrain::R_EARTH;
 use crate::voxel_city::FIRST_TOWER;
+use crate::furniture::{placed, Item, Placed};
+use crate::works::tube;
 
 /// One placed tower in cell-tangent coordinates (`x` = east, `z` = north, metres).
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +215,8 @@ pub struct NeonMesh {
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub lights: Vec<[f32; 4]>,
+    /// Railings, girders, columns, masts and the like, of which there is one shape for all.
+    pub items: Vec<Placed>,
     pub bridges: usize,
 }
 
@@ -335,6 +339,9 @@ pub fn build_neon_megastructures(
 
     // 0. What tells people where they are comes first: every building gets its shop sign or its way in.
     let lean = max_verts < 60_000;
+    let fine = !lean && !crate::room_shapes::is_plain();
+    let galv = [0.36, 0.38, 0.41];
+    let grey = [0.5; 3];
     for (neon, set, salt) in [(true, lots, 31), (false, &grid.plain, 37)] {
         for (i, lot) in set.iter().enumerate() {
             if out.verts.len() / stride + 300 > max_verts {
@@ -372,15 +379,47 @@ pub fn build_neon_megastructures(
             let out_n = right.scale(side);
             quad(&mut m, [-1.7, 0.0], [1.6, 0.0], up, [0.20, 0.21, 0.24], 0.0);
             quad(&mut m, [-1.7, -0.45], [1.6, -0.45], up.neg(), [0.10, 0.11, 0.13], 0.0);
-            quad(&mut m, [-1.7, -0.45], [-1.7, 1.0], out_n.neg(), steel, 0.0);
-            quad(&mut m, [-1.66, 0.0], [-1.66, 1.0], out_n, steel, 0.0);
+            let sheet_top = if fine { 0.14 } else { 1.0 };
+            quad(&mut m, [-1.7, -0.45], [-1.7, sheet_top], out_n.neg(), steel, 0.0);
+            quad(&mut m, [-1.66, 0.0], [-1.66, sheet_top], out_n, steel, 0.0);
+            if fine {
+                quad(&mut m, [-1.7, 0.14], [-1.66, 0.14], up, steel, 0.0);
+                // In bays of about four metres; open where the crossing leads off
+                let mut bays = |it: Item, q: f64, y: f64, z0: f64, z1: f64| {
+                    let n = ((z1 - z0) / 4.0).ceil().max(1.0);
+                    for k in 0..n as i32 {
+                        // Their x axis points away from the street
+                        let (a, b) = (z0 + (z1 - z0) * k as f64 / n, z0 + (z1 - z0) * (k + 1) as f64 / n);
+                        let (a, b) = if side > 0.0 { (a, b) } else { (b, a) };
+                        let at = |z: f64| m.pt(side * (w.off + q), WALK_H + y + grade * z, z);
+                        out.items.push(placed(it, at(a), 1.0, at(b).sub(at(a)), grey));
+                    }
+                };
+                if w.crossing {
+                    bays(Item::DeckRail, -1.68, 0.12, -half, -1.55);
+                    bays(Item::DeckRail, -1.68, 0.12, 1.55, half);
+                } else {
+                    bays(Item::DeckRail, -1.68, 0.12, -half, half);
+                }
+                bays(Item::DeckRibs, 0.0, 0.0, -half, half);
+            }
             quad(&mut m, [-1.74, -0.32], [-1.74, -0.12], out_n.neg(), col, EMIS_TUBE);
             quad(&mut m, [1.6, -0.45], [1.6, 0.0], out_n, steel, 0.0);
         }
         if w.crossing {
             m.add_box(-w.off, w.off, WALK_H - 0.45, WALK_H - 0.02, -1.5, 1.5, [0.18, 0.19, 0.22], 0.0);
             for z in [-1.5, 1.5] {
-                m.add_box(-w.off + 1.6, w.off - 1.6, WALK_H, WALK_H + 1.0, z - 0.05, z + 0.05, steel, 0.0);
+                if fine {
+                    let x = w.off - 1.68;
+                    let n = (x * 0.5).ceil();
+                    for k in 0..n as i32 {
+                        let at = |k: f64| m.pt(-x + 2.0 * x * k / n, WALK_H, z);
+                        out.items.push(placed(Item::DeckRail, at(k as f64), 1.0, at(k as f64 + 1.0).sub(at(k as f64)), grey));
+                    }
+                    m.add_strut([-x, WALK_H - 0.62, z * 0.72], [x, WALK_H - 0.62, z * 0.72], 0.17, steel, 0.0);
+                } else {
+                    m.add_box(-w.off + 1.6, w.off - 1.6, WALK_H, WALK_H + 1.0, z - 0.05, z + 0.05, steel, 0.0);
+                }
                 m.add_box(-w.off + 1.6, w.off - 1.6, WALK_H - 0.34, WALK_H - 0.14, z - 0.09, z + 0.09, NEON[1 - i % 2], EMIS_TUBE);
             }
             m.push_light(0.0, WALK_H - 1.2, 0.0, 3.0 + if i % 2 == 0 { 1.0 } else { 4.0 });
@@ -393,7 +432,12 @@ pub fn build_neon_megastructures(
         }
         let (o, right, up, fwd) = frame(p[0], p[1], p[2], [0.0, 1.0]);
         let mut m = LmBuilder { verts: &mut out.verts, indices: &mut out.indices, lights: &mut out.lights, origin: o, right, up, fwd };
-        m.add_box(-0.2, 0.2, -8.5, 0.0, -0.2, 0.2, steel, 0.0);
+        if fine {
+            // The top of an old column lies 0.4 m below the deck, its foot on the pavement
+            out.items.push(placed(Item::DeckPost, m.pt(0.0, 0.4 - WALK_H, 0.0), 1.0, fwd, grey));
+        } else {
+            m.add_box(-0.2, 0.2, -8.5, 0.0, -0.2, 0.2, steel, 0.0);
+        }
     }
 
     // 2. Skybridges.
@@ -461,6 +505,17 @@ pub fn build_neon_megastructures(
                 m.add_box(-1.6, 1.6, y + 0.9, y + 2.7, z0, z1, [0.15, 0.24, 0.36], 0.45);
                 m.add_box(-2.0, -1.86, y + 0.12, y + 0.34, z0, z1, col, EMIS_TUBE);
                 m.add_box(1.86, 2.0, y + 0.12, y + 0.34, z0, z1, col, EMIS_TUBE);
+                if fine {
+                    let n = ((z1 - z0) / 2.6).ceil().max(1.0);
+                    for k in 0..n as i32 {
+                        let at = |k: f64| m.pt(0.0, y, z0 + (z1 - z0) * k / n);
+                        out.items.push(placed(Item::BridgeBay, at(k as f64), 1.0, at(k as f64 + 1.0).sub(at(k as f64)), grey));
+                    }
+                    // Collars where it meets the walls
+                    for (a, b) in [(z0, z0 + 0.35), (z1 - 0.35, z1)] {
+                        m.add_box(-2.15, 2.15, y - 0.25, y + 3.65, a, b, [0.17, 0.18, 0.21], 0.0);
+                    }
+                }
                 if l == 0 && y - lo < 22.0 {
                     m.push_light(0.0, y - 1.0, (z0 + z1) * 0.5, 3.0 + ((i + j) % 6) as f32);
                 }
@@ -501,7 +556,28 @@ pub fn build_neon_megastructures(
         if pass == 1 {
             for k in 0..2 {
                 let px = hx * (rnd(40 + k) * 1.7 - 0.85);
-                m.add_box(px - 0.18, px + 0.18, 0.0, y1, -hz - 0.42, -hz, rust, 0.0);
+                // Not through the rooms, which may reach further back than the shaft
+                let foot = EnterableSpec::from_dims(lot.width, lot.height, lot.zone, lot.arch).interior_top + 0.3;
+                if fine && y1 > foot + 4.0 {
+                    for (dx, r, c) in [(-0.13, 0.13, rust), (0.14, 0.09, galv)] {
+                        tube(&mut m, [px + dx, foot, -hz - 0.2], [px + dx, y1, -hz - 0.2], r, 7, c, 0.0);
+                    }
+                } else if !fine {
+                    m.add_box(px - 0.18, px + 0.18, 0.0, y1, -hz - 0.42, -hz, rust, 0.0);
+                }
+            }
+            if fine {
+                // Air conditioners, face outwards, one above the other
+                for k in 0..if span > 5.0 { 4 } else { 0 } {
+                    let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+                    let zc = hz * (rnd(60 + k) * 1.5 - 0.75);
+                    let storeys = 1 + (rnd(64 + k) * 4.0).min(span / 3.4 - 1.0) as i32;
+                    let y = y0 + (span - 3.4 * storeys as f64).max(0.0) * rnd(50 + k);
+                    for j in 0..storeys {
+                        out.items.push(placed(Item::Aircon, m.pt(s * (hx + 0.32), y + 3.4 * j as f64, zc), 1.15, fwd.scale(-1.15 * s), [0.82, 0.83, 0.82]));
+                    }
+                }
+                continue;
             }
             for k in 0..3 {
                 let ay = y0 + span * rnd(50 + k);
@@ -559,7 +635,24 @@ pub fn build_neon_megastructures(
                 }
                 for (sx, sz) in [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                     let (cx, cz) = (sx * (tx - 1.0), sz * (tz - 1.0));
-                    m.add_box(cx - 0.8, cx + 0.8, y + 0.5, y + 1.7 + rnd(92 + k), cz - 0.8, cz + 0.8, [0.05, 0.17, 0.07], 0.0);
+                    if fine {
+                        m.add_box(cx - 0.85, cx + 0.85, y + 0.5, y + 1.0, cz - 0.85, cz + 0.85, [0.34, 0.33, 0.31], 0.0);
+                        for (dx, dz, size) in [(-0.3, -0.2, 1.7), (0.3, 0.25, 1.3)] {
+                            out.items.push(placed(Item::Shrub, m.pt(cx + dx, y + 0.95, cz + dz), size, fwd.scale(size), [0.9, 0.5, 0.5]));
+                        }
+                    } else {
+                        m.add_box(cx - 0.8, cx + 0.8, y + 0.5, y + 1.7 + rnd(92 + k), cz - 0.8, cz + 0.8, [0.05, 0.17, 0.07], 0.0);
+                    }
+                }
+                if fine {
+                    let (a, b) = (tx - 0.12, tz - 0.12);
+                    for (p, q) in [((-a, -b), (a, -b)), ((a, -b), (a, b)), ((a, b), (-a, b)), ((-a, b), (-a, -b))] {
+                        let n = ((q.0 - p.0).hypot(q.1 - p.1) / 4.0f64).ceil();
+                        let at = |k: f64| m.pt(p.0 + (q.0 - p.0) * k / n, y + 0.55, p.1 + (q.1 - p.1) * k / n);
+                        for k in 0..n as i32 {
+                            out.items.push(placed(Item::DeckRail, at(k as f64), 1.0, at(k as f64 + 1.0).sub(at(k as f64)), grey));
+                        }
+                    }
                 }
             }
         }
@@ -574,6 +667,11 @@ pub fn build_neon_megastructures(
             if rnd(12) < 0.55 {
                 let s = if rnd(13) < 0.5 { -1.0 } else { 1.0 };
                 let (id, look) = sign(Place::Screen, 9, 2).code(true);
+                if fine {
+                    // Cabinet behind the screen
+                    let x = [s * (hx - 0.1), s * (hx + 0.31)];
+                    m.add_box(x[0].min(x[1]), x[0].max(x[1]), b - 0.25, b + bh + 0.25, -hz * 0.6 - 0.25, hz * 0.6 + 0.25, steel, 0.0);
+                }
                 m.add_panel(s * (hx + 0.35), 0.0, b, b + bh, right.scale(s), hz * 0.6, id, look);
             }
         }
@@ -596,7 +694,12 @@ pub fn build_neon_megastructures(
         let top = lot.height * archetype_envelope(lot.arch).2;
         if lot.height > 90.0 {
             let mast = 9.0 + lot.height * 0.09;
-            m.add_box(-0.22, 0.22, lot.height * 0.97, lot.height + mast, -0.22, 0.22, steel, 0.0);
+            if fine {
+                let size = (mast + lot.height * 0.03) / 20.0;
+                out.items.push(placed(Item::Mast, m.pt(0.0, lot.height * 0.97, 0.0), size, fwd.scale(size), grey));
+            } else {
+                m.add_box(-0.22, 0.22, lot.height * 0.97, lot.height + mast, -0.22, 0.22, steel, 0.0);
+            }
             m.add_box(-0.5, 0.5, lot.height + mast, lot.height + mast + 1.0, -0.5, 0.5, [1.0, 0.08, 0.05], EMIS_BEACON);
         } else if !lot.roofed && matches!(lot.arch, 2 | 3 | 7 | 13) && rnd(14) < 0.5 {
             let sh = 2.6 + 2.8 * rnd(15);
@@ -609,6 +712,18 @@ pub fn build_neon_megastructures(
             let tw = sh * s.chars() * 0.5;
             if s.form != Form::Letters {
                 m.add_box(-tw - 0.2, tw + 0.2, top + 1.0, top + 1.4 + sh, hz - 0.74, hz - 0.5, steel, 0.0);
+            }
+            if fine {
+                // Held up from behind: beams, braces down to the roof
+                let (z, foot) = (hz - 0.88, 0.45 * (sh + 1.2));
+                for y in [top + 1.3, top + 1.2 + sh * 0.5, top + 1.1 + sh] {
+                    m.add_strut([-sw, y, z], [sw, y, z], 0.05, steel, 0.0);
+                }
+                for x in [-sw, 0.0, sw] {
+                    m.add_strut([x, top + sh + 0.7, z], [x, top + 0.02, z - foot], 0.05, steel, 0.0);
+                    m.add_strut([x, top + 0.45 * sh + 0.6, z], [x, top + 0.02, z - foot], 0.035, steel, 0.0);
+                    m.add_box(x - 0.25, x + 0.25, top, top + 0.12, z - foot - 0.25, z - foot + 0.25, [0.42, 0.41, 0.39], 0.0);
+                }
             }
             letter(&mut m, &s, true, 0.0, hz - 0.44, top + 1.2, sh, fwd);
         }
