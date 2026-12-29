@@ -39,6 +39,8 @@ items! {
     DeckPost 380.0 0.35 6.2, DeckRail 260.0 0.05 1.1, DeckRibs 200.0 1.6 0.0, BridgeBay 420.0 1.8 3.2, Mast 1400.0 0.9 20.0,
     // Of the railway: four sleepers with their fastenings, the wires from one mast to the next
     TrackBay 240.0 1.3 0.2, Catenary 260.0 0.0 0.0, CatenaryLow 260.0 0.0 0.0,
+    // Kerbstone along an edge, stop for the wheels in a bay
+    Edging 150.0 0.09 0.14, WheelStop 110.0 0.09 0.13,
 }
 
 impl Item {
@@ -584,6 +586,8 @@ impl ItemMeshes {
                 self.round(0.0, 0.0, 0.15, 0.50, 5.0, 5.78, 4, GIRDER, 0.0);
                 self.cube([-0.5, 5.76, -0.5], [0.5, 5.84, 0.5], GIRDER, 0.0);
             }
+            Edging => self.cube([-0.075, -0.10, 0.0], [0.075, 0.13, 1.0], tint(1.0), 0.0),
+            WheelStop => self.cube([-0.085, 0.0, 0.0], [0.085, 0.12, 1.0], tint(1.0), 0.0),
             TrackBay => {
                 for k in 0..4 {
                     let z = (k as f32 + 0.5) * 0.25;

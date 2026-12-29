@@ -56,7 +56,7 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
     let make = |i: u16| {
         let flag = v[i as usize * STRIDE + 9];
         let f = flag - (flag + 0.5).floor();
-        if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.05 { 1 } else if (f - 0.4).abs() < 0.05 { 2 } else if (f - 0.1).abs() < 0.05 { 3 } else if (f + 0.1).abs() < 0.05 { 4 } else { 0 }
+        if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.03 { 1 } else if (f - 0.4).abs() < 0.03 { 2 } else if (f - 0.1).abs() < 0.03 { 3 } else if (f + 0.1).abs() < 0.03 { 4 } else { 0 }
     };
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for &i in idx {

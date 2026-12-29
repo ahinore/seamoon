@@ -839,6 +839,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         );
         out.items = f.items;
         out.item_blocks = f.blocks;
+        rail.items.append(&mut road_net.lot_items);
         crate::furniture::sort_blocks(std::mem::take(&mut rail.items), &mut out.items, &mut out.item_blocks);
         out.prop_lights.extend(f.lights);
         cyl_colliders.extend(f.colliders);

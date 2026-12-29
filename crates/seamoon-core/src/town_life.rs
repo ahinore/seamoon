@@ -13,7 +13,7 @@
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::f64::consts::TAU;
 
-use crate::cabin::{Carrier, RideId};
+use crate::cabin::{Carrier, RideId, SITTING};
 use crate::station::WAIT_X;
 use crate::city_plan::LotKind;
 use crate::indoors::{uniform, Room};
@@ -21,7 +21,7 @@ use crate::interior::Act;
 use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
 use crate::math::DVec3;
 use crate::noise::hash3a;
-use crate::person::INDOORS;
+use crate::person::{dress, INDOORS};
 use crate::road_net::{tangent_to_dir, RoadKind, SettlementTier};
 use crate::rural::Rural;
 use crate::settlement::CityHubInfo;
@@ -44,6 +44,8 @@ pub const HOUR_S: f64 = 150.0;
 /// How far from the player the buildings have people in them.
 const ROOM_M: f64 = 38.0;
 const WALK_MAX_M: f64 = 460.0;
+/// Height of the hips at the wheel of a car.
+const AT_WHEEL: f64 = 0.66;
 /// Colour of somebody's car, never quite the same twice: the shaders take the body shape from it as well.
 fn car_paint(look: u32) -> [f32; 3] {
     let age = 0.94 + 0.12 * ((look >> 15) % 97) as f32 / 97.0;
@@ -2986,7 +2988,7 @@ impl TownLife {
                     let lat = lerp(1.32, 0.36, sit);
                     put(ActorKind::Sedan, [q.x, q.z, q.h], dir, 0.0, 1.0, 0.0, paint, door as f32, 0.0);
                     let face = unit(lerp(-r.0, dir.0, sit), lerp(-r.1, dir.1, sit));
-                    put(ActorKind::Pedestrian, [q.x + r.0 * lat + trip.aside.0, q.z + r.1 * lat + trip.aside.1, q.h + 0.04 - 0.34 * sit], face, 0.0, lerp(tall, tall.min(0.86), sit), phase, coat, if sit > 0.02 { sit as f32 } else { -1.0 }, code);
+                    put(ActorKind::Pedestrian, [q.x + r.0 * lat + trip.aside.0, q.z + r.1 * lat + trip.aside.1, lerp(q.h + 0.04, q.h + AT_WHEEL - SITTING.1 * tall.min(0.86), sit)], face, 0.0, lerp(tall, tall.min(0.86), sit), phase, coat, if sit > 0.02 { 7.0 + sit as f32 } else { -1.0 }, code);
                 }
                 Some(Leg::Walk { .. } | Leg::Train { .. }) => {
                     if trip.scale > 0.05 && near(&trip.pos, ped_d) {
@@ -3003,8 +3005,23 @@ impl TownLife {
                     put(kind, trip.pos, trip.dir, trip.pitch, trip.scale, trip.braking as u32 as f32, paint, 0.0, 0.0);
                     if kind == ActorKind::Sedan && near(&trip.pos, 90.0) {
                         let r = (trip.dir.1, -trip.dir.0);
-                        let p = [trip.pos[0] + r.0 * 0.36, trip.pos[1] + r.1 * 0.36, trip.pos[2] - 0.30];
-                        put(ActorKind::Pedestrian, p, trip.dir, trip.pitch, tall.min(0.86) * trip.scale, phase, coat, 1.0, code);
+                        let tall = tall.min(0.86) * trip.scale;
+                        let p = [trip.pos[0] + r.0 * 0.36 - trip.dir.0 * 0.08, trip.pos[1] + r.1 * 0.36 - trip.dir.1 * 0.08, trip.pos[2] + AT_WHEEL * trip.scale - SITTING.1 * tall];
+                        put(ActorKind::Pedestrian, p, trip.dir, trip.pitch, tall, phase, coat, 8.0, code);
+                    }
+                    // Who drives a bus, and who rides in it
+                    if kind == ActorKind::Bus && trip.scale > 0.95 && near(&trip.pos, if mobile { 45.0 } else { 90.0 }) {
+                        let r = (trip.dir.1, -trip.dir.0);
+                        let on = |x: f64, y: f64, z: f64| [trip.pos[0] + r.0 * x + trip.dir.0 * z, trip.pos[1] + r.1 * x + trip.dir.1 * z, trip.pos[2] + y + trip.pitch * z];
+                        let short = tall.min(0.96);
+                        put(ActorKind::Pedestrian, on(-0.62, 1.19 - SITTING.1 * short, 3.46), trip.dir, trip.pitch, short, phase, [0.10, 0.14, 0.24], 3.0, code + INDOORS);
+                        for (i, s) in crate::cabin::cabin(kind).unwrap().seats.iter().enumerate() {
+                            if crate::cabin::seat_taken(m as u64, crate::cabin::BUS_CAR, i) {
+                                let look = dress(me.look.wrapping_mul(31).wrapping_add(i as u32).wrapping_mul(0x9e37_79b1), i % 3 != 0, false);
+                                let tall = look.height.min(1.0) as f64;
+                                put(ActorKind::Pedestrian, on(s.at[0], s.at[1] + SITTING.0 - SITTING.1 * tall, s.at[2]), trip.dir, trip.pitch, tall, i as f32 * 0.7, look.top, 2.0, look.code + INDOORS);
+                            }
+                        }
                     }
                 }
                 None => {}

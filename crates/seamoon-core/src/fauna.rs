@@ -371,6 +371,12 @@ impl Band {
     /// Walkers: choose, turn, step, keep the feet on the ground.
     fn walk(&mut self, dt: f64, frame: u32, me: [f64; 3], fear: Option<([f64; 3], f64)>, land: &dyn Land, hip: Option<f64>, dice: &mut impl FnMut() -> f64) {
         let sp = self.sp;
+        // Within `reach` metres of a road or railway?
+        let (home, east, north) = (self.home, self.east, self.north);
+        let by_way = |p: [f64; 2], reach: f64| {
+            let d = home.add(east.scale(p[0] / R_EARTH)).add(north.scale(p[1] / R_EARTH)).normalize();
+            sp.life == Life::Land && land.shaped(d, 10.0).1 < reach
+        };
         for i in 0..self.members.len() {
             let m = &self.members[i];
             let (dx, dz) = (m.p[0] - me[0], m.p[1] - me[1]);
@@ -391,8 +397,9 @@ impl Band {
                 goal = if home > lim { [g[0] * lim / home, g[1] * lim / home] } else { g };
                 speed = haste;
                 rest = 6.0;
-            } else if rest <= 0.0 {
-                if dice() < 0.5 {
+            } else if rest <= 0.0 || speed == 0.0 && (frame + i as u32) % 32 == 0 && by_way(m.p, 3.0) {
+                // Nobody feeds on a road or between rails
+                if dice() < 0.5 && !by_way(m.p, 3.0) {
                     // Stand and feed
                     goal = m.p;
                     speed = 0.0;
@@ -401,7 +408,7 @@ impl Band {
                     let (a, d) = (dice() * std::f64::consts::TAU, self.range * dice().sqrt());
                     let g = [a.cos() * d, a.sin() * d];
                     let q = self.dir(g[0], g[1]);
-                    if self.may_stand(height(q)) && !land.built(q) && !(sp.life == Life::Land && wet(q)) {
+                    if self.may_stand(height(q)) && !land.built(q) && !(sp.life == Life::Land && wet(q)) && !by_way(g, 5.0) {
                         goal = g;
                         speed = sp.pace[0] * (0.8 + 0.4 * dice());
                         rest = 40.0;
@@ -444,7 +451,7 @@ impl Band {
                 // They keep out of a river as they keep out of the sea
                 let raw = if crate::rivers::running(d) { height(d).min(-2.0) } else { height(d) };
                 let y = if raw > 0.0 { land.shaped(d, raw).0 } else { raw };
-                if !h.is_nan() && !self.may_stand(y) && self.may_stand(h) {
+                if !h.is_nan() && (!self.may_stand(y) && self.may_stand(h) || !scared && by_way(p, 1.0) && !by_way(self.members[i].p, 1.0)) {
                     // Water, or the other way round: turn back
                     p = self.members[i].p;
                     goal = [p[0] - yaw.cos() * 8.0, p[1] - yaw.sin() * 8.0];

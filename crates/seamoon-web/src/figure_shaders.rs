@@ -16,7 +16,7 @@ bool figWears(float shown, float code) {
   return ((s >> v) & 1) == 1;
 }
 // Bags come off to sit down
-bool figPutDown(float shown, float pose) { return shown > 127.5 && shown < 159.5 && (pose > 0.4 && pose < 4.5); }
+bool figPutDown(float shown, float pose) { return shown > 127.5 && shown < 159.5 && (pose > 0.4 && pose < 4.5 || pose > 7.3); }
 float figRand(float code, vec3 top, float k) { return fract(sin(mod(code, 6151.0) * 0.731 + dot(top, vec3(127.1, 311.7, 74.7)) + k * 19.19) * 43758.5453); }
 
 // Turn the part below a joint about it, forwards for positive angles
@@ -26,26 +26,42 @@ vec2 bend(vec2 yz, vec2 joint, float a) {
   return joint + vec2(d.x * c + d.y * s, d.y * c - d.x * s);
 }
 vec2 bendDir(vec2 d, float a) { float c = cos(a), s = sin(a); return vec2(d.x * c + d.y * s, d.y * c - d.x * s); }
-float bump(float g, float at, float w) { float d = abs(fract(g - at + 0.5) - 0.5) / w; return exp(-d * d); }
 
-// Hip, knee and ankle over one stride, which begins as the heel comes down
-vec3 stride(float g, float far, float run) {
-  float a = min(far, 1.35);
-  vec3 r = vec3(0.10 + 0.40 * cos(6.2831853 * (g + 0.07)),
-                0.05 + 0.24 * bump(g, 0.14, 0.075) + (1.02 + 0.62 * run) * bump(g, 0.725, 0.105),
-                -0.10 * bump(g, 0.07, 0.045) + 0.16 * bump(g, 0.42, 0.13) - 0.34 * bump(g, 0.63, 0.065));
-  r.x += run * 0.16 * cos(6.2831853 * (g + 0.07));
-  r.y += run * 0.28 * bump(g, 0.16, 0.12);
-  return r * a;
+// Height of the hips over one stride `g`, which begins as the heel comes down: a gentle wave, highest as the
+// body passes over the foot; when running it is highest in the air
+float hipsAt(float g, float a, float run) {
+  return 0.915 - a * a * mix(0.045 - 0.018 * cos(12.566371 * (g - 0.31)), 0.036 + 0.022 * cos(12.566371 * (g - 0.20)), run);
 }
-// From the hip down to the lowest point of the foot
-float legReach(vec3 a) {
-  float f = a.x - a.y + a.z, c = cos(f), s = sin(f);
-  return 0.415 * (cos(a.x) + cos(a.x - a.y)) + max(0.085 * c + 0.055 * s, 0.085 * c - 0.165 * s);
+// Turns of hip, knee and ankle. The foot goes its way over the ground, and the leg follows from that
+vec3 stride(float g, float far, float run) {
+  float a = min(far, 1.35), at = fract(g), stand = mix(0.62, 0.42, run), front = 0.32 * a, back = 0.42 * a;
+  float f, x, lift = 0.0;
+  if (at < stand) {
+    float s = at / stand;
+    f = 0.22 * (1.0 - smoothstep(0.0, 0.22, s)) - 0.65 * smoothstep(0.58, 1.0, s);
+    x = mix(front, -back, s);
+  } else {
+    float s = (at - stand) / (1.0 - stand), m = -(front + back) * (1.0 - stand) / stand, s2 = s * s, s3 = s2 * s;
+    f = mix(-0.65, 0.22, smoothstep(0.08, 0.80, s)) - run * 0.55 * sin(3.1415927 * s) * (1.0 - s);
+    x = mix(-back, front, 3.0 * s2 - 2.0 * s3) + m * (s3 - 2.0 * s2 + s) + m * (s3 - s2);
+    lift = sin(3.1415927 * s) * (0.035 + 0.20 * run * (1.25 - s)) * a;
+  }
+  f *= a;
+  float c = cos(f), s = sin(f);
+  // On its heel, flat, or on its toes
+  float y = max(0.085 * c + 0.055 * s, 0.085 * c - 0.165 * s) + lift;
+  if (f < 0.0) x += 0.165 - 0.165 * c - 0.085 * s;
+  vec2 d = vec2(x, hipsAt(g, a, run) - y);
+  float l = min(length(d), 0.8300), half_ = acos(clamp(l / 0.8318, 0.0, 1.0)), way = atan(d.x, d.y);
+  vec3 r;
+  r.x = way + half_ - 0.029;
+  r.y = 2.0 * half_ - 0.1155;
+  r.z = f - r.x + r.y;
+  return r;
 }
 
 // `pose`: 0 walking, -1 standing, 0..1 sitting down, 2 hands in the lap, 3 typing, 4 eating, 5 hands at work,
-// 6 taking things off a shelf, below -2 a stride of its own: reach -pose - 2 at `phase`
+// 6 taking things off a shelf, 7..8 sitting down at the wheel of a car, below -2 a stride of its own: reach -pose - 2 at `phase`
 vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 stout, float code, vec3 top, float tall, float pose, float phase, float time) {
   float joint = woman.w, y0 = p.y;
   float w = float(figBits(code, 23, 1));
@@ -74,9 +90,10 @@ vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 
   }
   if (suit && limb < 5.5) p += n * 0.020 * (limb > 0.5 && joint > 1.9 ? 0.5 : 1.0);
 
-  int does = pose > 1.5 ? int(pose + 0.5) : 0;
+  bool car = pose > 6.9;
+  int does = pose > 1.5 && !car ? int(pose + 0.5) : 0;
   bool feet = does == 0 || does > 4;
-  float sit = does > 0 ? (feet ? 0.0 : 1.0) : clamp(pose, 0.0, 1.0);
+  float sit = does > 0 ? (feet ? 0.0 : 1.0) : clamp(car ? pose - 7.0 : pose, 0.0, 1.0);
   bool walks = pose > -0.5 && pose < 0.001 || pose < -1.5;
   float far = pose < -1.5 ? (-pose - 2.0) / 0.46 : walks ? 1.0 : 0.0;
   float run = smoothstep(1.25, 1.75, far);
@@ -84,15 +101,17 @@ vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 
   float idle = pose < -0.5 && pose > -1.5 ? 1.0 : 0.0;
   float t = time + phase * 9.0;
   vec3 legL = stride(g, far, run), legR = stride(g + 0.5, far, run);
-  float down = walks ? max(legReach(legL), legReach(legR)) - 0.915 + run * 0.035 * far * abs(sin(6.2831853 * g + 0.9)) : 0.0;
+  float down = walks ? hipsAt(g, min(far, 1.35), run) - 0.915 : 0.0;
   // At rest the weight is on one leg, and the other knee gives a little
   if (idle > 0.5) {
     float side = sin(t * 0.21) > 0.0 ? 1.0 : -1.0;
     legL = vec3(0.10, 0.20, 0.10) * max(-side, 0.0);
     legR = vec3(0.10, 0.20, 0.10) * max(side, 0.0);
   }
-  legL = mix(legL, vec3(1.5708, 1.5708, 0.0), sit);
-  legR = mix(legR, vec3(1.5708, 1.5708, 0.0), sit);
+  // In a car the feet are out ahead
+  vec3 seated = car ? vec3(1.75, 1.0, -0.30) : vec3(1.5708, 1.5708, 0.0);
+  legL = mix(legL, seated, sit);
+  legR = mix(legR, seated, sit);
   vec2 knees = vec2(0.500, 0.012), hips = vec2(0.915, 0.0);
   float yaw = 0.0, wave = cos(6.2831853 * (g + 0.07)) * min(far, 1.4);
 
@@ -101,8 +120,8 @@ vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 
     float swing = -s * wave;
     float shoulder = 0.02 + (0.36 * -swing - 0.02) * (1.0 + 0.5 * run), elbow = 0.20 + min(far, 1.0) * (0.16 + 0.16 * max(-swing, 0.0)) + run * 1.15;
     float in_ = 0.10 + run * 0.35;
-    shoulder = mix(shoulder, 0.26, sit);
-    elbow = mix(elbow, 0.92, sit);
+    shoulder = mix(shoulder, car ? 0.75 : 0.26, sit);
+    elbow = mix(elbow, car ? 0.80 : 0.92, sit);
     in_ = mix(in_, 0.24, sit);
     if (does == 2) { shoulder = 0.30; elbow = 0.95; in_ = 0.42; }
     else if (does == 3) { shoulder = 0.42; elbow = 1.08 + 0.05 * sin(t * 13.0 + s * 1.7) * step(0.0, sin(t * 0.9)); in_ = 0.30; }

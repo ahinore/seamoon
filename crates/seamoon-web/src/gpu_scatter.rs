@@ -324,12 +324,19 @@ pub struct BatchedActorMesh {
     _ibo: WebGlBuffer,
     inst_vbo: WebGlBuffer,
     pub index_count: i32,
+    /// So many of them are clear panes, at the end.
+    pub clear: i32,
     pub inst_count: i32,
     pub scratch: Vec<f32>,
 }
 
 impl BatchedActorMesh {
-    fn new(gl: &GL, verts: &[f32], indices: &[u16], init_cap: usize) -> Result<Self, String> {
+    /// With `clear` panes that let one see into the vehicle.
+    fn new(gl: &GL, verts: &[f32], indices: &[u16], init_cap: usize, clear: bool) -> Result<Self, String> {
+        let pane = |t: &&[u16]| clear && seamoon_core::vehicle_body::clear_pane(verts[t[0] as usize * ACTOR_VERTEX_STRIDE + 9]);
+        let (panes, solid): (Vec<&[u16]>, Vec<&[u16]>) = indices.chunks_exact(3).partition(pane);
+        let clear = panes.len() as i32 * 3;
+        let indices = &[solid, panes].concat().concat()[..];
         let vao = gl.create_vertex_array().ok_or("actor vao failed")?;
         let vbo = gl.create_buffer().ok_or("actor vbo failed")?;
         let ibo = gl.create_buffer().ok_or("actor ibo failed")?;
@@ -361,7 +368,8 @@ impl BatchedActorMesh {
             _vbo: vbo,
             _ibo: ibo,
             inst_vbo,
-            index_count: indices.len() as i32,
+            index_count: indices.len() as i32 - clear,
+            clear,
             inst_count: 0,
             scratch: Vec::with_capacity(init_cap * ACTOR_INSTANCE_STRIDE),
         })
@@ -781,13 +789,13 @@ impl GpuScatterSystem {
         let actor_meshes = build_all_actor_meshes(!crate::town_shaders::real());
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {
-            actors.push(BatchedActorMesh::new(gl, av, ai, 384)?);
+            actors.push(BatchedActorMesh::new(gl, av, ai, 384, crate::town_shaders::real())?);
         }
         // The vehicles once more, for those far away
         for (_, pixels) in FAR_VEHICLE_M {
             for m in actor_meshes.iter().take(FAR_VEHICLES) {
                 let (v, i) = seamoon_core::far_shape::from_afar(m, pixels);
-                actors.push(BatchedActorMesh::new(gl, &v, &i, 384)?);
+                actors.push(BatchedActorMesh::new(gl, &v, &i, 384, false)?);
             }
         }
         let (mut trees, mut close_trees) = (Vec::new(), Vec::new());
@@ -1193,6 +1201,7 @@ impl GpuScatterSystem {
                         cell.data.collider.east,
                         cell.data.collider.north,
                         &cell.data.collider,
+                        &cell.data.rail_tracks,
                         sim.cam_abs,
                         // A mere view frightens nobody
                         if matches!(sim.mode, FlightMode::Free | FlightMode::Voyage | FlightMode::Hop) { DVec3::ZERO } else { craft_abs },

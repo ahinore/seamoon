@@ -188,8 +188,9 @@ impl FarGrass {
                     continue;
                 }
                 let d = dir(wx, wz);
-                // By the water it is asked exactly, as near the eye
-                if mix(&|c| c.river) > 0.02 && seamoon_core::rivers::washed(d) {
+                // By the water it is asked exactly, as near the eye; along pools it grows down to the edge
+                let wet = c.iter().map(|c| c.river).fold(0.0, f64::max);
+                if wet > 0.02 && (seamoon_core::rivers::washed(d) || seamoon_core::terrain::still_water(d, mix(&|c| c.raw)) > 0.30 + 0.08 * rnd(9)) {
                     continue;
                 }
                 let mut h = mix(&|c| c.h);

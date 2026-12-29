@@ -18,6 +18,22 @@ const ESTATE: f32 = 0.4;
 /// Panes with a lit room full of seats behind them: buses, trains.
 pub const SEATS_BUS: f32 = 1.30;
 pub const SEATS_TRAIN: f32 = 1.33;
+/// What the lamps in a bus or train shine on.
+pub const INSIDE: f32 = 0.06;
+
+/// Can one look through a face with this flag, when close?
+pub fn clear_pane(flag: f32) -> bool {
+    (1.28..1.35).contains(&flag) || (flag + 11.3).abs() < 0.04 || (flag + 12.3).abs() < 0.04
+}
+
+/// Mark what is inside of a room `half` wide, from `lo` to `hi` and `end` long either way, as lit by its lamps.
+pub(crate) fn light_inside(m: &mut Mesh, half: f32, lo: f32, hi: f32, end: f32) {
+    for v in m.0.chunks_exact_mut(crate::living_city::ACTOR_VERTEX_STRIDE) {
+        if v[9] == 0.0 && v[0].abs() <= half && (lo..=hi).contains(&v[1]) && v[2].abs() <= end {
+            v[9] = INSIDE;
+        }
+    }
+}
 
 pub(crate) fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 pub(crate) fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
@@ -310,6 +326,52 @@ fn shoulder(y: f32, half: f32, from: f32, to: f32, in_: f32) -> f32 {
     half - in_ * (1.0 - (1.0 - t * t).max(0.0).sqrt())
 }
 
+/// A cushion of the outline `side` (height, place along the vehicle; convex) from `x0` to `x1`, soft at its edges.
+fn cushion(b: &mut VoxelActorBuilder, x0: f32, x1: f32, side: &[(f32, f32)], round: f32, col: V3) {
+    let n = side.len();
+    let mid = side.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / n as f32, a.1 + p.1 / n as f32));
+    let small: Vec<(f32, f32)> = side.iter().map(|p| {
+        let d = (p.0 - mid.0, p.1 - mid.1);
+        let l = d.0.hypot(d.1);
+        (p.0 - d.0 / l * round, p.1 - d.1 / l * round)
+    }).collect();
+    // Outwards from the face after corner `k`, and at a corner of it: soft, but not round a sharp edge
+    let face = |k: usize| {
+        let (a, c) = (side[k % n], side[(k + 1) % n]);
+        let (dy, dz) = (c.0 - a.0, c.1 - a.1);
+        let s = if (a.0 - mid.0) * dz - (a.1 - mid.1) * dy < 0.0 { -1.0 } else { 1.0 };
+        unit([0.0, dz * s, -dy * s])
+    };
+    let corner = |k: usize, other: usize| {
+        let (f, g) = (face(k), face(other));
+        if dot(f, g) > 0.3 { unit([0.0, f[1] + g[1], f[2] + g[2]]) } else { f }
+    };
+    for k in 0..n {
+        let j = (k + 1) % n;
+        let (nk, nj) = (corner(k, k + n - 1), corner(k, k + 1));
+        b.push_smooth([[x0 + round, side[k].0, side[k].1], [x1 - round, side[k].0, side[k].1], [x1 - round, side[j].0, side[j].1], [x0 + round, side[j].0, side[j].1]], [nk, nk, nj, nj], col, 0.0);
+        for (x, xi, m) in [(x0, x0 + round, -1.0f32), (x1, x1 - round, 1.0)] {
+            let end = [m, 0.0, 0.0];
+            let tip = |v: V3| unit([m, v[1] * 0.5, v[2] * 0.5]);
+            b.push_smooth([[xi, side[k].0, side[k].1], [xi, side[j].0, side[j].1], [x, small[j].0, small[j].1], [x, small[k].0, small[k].1]], [nk, nj, tip(nj), tip(nk)], col, 0.0);
+            let c = [x, mid.0, mid.1];
+            b.push_smooth([c, [x, small[k].0, small[k].1], [x, small[j].0, small[j].1], [x, small[j].0, small[j].1]], [end; 4], col, 0.0);
+        }
+    }
+}
+
+/// One seat of a bus with its shell, back at `z`, on a foot.
+pub(crate) fn bus_seat(b: &mut VoxelActorBuilder, x: f32, floor: f32, z: f32, cloth: V3) {
+    let shell = [0.36, 0.38, 0.41];
+    let y = floor + 0.44;
+    b.add_box(x - 0.05, x + 0.05, floor, y - 0.13, z + 0.14, z + 0.30, [0.20, 0.21, 0.23], 0.0);
+    cushion(b, x - 0.185, x + 0.185, &[(y - 0.15, z + 0.02), (y - 0.13, z + 0.42), (y - 0.08, z + 0.45), (y - 0.06, z), (y - 0.09, z - 0.02)], 0.012, shell);
+    cushion(b, x - 0.175, x + 0.175, &[(y - 0.08, z + 0.03), (y - 0.09, z + 0.43), (y - 0.05, z + 0.46), (y - 0.01, z + 0.45), (y + 0.005, z + 0.38), (y - 0.01, z + 0.04)], 0.022, cloth);
+    // Back: shell behind, cloth ahead, leaning a little
+    cushion(b, x - 0.19, x + 0.19, &[(y - 0.10, z + 0.02), (y - 0.10, z - 0.02), (y + 0.30, z - 0.075), (y + 0.60, z - 0.105), (y + 0.645, z - 0.09), (y + 0.645, z - 0.06), (y + 0.30, z - 0.02)], 0.014, shell);
+    cushion(b, x - 0.17, x + 0.17, &[(y - 0.01, z + 0.05), (y - 0.02, z), (y + 0.60, z - 0.075), (y + 0.625, z - 0.055), (y + 0.60, z - 0.03), (y + 0.22, z + 0.035)], 0.024, cloth);
+}
+
 pub(crate) fn bus() -> Mesh {
     let mut b = VoxelActorBuilder::new();
     let cream = [0.86, 0.86, 0.83];
@@ -342,15 +404,24 @@ pub(crate) fn bus() -> Mesh {
         sheet(&mut b, &low, &zs, &[0.0, 0.5, 1.0], out, (PAINT, -1.0, 0.0), &door);
         // A dark band holds the windows; above it the shoulder of the roof
         sheet(&mut b, &side, &few, &[1.36, 1.42], out, (cream, 0.0, 0.0), &door);
-        sheet(&mut b, &side, &few, &[1.42, 2.54], out, (BLACK, 0.0, 0.0), &door);
+        // Panes from about 1.45 m to the next, with the wall between them
+        let (a, c) = if m < 0.0 { (z0, 4.1) } else { (z0, d0 - 0.05) };
+        let n = ((c - a) / 1.45f32).round();
+        let panes: Vec<(f32, f32)> = (0..n as usize).map(|k| (a + (c - a) * k as f32 / n + 0.05, a + (c - a) * (k + 1) as f32 / n - 0.05)).collect();
+        let mut at = few.clone();
+        at.extend(panes.iter().flat_map(|p| [p.0, p.1]));
+        at.sort_by(f32::total_cmp);
+        at.dedup_by(|a, b| (*a - *b).abs() < 0.004);
+        let holes = panes.clone();
+        let open = move |z: f32, y: f32| door(z, y) || y > 1.50 && y < 2.48 && holes.iter().any(|p| z > p.0 && z < p.1);
+        sheet(&mut b, &side, &at, &[1.42, 1.50, 2.48, 2.54], out, (BLACK, 0.0, 0.0), &open);
         sheet(&mut b, &side, &few, &[2.54, 2.66, 2.78, 2.89, 2.97, 3.013], [m, 0.4, 0.0], (cream, 0.0, 0.0), &all);
-        for (a, c) in if m < 0.0 { vec![(z0, 4.1)] } else { vec![(z0, d0 - 0.05)] } {
-            let n = ((c - a) / 1.45f32).round();
-            for k in 0..n as usize {
-                let (p, q) = (a + (c - a) * k as f32 / n + 0.05, a + (c - a) * (k + 1) as f32 / n - 0.05);
-                sheet(&mut b, &side, &[p, q], &[1.50, 2.48], out, (WARM, SEATS_BUS, 0.006), &all);
-                sheet(&mut b, &side, &[p, q], &[2.18, 2.20], out, (BLACK, 0.0, 0.010), &all);
-            }
+        for &(p, q) in &panes {
+            sheet(&mut b, &side, &[p, q], &[1.50, 2.48], out, (WARM, SEATS_BUS, 0.0), &all);
+            // The upper part tilts
+            sheet(&mut b, &side, &[p, q], &[2.17, 2.20], out, (BLACK, 0.0, 0.006), &all);
+            let (i0, i1) = if m < 0.0 { (-1.20, -1.17) } else { (1.17, 1.20) };
+            b.add_box(i0, i1, 2.17, 2.20, p, q, BLACK, 0.0);
         }
         // Panels, reflectors, a flap for the fuel
         for z in [-3.9f32, -1.7, -0.6, 0.5] {
@@ -366,14 +437,41 @@ pub(crate) fn bus() -> Mesh {
         let x = |a: f32, c: f32| if m < 0.0 { (-c, -a) } else { (a, c) };
         for (a, c) in if m < 0.0 { vec![(z0 + 0.1, 4.55)] } else { vec![(z0 + 0.1, d0), (d1, 4.55)] } {
             let (i0, i1) = x(1.09, 1.12);
-            b.add_box(i0, i1, 0.62, 1.50, a, c, lining, 0.0);
-            b.add_box(i0, i1, 2.48, 2.64, a, c, lining, 0.0);
-            let n = ((c - a) / 1.45).round().max(1.0);
-            for k in 0..=n as usize {
-                let z = a + (c - a - 0.08) * k as f32 / n;
-                b.add_box(i0, i1, 1.50, 2.48, z, z + 0.08, lining, 0.0);
+            b.add_box(i0, i1, 1.04, 1.50, a, c, lining, 0.0);
+            // Lower down not in the arches of the wheels
+            let mut from = a;
+            for w in wheels.iter().filter(|w| w.0 > a && w.0 < c) {
+                b.add_box(i0, i1, 0.62, 1.04, from, w.0 - 0.58, lining, 0.0);
+                from = w.0 + 0.58;
             }
+            b.add_box(i0, i1, 0.62, 1.04, from, c, lining, 0.0);
+            b.add_box(i0, i1, 2.48, 2.64, a, c, lining, 0.0);
         }
+        let (i0, i1) = x(1.09, 1.20);
+        let (w0, w1) = (panes[0].0, panes[panes.len() - 1].1);
+        for (y0, y1) in [(1.44, 1.50), (2.48, 2.54)] {
+            b.add_box(i0, i1, y0, y1, w0, w1, lining, 0.0);
+        }
+        b.add_box(i0, i1, 1.50, 2.48, z0 + 0.02, w0, lining, 0.0);
+        for w in panes.windows(2) {
+            b.add_box(i0, i1, 1.50, 2.48, w[0].1, w[1].0, lining, 0.0);
+        }
+        for (a, c) in if m < 0.0 { vec![(w1, 4.55)] } else { vec![(w1, d0), (d1, 4.55)] } {
+            b.add_box(i0, i1.min(1.12).max(i0 + 0.03), 1.50, 2.48, a, c, lining, 0.0);
+        }
+        // Over the wheels
+        for w in wheels {
+            let (p, q) = x(0.82, 1.10);
+            let (grey, a, c) = ([0.42, 0.43, 0.45], w.0 - 0.58, w.0 + 0.58);
+            b.add_pane([-m, 0.0, 0.0], [p, q, 0.60, 1.04, a, c], grey, 0.0);
+            b.add_pane([0.0, 0.0, -1.0], [p, q, 0.60, 1.04, a, c], grey, 0.0);
+            b.add_pane([0.0, 0.0, 1.0], [p, q, 0.60, 1.04, a, c], grey, 0.0);
+            plate(&mut b, &[[p, 1.04, a], [q, 1.04, a], [q, 1.04, c], [p, 1.04, c]], [0.0, 1.0, 0.0], grey, 0.0);
+        }
+        // Corners at both ends
+        let (p, q) = x(0.98, 1.12);
+        b.add_box(p, q, 0.62, 2.64, z0 + 0.02, z0 + 0.08, lining, 0.0);
+        b.add_box(p, q, 1.18, 2.64, 4.56, 4.60, lining, 0.0);
         // Mirrors on arms
         let (p, q) = x(1.05, 1.36);
         b.add_box(p, q, 2.46, 2.50, 4.66, 4.70, BLACK, 0.0);
@@ -388,7 +486,10 @@ pub(crate) fn bus() -> Mesh {
     for y in [0.62f32, 2.46] {
         b.add_box(1.14, 1.225, y, y + 0.08, d0, d1, BLACK, -11.0);
     }
-    b.add_pane([1.0, 0.0, 0.0], [1.215, 1.215, 0.66, 2.50, d0, d1], GLASS, -11.0);
+    b.add_pane([1.0, 0.0, 0.0], [1.215, 1.215, 0.66, 2.50, d0, d1], GLASS, -11.3);
+    for (y0, y1, a, c) in [(0.62, 1.55, z0 + 0.02, z0 + 0.08), (2.38, 2.64, z0 + 0.02, z0 + 0.08), (2.46, 2.64, 4.50, 4.54)] {
+        b.add_box(-1.0, 1.0, y0, y1, a, c, lining, 0.0);
+    }
     b.add_box(1.12, 1.20, 2.54, 2.64, d0, d1, cream, 0.0);
 
     // Roof with the box of the air conditioning
@@ -411,15 +512,18 @@ pub(crate) fn bus() -> Mesh {
         let out = [0.0, 0.0, m];
         let us = [-1.0f32, -0.95, -0.85, -0.68, -0.35, 0.0, 0.35, 0.68, 0.85, 0.95, 1.0];
         sheet(&mut b, &face, &us, &[sill, 0.42, 0.70, 1.0, 1.36], out, (PAINT, -1.0, 0.0), &all);
-        sheet(&mut b, &face, &us, &[1.36, 1.7, 2.1, 2.5, 2.66, 2.78, 2.89, 2.97, 3.013], out, (cream, 0.0, 0.0), &all);
+        // Room for the pane
+        let (lo, hi) = if m > 0.0 { (1.40, 2.46) } else { (1.55, 2.38) };
+        let open = move |u: f32, y: f32| u.abs() < 0.85 && y > lo && y < hi;
+        sheet(&mut b, &face, &us, &[1.36, lo, 0.5 * (lo + hi), hi, 2.66, 2.78, 2.89, 2.97, 3.013], out, (cream, 0.0, 0.0), &open);
         sheet(&mut b, &face, &us[1..10], &[sill + 0.02, 0.44, 0.52], out, (BLACK, 0.0, 0.008), &all);
         sheet(&mut b, &face, &steps(-0.20, 0.20, 2), &[0.56, 0.68], out, ([0.84, 0.85, 0.82], 0.0, 0.012), &all);
         if m > 0.0 {
-            sheet(&mut b, &face, &us[1..10], &[1.24, 1.5, 1.9, 2.3, 2.92], out, (BLACK, 0.0, 0.006), &all);
-            sheet(&mut b, &face, &us[2..9], &[1.32, 1.7, 2.1, 2.46], out, (GLASS, 0.0, 0.012), &all);
-            sheet(&mut b, &face, &steps(-0.62, 0.62, 6), &[2.60, 2.86], out, ([1.0, 0.58, 0.12], 1.0, 0.014), &all);
+            sheet(&mut b, &face, &us[1..10], &[1.24, 1.36, lo, 0.5 * (lo + hi), hi, 2.66, 2.78, 2.89], out, (BLACK, 0.0, 0.008), &open);
+            sheet(&mut b, &face, &us[2..9], &[lo, 0.5 * (lo + hi), hi], out, (WARM, SEATS_BUS, 0.004), &all);
+            sheet(&mut b, &face, &steps(-0.62, 0.62, 6), &[2.60, 2.66, 2.78, 2.86], out, ([1.0, 0.58, 0.12], 1.0, 0.018), &all);
         } else {
-            sheet(&mut b, &face, &us[2..9], &[1.55, 2.0, 2.38], out, (GLASS, 0.0, 0.010), &all);
+            sheet(&mut b, &face, &us[2..9], &[lo, 0.5 * (lo + hi), hi], out, (WARM, SEATS_BUS, 0.004), &all);
             sheet(&mut b, &face, &steps(-0.45, 0.45, 2), &[2.56, 2.76], out, ([1.0, 0.58, 0.12], 1.0, 0.012), &all);
             for k in 0..6 {
                 let y = 0.78 + 0.075 * k as f32;
@@ -442,11 +546,13 @@ pub(crate) fn bus() -> Mesh {
     for (x, tilt) in [(-0.80f32, 0.5f32), (0.12, 0.5)] {
         plate(&mut b, &[[x, 1.33, 4.80], [x + 0.03, 1.33, 4.80], [x + 0.03 + tilt, 1.72, 4.795], [x + tilt, 1.74, 4.795]], [0.0, 0.0, 1.0], BLACK, 0.0);
     }
-    bus_inside(&mut b);
+    bus_inside(&mut b, false);
     for (x, z, os) in [(-1.02, FRONT, -1.0), (1.02, FRONT, 1.0), (-1.02, -2.85, -1.0), (1.02, -2.85, 1.0)] {
         b.add_round_wheel(x, 0.46, z, 0.46, 0.29, 0.14, os, [0.60, 0.62, 0.64], 0.0);
     }
-    b.finish()
+    let mut m = b.finish();
+    light_inside(&mut m, 1.205, 0.615, 2.665, 4.61);
+    m
 }
 
 pub(crate) fn truck() -> Mesh {

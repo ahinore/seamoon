@@ -326,7 +326,7 @@ pub fn patch(key: TileKey, land: &dyn Land) -> Patch {
         // Only reeds and dead trees stand in water, and those no further out than the shallows
         if matches!(biome, Biome::Marsh | Biome::LakeShore | Biome::Oasis) {
             let most = match rule.kind {
-                Flora::Reed | Flora::Cattail => 0.55 + 0.2 * r(5),
+                Flora::Reed | Flora::Cattail => 0.40 + 0.10 * r(5),
                 Flora::DeadTree => 0.7,
                 _ => 0.25,
             };

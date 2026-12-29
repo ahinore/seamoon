@@ -1075,8 +1075,13 @@ pub const PAINT_GLSL: &str = r#"
   if (uCamPosAlt.w < 100.0) {
     float lum = dot(albedo, vec3(0.30, 0.59, 0.11));
     bool lacquer = flag < -0.5 && flag > -1.5 || flag < -9.5 && flag > -10.5 || abs(flag + 16.2) < 0.05;
-    bool pane = (flag > -0.5 && flag < 0.5 || abs(flag + 16.4) < 0.05 || abs(flag + 17.4) < 0.05) && lum < 0.20 && albedo.b > albedo.r * 1.25;
+    bool pane = (flag > -0.5 && flag < 0.5 || abs(flag + 11.3) < 0.05 || abs(flag + 12.3) < 0.05 || abs(flag + 16.4) < 0.05 || abs(flag + 17.4) < 0.05) && lum < 0.20 && albedo.b > albedo.r * 1.25;
     float rough = lacquer ? 0.10 : pane ? 0.04 : 0.5, f0 = lacquer || pane ? 0.055 : 0.03;
+    // Lamps along the ceiling of a bus or train
+    if (abs(flag - 0.06) < 0.01) {
+      pane = false;
+      emissive += albedo * vec3(0.36, 0.315, 0.255) * (0.70 + 0.30 * dot(N, upA)) * mix(0.42, 1.0, night);
+    }
     if (pane) albedo *= 0.35;
     if (flag > 1.28 && flag < 1.35) {
       vec3 glow, sunOn = vSunLit * (0.25 + 0.4 * max(sunDir.y, 0.0));

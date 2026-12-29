@@ -185,7 +185,7 @@ pub(crate) fn build_bus() -> Mesh {
     }
     b.add_pane([0.0, 0.0, -1.0], [-0.98, 0.98, 1.52, 2.40, z0, z0], GLASS, 0.0);
 
-    bus_inside(&mut b);
+    bus_inside(&mut b, true);
     for x in [-1.02, -0.62] {
         b.add_box(x, x + 0.40, 0.62, 0.92, 4.64, 4.72, HEAD, 1.0);
         b.add_box(x, x + 0.36, 0.68, 1.05, -4.72, -4.64, TAIL, 2.0);
@@ -199,7 +199,7 @@ pub(crate) fn build_bus() -> Mesh {
 }
 
 /// What stands in a bus: the driver's place, seats, rails and lamps.
-pub(crate) fn bus_inside(b: &mut VoxelActorBuilder) {
+pub(crate) fn bus_inside(b: &mut VoxelActorBuilder, plain: bool) {
     let lining = [0.80, 0.80, 0.76];
     // Driver's place on the left, behind a low wall
     b.add_box(-1.08, -0.10, BUS_FLOOR, 1.25, 4.05, 4.50, DARK, 0.0);
@@ -217,6 +217,15 @@ pub(crate) fn bus_inside(b: &mut VoxelActorBuilder) {
     let cloth = [0.20, 0.36, 0.56];
     for (r, &z) in BUS_ROWS.iter().enumerate() {
         for m in [-1.0f32, 1.0] {
+            if !plain {
+                for x in [0.52f32, 0.90] {
+                    crate::vehicle_body::bus_seat(b, m * x, BUS_FLOOR, z, cloth);
+                }
+                let gx = m * 0.345;
+                b.add_box(gx - 0.014, gx + 0.014, BUS_FLOOR, if r % 2 == 0 { 2.62 } else { 1.70 }, z - 0.07, z - 0.042, [0.95, 0.70, 0.16], 0.0);
+                b.add_box(gx.min(m * 0.42), gx.max(m * 0.42), 1.655, 1.683, z - 0.07, z - 0.042, [0.95, 0.70, 0.16], 0.0);
+                continue;
+            }
             let (x0, x1) = if m < 0.0 { (-1.08, -0.34) } else { (0.34, 1.08) };
             b.add_box(x0 + 0.05, x1 - 0.05, BUS_FLOOR, 0.90, z + 0.08, z + 0.40, DARK, 0.0);
             b.add_box(x0, x1, 0.90, 1.06, z, z + 0.48, cloth, 0.0);
@@ -229,8 +238,15 @@ pub(crate) fn bus_inside(b: &mut VoxelActorBuilder) {
             }
         }
     }
-    b.add_box(-1.08, 1.08, BUS_FLOOR, 1.10, -4.55, -4.02, cloth, 0.0);
-    b.add_box(-1.08, 1.08, 1.10, 1.70, -4.55, -4.42, cloth, 0.0);
+    if plain {
+        b.add_box(-1.08, 1.08, BUS_FLOOR, 1.10, -4.55, -4.02, cloth, 0.0);
+        b.add_box(-1.08, 1.08, 1.10, 1.70, -4.55, -4.42, cloth, 0.0);
+    } else {
+        b.add_box(-1.08, 1.08, BUS_FLOOR, 0.92, -4.55, -4.10, [0.42, 0.43, 0.45], 0.0);
+        for k in -2..=2 {
+            crate::vehicle_body::bus_seat(b, 0.42 * k as f32, BUS_FLOOR, -4.48, cloth);
+        }
+    }
     // Rails to hold on to, buttons and lights
     for x in [-0.42, 0.42] {
         b.add_box(x - 0.015, x + 0.015, 2.36, 2.39, -4.2, 2.3, STEEL, 0.0);
@@ -435,7 +451,7 @@ pub(crate) fn build_train_car(plain: bool) -> Mesh {
                 for z in [z0, z1 - 0.09] {
                     b.add_box(d0, d1, 1.92, 2.84, z, z + 0.09, body, flag);
                 }
-                b.add_pane([m, 0.0, 0.0], [m * 1.34, m * 1.34, 1.92, 2.84, z0, z1], [0.22, 0.34, 0.46], flag);
+                b.add_pane([m, 0.0, 0.0], [m * 1.34, m * 1.34, 1.92, 2.84, z0, z1], [0.22, 0.34, 0.46], if plain { flag } else { flag - 0.3 });
             }
         }
     }
@@ -444,7 +460,9 @@ pub(crate) fn build_train_car(plain: bool) -> Mesh {
     }
 
     if !plain {
-        return b.finish();
+        let mut m = b.finish();
+        crate::vehicle_body::light_inside(&mut m, 1.285, TRAIN_FLOOR - 0.01, 3.165, r);
+        return m;
     }
     // Faces of the cabs
     b.add_box(-1.05, 1.05, 1.92, 2.95, 5.32, 5.42, [0.16, 0.26, 0.36], 0.0);
@@ -569,6 +587,9 @@ pub fn cabin(kind: ActorKind) -> Option<&'static Cabin> {
         _ => None,
     }
 }
+
+/// Stands for the car in `seat_taken` in a bus, with who drives it as the line.
+pub const BUS_CAR: usize = 97;
 
 /// Is somebody else sitting on this seat of a train? The same people all day.
 pub fn seat_taken(line: u64, car: usize, seat: usize) -> bool {
@@ -725,6 +746,7 @@ impl Ride {
         let room = cabin(self.kind)?;
         let free = |i: &usize| match self.id {
             RideId::Train { line, car } => !seat_taken(line, car, *i),
+            RideId::Car { person, .. } if self.kind == ActorKind::Bus => !seat_taken(person as u64, BUS_CAR, *i),
             _ => true,
         };
         let far = |i: usize| (room.seats[i].at[0] - self.at[0]).hypot(room.seats[i].at[2] - self.at[2]);

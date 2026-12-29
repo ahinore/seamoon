@@ -240,6 +240,8 @@ pub struct WebGlRenderer {
     u_item_fade: Option<WebGlUniformLocation>,
     pub structures: crate::gpu_structures::GpuStructures,
     actor_prog: WebGlProgram,
+    /// Clear panes of vehicles.
+    pane_prog: Option<WebGlProgram>,
     people_prog: WebGlProgram,
     dust_prog: WebGlProgram,
     grass_prog: WebGlProgram,
@@ -467,6 +469,7 @@ impl WebGlRenderer {
         let critter_at = crate::gpu_creatures::Slots::of(&gl, &critter_prog);
         let structure_prog = link_program(&gl, &crate::shaders::structure_vs(), &crate::shaders::structure_fs(), "structure")?;
         let actor_prog = link_program(&gl, &actor_vs(), &actor_fs(), "voxel_actors")?;
+        let pane_prog = if crate::town_shaders::real() { Some(link_program(&gl, &actor_vs(), &crate::shaders::vehicle_glass_fs(), "vehicle_glass")?) } else { None };
         let people_prog = link_program(&gl, &crate::figure_shaders::figure_vs(), &crate::figure_shaders::figure_fs(), "people")?;
         let dust_prog = link_program(&gl, &dust_vs(), &dust_fs(), "tire_dust")?;
         let grass_prog = link_program(&gl, &grass_vs(), &grass_fs(), "grass")?;
@@ -492,6 +495,12 @@ impl WebGlRenderer {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
+        if let Some(p) = &pane_prog {
+            for (block, at) in [("FrameUBO", 0), ("ShadowUBO", 1)] {
+                bind_ubo_block(&gl, p, block, at);
+            }
+        }
+
         let set_samplers = |p: &WebGlProgram, list: &[(&str, i32)]| {
             gl.use_program(Some(p));
             for &(name, unit) in list {
@@ -515,6 +524,9 @@ impl WebGlRenderer {
             set_samplers(p, &[("uSignAtlas", 9), ("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         }
         set_samplers(&actor_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        if let Some(p) = &pane_prog {
+            set_samplers(p, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
+        }
         set_samplers(&people_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&dust_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
         set_samplers(&grass_prog, &[("uTransmittanceLut", 0), ("uMultiScatterLut", 1), ("uShadowMap", 6)]);
@@ -724,6 +736,7 @@ impl WebGlRenderer {
             u_sky_show,
             structures,
             actor_prog,
+            pane_prog,
             people_prog,
             dust_prog,
             grass_prog,
@@ -1538,6 +1551,21 @@ impl WebGlRenderer {
                     draw_calls += 1;
                 }
             }
+        }
+
+        // Windows of buses and trains, with what is behind them already there
+        if let Some(prog) = self.pane_prog.as_ref().filter(|_| self.scatter.actors.iter().any(|a| a.clear > 0 && a.inst_count > 0)) {
+            gl.enable(GL::BLEND);
+            gl.blend_func(GL::ONE, GL::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            gl.use_program(Some(prog));
+            for a in self.scatter.actors.iter().filter(|a| a.clear > 0 && a.inst_count > 0) {
+                gl.bind_vertex_array(Some(&a.vao));
+                gl.draw_elements_instanced_with_i32(GL::TRIANGLES, a.clear, GL::UNSIGNED_SHORT, a.index_count * 2, a.inst_count);
+                draw_calls += 1;
+            }
+            gl.depth_mask(true);
+            gl.disable(GL::BLEND);
         }
 
         // Translucent see-through glass panes of the enterable buildings

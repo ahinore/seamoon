@@ -5298,6 +5298,8 @@ vec3 personPose(vec3 p, inout vec3 n, float flag, float code, float pose, float 
   float z0 = abs(p.z);
   if (p.y < 1.43) p.xz *= 0.90 + 0.09 * float(personBits(code, 19, 3));
   if (flag > -20.5) return p;
+  // At the wheel of a car
+  if (pose > 6.9) pose = clamp(pose - 7.0, 0.0, 1.0);
   bool arm = flag > -22.5;
   float sgn = (flag > -21.5 || (flag < -23.5)) ? -1.0 : 1.0;
   if (pose > 1.5) {
@@ -5687,6 +5689,25 @@ void main() {
 "#
         .replace("/*PAINT*/", town_shaders::either(town_shaders::PAINT_GLSL, ""))
         .replace("/*SHINE*/", town_shaders::either("  if (uCamPosAlt.w < 100.0) col += albedo * offTheStreet(N, upA, sunDir, vSunLit) + mirror + vSunLit * (hotA * sunVis - spec);", ""))
+    )
+}
+
+/// Clear panes of buses and trains, over what is behind them.
+pub fn vehicle_glass_fs() -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n\
+         in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nout vec4 fragColor;\n{}\n{}\n{}",
+        town_shaders::PATTERN_GLSL,
+        town_shaders::BOUNCE_GLSL,
+        r#"
+void main() {
+  vec3 N = normalize(vNormal), V = normalize(uCamPosAlt.xyz - vWorld), sunDir = uSunDirInt.xyz;
+  float F = 0.05 + 0.90 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+  float sunVis = dot(N, sunDir) > 0.001 ? sampleSunShadow(vWorld, N, sunDir) : 0.0;
+  vec3 col = aroundTown(reflect(-V, N), uPlanetUpTime.xyz, sunDir, vAmbSky, vSunLit, 0.04, 1.0) * F + vSunLit * gleam(N, V, sunDir, 0.08, 0.05) * sunVis;
+  fragColor = vec4(max(col, vec3(0.0)), min(F + 0.13, 1.0));
+}
+"#
     )
 }
 

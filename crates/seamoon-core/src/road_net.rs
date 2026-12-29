@@ -1035,6 +1035,8 @@ pub struct CellRoadNetwork {
     pub lot_pads: Vec<LotPad>,
     pub prop_junctions: Vec<PropJunctionArm>,
     pub islands: Vec<Island>,
+    /// Kerbs, stops and railings of the car parks.
+    pub lot_items: Vec<crate::furniture::Placed>,
     pub verts: Vec<f32>,
     pub indices: Vec<u32>,
     pub east: DVec3,
@@ -1080,6 +1082,7 @@ impl CellRoadNetwork {
             beyond: Vec::new(),
             junction_pads: Vec::new(),
             islands: Vec::new(),
+            lot_items: Vec::new(),
             lot_pads: Vec::new(),
             prop_junctions: Vec::new(),
             verts: Vec::new(),
@@ -1538,6 +1541,41 @@ impl CellRoadNetwork {
                         .extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
                 }
             }
+        }
+
+        if !crate::room_shapes::is_plain() {
+            use crate::furniture::{placed, Item};
+            let on = |r: f64, f: f64| {
+                let (x, z) = pad.at(r, f);
+                tangent_to_dir(cell_dir, east, north, x, z).scale(R_EARTH + pad.height(r, f)).sub(cell_center)
+            };
+            let mut out = Vec::new();
+            let mut row = |it: Item, a: (f64, f64), c: (f64, f64), bay: f64, tint: [f64; 3], high: bool| {
+                let l = (a.0 - c.0).hypot(a.1 - c.1);
+                let n = (l / bay).round().max(1.0);
+                for k in 0..n as i32 {
+                    let at = |t: f64| (a.0 + (c.0 - a.0) * t, a.1 + (c.1 - a.1) * t);
+                    let (p, q, m) = (at(k as f64 / n), at((k + 1) as f64 / n), at((k as f64 + 0.5) / n));
+                    if high {
+                        // A railing where one could fall
+                        let (x, z) = pad.at(m.0, m.1);
+                        if pad.height(m.0, m.1) - self.ground(tangent_to_dir(cell_dir, east, north, x, z), x, z) < 0.55 { continue }
+                    }
+                    let v = on(q.0, q.1).sub(on(p.0, p.1));
+                    out.push(placed(it, on(p.0, p.1), 1.0, v, tint));
+                }
+            };
+            let (w, d) = (half_w - 0.08, half_d - 0.08);
+            for (a, c) in [((-w, -d), (w, -d)), ((-w, d), (-w, -d)), ((w, -d), (w, d))] {
+                row(Item::Edging, a, c, 1.0, [0.50, 0.49, 0.46], false);
+                row(Item::DeckRail, a, c, 1.55, [0.5; 3], true);
+            }
+            for k in 0..n_cols {
+                let mid = half_w * (2.0 * (k as f64 + 0.5) / n_cols as f64 - 1.0);
+                let f = (-0.24 * half_d - 2.05).max(0.5 - half_d);
+                row(Item::WheelStop, (mid - 0.85, f), (mid + 0.85, f), 2.0, [0.56, 0.55, 0.52], false);
+            }
+            self.lot_items.extend(out);
         }
 
         // Low walls down to the ground at the back and the sides, and in front beside the way in

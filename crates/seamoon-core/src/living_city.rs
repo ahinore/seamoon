@@ -915,7 +915,7 @@ pub fn populate_trains(
                     let face = r.scale(s.face.0).add(f.scale(s.face.1));
                     push_actor_instance_full(
                         &mut out_buckets[ActorKind::Pedestrian as usize], c.world([s.at[0], s.at[1] + SITTING.0 - SITTING.1 * tall as f64, s.at[2]]).sub(origin),
-                        tall, face, 0.0, c.up, look.code, look.top, 2.0,
+                        tall, face, 0.0, c.up, look.code + crate::person::INDOORS, look.top, 2.0,
                     );
                 }
             }
@@ -931,6 +931,7 @@ pub fn populate_cell_wildlife_and_boats(
     east: DVec3,
     north: DVec3,
     collider: &CellRoadCollider,
+    tracks: &[RailTrackPath],
     cam_abs: DVec3,
     craft_abs: DVec3,
     origin: DVec3,
@@ -1004,6 +1005,16 @@ pub fn populate_cell_wildlife_and_boats(
                 continue;
             }
             if collider.segments.iter().any(|s| s.dist_to_point(hx, hz) < s.half_w + 60.0) {
+                continue;
+            }
+            let from_rails = |x: f64, z: f64| {
+                tracks.iter().flat_map(|t| t.pts.windows(2)).map(|w| {
+                    let (ax, az, vx, vz) = (w[0][0] as f64, w[0][1] as f64, (w[1][0] - w[0][0]) as f64, (w[1][1] - w[0][1]) as f64);
+                    let t = (((x - ax) * vx + (z - az) * vz) / (vx * vx + vz * vz).max(1e-6)).clamp(0.0, 1.0);
+                    (ax + vx * t - x).hypot(az + vz * t - z)
+                }).fold(f64::MAX, f64::min)
+            };
+            if from_rails(hx, hz) < 50.0 {
                 continue;
             }
             let is_horse = feat.forest < 0.32 && (hi % 2 == 1);
@@ -1191,7 +1202,7 @@ mod tests {
                 let geo_n = p1.sub(p0).cross(p2.sub(p0));
                 assert!(
                     geo_n.dot(wn) > 0.0,
-                    "actor {i}: inverted triangle winding detected! dot={}",
+                    "actor {i}: inverted triangle winding detected at {:?}! dot={}", &v[b0..b0 + 10],
                     geo_n.dot(wn)
                 );
             }
