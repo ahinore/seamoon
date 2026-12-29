@@ -112,6 +112,35 @@ impl SeaSite {
         (self.x + self.out.1 * r + self.out.0 * f, self.z - self.out.0 * r + self.out.1 * f)
     }
 
+    /// Cars that stand here all day, nose out to sea: place `(x, z, height)` and colour.
+    pub fn parked(&self) -> Vec<([f64; 3], [f32; 3])> {
+        let rnd = |k: i32| hash3a(k, 5, 23, (self.seed * 1e6) as i32);
+        let row = |n: i32, r: f64, step: f64, f: f64, k: i32| (0..n).map(move |i| (r + step * i as f64, f, k + i)).collect::<Vec<_>>();
+        let cars = match self.kind {
+            SeaKind::Port => row(9, -42.0, 2.8, 35.0, 30),
+            SeaKind::Petro => row(6, 22.0, 2.9, 34.0, 30),
+            SeaKind::Resort => row(8, -22.0, 2.8, 5.0, 30),
+            SeaKind::Park => row(12, 48.0, 2.9, 5.0, 80),
+            SeaKind::Space => {
+                let mut v = Vec::new();
+                for s in [-1.0, 1.0] {
+                    for j in 0..2 {
+                        for i in 0..14 {
+                            if rnd(i + 20 * j + if s > 0.0 { 100 } else { 60 }) < 0.7 {
+                                v.push((s * (24.0 + 3.0 * i as f64), 9.0 + 15.0 * j as f64, i + 20 * j + 200));
+                            }
+                        }
+                    }
+                }
+                v
+            }
+        };
+        cars.into_iter().map(|(r, f, k)| {
+            let (x, z) = self.at(r, f);
+            ([x, z, DECK_M + 0.02], PAINT[(rnd(k) * 5.99) as usize])
+        }).collect()
+    }
+
     /// `(r, f)` of a point.
     pub fn local(&self, x: f64, z: f64) -> (f64, f64) {
         let (dx, dz) = (x - self.x, z - self.z);
@@ -337,7 +366,7 @@ impl Yard<'_, '_> {
     /// Parked nose out to sea.
     fn car(&mut self, r: f64, f: f64, col: [f32; 3]) {
         if self.fine {
-            shore::car(self.b, r, f, col);
+            // Drawn with the traffic, see `SeaSite::parked`
             return self.block((r - 0.9, r + 0.9), (f - 2.1, f + 2.1), 1.45);
         }
         self.part((r - 0.88, r + 0.88), (0.28, 0.92), (f - 2.1, f + 2.1), col, 0.0);
@@ -454,12 +483,13 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, site: &SeaSite, foot: f64, rough: bool
     y.part((-hw, hw), (foot - 1.0, -0.12), (-0.5, level), [0.47, 0.48, 0.47], 0.0);
     // The paving is laid in strips, so that the light of the lamps has corners to fall on
     let strips = if rough { 4 } else { 8 };
+    let laid = if y.fine { shore::paving(y.b, !kind.is_industry()) } else { 0.0 };
     for i in 0..strips {
         for j in 0..strips / 2 {
             let (w, d) = (2.0 * hw / strips as f64, (level + 0.5) / (strips / 2) as f64);
             let (r, f) = (-hw + w * i as f64, -0.5 + d * j as f64);
             let v = 0.95 + 0.1 * hash3a(i, j, 7, 91) as f32;
-            y.part((r, r + w), (-0.13, 0.0), (f, f + d), pave.map(|c| c * v), 0.0);
+            y.part((r, r + w), (-0.13, 0.0), (f, f + d), pave.map(|c| c * v), laid);
         }
     }
     // Kerb along the water, open at the gate
@@ -570,14 +600,25 @@ fn petro(y: &mut Yard<'_, '_>, depth: f64, seed: f64, rnd: &dyn Fn(i32) -> f64) 
     // Tank farm behind its bund
     for (i, (r, f)) in [(64.0, 24.0), (96.0, 24.0), (64.0, 57.0), (96.0, 57.0)].into_iter().enumerate() {
         let h = 11.0 + 3.0 * rnd(i as i32);
+        y.block((r - 11.5, r + 11.5), (f - 11.5, f + 11.5), h);
+        if y.fine {
+            y.at(r, -0.5, f, |b| crate::works::tank(b, (0.0, 0.0), 13.0, h, i, [0.64, 0.64, 0.61]));
+            y.b.add_frustum(r, f, h * 0.8, h * 0.88, 13.05, 13.05, 40, PAINT[i % 4].map(|c| c * 0.6), 0.0, false);
+            continue;
+        }
         let n = if y.rough { 10 } else { 18 };
         y.b.add_frustum(r, f, 0.0, h, 13.0, 13.0, n, WHITE, 0.0, false);
         y.b.add_frustum(r, f, h, h + 1.3, 13.0, 1.0, n, [0.80, 0.82, 0.82], 0.0, true);
         y.b.add_frustum(r, f, h * 0.8, h * 0.88, 13.08, 13.08, n, PAINT[i % 4], 0.0, false);
-        y.block((r - 11.5, r + 11.5), (f - 11.5, f + 11.5), h);
     }
     // Columns, furnace and pipe bridges of the refinery itself
     for (i, (r, f, h, q)) in [(-30.0, 62.0, 44.0, 2.6), (-22.0, 66.0, 36.0, 2.0), (-14.0, 61.0, 52.0, 2.3), (-4.0, 66.0, 30.0, 3.0), (6.0, 62.0, 40.0, 1.9), (-26.0, 100.0, 34.0, 2.6), (-12.0, 104.0, 46.0, 2.0)].into_iter().enumerate() {
+        if y.fine {
+            y.at(r, -0.5, f, |b| crate::works::column(b, (0.0, 0.0), q * 0.9, h));
+            y.part((r - 0.3, r + 0.3), (h - 0.6, h + 0.3), (f - 0.3, f + 0.3), [1.0, 0.14, 0.10], 8.0);
+            y.block((r - q, r + q), (f - q, f + q), h);
+            continue;
+        }
         y.b.add_frustum(r, f, 0.0, h, q, q * 0.86, 10, [0.74, 0.77, 0.79], 0.0, true);
         for k in 1..if y.rough { 3 } else { 5 } {
             let t = h * k as f64 / 5.0;
@@ -590,11 +631,24 @@ fn petro(y: &mut Yard<'_, '_>, depth: f64, seed: f64, rnd: &dyn Fn(i32) -> f64) 
         y.block((r - q, r + q), (f - q, f + q), h);
     }
     y.b.push_light(-16.0, 14.0, 58.0, 1.0);
-    y.wall((14.0, 32.0), (0.0, 13.0), (58.0, 72.0), [0.56, 0.38, 0.28]);
+    if y.fine {
+        crate::works::furnaces(y.b, (14.0, 32.0), (58.0, 72.0));
+        y.block((14.0, 32.0), (58.0, 72.0), 13.0);
+    } else {
+        y.wall((14.0, 32.0), (0.0, 13.0), (58.0, 72.0), [0.56, 0.38, 0.28]);
+    }
     for r in [18.0, 28.0] {
+        if y.fine { break }
         y.b.add_frustum(r, 65.0, 13.0, 31.0, 1.5, 1.1, 8, [0.62, 0.62, 0.60], 0.0, true);
     }
     for f in [82.0, 87.0] {
+        if y.fine {
+            for i in 0..6 {
+                let r = -44.0 + 16.0 * i as f64;
+                y.block((r - 0.3, r + 0.3), (f - 0.3, f + 0.3), 7.0);
+            }
+            continue;
+        }
         for i in 0..6 {
             let r = -44.0 + 16.0 * i as f64;
             y.wall((r - 0.3, r + 0.3), (0.0, 7.0), (f - 0.3, f + 0.3), STEEL);
@@ -602,8 +656,23 @@ fn petro(y: &mut Yard<'_, '_>, depth: f64, seed: f64, rnd: &dyn Fn(i32) -> f64) 
     }
     for (k, c) in [[0.80, 0.82, 0.84], [0.72, 0.60, 0.24], [0.66, 0.26, 0.20], [0.80, 0.82, 0.84]].into_iter().enumerate() {
         let f = 82.4 + 1.3 * k as f64;
+        if y.fine {
+            let r = -8.7 + 1.0 * k as f64;
+            crate::works::tube(y.b, [r, 1.9, 87.0], [r, 1.9, depth + 48.0], 0.28, 12, c.map(|v| v * 0.75), 0.0);
+            crate::works::tube(y.b, [r, 1.9, 87.0], [r, 7.2, 87.0], 0.28, 12, c.map(|v| v * 0.75), 0.0);
+            continue;
+        }
         y.part((-46.0, 46.0), (7.0, 7.7), (f, f + 0.7), c, 0.0);
         y.part((-9.0 + 1.0 * k as f64, -8.4 + 1.0 * k as f64), (1.6, 2.2), (87.0, depth + 48.0), c, 0.0);
+    }
+    if y.fine {
+        let feet: Vec<f64> = (0..6).map(|i| -44.0 + 16.0 * i as f64).collect();
+        crate::works::pipe_bridge(y.b, (-46.0, 46.0), (82.0, 87.0), &feet, 6.4);
+        // Sleepers under the lines that run out to the ship
+        for i in 0..((depth + 48.0 - 90.0) / 6.0) as i32 {
+            let f = 90.0 + 6.0 * i as f64;
+            y.part((-9.4, -5.0), (0.0, 1.6), (f - 0.2, f + 0.2), [0.42, 0.41, 0.385], 0.0);
+        }
     }
     // Jetty, far enough out for a tanker
     y.part((-10.0, -4.0), (-1.2, 0.0), (depth, depth + 52.0), [0.44, 0.45, 0.45], 0.0);

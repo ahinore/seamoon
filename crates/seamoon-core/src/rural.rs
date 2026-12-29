@@ -123,7 +123,13 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn F
         Rural::Ranch => [0.27, 0.38, 0.14],
         Rural::Harbour => [0.52, 0.53, 0.54],
     };
-    sheet(b, hw, hw, tone(soil, 0.92 + 0.16 * rnd(0)), 0.15, ground, 4);
+    let mark = match kind {
+        _ if !fine => 0.0,
+        Rural::Harbour => crate::shore::paving(b, false),
+        Rural::Farmyard | Rural::Wheat | Rural::Vegetables => crate::shore::EARTH,
+        _ => 0.0,
+    };
+    sheet(b, hw, hw, tone(soil, 0.92 + 0.16 * rnd(0)), 0.15, ground, 4, mark);
     match kind {
         Rural::Paddy | Rural::Wheat | Rural::Vegetables => {
             let (step, half, tall, col) = match kind {
@@ -270,7 +276,8 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn F
 }
 
 /// Ground cover that follows the terrain.
-fn sheet(b: &mut LmBuilder<'_>, hr: f64, hf: f64, col: [f32; 3], lift: f64, ground: &dyn Fn(f64, f64) -> f64, n: i32) {
+#[allow(clippy::too_many_arguments)]
+fn sheet(b: &mut LmBuilder<'_>, hr: f64, hf: f64, col: [f32; 3], lift: f64, ground: &dyn Fn(f64, f64) -> f64, n: i32, mark: f32) {
     let at = |i: i32, j: i32| {
         let (r, f) = (hr * (2.0 * i as f64 / n as f64 - 1.0), hf * (2.0 * j as f64 / n as f64 - 1.0));
         (r, ground(r, f) + lift, f)
@@ -279,7 +286,7 @@ fn sheet(b: &mut LmBuilder<'_>, hr: f64, hf: f64, col: [f32; 3], lift: f64, grou
         for i in 0..n {
             let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)].map(|p| b.pt(p.0, p.1, p.2));
             let nrm = up_normal(b, q[0], q[1], q[3]);
-            b.push_quad(q[0], q[1], q[2], q[3], nrm, col, 0.0);
+            b.push_quad(q[0], q[1], q[2], q[3], nrm, col, mark);
         }
     }
 }

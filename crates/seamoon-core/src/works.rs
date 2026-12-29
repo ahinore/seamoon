@@ -724,33 +724,145 @@ pub(crate) fn power_station(b: &mut LmBuilder, seed: f64) {
     b.push_light(0.0, 14.0, -18.0, 0.0);
 }
 
+/// Oil tank of courses of plate, half a metre above `y = 0`; every other one has a floating roof.
+pub(crate) fn tank(b: &mut LmBuilder, c: (f64, f64), r: f64, h: f64, i: usize, col: Rgb) {
+    let (x, z) = c;
+    lathe(b, c, &[(0.4, r + 0.5), (0.7, r + 0.5), (0.72, r)], 40, NONE, CONCRETE, 0.0);
+    // Courses of plate
+    for j in 0..5 {
+        let (y0, y1) = (0.7 + h * j as f64 / 5.0, 0.7 + h * (j + 1) as f64 / 5.0);
+        lathe(b, c, &[(y0, r), (y1 - 0.06, r), (y1 - 0.04, r + 0.03), (y1, r + 0.03)], 40, NONE, mul(col, 0.97 + 0.03 * (j % 2) as f32), 0.0);
+    }
+    let top = 0.7 + h;
+    if i % 2 == 0 {
+        lathe(b, c, &[(top, r + 0.05), (top + 0.12, r + 0.12), (top + 0.9, r * 0.5), (top + 1.2, 0.02)], 40, NONE, col, 0.0);
+        rail_ring(b, c, top + 0.1, r, 32, STEEL);
+        for k in 0..3 { let (s, q) = (k as f64 * 2.1).sin_cos(); lathe(b, (x + q * r * 0.6, z + s * r * 0.6), &[(top + 0.5, 0.22), (top + 1.6, 0.22), (top + 1.65, 0.4), (top + 1.9, 0.02)], 10, NONE, STEEL, 0.0); }
+    } else {
+        // Roof that floats on the oil
+        lathe(b, c, &[(top, r), (top + 0.05, r + 0.25), (top + 0.05, r - 0.1), (top - 2.4, r - 0.1), (top - 2.4, r - 0.8), (top - 2.7, r - 0.9), (top - 2.6, 0.02)], 40, NONE, col, 0.0);
+        rail_ring(b, c, top, r + 0.15, 32, STEEL);
+        b.add_strut([x + r, top, z], [x + r * 0.15, top - 2.4, z], 0.16, SAFETY, 0.0);
+    }
+    lathe(b, c, &[(top - 1.1, r + 0.05), (top - 1.05, r + 0.6), (top - 1.0, r + 0.05)], 40, NONE, STEEL, 0.0);
+    winding(b, c, r + 0.08, (0.7, top), (0.4 + i as f64, 0.4 + i as f64 + (h * 1.15 / r)), SAFETY);
+    tube(b, [x + r * 0.7, 1.3, z], [x + r + 2.0, 1.3, z], 0.28, 10, STEEL, 0.0);
+    tube(b, [x + r + 0.7, 1.3, z - 0.02], [x + r + 0.95, 1.3, z - 0.02], 0.55, 12, RED, 0.0);
+}
+
+/// Column of a refinery with its platforms, down pipe and ladder.
+pub(crate) fn column(b: &mut LmBuilder, c: (f64, f64), r: f64, h: f64) {
+    let (x, z) = c;
+    let skin = [0.62, 0.63, 0.62];
+    lathe(b, c, &[(0.5, r * 1.25), (2.2, r), (h * 0.62, r), (h * 0.65, r * 0.82), (h - r, r * 0.82), (h - r * 0.4, r * 0.66), (h, 0.02)], 22, NONE, skin, 0.0);
+    for j in 1..5 {
+        let y = h * (0.2 * j as f64 + 0.05);
+        let q = if y > h * 0.62 { r * 0.82 } else { r };
+        lathe(b, c, &[(y - 0.12, q), (y - 0.1, q + 0.95), (y, q + 0.95), (y, q)], 18, NONE, STEEL, 0.0);
+        rail_ring(b, c, y, q + 0.9, 12, SAFETY);
+        b.add_box(x + q + 0.75, x + q + 0.95, y + 1.1, y + 1.35, z - 0.1, z + 0.1, LAMP, 1.0);
+    }
+    run(b, &[[x, h - 0.2, z], [x, h + 0.8, z], [x + r + 0.6, h + 0.8, z + 0.6], [x + r + 0.6, 6.6, z + 0.6]], 0.17, 8, skin);
+    for s in [-0.2, 0.2] { b.add_strut([x + s, 1.0, z - r - 0.15], [x + s, h - 1.0, z - r - 0.05], 0.03, SAFETY, 0.0); }
+}
+
+/// Two furnaces side by side between `x` and `z`, each a cased box on legs with a stack.
+pub(crate) fn furnaces(b: &mut LmBuilder, x: (f64, f64), z: (f64, f64)) {
+    let case: Rgb = [0.47, 0.46, 0.43];
+    let w = (x.1 - x.0) * 0.5;
+    let (z0, z1) = (z.0 + 1.6, z.1 - 1.6);
+    b.add_box(x.0, x.1, 0.0, 0.25, z.0, z.1, CONCRETE, 0.0);
+    for i in 0..2 {
+        let (x0, x1) = (x.0 + w * i as f64 + 0.9, x.0 + w * (i + 1) as f64 - 0.9);
+        let c = 0.5 * (x0 + x1);
+        // Legs, floor with its burners
+        for u in [x0 + 0.2, c, x1 - 0.2] { for v in [z0 + 0.2, 0.5 * (z0 + z1), z1 - 0.2] { b.add_box(u - 0.18, u + 0.18, 0.25, 2.6, v - 0.18, v + 0.18, STEEL, 0.0); } }
+        for k in 0..8 {
+            let v = z0 + 0.9 + (z1 - z0 - 1.8) * k as f64 / 7.0;
+            for u in [c - 1.6, c + 1.6] { lathe(b, (u, v), &[(1.7, 0.16), (1.9, 0.30), (2.6, 0.30)], 10, NONE, DARK, 0.0); tube(b, [u, 1.75, v], [c, 1.5, v], 0.05, 6, SAFETY, 0.0); }
+        }
+        tube(b, [c, 1.5, z0 - 1.0], [c, 1.5, z1], 0.16, 10, SAFETY, 0.0);
+        // Casing with its stiffeners, shoulders, the part with the coils
+        b.add_box(x0, x1, 2.6, 8.4, z0, z1, case, 0.0);
+        let n = 9;
+        for k in 0..=n { let v = z0 + (z1 - z0) * k as f64 / n as f64; for s in [x0 - 0.12, x1] { b.add_box(s, s + 0.12, 2.6, 8.4, v - 0.07, v + 0.07, STEEL, 0.0); } }
+        for k in 0..=5 { let u = x0 + (x1 - x0) * k as f64 / 5.0; for s in [z0 - 0.12, z1] { b.add_box(u - 0.07, u + 0.07, 2.6, 8.4, s, s + 0.12, STEEL, 0.0); } }
+        for y in [2.6, 5.4, 8.3] { b.add_box(x0 - 0.14, x1 + 0.14, y, y + 0.16, z0 - 0.14, z1 + 0.14, STEEL, 0.0); }
+        // Peepholes glow
+        for k in 0..5 { let v = z0 + (z1 - z0) * (k as f64 + 0.5) / 5.0; for s in [x0 - 0.06, x1 + 0.02] { b.add_box(s, s + 0.04, 4.0, 4.3, v - 0.13, v + 0.13, [1.0, 0.45, 0.12], 0.85); } }
+        let (a0, a1, d0, d1) = (c - 1.7, c + 1.7, z0 + 1.4, z1 - 1.4);
+        let low = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]];
+        let high = [[a0, d0], [a1, d0], [a1, d1], [a0, d1]];
+        for k in 0..4 {
+            let m = (k + 1) % 4;
+            let q = [b.pt(low[k][0], 8.45, low[k][1]), b.pt(low[m][0], 8.45, low[m][1]), b.pt(high[m][0], 10.0, high[m][1]), b.pt(high[k][0], 10.0, high[k][1])];
+            let o = [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]][k];
+            let out = b.right.scale(o[0]).add(b.fwd.scale(o[1])).add(b.up.scale(0.8)).normalize();
+            sheet(b, q, out, case, 0.0);
+        }
+        b.add_box(a0, a1, 9.95, 13.4, d0, d1, mul(case, 0.92), 0.0);
+        for j in 0..5 { let y = 10.4 + 0.62 * j as f64; for s in [d0, d1] { tube(b, [a0 + 0.3, y, s], [a1 - 0.3, y, s], 0.12, 8, STEEL, 0.0); } }
+        let mid = 0.5 * (d0 + d1);
+        lathe(b, (c, mid), &[(13.4, 1.65), (14.6, 1.05), (31.0, 0.92), (31.0, 1.02), (31.3, 1.02), (31.3, 0.8), (30.0, 0.78)], 20, NONE, mul(case, 0.95), 0.0);
+        for y in [18.0, 23.5, 29.0] { lathe(b, (c, mid), &[(y, 0.95), (y + 0.02, 1.12), (y + 0.16, 1.12), (y + 0.18, 0.95)], 20, NONE, STEEL, 0.0); }
+        // Gallery round the shoulder with a ladder
+        let (g0, g1, h0, h1) = (x0 - 0.9, x1 + 0.9, z0 - 0.9, z1 + 0.9);
+        for (p, q) in [((g0, h0), (g1, h0)), ((g1, h0), (g1, h1)), ((g1, h1), (g0, h1)), ((g0, h1), (g0, h0))] { rail(b, [p.0, 8.4, p.1], [q.0, 8.4, q.1], SAFETY); }
+        for (u0, u1, v0, v1) in [(g0, g1, h0, z0), (g0, g1, z1, h1), (g0, x0, z0, z1), (x1, g1, z0, z1)] { b.add_box(u0, u1, 8.32, 8.4, v0, v1, STEEL, 0.0); }
+        for s in [-0.22, 0.22] { b.add_strut([c + s, 0.25, h0 - 0.05], [c + s, 9.4, h0 - 0.05], 0.03, SAFETY, 0.0); }
+        for j in 0..27 { let y = 0.5 + 0.3 * j as f64; b.add_strut([c - 0.22, y, h0 - 0.05], [c + 0.22, y, h0 - 0.05], 0.02, SAFETY, 0.0); }
+        b.add_box(c - 0.12, c + 0.12, 9.6, 9.8, h0 - 0.05, h0 + 0.12, LAMP, 1.0);
+    }
+}
+
+/// Bridge of pipes along `x`, three levels of them between `x`, its feet at `z`.
+pub(crate) fn pipe_bridge(b: &mut LmBuilder, x: (f64, f64), z: (f64, f64), feet: &[f64], h: f64) {
+    for &u in feet {
+        for w in [z.0, z.1] {
+            b.add_box(u - 0.16, u + 0.16, 0.0, h + 2.2, w - 0.16, w + 0.16, STEEL, 0.0);
+            for s in [-1.0, 1.0] { b.add_box(u + s * 0.15 - 0.03, u + s * 0.15 + 0.03, 0.0, h + 2.2, w - 0.22, w + 0.22, STEEL, 0.0); }
+            lathe(b, (u, w), &[(0.0, 0.55), (0.3, 0.55), (0.32, 0.02)], 8, NONE, CONCRETE, 0.0);
+        }
+        for y in [h, h + 1.9] { b.add_box(u - 0.14, u + 0.14, y - 0.28, y, z.0 - 0.4, z.1 + 0.4, STEEL, 0.0); }
+        b.add_strut([u, 0.4, z.0], [u, h - 0.3, z.1], 0.06, STEEL, 0.0);
+        b.add_strut([u, 0.4, z.1], [u, h - 0.3, z.0], 0.06, STEEL, 0.0);
+    }
+    for w in feet.windows(2) {
+        for (v, s) in [(z.0, 0.0), (z.1, 1.0)] {
+            let m = 0.5 * (w[0] + w[1]);
+            for y in [h - 0.14, h + 1.76] { b.add_strut([w[0], y, v], [w[1], y, v], 0.09, STEEL, 0.0); }
+            let (p, q) = (if s > 0.0 { w[0] } else { w[1] }, if s > 0.0 { w[1] } else { w[0] });
+            b.add_strut([p, h, v], [m, h + 1.7, v], 0.05, STEEL, 0.0);
+            b.add_strut([m, h + 1.7, v], [q, h, v], 0.05, STEEL, 0.0);
+        }
+    }
+    let wide = z.1 - z.0;
+    let cols = [[0.55, 0.56, 0.56], [0.50, 0.42, 0.08], [0.60, 0.60, 0.58], [0.10, 0.25, 0.32], [0.42, 0.12, 0.08]];
+    for (y, n) in [(h, 7), (h + 1.9, 5)] {
+        for k in 0..n {
+            let r = 0.15 + 0.16 * luck(k, n);
+            let v = z.0 + 0.5 + (wide - 1.0) * k as f64 / (n - 1) as f64;
+            tube(b, [x.0, y + r, v], [x.1, y + r, v], r, 10, cols[(k as usize * 3 + n as usize) % 5], 0.0);
+            // Flanges and, now and then, a valve with its wheel
+            for j in 0..((x.1 - x.0) / 12.0) as i32 {
+                let u = x.0 + 6.0 + 12.0 * j as f64 + 3.0 * luck(k, j);
+                tube(b, [u - 0.06, y + r, v], [u + 0.06, y + r, v], r + 0.10, 10, STEEL, 0.0);
+                if luck(k + 9, j) < 0.35 {
+                    tube(b, [u + 0.4, y + r, v], [u + 0.4, y + 2.0 * r + 0.45, v], 0.05, 6, STEEL, 0.0);
+                    lathe(b, (u + 0.4, v), &[(y + 2.0 * r + 0.42, 0.24), (y + 2.0 * r + 0.47, 0.24), (y + 2.0 * r + 0.48, 0.17)], 10, NONE, RED, 0.0);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn refinery(b: &mut LmBuilder) {
     b.add_box(-34.0, 34.0, -4.5, 0.5, -26.0, 26.0, PAVED, 0.0);
     // Tanks in their dykes
     for (i, (x, z, r, h)) in [(-20.0, -12.0, 9.2, 13.0), (-20.0, 11.0, 8.6, 12.0), (2.0, -13.0, 8.4, 12.5), (2.0, 11.5, 7.6, 11.2)].into_iter().enumerate() {
         let c = (x, z);
         let col = if i == 2 { [0.50, 0.53, 0.50] } else { [0.64, 0.64, 0.61] };
-        lathe(b, c, &[(0.4, r + 0.5), (0.7, r + 0.5), (0.72, r)], 40, NONE, CONCRETE, 0.0);
-        // Courses of plate
-        for j in 0..5 {
-            let (y0, y1) = (0.7 + h * j as f64 / 5.0, 0.7 + h * (j + 1) as f64 / 5.0);
-            lathe(b, c, &[(y0, r), (y1 - 0.06, r), (y1 - 0.04, r + 0.03), (y1, r + 0.03)], 40, NONE, mul(col, 0.97 + 0.03 * (j % 2) as f32), 0.0);
-        }
-        let top = 0.7 + h;
-        if i % 2 == 0 {
-            lathe(b, c, &[(top, r + 0.05), (top + 0.12, r + 0.12), (top + 0.9, r * 0.5), (top + 1.2, 0.02)], 40, NONE, col, 0.0);
-            rail_ring(b, c, top + 0.1, r, 32, STEEL);
-            for k in 0..3 { let (s, q) = (k as f64 * 2.1).sin_cos(); lathe(b, (x + q * r * 0.6, z + s * r * 0.6), &[(top + 0.5, 0.22), (top + 1.6, 0.22), (top + 1.65, 0.4), (top + 1.9, 0.02)], 10, NONE, STEEL, 0.0); }
-        } else {
-            // Roof that floats on the oil
-            lathe(b, c, &[(top, r), (top + 0.05, r + 0.25), (top + 0.05, r - 0.1), (top - 2.4, r - 0.1), (top - 2.4, r - 0.8), (top - 2.7, r - 0.9), (top - 2.6, 0.02)], 40, NONE, col, 0.0);
-            rail_ring(b, c, top, r + 0.15, 32, STEEL);
-            b.add_strut([x + r, top, z], [x + r * 0.15, top - 2.4, z], 0.16, SAFETY, 0.0);
-        }
-        lathe(b, c, &[(top - 1.1, r + 0.05), (top - 1.05, r + 0.6), (top - 1.0, r + 0.05)], 40, NONE, STEEL, 0.0);
-        winding(b, c, r + 0.08, (0.7, top), (0.4 + i as f64, 0.4 + i as f64 + (h * 1.15 / r)), SAFETY);
-        tube(b, [x + r * 0.7, 1.3, z], [x + r + 2.0, 1.3, z], 0.28, 10, STEEL, 0.0);
-        tube(b, [x + r + 0.7, 1.3, z - 0.02], [x + r + 0.95, 1.3, z - 0.02], 0.55, 12, RED, 0.0);
+        tank(b, c, r, h, i, col);
     }
     b.add_box(-32.0, 11.6, 0.5, 1.5, -24.2, -23.9, CONCRETE, 0.0);
     b.add_box(-32.0, 11.6, 0.5, 1.5, 23.9, 24.2, CONCRETE, 0.0);
@@ -785,18 +897,7 @@ pub(crate) fn refinery(b: &mut LmBuilder) {
     }
     // Columns with their platforms and down pipes
     for (x, z, r, h) in [(-8.5, 0.0, 1.5, 33.0), (-5.0, 0.2, 1.1, 27.0), (-2.0, -0.1, 0.9, 19.0)] {
-        let c = (x, z);
-        let skin = [0.62, 0.63, 0.62];
-        lathe(b, c, &[(0.5, r * 1.25), (2.2, r), (h * 0.62, r), (h * 0.65, r * 0.82), (h - r, r * 0.82), (h - r * 0.4, r * 0.66), (h, 0.02)], 22, NONE, skin, 0.0);
-        for j in 1..5 {
-            let y = h * (0.2 * j as f64 + 0.05);
-            let q = if y > h * 0.62 { r * 0.82 } else { r };
-            lathe(b, c, &[(y - 0.12, q), (y - 0.1, q + 0.95), (y, q + 0.95), (y, q)], 18, NONE, STEEL, 0.0);
-            rail_ring(b, c, y, q + 0.9, 12, SAFETY);
-            b.add_box(x + q + 0.75, x + q + 0.95, y + 1.1, y + 1.35, z - 0.1, z + 0.1, LAMP, 1.0);
-        }
-        run(b, &[[x, h - 0.2, z], [x, h + 0.8, z], [x + r + 0.6, h + 0.8, z + 0.6], [x + r + 0.6, 6.6, z + 0.6]], 0.17, 8, skin);
-        for s in [-0.2, 0.2] { b.add_strut([x + s, 1.0, z - r - 0.15], [x + s, h - 1.0, z - r - 0.05], 0.03, SAFETY, 0.0); }
+        column(b, (x, z), r, h);
     }
     // Furnace and drums
     b.add_box(9.8, 14.4, 1.8, 8.0, 5.0, 10.0, [0.40, 0.38, 0.35], 0.0);

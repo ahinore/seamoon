@@ -51,49 +51,6 @@ fn skin(b: &mut LmBuilder, us: &[f64], vs: &[f64], at: &dyn Fn(f64, f64) -> [f64
     }
 }
 
-/// Parked nose out to sea.
-pub(crate) fn car(b: &mut LmBuilder, r: f64, f: f64, col: Rgb) {
-    let col = mul(col, 0.62);
-    let estate = luck((r * 7.0) as i32, (f * 3.0) as i32) < 0.4;
-    turned(b, [r, 0.0, f], 0.0, 0.0, |b| {
-        let zs = [-2.15, -2.05, -1.72, -1.32, -0.92, -0.3, 0.35, 0.92, 1.32, 1.72, 2.02, 2.15];
-        let top = |z: f64| if z > 0.8 { 0.95 - 0.16 * ((z - 0.8) / 1.35).powf(1.6) } else { 0.95 - 0.03 * ((0.8 - z) / 2.95).powi(2) };
-        let wide = |z: f64| 0.89 - 0.12 * (z.abs() / 2.15).powi(6);
-        let sill = |z: f64| if (z.abs() - 1.32).abs() < 0.05 { 0.70 } else if (z.abs() - 1.32).abs() < 0.42 { 0.42 } else { 0.26 };
-        for m in [-1.0, 1.0] {
-            let at = |z: f64, v: f64| { let y = sill(z) + (top(z) - sill(z)) * v; [m * wide(z) * (1.0 - 0.07 * (2.0 * v - 1.1).powi(2)), y, z] };
-            skin(b, &zs, &[0.0, 0.4, 0.75, 1.0], &at, &|_, _| [m, 0.1, 0.0], col, 0.0);
-            for z in [-1.32, 1.32] { b.add_box(m * 0.82 - 0.05, m * 0.82 + 0.02, 0.2, 0.72, z - 0.42, z + 0.42, DARK, 0.0); wheel(b, m * 0.77, z, 0.32, 0.11); }
-            b.add_box(m * 0.98 - 0.09, m * 0.98 + 0.09, 0.93, 1.05, 0.62, 0.72, col, 0.0);
-            for z in [-0.92, 0.0, 0.8] { b.add_box(m * 0.882 - 0.006, m * 0.882 + 0.006, 0.42, 0.9, z - 0.008, z + 0.008, DARK, 0.0); }
-        }
-        // Bonnet, boot, front and back
-        skin(b, &zs, &[-1.0, -0.5, 0.0, 0.5, 1.0], &|z, u| [u * wide(z) * 0.944, top(z) + 0.035 * (1.0 - u * u), z], &|_, _| [0.0, 1.0, 0.0], col, 0.0);
-        for (z, s) in [(-2.15, -1.0), (2.15, 1.0)] {
-            skin(b, &[-1.0, 0.0, 1.0], &[0.0, 0.5, 1.0], &|u, v| [u * wide(z) * 0.93, 0.26 + (top(z) - 0.26) * v, z + s * 0.05 * (1.0 - u * u)], &|_, _| [0.0, 0.0, s], col, 0.0);
-            b.add_box(-0.5, 0.5, 0.36, 0.52, z + s * 0.03 - 0.03, z + s * 0.05 + 0.03, DARK, 0.0);
-            for m in [-0.62, 0.62] { b.add_box(m - 0.16, m + 0.16, 0.60, 0.72, z - 0.03, z + 0.03 + s * 0.02, if s > 0.0 { [0.80, 0.82, 0.84] } else { [0.45, 0.03, 0.02] }, 0.0); }
-        }
-        // Cabin: glass all round under a painted roof
-        let back = if estate { -2.0 } else { -1.45 };
-        let ring = |t: f64, u: f64| -> [f64; 3] {
-            let (z0, z1, w) = (back + (if estate { 0.22 } else { 0.62 }) * t, 0.98 - 0.72 * t, 0.83 - 0.20 * t);
-            let y = 0.93 + 0.47 * t;
-            match u as i32 { 0 => [-w, y, z1], 1 => [w, y, z1], 2 => [w, y, z0], 3 => [-w, y, z0], _ => [-w, y, z1] }
-        };
-        for k in 0..4 {
-            let k = k as f64;
-            let o = [[0.0, 0.3, 1.0], [1.0, 0.2, 0.0], [0.0, 0.3, -1.0], [-1.0, 0.2, 0.0]][k as usize];
-            skin(b, &[k, k + 1.0], &[0.0, 1.0], &|u, t| ring(t, u), &|_, _| o, [0.055, 0.075, 0.09], 0.0);
-            let (p, q) = (ring(0.0, k), ring(1.0, k));
-            b.add_strut(p, q, 0.035, col, 0.0);
-        }
-        let (p, q) = (ring(1.0, 0.0), ring(1.0, 2.0));
-        skin(b, &[p[2], 0.5 * (p[2] + q[2]), q[2]], &[-1.0, -0.5, 0.0, 0.5, 1.0], &|z, u| [u * 0.66, 1.40 + 0.06 * (1.0 - u * u), z], &|_, _| [0.0, 1.0, 0.0], col, 0.0);
-        for m in [-0.82, 0.82] { b.add_strut([m, 0.94, -0.15], [m * 0.76, 1.40, -0.15], 0.03, DARK, 0.0); }
-    });
-}
-
 /// Box lorry or tanker, nose out to sea.
 pub(crate) fn lorry(b: &mut LmBuilder, r: f64, f: f64, col: Rgb, tank: bool) {
     let col = mul(col, 0.62);
@@ -562,7 +519,7 @@ pub(crate) fn aquarium(b: &mut LmBuilder, c: (f64, f64)) {
 /// Pool of the sea lions with a stand on the side of the land.
 pub(crate) fn show_pool(b: &mut LmBuilder, c: (f64, f64)) {
     lathe(b, c, &[(0.0, 9.2), (1.3, 9.0), (1.35, 9.15), (1.5, 9.15), (1.5, 8.5), (1.22, 8.5), (1.21, 0.02)], 48, NONE, WHITE, 0.0);
-    lathe(b, c, &[(1.30, 8.5), (1.32, 0.02)], 48, NONE, [0.035, 0.25, 0.32], 0.08);
+    lathe(b, c, &[(1.30, 8.5), (1.32, 0.02)], 48, NONE, [0.035, 0.25, 0.32], WATER);
     lathe(b, (c.0, c.1 + 6.4), &[(1.2, 2.6), (1.9, 2.6), (1.92, 0.02)], 24, NONE, [0.44, 0.43, 0.40], 0.0);
     for s in [-1.0, 1.0] { b.add_strut([c.0 + s * 7.0, 0.0, c.1 + 7.6], [c.0 + s * 6.0, 7.5, c.1 + 7.0], 0.10, STEEL, 0.0); }
     b.add_strut([c.0 - 6.0, 7.5, c.1 + 7.0], [c.0 + 6.0, 7.5, c.1 + 7.0], 0.08, STEEL, 0.0);
@@ -691,6 +648,21 @@ pub(crate) fn lounger(b: &mut LmBuilder, r: f64, f: f64, y: f64, towel: Rgb) {
 }
 
 /// Swimming pool with a tiled edge, steps and a ladder.
+/// Mark of paving that lies along the axes of `b`: slabs of concrete or, where people stroll, pavers.
+/// The fraction holds the angle to the directions the shader knows.
+pub(crate) fn paving(b: &LmBuilder, strolled: bool) -> f32 {
+    let up = b.up.normalize();
+    let a = if up.y.abs() < 0.92 { DVec3::new(0.0, 1.0, 0.0) } else { DVec3::new(1.0, 0.0, 0.0) };
+    let e = a.cross(up).normalize();
+    let turn = b.right.dot(up.cross(e)).atan2(b.right.dot(e)).rem_euclid(std::f64::consts::FRAC_PI_2) / std::f64::consts::FRAC_PI_2;
+    (if strolled { 0.008 } else { 0.002 } + 0.004 * turn) as f32
+}
+
+/// Mark of trodden earth.
+pub(crate) const EARTH: f32 = 0.014;
+/// Mark of clear water over tiles.
+const WATER: f32 = 0.047;
+
 pub(crate) fn pool(b: &mut LmBuilder, r: (f64, f64), f: (f64, f64)) {
     b.add_box(r.0 - 2.4, r.1 + 2.4, 0.0, 0.05, f.0 - 1.6, f.1 + 1.6, [0.40, 0.29, 0.19], BOARDS);
     for (x0, x1, z0, z1) in [(r.0 - 0.45, r.1 + 0.45, f.0 - 0.45, f.0), (r.0 - 0.45, r.1 + 0.45, f.1, f.1 + 0.45), (r.0 - 0.45, r.0, f.0, f.1), (r.1, r.1 + 0.45, f.0, f.1)] { b.add_box(x0, x1, 0.0, 0.22, z0, z1, [0.66, 0.65, 0.60], 0.0); }
@@ -698,9 +670,8 @@ pub(crate) fn pool(b: &mut LmBuilder, r: (f64, f64), f: (f64, f64)) {
     for i in 0..n {
         let (x0, x1) = (r.0 + (r.1 - r.0) * i as f64 / n as f64, r.0 + (r.1 - r.0) * (i + 1) as f64 / n as f64);
         let t = i as f32 / (n - 1) as f32;
-        b.add_box(x0, x1, 0.0, 0.14, f.0, f.1, [0.10 - 0.07 * t, 0.42 - 0.12 * t, 0.48 - 0.08 * t], 0.10);
+        b.add_box(x0, x1, 0.0, 0.14, f.0, f.1, [0.10 - 0.07 * t, 0.42 - 0.12 * t, 0.48 - 0.08 * t], WATER);
     }
-    for i in 1..4 { let z = f.0 + (f.1 - f.0) * i as f64 / 4.0; b.add_box(r.0 + 0.5, r.1 - 0.5, 0.14, 0.145, z - 0.06, z + 0.06, [0.06, 0.24, 0.36], 0.08); }
     for z in [-0.3, 0.3] { let m = 0.5 * (f.0 + f.1) + z; for (p, q) in [([r.1 - 0.15, 0.1, m], [r.1 - 0.15, 0.95, m]), ([r.1 - 0.15, 0.95, m], [r.1 + 0.4, 0.95, m]), ([r.1 + 0.4, 0.95, m], [r.1 + 0.4, 0.2, m])] { tube(b, p, q, 0.025, 6, [0.62, 0.63, 0.64], 0.0); } }
 }
 

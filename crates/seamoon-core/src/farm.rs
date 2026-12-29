@@ -401,7 +401,7 @@ pub(crate) fn harbour(b: &mut LmBuilder, hall: (f64, f64, f64, f64, f64), hw: f6
     let q = -hw;
     b.add_box(-hw, hw, sea - 4.0, sea + 1.1, q - 2.4, q + 1.5, [0.36, 0.355, 0.33], ASHLAR);
     b.add_box(-hw - 0.05, hw + 0.05, sea + 1.0, sea + 1.25, q - 2.5, q - 1.7, [0.48, 0.47, 0.44], 0.0);
-    b.add_box(-hw, hw, sea + 1.0, sea + 1.24, q - 1.7, q + 1.5, [0.40, 0.395, 0.375], 0.0);
+    b.add_box(-hw, hw, sea + 1.0, sea + 1.24, q - 1.7, q + 1.5, [0.40, 0.395, 0.375], crate::shore::paving(b, false));
     for i in 0..8 {
         let x = -hw + 2.0 + (2.0 * hw - 4.0) * i as f64 / 7.0;
         if x.abs() < 2.6 { continue }

@@ -3066,8 +3066,15 @@ impl TownLife {
         }
         // On the quays: some work there round the clock, others are on holiday
         for site in &self.sheet.sites {
-            if !near(&[site.x, site.z, crate::seaside::DECK_M], ped_d + 260.0) {
+            if !near(&[site.x, site.z, crate::seaside::DECK_M], car_d + 100.0) {
                 continue;
+            }
+            if !mobile && !crate::room_shapes::is_plain() {
+                for (p, col) in site.parked() {
+                    if near(&p, car_d) {
+                        put(ActorKind::Sedan, p, site.out, 0.0, 1.0, 0.0, col, 0.0, 0.0);
+                    }
+                }
             }
             let crowd = if mobile { site.kind.crowd() / 2 } else { site.kind.crowd() };
             for k in 0..crowd {

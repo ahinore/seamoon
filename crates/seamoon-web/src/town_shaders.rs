@@ -630,7 +630,53 @@ pub const PROP_GLSL: &str = r#"
       if (side > 0.6) albedo *= 1.0 - 0.22 * smoothstep(0.55, 0.85, run);
       else if (dot(N, upP) > 0.6) albedo = mix(albedo, vec3(0.22, 0.205, 0.18), 0.16 + 0.16 * big.x);
       vec2 pv = max(fwidth(vec2(dot(vWorld, t), dot(vWorld, b))), vec2(1e-4)), slope = vec2(0.0);
-      if (emisFlag > 0.015 && camP < 260.0) {
+      if (emisFlag > 0.013 && emisFlag < 0.015) {
+        // Trodden earth: clods, pebbles, damp hollows, straw
+        vec3 lie = tNoise(uv * 0.23 + 5.0), clod = tNoise(uv * 7.0), grit = tNoise(uv * 19.0);
+        vec2 cell = floor(uv * 9.0), o = fract(uv * 9.0) - 0.5 - 0.5 * (vec2(tHash(cell), tHash(cell + 3.0)) - 0.5);
+        float size = 0.10 + 0.22 * tHash(cell + 6.0), stone = step(0.80, tHash(cell + 11.0)) * smoothstep(size, size * 0.75, length(o * vec2(1.0, 1.3))) * fine;
+        float turn = 6.28 * tHash(cell + 17.0);
+        vec2 l = vec2(o.x * cos(turn) + o.y * sin(turn), o.y * cos(turn) - o.x * sin(turn));
+        float straw = step(0.72, tHash(cell + 29.0)) * step(abs(l.y), 0.035) * step(abs(l.x), 0.42) * fine * smoothstep(0.45, 0.6, lie.x);
+        albedo *= (0.62 + 0.30 * lie.x + 0.22 * mid.x) * (1.0 + 0.40 * (clod.x - 0.5) * fine + 0.35 * (grit.x - 0.5) * fine);
+        albedo = mix(albedo, vec3(0.30, 0.28, 0.25) * (0.7 + 0.6 * tHash(cell + 41.0)), stone);
+        albedo = mix(albedo, vec3(0.52, 0.42, 0.20), straw * 0.8);
+        slope = -(clod.yz * 0.35 + grit.yz * 0.25) + stone * o / size * 1.2;
+        pRough = 0.85;
+      } else if (emisFlag > 0.001 && emisFlag < 0.013 && dot(N, upP) > 0.6) {
+        // Paving of quays, along their own axes
+        bool strolled = emisFlag > 0.007;
+        float turn = (emisFlag - (strolled ? 0.008 : 0.002)) * 392.699, ct = cos(turn), st = sin(turn);
+        vec2 r2 = vec2(dot(dp, e), dot(dp, cross(upP, e))), at = vec2(r2.x * ct + r2.y * st, r2.y * ct - r2.x * st);
+        vec2 pq = max(fwidth(vec2(dot(vWorld, e) * ct + dot(vWorld, cross(upP, e)) * st, dot(vWorld, cross(upP, e)) * ct - dot(vWorld, e) * st)), vec2(1e-4)), s2 = vec2(0.0);
+        vec3 worn = tNoise(at * 0.09 + 3.0), patch_ = tNoise(at * 0.7 + 11.0);
+        if (strolled) {
+          // Pavers in running bond between bands of darker stone
+          vec4 k = laid(at, vec2(0.60, 0.30), 0.007, 0.5, 0.008, pq, s2);
+          vec4 w = laid(at, vec2(6.0, 6.0), 0.62, 0.0, 0.01, pq, slope);
+          vec4 k2 = laid(at, vec2(0.31, 0.31), 0.007, 0.0, 0.008, pq, slope);
+          vec3 plain_ = albedo * (0.66 + 0.30 * k.y) * mix(vec3(1.0), vec3(1.05, 0.96, 0.87), k.w);
+          plain_ = mix(plain_ * 0.45, plain_, k.x);
+          vec3 band = albedo * vec3(0.50, 0.47, 0.45) * (0.85 + 0.3 * k2.y);
+          band = mix(band * 0.5, band, k2.x);
+          albedo = mix(band, plain_, w.x) * (0.84 + 0.24 * worn.x);
+          slope = mix(slope, s2, w.x);
+        } else {
+          // Concrete cast in bays of five metres, with tar in the joints, stains and the tracks of tyres
+          vec4 k = laid(at, vec2(5.0, 5.0), 0.035, 0.0, 0.02, pq, slope);
+          float track = smoothstep(0.62, 0.86, tNoise(vec2(at.x * 1.9, at.y * 0.045)).x) * smoothstep(0.35, 0.65, worn.x);
+          float across = smoothstep(0.68, 0.90, tNoise(vec2(at.x * 0.05 + 40.0, at.y * 1.7)).x) * smoothstep(0.65, 0.35, worn.x);
+          vec2 cell = floor(at / 3.7), o = at - (cell + 0.25 + 0.5 * vec2(tHash(cell), tHash(cell + 9.0))) * 3.7;
+          float oil = step(0.78, tHash(cell + 21.0)) * smoothstep(1.0, 0.15, length(o) / (0.28 + 0.75 * tHash(cell + 5.0)) + 0.8 * (patch_.x - 0.5));
+          float vein = abs(tNoise(at * 0.33 + 0.35 * patch_.yz + 60.0).x - 0.5), crack = (1.0 - smoothstep(0.004, 0.011, vein)) * smoothstep(0.55, 0.70, worn.x) * fine;
+          albedo *= (0.76 + 0.20 * k.y) * (0.74 + 0.32 * worn.x + 0.16 * patch_.x) * (1.0 - 0.30 * max(track, across));
+          albedo = mix(albedo, albedo * vec3(0.34, 0.32, 0.31), 0.75 * oil);
+          albedo = mix(vec3(0.050, 0.048, 0.046), albedo, k.x * (1.0 - 0.6 * crack));
+          albedo *= 0.90 + 0.22 * (tiny.x - 0.5) * fine + 0.08;
+        }
+        t = e * ct + cross(upP, e) * st; b = cross(upP, t);
+      }
+      if (emisFlag > 0.015 && emisFlag < 0.044 && camP < 260.0) {
         // Built of something: bricks, blocks of stone, boards
         vec2 at = dot(b, upP) < 0.0 ? -uv : uv;
         bool brick = emisFlag < 0.025, block = emisFlag < 0.035;
@@ -645,6 +691,21 @@ pub const PROP_GLSL: &str = r#"
       albedo = mix(albedo, mix(albedo * 0.80, vec3(0.20, 0.13, 0.09), 0.75 * tinted), chip * 0.55 * fine);
       face = normalize(N - (t * mid.y + b * mid.z) * 0.010 - (t * tiny.y + b * tiny.z) * 0.012 * fine + (t * slope.x + b * slope.y) * 0.45 * fine);
       pRough = 0.48;
+    }
+    if (emisFlag > 0.044 && emisFlag < 0.05 && dot(N, upP) > 0.6) {
+      // Water over tiles: the net of light on the floor, ripples on top
+      float time = uPlanetUpTime.w;
+      vec3 w1 = tNoise(uv * 1.3 + time * vec2(0.35, 0.22)), w2 = tNoise(uv * 3.1 - time * vec2(0.30, 0.47));
+      vec2 tilt = (w1.yz * 0.030 + w2.yz * 0.022) * (1.0 - smoothstep(20.0, 160.0, camP));
+      vec3 sink = refract(-V, normalize(N - t * tilt.x - b * tilt.y), 0.75);
+      vec2 floor_ = uv + vec2(dot(sink, t), dot(sink, b)) * 1.35 / max(-dot(sink, N), 0.3), s2 = vec2(0.0);
+      vec2 pf = max(fwidth(vec2(dot(vWorld, t), dot(vWorld, b))), vec2(1e-4)) * 1.4;
+      vec4 k = laid(floor_, vec2(0.24, 0.24), 0.012, 0.0, 0.004, pf, s2);
+      float n1 = tNoise(floor_ * 1.9 + time * vec2(0.23, 0.31)).x, n2 = tNoise(floor_ * 2.3 - time * vec2(0.33, 0.19) + 7.0).x;
+      float net = pow(1.0 - abs(n1 - n2), 9.0) * (1.0 - smoothstep(30.0, 120.0, camP));
+      albedo = baseCol * (0.90 + 0.16 * k.y) * mix(0.80, 1.0, k.x) + baseCol * net * 0.75;
+      face = normalize(N - t * tilt.x * 2.0 - b * tilt.y * 2.0);
+      pRough = 0.05; pShine = 0.03;
     }
     // Panes: blue and flat in the plain look
     float pane = step(baseCol.r * 1.5, baseCol.b) * step(baseCol.g, baseCol.b) * step(lum, 0.42) * step(0.6, side);
