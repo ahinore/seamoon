@@ -93,25 +93,71 @@ fn vine(b: &mut LmBuilder, p: &[P], rad: impl Fn(usize) -> f64, n: usize, look: 
     let last = v.len() - 1;
     let way = |i: usize| v[(i + 1).min(last)].sub(v[i.saturating_sub(1)]).normalize();
     let mut u = if way(0).y.abs() < 0.9 { DVec3::Y } else { DVec3::X }.cross(way(0)).normalize();
-    let mut before: Option<Vec<P>> = None;
+    // One smooth skin; a ring is there twice where the colour changes
+    let mut before: Option<(u32, Rgb)> = None;
     for i in 0..=last {
         // The frame is carried along, so nothing twists
         let d = way(i);
         u = u.sub(d.scale(u.dot(d))).normalize();
         let w = d.cross(u);
-        let ring: Vec<P> = (0..n).map(|k| {
-            let a = k as f64 * TAU / n as f64;
-            let o = v[i].add(u.scale(rad(i) * a.cos())).add(w.scale(rad(i) * a.sin()));
-            [o.x, o.y, o.z]
-        }).collect();
-        if let Some(old) = &before {
-            let mid = v[i].add(v[i - 1]).scale(0.5);
+        let ring = |b: &mut LmBuilder, col: Rgb| {
+            let base = (b.verts.len() / 10) as u32;
+            // Thinner ahead: the skin leans that way
+            let lean = d.scale((rad(i.saturating_sub(1)) - rad((i + 1).min(last))) / v[(i + 1).min(last)].dist(v[i.saturating_sub(1)]).max(1e-6));
             for k in 0..n {
-                face(b, [old[k], old[(k + 1) % n], ring[(k + 1) % n], ring[k]], [mid.x, mid.y, mid.z], look(i - 1), m, false);
+                let (s, c) = (k as f64 * TAU / n as f64).sin_cos();
+                let o = u.scale(c).add(w.scale(s));
+                let (p, o) = (v[i].add(o.scale(rad(i))), o.add(lean));
+                let p = b.pt(p.x, p.y, p.z);
+                let o = b.right.scale(o.x).add(b.up.scale(o.y)).add(b.fwd.scale(o.z)).normalize();
+                b.verts.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, o.x as f32, o.y as f32, o.z as f32, col[0], col[1], col[2], m]);
             }
+            base
+        };
+        if let Some((old, col)) = before {
+            let new = ring(b, col);
+            for k in 0..n as u32 {
+                let q = (k + 1) % n as u32;
+                crate::moon_shapes::push_facing(b, [old + k, old + q, new + q]);
+                crate::moon_shapes::push_facing(b, [old + k, new + q, new + k]);
+            }
+            before = Some((new, col));
         }
-        before = Some(ring);
+        if i < last && before.is_none_or(|q| q.1 != look(i)) {
+            let col = look(i);
+            before = Some((ring(b, col), col));
+        }
     }
+}
+
+fn lathe_at(b: &mut LmBuilder, p: P, line: &[(f64, f64)], n: usize, col: Rgb, m: f32) {
+    crate::works::turned(b, p, 0.0, 0.0, |b| lathe(b, (0.0, 0.0), line, n, NONE, col, m));
+}
+
+/// Home at the end of a branch: a garden with a round hut and a tree under a ball of glass, `s` across half of it.
+fn pod(b: &mut LmBuilder, p: P, s: f64, tip: Rgb, light: Rgb, luck: [f64; 3]) {
+    crate::works::turned(b, p, luck[0] * TAU, 0.0, |b| {
+        let c = s * 0.62;
+        let ball = |from: f64, to: f64, k: usize| -> Vec<(f64, f64)> { (0..=k).map(|i| { let a = PI * lerp(from, to, i as f64 / k as f64); (c - s * a.cos(), (s * a.sin()).max(0.04)) }).collect() };
+        lathe(b, (0.0, 0.0), &ball(0.0, 0.36, 4), 14, NONE, tip, mat::PAINT);
+        lathe(b, (0.0, 0.0), &ball(0.36, 1.0, 6), 14, NONE, [0.70, 0.90, 0.95], mat::GLASS_PLAIN);
+        // Rim and floor
+        let (y, q) = (c - s * (PI * 0.36).cos(), s * (PI * 0.36).sin());
+        lathe(b, (0.0, 0.0), &[(y - 0.5, q), (y - 0.4, q + 0.55), (y + 0.3, q + 0.55), (y + 0.4, q)], 14, NONE, CREAM, mat::PAINT);
+        lathe(b, (0.0, 0.0), &[(y, q * 0.98), (y + 0.02, 0.05)], 14, NONE, [0.12, 0.27, 0.08], mat::ROCK);
+        for i in 0..3 {
+            // Ribs of the glass
+            let a = i as f64 / 3.0 * PI;
+            let at = |e: f64, side: f64| [side * s * e.sin() * a.sin(), c - s * e.cos(), side * s * e.sin() * a.cos()];
+            for side in [-1.0, 1.0] { for k in 0..4 { let e = |k: usize| PI * lerp(0.36, 1.0, k as f64 / 4.0); b.add_strut(at(e(k), side), at(e(k + 1), side), 0.10, CREAM, mat::PAINT); } }
+        }
+        let (r, h) = (s * (0.26 + 0.08 * luck[1]), s * 0.34);
+        lathe(b, (-s * 0.28, 0.0), &[(y, r), (y + h * 0.35, r)], 10, NONE, CREAM, mat::PAINT);
+        lathe(b, (-s * 0.28, 0.0), &[(y + h * 0.35, r * 0.97), (y + h * 0.8, r * 0.97)], 10, NONE, light, mat::GLOW);
+        lathe(b, (-s * 0.28, 0.0), &[(y + h * 0.8, r), (y + h, r * 1.25), (y + h * 1.7, 0.05)], 10, NONE, if luck[2] < 0.5 { VERMILION } else { SLATE }, mat::PAINT);
+        let t = s * (0.55 + 0.25 * luck[2]);
+        lathe(b, (s * 0.34, s * 0.12), &[(y, t * 0.05), (y + t * 0.3, t * 0.04), (y + t * 0.32, t * 0.22), (y + t * 0.6, t * 0.30), (y + t, 0.05)], 8, NONE, [0.09, 0.24, 0.07], mat::ROCK);
+    });
 }
 
 /// Round limb from `p` to `q` with `n` sides.
@@ -799,12 +845,18 @@ impl Structure {
             // Where a moon jelly carries its four leaves
             let a = (i as f64 + 0.5) * TAU / 4.0;
             let c = [rad * 0.27 * a.sin(), y0 + h * 0.66, rad * 0.27 * a.cos()];
-            for k in 0..14 {
-                let p = |k: usize| {
-                    let t = a + (k as f64 / 14.0 - 0.5) * TAU * 0.86;
+            let ring = |n: f64| {
+                move |k: usize| {
+                    let t = a + (k as f64 / n - 0.5) * TAU * 0.86;
                     [c[0] + rad * 0.17 * t.sin(), c[1], c[2] + rad * 0.17 * t.cos()]
-                };
-                limb(&mut b, p(k), p(k + 1), 7.0, 7.0, 5, glass.map(|c| 0.3 + 0.7 * c), mat::GLOW);
+                }
+            };
+            let glow = glass.map(|c| 0.3 + 0.7 * c);
+            if crate::habitat_shapes::plain() {
+                for k in 0..14 { limb(&mut b, ring(14.0)(k), ring(14.0)(k + 1), 7.0, 7.0, 5, glow, mat::GLOW); }
+            } else {
+                let line: Vec<P> = (0..=32).map(ring(32.0)).collect();
+                vine(&mut b, &line, |k| 7.5 * (1.0 - ((k as f64 / 16.0 - 1.0).abs()).powi(6)).max(0.02).sqrt(), 12, |_| glow, mat::GLOW);
             }
             // Arms down to the quay
             {
@@ -1147,8 +1199,9 @@ impl Structure {
             } else {
                 // Bent smoothly, a knot where the branches part
                 let bow = |t: f64| -> P { std::array::from_fn(|c| (1.0 - t) * (1.0 - t) * line[0][c] + 2.0 * t * (1.0 - t) * (2.0 * line[1][c] - 0.5 * (line[0][c] + line[2][c])) + t * t * line[2][c]) };
-                let curve: Vec<P> = (0..=6).map(|i| bow(i as f64 / 6.0)).collect();
-                vine(&mut b, &curve, |i| { let t = i as f64 / 6.0; k.rad * lerp(1.0, 0.74, t) * (1.0 + 0.16 * (2.0 * t - 1.0).powi(4)) }, 10, |_| col, mat::PAINT);
+                let cuts = if k.depth < 3 { 6 } else { 4 };
+                let curve: Vec<P> = (0..=cuts).map(|i| bow(i as f64 / cuts as f64)).collect();
+                vine(&mut b, &curve, |i| { let t = i as f64 / cuts as f64; k.rad * lerp(1.0, 0.74, t) * (1.0 + 0.16 * (2.0 * t - 1.0).powi(4)) }, 10, |_| col, mat::PAINT);
             }
             if in_fairway(p) && p[2].abs() > l {
                 continue;
@@ -1156,10 +1209,19 @@ impl Structure {
             if k.depth == 4 || k.depth > 1 && q(9) < 0.12 {
                 // A bubble with a lit room in it
                 let s = 9.0 + 9.0 * q(10);
+                if !crate::habitat_shapes::plain() {
+                    pod(&mut b, p, s, tip, if q(11) < 0.7 { WARM } else { self.neon }, [q(14), q(15), q(16)]);
+                    continue;
+                }
                 let line: Vec<_> = (0..=4).map(|i| { let a = i as f64 / 4.0 * PI; (s * a.sin(), s * 0.6 - s * a.cos()) }).collect();
                 turned(&mut b, p, &line, 6, false, |i, _| Some(if i == 0 { (tip, mat::PAINT) } else { ([0.70, 0.90, 0.95], mat::GLASS_PLAIN) }));
                 b.add_box(p[0] - s * 0.35, p[0] + s * 0.35, p[1], p[1] + s * 0.7, p[2] - s * 0.35, p[2] + s * 0.35, if q(11) < 0.7 { WARM } else { self.neon }, mat::GLOW);
                 continue;
+            }
+            if !crate::habitat_shapes::plain() {
+                // The knot they part from
+                let s = k.rad * 0.92;
+                lathe_at(&mut b, p, &[(-s, 0.05), (-s * 0.7, s * 0.71), (0.0, s), (s * 0.7, s * 0.71), (s, 0.05)], 12, col, mat::PAINT);
             }
             for c in 0..2 + (q(12) < 0.25) as i32 {
                 let a = q(13) * TAU + c as f64 * TAU * 0.5;
