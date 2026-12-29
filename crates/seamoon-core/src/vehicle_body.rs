@@ -154,6 +154,20 @@ fn arch_lip(b: &mut VoxelActorBuilder, skin: &dyn Fn(f32, f32) -> V3, (wz, hub, 
     sheet(b, &f, &steps(0.0, std::f32::consts::PI, 18), &steps(0.0, 4.0, 4), [m, 0.0, 0.0], (look.0, look.1, 0.0), &all);
 }
 
+/// A lens in a bright cup on the surface `f`; `r` is its radius in the two measures of the surface.
+fn lens(b: &mut VoxelActorBuilder, f: &dyn Fn(f32, f32) -> V3, (u, v): (f32, f32), r: (f32, f32), dz: f32, (col, flag): (V3, f32)) {
+    let rim = [0.42 * col[0] + 0.2, 0.42 * col[1] + 0.2, 0.42 * col[2] + 0.22];
+    let m = dz.signum();
+    for (k, col, flag, d) in [(1.0f32, rim, 0.0, 0.0f32), (0.80, [0.20, 0.21, 0.23], 0.0, 0.002), (0.62, col, flag, 0.005)] {
+        let ring: Vec<V3> = (0..16).map(|i| {
+            let (y, x) = (i as f32 / 16.0 * std::f32::consts::TAU).sin_cos();
+            let p = f(u + x * r.0 * k, v + y * r.1 * k);
+            [p[0], p[1], p[2] + dz + m * d]
+        }).collect();
+        plate(b, &ring, [0.0, 0.0, m], col, flag);
+    }
+}
+
 /// Mirror on a door: a smooth shell, and the glass towards the driver.
 fn mirror(b: &mut VoxelActorBuilder, c: V3, half: V3, flag: f32) {
     let round = |a: f32| { let (s, k) = a.sin_cos(); (k.signum() * k.abs().powf(0.6), s.signum() * s.abs().powf(0.6)) };
@@ -287,15 +301,7 @@ pub(crate) fn sedan() -> Mesh {
                 sheet(&mut b, &nose, &u(0.57, 0.985, 5), &[lo + 0.02, 0.5 * (lo + hi), hi - 0.02], out, (GLASS, 0.0, 0.008), &all);
                 sheet(&mut b, &nose, &u(0.58, 0.985, 6), &[lo + 0.028, lo + 0.050], out, (HEAD, 1.0, 0.012), &all);
                 for (c, r) in [(0.665f32, 0.047f32), (0.835, 0.043)] {
-                    let v0 = 0.5 * (lo + hi) + 0.022;
-                    for (k, col, flag, d) in [(1.0f32, [0.62, 0.63, 0.65], 0.0, 0.011f32), (0.80, [0.20, 0.21, 0.23], 0.0, 0.013), (0.62, HEAD, 1.0, 0.016)] {
-                        let rim: Vec<V3> = (0..16).map(|i| {
-                            let (y, x) = (i as f32 / 16.0 * std::f32::consts::TAU).sin_cos();
-                            let p = nose(s * c + x * r * k / 0.70, v0 + y * r * k / 0.565);
-                            [p[0], p[1], p[2] + d]
-                        }).collect();
-                        plate(&mut b, &rim, out, col, flag);
-                    }
+                    lens(&mut b, &nose, (s * c, 0.5 * (lo + hi) + 0.022), (r / 0.70, r / 0.565), 0.011, (HEAD, 1.0));
                 }
             } else {
                 sheet(&mut b, &nose, &u(0.58, 0.985, 4), &[lo + 0.02, hi - 0.02], out, (TAIL, 2.0, 0.010), &all);
@@ -603,9 +609,9 @@ pub(crate) fn bus() -> Mesh {
         b.add_box(p, q, 1.18, 2.64, 4.56, 4.60, lining, 0.0);
         // Mirrors on arms
         let (p, q) = x(1.05, 1.36);
-        b.add_box(p, q, 2.46, 2.50, 4.66, 4.70, BLACK, 0.0);
-        let (p, q) = x(1.26, 1.44);
-        b.add_box(p, q, 2.02, 2.46, 4.64, 4.74, BLACK, 0.0);
+        b.add_box(p, q, 2.47, 2.50, 4.67, 4.70, BLACK, 0.0);
+        mirror(&mut b, [m * 1.35, 2.27, 4.64], [0.105, 0.20, 0.09], 0.0);
+        mirror(&mut b, [m * 1.35, 1.96, 4.64], [0.095, 0.09, 0.08], 0.0);
     }
     // Sliding door: two tall leaves of glass
     b.add_box(1.10, 1.18, 0.40, 0.62, d0, d1, PAINT, -11.0);
@@ -663,12 +669,19 @@ pub(crate) fn bus() -> Mesh {
             let u = |a: f32, c: f32| if s > 0.0 { steps(a, c, 3) } else { steps(-c, -a, 3) };
             if m > 0.0 {
                 sheet(&mut b, &face, &u(0.52, 0.97), &[0.62, 0.88], out, (BLACK, 0.0, 0.008), &all);
-                sheet(&mut b, &face, &u(0.56, 0.72), &[0.67, 0.83], out, (HEAD, 1.0, 0.014), &all);
-                sheet(&mut b, &face, &u(0.77, 0.93), &[0.67, 0.83], out, (HEAD, 1.0, 0.014), &all);
+                sheet(&mut b, &face, &u(0.535, 0.955), &[0.635, 0.75, 0.865], out, (GLASS, 0.0, 0.012), &all);
+                lens(&mut b, &face, (s * 0.625, 0.765), (0.062, 0.072), 0.016, (HEAD, 1.0));
+                lens(&mut b, &face, (s * 0.765, 0.765), (0.062, 0.072), 0.016, (HEAD, 1.0));
+                lens(&mut b, &face, (s * 0.890, 0.765), (0.045, 0.052), 0.016, ([1.0, 0.50, 0.08], 0.0));
+                sheet(&mut b, &face, &u(0.55, 0.94), &[0.650, 0.668], out, (HEAD, 1.0, 0.016), &all);
+                // Marks of the outline at the top
+                sheet(&mut b, &face, &u(0.80, 0.88), &[2.80, 2.835], out, (WARM, 1.0, 0.018), &all);
             } else {
                 sheet(&mut b, &face, &u(0.80, 0.95), &[0.66, 1.16], out, (BLACK, 0.0, 0.008), &all);
-                sheet(&mut b, &face, &u(0.82, 0.93), &[0.72, 0.90], out, (TAIL, 2.0, 0.014), &all);
-                sheet(&mut b, &face, &u(0.82, 0.93), &[0.94, 1.10], out, (TAIL, 2.0, 0.014), &all);
+                for (y, look) in [(0.735f32, ([0.78, 0.78, 0.76], 0.0)), (0.85, ([1.0, 0.50, 0.08], 0.0)), (0.965, (TAIL, 2.0)), (1.08, (TAIL, 2.0))] {
+                    lens(&mut b, &face, (s * 0.875, y), (0.050, 0.054), -0.012, look);
+                }
+                sheet(&mut b, &face, &u(0.80, 0.88), &[2.80, 2.835], out, (TAIL, 2.0, 0.012), &all);
             }
         }
     }
@@ -714,9 +727,13 @@ pub(crate) fn truck() -> Mesh {
         let (p, q) = x(1.15, 1.19);
         b.add_box(p, q, 1.46, 1.50, 2.24, 2.44, BLACK, 0.0);
         let (p, q) = x(1.12, 1.40);
-        b.add_box(p, q, 2.34, 2.37, 3.74, 3.77, BLACK, 0.0);
-        let (p, q) = x(1.24, 1.44);
-        b.add_box(p, q, 1.82, 2.34, 3.70, 3.78, BLACK, 0.0);
+        for y in [2.37f32, 1.70] {
+            b.add_box(p, q, y, y + 0.025, 3.74, 3.765, BLACK, 0.0);
+        }
+        let (p, q) = x(1.375, 1.40);
+        b.add_box(p, q, 1.70, 2.395, 3.74, 3.765, BLACK, 0.0);
+        mirror(&mut b, [m * 1.34, 2.15, 3.69], [0.105, 0.20, 0.09], 0.0);
+        mirror(&mut b, [m * 1.34, 1.83, 3.69], [0.095, 0.09, 0.08], 0.0);
         wheel_house(&mut b, arch[0], m * 0.60, m * 1.12);
         // Tank and box of tools, guard rails, mudguards
         let (p, q) = x(0.52, 1.05);
@@ -748,11 +765,21 @@ pub(crate) fn truck() -> Mesh {
     for y in [1.17f32, 1.26, 1.35] {
         sheet(&mut b, &face, &steps(-0.76, 0.76, 6), &[y, y + 0.025], out, ([0.55, 0.56, 0.58], 0.0, 0.014), &all);
     }
-    sheet(&mut b, &face, &us, &[sill, 0.68, 0.98], out, ([0.16, 0.17, 0.18], 0.0, 0.010), &all);
+    sheet(&mut b, &face, &us, &[sill, 0.68, 0.8, 0.98], out, ([0.16, 0.17, 0.18], 0.0, 0.010), &all);
     sheet(&mut b, &face, &steps(-0.20, 0.20, 2), &[0.72, 0.85], out, ([0.84, 0.85, 0.82], 0.0, 0.018), &all);
     for s in [-1.0f32, 1.0] {
         let u = if s > 0.0 { steps(0.62, 0.93, 3) } else { steps(-0.93, -0.62, 3) };
-        sheet(&mut b, &face, &u, &[0.76, 0.92], out, (HEAD, 1.0, 0.018), &all);
+        sheet(&mut b, &face, &u, &[0.715, 0.83, 0.945], out, (GLASS, 0.0, 0.016), &all);
+        for (c, r, look) in [(0.695f32, 0.066f32, (HEAD, 1.0)), (0.832, 0.056, (HEAD, 1.0))] {
+            lens(&mut b, &face, (s * c, 0.845), (r / 1.1, r), 0.020, look);
+        }
+        let turn = if s > 0.0 { steps(0.895, 0.925, 1) } else { steps(-0.925, -0.895, 1) };
+        sheet(&mut b, &face, &turn, &[0.77, 0.93], out, ([1.0, 0.50, 0.08], 0.0, 0.020), &all);
+        let line = if s > 0.0 { steps(0.63, 0.92, 3) } else { steps(-0.92, -0.63, 3) };
+        sheet(&mut b, &face, &line, &[0.730, 0.748], out, (HEAD, 1.0, 0.020), &all);
+        // Marks of the outline over the windscreen
+        let mark = if s > 0.0 { steps(0.66, 0.74, 1) } else { steps(-0.74, -0.66, 1) };
+        sheet(&mut b, &face, &mark, &[2.60, 2.632], out, (WARM, 1.0, 0.010), &all);
         let x = s * 0.62;
         plate(&mut b, &[[x - 0.3, 1.68, 4.02], [x + 0.25, 1.80, 4.02], [x + 0.25, 1.82, 4.02], [x - 0.3, 1.71, 4.02]], out, BLACK, 0.0);
     }
@@ -806,7 +833,11 @@ pub(crate) fn truck() -> Mesh {
             b.add_box(m * x - 0.014, m * x + 0.014, by0 + 0.05, by1 - 0.06, bz0 - 0.03, bz0, STEEL, 0.0);
             b.add_box(m * x - 0.10, m * x + 0.04, 1.62, 1.66, bz0 - 0.05, bz0 - 0.02, STEEL, 0.0);
         }
-        b.add_box(m * 0.92 - 0.22, m * 0.92 + 0.22, 0.60, 0.76, -4.10, -4.04, TAIL, 2.0);
+        b.add_box(m * 0.92 - 0.24, m * 0.92 + 0.24, 0.59, 0.77, -4.09, -4.02, BLACK, 0.0);
+        for (dx, look) in [(0.16f32, (TAIL, 2.0)), (0.0, ([1.0, 0.50, 0.08], 0.0)), (-0.16, ([0.78, 0.78, 0.76], 0.0))] {
+            lens(&mut b, &|x, y| [x, y, -4.09], (m * (0.92 + dx), 0.68), (0.07, 0.07), -0.004, look);
+        }
+        b.add_box(m * 1.10 - 0.05, m * 1.10 + 0.05, by1 - 0.065, by1 - 0.03, bz0 - 0.012, bz0, TAIL, 2.0);
     }
     b.add_box(-0.008, 0.008, by0 + 0.09, by1 - 0.09, bz0 - 0.004, bz0 + 0.03, BLACK, 0.0);
     b.add_box(-1.18, 1.18, 0.44, 0.58, -4.08, -3.98, [0.60, 0.61, 0.62], 0.0);

@@ -2,7 +2,7 @@
 
 **ブラウザだけで、実物大の地球を歩き、走り、潜り、そのまま月まで飛んでいけるシミュレーター。**
 
-🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 2600 KB）
+🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 2553 KB）
 
 ✨ **[高画質モードで遊ぶ → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)**（近くの葉・草・花をガウシアンスプラッティングで、幹を不透明な楕円スプラットで、石・流木・サンゴを縁が互いに溶け合うスプラットで描きます。WebGPU対応のブラウザと、性能の高いPC向け。WebGPUが使えない場合は通常の描画になります）
 
@@ -42,7 +42,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 2600 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか8ファイル（gzip 転送 約 `2647 KB`／展開後 約 `8166 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 2553 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか8ファイル（gzip 転送 約 `2600 KB`／展開後 約 `7925 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
 - **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップと遠くの木専用の影地図（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
@@ -100,7 +100,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 
 ### ブラウザ読み込みサイズ（実測値）
 
-地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **約 `2600 KB`** のみです（`?gpu=1` のWebGPU版では2ファイル増えます）。
+地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **約 `2553 KB`** のみです（`?gpu=1` のWebGPU版では2ファイル増えます）。
 
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
@@ -109,8 +109,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `assets/worker-*.js`（バックグラウンド生成） | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
 | `assets/gl-*.js` + `splat-*.js`（WebGPU版だけが読み込む） | `49.17 KB` | `136.85 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `2541.61 KB` | `7862.13 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `2647 KB`（`2.59 MB`）** | **約 `8166 KB`（`7.97 MB`）** |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `2494.51 KB` | `7620.63 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `2600 KB`（`2.54 MB`）** | **約 `7925 KB`（`7.74 MB`）** |
 
 ---
 
@@ -236,6 +236,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/monuments.rs` / `works.rs` / `shore.rs` / `halt.rs` / `farm.rs` / `herd.rs` | 作り込んだ記念建築／大型施設／岸壁の施設／駅／農場と漁港／牛 |
 | `crates/seamoon-core/src/roofs.rs` / `alley.rs` / `mall.rs` / `room_shapes.rs` | 傾いた屋根／酒場の横丁／商店街／家具の形 |
 | `crates/seamoon-core/src/vehicle_body.rs` / `far_shape.rs` / `player_body.rs` | 車・バス・トラックの車体／遠くの乗り物の軽い形／自分の車と飛行機 |
+| `crates/seamoon-core/src/wheel.rs` | 転がって向きを変える、車・バス・トラックの車輪 |
 | `crates/seamoon-web/src/town_shaders.rs` | 壁の素材、窓の奥の部屋、道路と歩道、小物の汚れと映り込み |
 | `crates/seamoon-core/src/languages.rs` | 文化圏ごとの言語・文字・単語 |
 | `crates/seamoon-core/src/sky_harbour.rs` | 宇宙ステーションの桟橋と形 |
