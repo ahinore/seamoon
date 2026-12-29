@@ -1359,8 +1359,17 @@ impl WebGlRenderer {
             gl.use_program(Some(&self.grass_prog));
             gl.uniform1f(self.u_grass_max_dist.as_ref(), self.grass.max_dist_m.max(self.far_grass.max_m as f32));
             let near = if splatted && self.splats.as_ref().is_some_and(|s| s.low()) { crate::grass::PATCH_BAND } else { [0.0; 2] };
-            gl.uniform2f(self.u_grass_near.as_ref(), near[0], near[1]);
+            let fine = near[1] == 0.0 && self.quality > 0 && !self.mobile && !self.wild.plain && sim.agl_m < 24.0;
             gl.uniform3f(self.u_grass_shift.as_ref(), 0.0, 0.0, 0.0);
+            let near = if fine {
+                let [a, b] = crate::grass::FINE_BAND;
+                gl.uniform2f(self.u_grass_near.as_ref(), a, -b);
+                draw_calls += self.grass.draw_fine(gl, &view, sim.cam_abs, sim.origin, &self.far_grass);
+                [a, b]
+            } else {
+                near
+            };
+            gl.uniform2f(self.u_grass_near.as_ref(), near[0], near[1]);
             if self.grass.inst_count > 0 {
                 gl.bind_vertex_array(Some(&self.grass.vao));
                 gl.draw_elements_instanced_with_i32(

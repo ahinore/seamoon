@@ -6373,6 +6373,7 @@ void main() {
   float sunH = dot(up, sunDir);
   float ndl = dot(N, sunDir);
   float lit = clamp(ndl * 0.80 + 0.20, 0.0, 1.0);
+  if (leaf) lit = 0.12 + 0.80 * max(ndl, 0.0) + 0.34 * max(-ndl, 0.0);
   // Stone lets no light through, and its far side is dark whatever the shadow map says
   if (vCol.a > 0.001 && vCol.a < 0.003) lit = max(ndl, 0.0) * smoothstep(-0.06, 0.10, facing);
   float sunVis = (sunH > -0.02 && dist < 700.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
@@ -8091,7 +8092,7 @@ pub fn grass_vs() -> String {
          uniform sampler2D uTransmittanceLut;\n\
          uniform sampler2D uMultiScatterLut;\n\
          uniform float uGrassMaxDist;\n\
-         uniform vec2 uGrassNear; // splats keep to this side of it\n\
+         uniform vec2 uGrassNear; // splats or thin blades keep to this side of it; second below zero: these are the thin blades\n\
          uniform vec3 uGrassShift; // where the places of the tufts count from\n\
          out vec3 vWorld;\nout vec3 vNormal;\nout vec3 vColor;\nout vec3 vSunLit;\nout vec3 vAmbSky;\nout float vHeight;\nout float vBend;\nout float vFlower;\nout vec2 vBladeUv;\nout float vFadeAlpha;\n\
          {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{NATURE_COMMON_GLSL}\n{}",
@@ -8106,6 +8107,7 @@ void main() {
   vec3 foot = iPosH.xyz + uGrassShift;
   vec3 toTuft = foot - uCamPosAlt.xyz;
   float dist = length(toTuft);
+  bool fine = uGrassNear.y < 0.0;
   if (dist > 3.0 && dot(toTuft, uCamFwdFov.xyz) < -3.5) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -8118,6 +8120,7 @@ void main() {
   float horizDist = length(toTuft - up * dot(toTuft, up));
   float fadeDist = mix(horizDist, dist, 0.35);
   float distFade = (1.0 - smoothstep(fadeMax * 0.56, fadeMax, fadeDist)) * (uGrassNear.y > 0.0 ? smoothstep(uGrassNear.x, uGrassNear.y, dist) : 1.0);
+  if (fine) distFade = 1.0 - smoothstep(uGrassNear.x, -uGrassNear.y, dist);
   if (distFade <= 0.008) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -8137,7 +8140,22 @@ void main() {
   float tuftRad = isCenterStalk ? 0.0 : (0.16 + 0.36 * smoothstep(14.0, 155.0, dist) + 0.55 * smoothstep(140.0, 420.0, dist));
   vec3 bladeFwd = east * cos(rot) + north * sin(rot);
   vec3 bladeSide = cross(up, bladeFwd);
+  // Thin blades: two numbers of their own; fewer and wider ones farther off
+  float own = fract(sin(subAng * 37.7 + iParams.x * 13.1) * 43758.5453), sort = fract(own * 91.7);
+  float thin = smoothstep(7.0, 22.0, dist);
+  if (fine) {
+    if (!isCenterStalk && fract(own * 57.3) > 1.0 - 0.55 * thin) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+    tuftRad = isCenterStalk ? 0.0 : sqrt(sort) * (moist > 1.5 ? 0.24 : mix(0.28, 0.50, moist)); // in dry country they stand in clumps
+  }
   vec3 basePos = foot + bladeFwd * tuftRad;
+  if (fine) {
+    // Along the fall of the ground
+    float sx = floor(iParams.y / 4.0) / 100.0 - 1.0, sz = mod(iParams.y, 4.0) - 1.0;
+    basePos += up * ((sx * cos(rot) + sz * sin(rot)) * tuftRad - 0.03);
+  }
 
   float widthRnd = fract(sin(iParams.x * 53.1 + iPosH.w * 29.7) * 43758.5453);
   float baseW = 0.068 + 0.030 * widthRnd;
@@ -8147,8 +8165,15 @@ void main() {
     ? (1.0 + 1.05 * sin(clamp((t - 0.62) / 0.38, 0.0, 1.0) * ATMO_PI))
     : (1.0 - 0.80 * t * t);
   float widthM = baseW * distW * taper;
+  float along = t;
+  if (fine) {
+    widthM = hasBloom ? 0.050 * taper : (0.010 + 0.008 * sort) * (1.0 + 1.9 * thin) * (1.0 - 0.88 * t * t);
+    // The flower is as high as it is wide
+    if (hasBloom) along = 0.64 + (t - 0.64) * 0.26;
+  }
   // Keep blade height mostly stable during dither fade-in so grass dissolves seamlessly instead of popping up!
   float heightM = iPosH.w * hMul * distH * (hasBloom ? 1.04 : 1.0) * mix(0.72, 1.0, distFade);
+  if (fine) heightM = iPosH.w * hMul * (isCenterStalk ? 1.0 : 0.55 + 0.75 * own);
 
   // Compute exact same flowing downwind gust wave as `earth_fs`!
   vec3 dp = basePos + uOriginModMobile.xyz;
@@ -8164,20 +8189,24 @@ void main() {
 
   float bendAmt = clamp(0.32 + 0.82 * gust + flutter + (isCenterStalk ? 0.0 : 0.16), 0.12, 1.25);
   vec3 bendDir = normalize(bladeFwd * 0.36 + windDir * (0.64 + 0.65 * gust));
-  float arcAngle = bendAmt * t;
-  float arcH = (arcAngle > 1e-3) ? (sin(arcAngle) / arcAngle) * t * heightM : t * heightM;
-  float arcY = cos(arcAngle * 0.82) * t * heightM;
+  if (fine) {
+    bendAmt = clamp(bendAmt + 0.9 * (sort - 0.45), 0.08, 1.45);
+    bendDir = normalize(bladeFwd * 0.95 + windDir * (0.20 + 0.75 * gust));
+  }
+  float arcAngle = bendAmt * along;
+  float arcH = (arcAngle > 1e-3) ? (sin(arcAngle) / arcAngle) * along * heightM : along * heightM;
+  float arcY = cos(arcAngle * 0.82) * along * heightM;
   float bendHoriz = (1.0 - cos(arcAngle)) * heightM * 0.82;
 
   vec3 wPos = basePos
             + spanDir * (xSide * widthM * 0.5)
             + up * arcY
-            + bendDir * (bendHoriz + 0.14 * arcH * t);
+            + bendDir * (bendHoriz + 0.14 * arcH * along);
 
   vec3 tangent = normalize(bendDir * sin(arcAngle) + up * cos(arcAngle));
   vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (xSide * 0.45));
   if (dot(bladeN, up) < 0.0) bladeN = -bladeN;
-  vec3 N = normalize(mix(bladeN, up, smoothstep(10.0, 44.0, dist)));
+  vec3 N = normalize(mix(bladeN, up, fine ? 0.50 : smoothstep(10.0, 44.0, dist)));
 
   // Hoist atmosphere LUTs + drifting cloud shadow to vertex stage (5x faster fragment shading!)
   float camAltKm = uCamPosAlt.w;
@@ -8209,6 +8238,8 @@ void main() {
   }
   float varTint = 0.88 + 0.24 * fract(sin(rot * 17.3) * 43758.5453);
   vec3 col = mix(baseCol, tipCol, smoothstep(0.0, 0.90, t)) * varTint;
+  // A dead one here and there
+  if (fine && fract(own * 23.9) > 0.90) col = mix(col, vec3(0.430, 0.355, 0.165), 0.75);
   if (hasBloom) {
     vec3 flCol = (flower < 0.42) ? vec3(0.98, 0.80, 0.08)
                : ((flower < 0.78) ? vec3(0.98, 0.97, 0.93) : vec3(0.80, 0.46, 0.90));

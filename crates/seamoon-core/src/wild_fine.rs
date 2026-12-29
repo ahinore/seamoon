@@ -659,6 +659,58 @@ fn plant(s: &mut Shapes, k: Flora) {
                 s.ball([x + 0.025 * (6.0 + i as f32).sin(), h * 0.985, z], [0.036 * h, 0.010, 0.036 * h], 0.0, 1, [0.9, 0.20, 0.03], [1.0, 0.36, 0.06], Move::Glow(1.2));
             }
         }
+        Reed | Cattail => {
+            let ribbon = |s: &mut Shapes, p: P, yaw: f32, len: f32, up: f32, w: f32, seed: u32| {
+                let (sn, c) = yaw.sin_cos();
+                let at = |v: f32| [p[0] + c * len * v * v, p[1] + up * (v * 1.35 - 0.55 * v * v), p[2] + sn * len * v * v];
+                let n = unit([-c * 0.5, 0.9, -sn * 0.5]);
+                let rows: Vec<[u32; 2]> = (0..5).map(|j| { let v = j as f32 / 4.0; let q = w * (0.55 + 1.5 * v) * (1.0 - v.powi(2)) + 0.0006; let col = mul(mix(GREEN, [0.250, 0.345, 0.100], v), 0.8 + 0.4 * rnd(seed)); [-1.0f32, 1.0].map(|e| s.vert(add(at(v), [-sn * q * e, 0.0, c * q * e]), n, col, wind)) }).collect();
+                for p in rows.windows(2) { s.indices.extend([p[0][0], p[0][1], p[1][0], p[0][1], p[1][1], p[1][0]]); }
+            };
+            let n = if k == Reed { 15u32 } else { 9 };
+            for i in 0..n {
+                let (a, r) = (i as f32 * 2.39996, 0.29 * ((i as f32 + 0.3) / n as f32).sqrt());
+                let (sn, c) = a.sin_cos();
+                let h = 0.70 + 0.30 * rnd(i);
+                let lean = 0.05 + 0.05 * rnd(i + 60);
+                let at = |v: f32| [c * (r + lean * v * v), h * v, sn * (r + lean * v * v)];
+                s.tube(&[(at(0.0), 0.0040), (at(0.5), 0.0034), (at(0.82), 0.0024), (at(1.0), 0.0012)], 4, [0.21, 0.25, 0.085], [0.46, 0.41, 0.19], wind);
+                if k == Reed {
+                    for j in 0..5u32 { let v = 0.22 + 0.13 * j as f32; ribbon(s, at(v), a + 2.6 * j as f32 + rnd(i * 9 + j), 0.13 + 0.05 * rnd(i * 5 + j), 0.10, 0.0052, i * 9 + j); }
+                    // The plume hangs to one side
+                    for j in 0..38u32 {
+                        let v = 0.80 + 0.20 * j as f32 / 38.0;
+                        let b = a + 2.2 * (rnd(i * 50 + j) - 0.5);
+                        let l = 0.055 * (1.25 - 2.6 * (v - 0.88).abs() * 3.0).clamp(0.25, 1.0);
+                        s.leaf(at(v), b, l, 0.0060, 0.030, 0.045, [0.36, 0.26, 0.17], mul([0.66, 0.54, 0.38], 0.8 + 0.4 * rnd(j)), wind);
+                    }
+                } else {
+                    for j in 0..3u32 { ribbon(s, [c * r, 0.0, sn * r], a + 2.1 * j as f32 + rnd(i * 9 + j), 0.08 + 0.12 * rnd(i * 5 + j), 0.62 + 0.32 * rnd(i * 7 + j), 0.0060, i * 9 + j); }
+                    if i % 3 != 1 {
+                        let rows: Vec<(P, f32)> = [(0.770f32, 0.003f32), (0.776, 0.0105), (0.80, 0.0128), (0.88, 0.0128), (0.904, 0.0105), (0.910, 0.003)].iter().map(|(v, q)| (at(*v), *q)).collect();
+                        s.tube(&rows, 8, [0.150, 0.075, 0.036], [0.235, 0.120, 0.058], wind);
+                    }
+                }
+            }
+        }
+        Flowers | AlpineFlower => {
+            let col = if k == AlpineFlower { [1.0; 3] } else { [0.90, 0.86, 0.80] };
+            for i in 0..14u32 {
+                let (a, r) = (i as f32 * 2.39996, 0.62 * ((i as f32 + 0.4) / 14.0).sqrt());
+                let (sn, c) = a.sin_cos();
+                let h = 0.50 + 0.50 * rnd(i);
+                let q = [c * r * 1.08, h, sn * r * 1.08];
+                s.tube(&[([c * r, 0.0, sn * r], 0.0090), ([c * r * 1.02, h * 0.5, sn * r * 1.02], 0.0075), (q, 0.0055)], 4, GREEN, LIGHT, wind);
+                for j in 0..5u32 { s.leaf([c * r, 0.0, sn * r], a + 1.3 * j as f32, 0.13 + 0.10 * rnd(i * 7 + j), 0.035, 0.12 + 0.14 * rnd(i * 5 + j), 0.07, GREEN, mul(LIGHT, 0.9), wind); }
+                for j in 0..2u32 { let v = 0.35 + 0.25 * j as f32; s.leaf([c * r * (1.0 + 0.08 * v), h * v, sn * r * (1.0 + 0.08 * v)], a + 3.0 * j as f32, 0.09, 0.022, 0.07, 0.03, GREEN, LIGHT, wind); }
+                // Green cup, two rings of petals and the yellow middle
+                s.tube(&[([q[0], q[1] - 0.022, q[2]], 0.005), ([q[0], q[1] - 0.004, q[2]], 0.017)], 5, GREEN, LIGHT, wind);
+                for (ring, m, l, w, rise) in [(0u32, 8, 0.098f32, 0.040f32, 0.022f32), (1, 6, 0.066, 0.034, 0.040)] {
+                    for j in 0..m { s.leaf([q[0], q[1] + 0.004 * ring as f32, q[2]], (j as f32 + 0.5 * ring as f32) * TAU / m as f32 + rnd(i), l * (0.9 + 0.2 * rnd(i * 20 + j)), w, rise, 0.018, mul(col, 0.62), mul(col, 0.92 + 0.08 * rnd(j)), wind); }
+                }
+                s.ball([q[0], q[1] + 0.014, q[2]], [0.021, 0.013, 0.021], 0.15, i, [0.62, 0.38, 0.05], [0.95, 0.74, 0.16], wind);
+            }
+        }
         GoldGrass | BeachGrass | SeaGrass => {
             let (c0, c1) = match k {
                 GoldGrass => ([0.24, 0.21, 0.075], [0.62, 0.49, 0.23]),

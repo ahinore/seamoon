@@ -10,6 +10,7 @@ use seamoon_core::math::{smoothstep, DVec3};
 use seamoon_core::biome::{site, Biome, Site};
 use seamoon_core::terrain::{terrain_color, terrain_features, terrain_height, terrain_moisture, R_EARTH};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlVertexArrayObject};
+use crate::gpu_scatter::ViewCull;
 use crate::towns::Towns;
 use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
 
@@ -58,6 +59,68 @@ pub(crate) fn build_grass_tuft_mesh() -> (Vec<f32>, Vec<u16>) {
     }
 
     (verts, idx)
+}
+
+/// Close by, a tuft is so many thin blades spread over its spot, and a stalk that can flower. The layout is that of
+/// `build_grass_tuft_mesh`; `grass_vs` finds the place of each blade from its angle.
+const BLADES: usize = 26;
+
+fn fine_tuft_mesh() -> (Vec<f32>, Vec<u16>) {
+    let (mut verts, mut idx) = (Vec::new(), Vec::new());
+    let mut blade = |rows: &[f32], ang: f32, h: f32| {
+        let base = (verts.len() / 4) as u16;
+        for t in rows {
+            verts.extend_from_slice(&[-1.0, *t, ang, h, 1.0, *t, ang, h]);
+        }
+        for k in 0..rows.len() as u16 - 1 {
+            let b = base + k * 2;
+            idx.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+        }
+    };
+    blade(&[0.0, 0.35, 0.61, 0.641, 0.81, 1.0], 0.0, -1.14);
+    for i in 0..BLADES {
+        blade(&[0.0, 0.5, 1.0], 0.7 + i as f32 * 2.39996, 0.80 + 0.34 * ((i * 7) % 11) as f32 / 10.0);
+    }
+    (verts, idx)
+}
+
+/// The rise to the east and to the north in one number.
+pub(crate) fn pack_slope(x: f64, z: f64) -> f32 {
+    (((x.clamp(-1.0, 1.0) + 1.0) * 100.0).floor() * 4.0 + z.clamp(-1.0, 1.0) + 1.0) as f32
+}
+
+/// Thin blades stand up to the second of these distances (m) and go over into wide ones from the first.
+pub const FINE_BAND: [f32; 2] = [14.0, 24.0];
+
+/// The tufts close by that are in view, once more as thin blades.
+struct Fine {
+    vao: WebGlVertexArrayObject,
+    _buffers: [WebGlBuffer; 2],
+    inst: WebGlBuffer,
+    indices: i32,
+    list: Vec<f32>,
+    /// What the list was made for: `builds`, eye and view.
+    seen: Option<(u32, [f32; 3], ViewCull)>,
+}
+
+impl Fine {
+    fn new(gl: &GL) -> Option<Self> {
+        let (verts, idx) = fine_tuft_mesh();
+        let (vao, vbo, ibo, inst) = (gl.create_vertex_array()?, gl.create_buffer()?, gl.create_buffer()?, gl.create_buffer()?);
+        gl.bind_vertex_array(Some(&vao));
+        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &verts, GL::STATIC_DRAW);
+        upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &idx, GL::STATIC_DRAW);
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_with_i32(0, 4, GL::FLOAT, false, 16, 0);
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&inst));
+        for k in 0..2 {
+            gl.enable_vertex_attrib_array(1 + k);
+            gl.vertex_attrib_pointer_with_i32(1 + k, 4, GL::FLOAT, false, 32, k as i32 * 16);
+            gl.vertex_attrib_divisor(1 + k, 1);
+        }
+        gl.bind_vertex_array(None);
+        Some(Self { vao, _buffers: [vbo, ibo], inst, indices: idx.len() as i32, list: Vec::new(), seen: None })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -110,6 +173,9 @@ pub struct GpuGrassField {
     /// Cells whose roads the grid knows.
     eco_cells: u32,
     scratch: Vec<f32>,
+    /// How the ground falls at every tuft, packed for `grass_vs`.
+    slopes: Vec<f32>,
+    fine: Option<Fine>,
     /// Round patches of undergrowth for `gpu_splats.rs`, if they are wanted: place and share of it that grows, the way up and
     /// turn, then seed, moisture, 1 for flowers, 1 for the floor of a forest.
     pub patches: Option<Vec<[f32; 12]>>,
@@ -287,10 +353,48 @@ impl GpuGrassField {
             eco_towns: 0,
             eco_cells: 0,
             scratch: Vec::with_capacity(14000 * 8),
+            slopes: Vec::new(),
+            fine: None,
             patches: None,
             builds: 0,
             wet: Default::default(),
         })
+    }
+
+    /// Draws the tufts close by as thin blades. The program is `grass_vs` with `uGrassNear` set for them.
+    pub fn draw_fine(&mut self, gl: &GL, view: &ViewCull, eye: DVec3, origin: DVec3, far: &crate::grass_far::FarGrass) -> usize {
+        let cam = eye.sub(origin).to_f32();
+        let mark = self.builds.wrapping_add(far.grown);
+        if self.fine.is_none() {
+            self.fine = Fine::new(gl);
+        }
+        let Some(f) = self.fine.as_mut() else { return 0 };
+        let off = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        if !f.seen.as_ref().is_some_and(|(n, p, v)| *n == mark && off(*p, cam) < 0.6 && v.turned(view) < 0.03) {
+            f.list.clear();
+            let list = &mut f.list;
+            let mut take = |t: [f32; 8]| {
+                let p = [t[0], t[1], t[2]];
+                let d = off(p, cam);
+                if d < FINE_BAND[1] + 0.6 && view.visible(p, 1.7 + 0.04 * d, f32::MAX) {
+                    list.extend_from_slice(&t);
+                }
+            };
+            if self.inst_count > 0 {
+                self.scratch.chunks_exact(8).zip(&self.slopes).for_each(|(i, s)| take([i[0], i[1], i[2], i[3], i[4], *s, i[6], i[7]]));
+            }
+            far.close(eye, origin, FINE_BAND[1] as f64, take);
+            if !f.list.is_empty() {
+                upload_f32_buffer(gl, GL::ARRAY_BUFFER, &f.inst, &f.list, GL::DYNAMIC_DRAW);
+            }
+            f.seen = Some((mark, cam, *view));
+        }
+        if f.list.is_empty() {
+            return 0;
+        }
+        gl.bind_vertex_array(Some(&f.vao));
+        gl.draw_elements_instanced_with_i32(GL::TRIANGLES, f.indices, GL::UNSIGNED_SHORT, 0, (f.list.len() / 8) as i32);
+        1
     }
 
     pub fn update(
@@ -350,6 +454,7 @@ impl GpuGrassField {
         self.has_built = true;
         self.builds += 1;
         self.scratch.clear();
+        self.slopes.clear();
         self.patches.iter_mut().for_each(|p| p.clear());
 
         // 4 NESTED (additive, 0..r_max) density layers with guaranteed >= +6m fade buffer (> 4.0m rebuild stride)!
@@ -679,6 +784,8 @@ impl GpuGrassField {
                     self.scratch.push(fade_max_m);
                     self.scratch.push(dry_moist);
                     self.scratch.push(flower_hue);
+                    let (sx, sz) = (((c10.h - c00.h) * (1.0 - tz) + (c11.h - c01.h) * tz) / grid_step, ((c01.h - c00.h) * (1.0 - tx) + (c11.h - c10.h) * tx) / grid_step);
+                    self.slopes.push(pack_slope(sx, sz));
                     count += 1;
                 }
             }

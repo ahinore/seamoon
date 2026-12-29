@@ -25,6 +25,8 @@ struct Square {
     mid: DVec3,
     vao: WebGlVertexArrayObject,
     vbo: WebGlBuffer,
+    /// The tufts once more for `GpuGrassField::draw_fine`, with the fall of the ground instead of the distance.
+    tufts: Vec<[f32; 8]>,
     /// How far each eighth of the tufts reaches, and how many there are.
     reach: [f32; 8],
     count: usize,
@@ -39,6 +41,8 @@ pub struct FarGrass {
     want: Vec<(i32, i32)>,
     here: (i32, i32),
     pub max_m: f64,
+    /// Grows with every square planted.
+    pub grown: u32,
     frame: usize,
 }
 
@@ -49,7 +53,7 @@ impl FarGrass {
         gl.bind_vertex_array(None);
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &verts, GL::STATIC_DRAW);
         upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &indices, GL::STATIC_DRAW);
-        Ok(Self { mesh: (vbo, ibo, indices.len() as i32), at: None, squares: HashMap::new(), want: Vec::new(), here: (i32::MAX, 0), max_m: 0.0, frame: 0 })
+        Ok(Self { mesh: (vbo, ibo, indices.len() as i32), at: None, squares: HashMap::new(), want: Vec::new(), here: (i32::MAX, 0), max_m: 0.0, grown: 0, frame: 0 })
     }
 
     fn drop(gl: &GL, s: Option<Square>) {
@@ -106,6 +110,7 @@ impl FarGrass {
             let d = place(k);
             let made = self.plant(gl, k, d, mark(d), reach, towns, scatter);
             Self::drop(gl, self.squares.insert(k, made).flatten());
+            self.grown = self.grown.wrapping_add(1);
             if js_sys::Date::now() - t0 >= 2.0 {
                 break;
             }
@@ -161,7 +166,7 @@ impl FarGrass {
         }
         let n = (SIDE / TUFT) as i32;
         let step = SIDE / n as f64;
-        let mut tufts: Vec<[f32; 8]> = Vec::with_capacity((n * n) as usize);
+        let mut tufts: Vec<([f32; 8], f32)> = Vec::with_capacity((n * n) as usize);
         let base = middle.scale(R_EARTH + g[M / 2][M / 2].h);
         for iz in 0..n {
             for ix in 0..n {
@@ -205,29 +210,40 @@ impl FarGrass {
                     _ => ((moist + 0.35) / 0.85).clamp(0.0, 1.0),
                 };
                 let height = (0.34 + 0.46 * rnd(7) * rnd(7)) * tall * (0.75 + 0.35 * cover);
-                tufts.push([p.x as f32, p.y as f32, p.z as f32, height as f32, (rnd(8) * std::f64::consts::TAU) as f32, see as f32, tone as f32, 0.0]);
+                let (sx, sz) = (((c[1].h - c[0].h) * (1.0 - tz) + (c[3].h - c[2].h) * tz) / STEP, ((c[2].h - c[0].h) * (1.0 - tx) + (c[3].h - c[1].h) * tx) / STEP);
+                tufts.push(([p.x as f32, p.y as f32, p.z as f32, height as f32, (rnd(8) * std::f64::consts::TAU) as f32, see as f32, tone as f32, 0.0], crate::grass::pack_slope(sx, sz)));
             }
         }
         if tufts.is_empty() {
             return None;
         }
-        tufts.sort_unstable_by(|a, b| b[5].total_cmp(&a[5]));
+        tufts.sort_unstable_by(|a, b| b.0[5].total_cmp(&a.0[5]));
         let count = tufts.len();
-        let far = std::array::from_fn(|i| tufts[i * count / 8][5]);
+        let far = std::array::from_fn(|i| tufts[i * count / 8].0[5]);
+        let list: Vec<[f32; 8]> = tufts.iter().map(|t| t.0).collect();
+        let tufts = tufts.iter().map(|(t, s)| [t[0], t[1], t[2], t[3], t[4], *s, t[6], t[7]]).collect();
         let (vao, vbo) = (gl.create_vertex_array()?, gl.create_buffer()?);
         gl.bind_vertex_array(Some(&vao));
         gl.bind_buffer(GL::ELEMENT_ARRAY_BUFFER, Some(&self.mesh.1));
         gl.bind_buffer(GL::ARRAY_BUFFER, Some(&self.mesh.0));
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_with_i32(0, 4, GL::FLOAT, false, 16, 0);
-        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, tufts.as_flattened(), GL::STATIC_DRAW);
+        upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, list.as_flattened(), GL::STATIC_DRAW);
         for (at, from) in [(1, 0), (2, 16)] {
             gl.enable_vertex_attrib_array(at);
             gl.vertex_attrib_pointer_with_i32(at, 4, GL::FLOAT, false, 32, from);
             gl.vertex_attrib_divisor(at, 1);
         }
         gl.bind_vertex_array(None);
-        Some(Square { mid: base, vao, vbo, reach: far, count, mark })
+        Some(Square { mid: base, vao, vbo, tufts, reach: far, count, mark })
+    }
+
+    /// Tufts within `far` of the eye, placed from `origin`.
+    pub fn close(&self, cam: DVec3, origin: DVec3, far: f64, mut take: impl FnMut([f32; 8])) {
+        for s in self.squares.values().flatten().filter(|s| s.mid.dist(cam) < far + SIDE * 0.8) {
+            let m = s.mid.sub(origin).to_f32();
+            s.tufts.iter().for_each(|t| take([t[0] + m[0], t[1] + m[1], t[2] + m[2], t[3], t[4], t[5], t[6], t[7]]));
+        }
     }
 
     pub fn is_empty(&self) -> bool {
