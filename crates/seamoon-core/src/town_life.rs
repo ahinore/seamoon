@@ -383,6 +383,8 @@ pub struct TownLife {
     /// Cars moving in or out of bays, and people on foot, as of the last step.
     pulling: Vec<(u32, CarBody)>,
     walkers: Vec<P2>,
+    /// Heights of the pavement around junctions, by place, as far as anybody has walked there.
+    pavement: std::cell::RefCell<HashMap<(i32, i32), f32>>,
     conflicts: std::cell::RefCell<HashMap<(u32, u32, u32, u32), Option<(f32, f32)>>>,
     /// By junction: who has waited too long for a gap `(car, from, to, last seen, waited)`.
     claim: Vec<(u32, u32, u32, f64, f64)>,
@@ -481,6 +483,7 @@ impl TownLife {
             car_u: Vec::new(),
             pulling: Vec::new(),
             walkers: Vec::new(),
+            pavement: Default::default(),
             conflicts: Default::default(),
             claim: vec![(NONE, 0, 0, -1e9, 0.0); sheet.nodes.len()],
             wish: vec![-1e9; sheet.arms.len()],
@@ -1128,6 +1131,17 @@ impl TownLife {
         put(s1);
     }
 
+    /// Junctions follow the ground, and their pavements with them: how high one stands at a corner.
+    fn corner_height(&self, node: &crate::town_sheet::SheetNode, x: f64, z: f64) -> f64 {
+        // Everybody who comes by within 40 cm
+        let key = ((x * 2.5).round() as i32, (z * 2.5).round() as i32);
+        *self.pavement.borrow_mut().entry(key).or_insert_with(|| {
+            let (x, z) = (key.0 as f64 / 2.5, key.1 as f64 / 2.5);
+            let d = tangent_to_dir(self.hub.dir, self.hub.east, self.hub.north, x, z);
+            (crate::terrain::terrain_height(d.x, d.y, d.z, crate::road_bed::FINE_M) + node.lift(x, z)) as f32
+        }) as f64
+    }
+
     /// Walk around a junction from one arm to another, over as few zebra crossings as possible. Returns the
     /// side of the new link one ends up on.
     fn round_corner(&self, from: u32, to: u32, side: f64, want: Option<f64>, sway: f64, path: &mut Vec<Stop>) -> f64 {
@@ -1147,7 +1161,13 @@ impl TownLife {
             let h = if q.starts { p[0][2] } else { p[p.len() - 1][2] };
             // Zebra crossings lie just inside the socket
             let r = (q.setback - 1.6).max(0.0);
-            Stop { x: node.x + dx * r - dz * off, z: node.z + dz * r + dx * off, h: h + 0.04, gate }
+            let (x, z) = (node.x + dx * r - dz * off, node.z + dz * r + dx * off);
+            // From the level end of the street to the slope of the junction
+            let next = &self.sheet.arms[arm((a - node.first) as i32 + if ccw { 1 } else { -1 }) as usize];
+            let gap = (if ccw { next.angle - q.angle } else { q.angle - next.angle }).rem_euclid(TAU);
+            let straight = (gap - TAU * 0.5).abs() < 0.30;
+            let k = (q.setback - r) / ((q.setback - if straight { 0.0 } else { kind.half_width() }) * 0.34).max(1.2);
+            Stop { x, z, h: lerp(h, self.corner_height(node, x, z), k.min(1.0)) + 0.04, gate }
         };
         let start = ccw_of(from, side);
         let gap = (j - i).rem_euclid(n);
@@ -1196,7 +1216,8 @@ impl TownLife {
             let m = (sweep.abs() / 0.35).ceil() as i32;
             for i in 0..=m {
                 let t = ang(&p) + sweep * i as f64 / m.max(1) as f64;
-                path.push(Stop { x: node.x + t.cos() * node.walk_r, z: node.z + t.sin() * node.walk_r, h: node.h + 0.04, gate: 0 });
+                let (x, z) = (node.x + t.cos() * node.walk_r, node.z + t.sin() * node.walk_r);
+                path.push(Stop { x, z, h: self.corner_height(node, x, z) + 0.04, gate: 0 });
             }
             return;
         }
@@ -1210,10 +1231,11 @@ impl TownLife {
         } else {
             ((p.x + q.x) * 0.5, (p.z + q.z) * 0.5)
         };
-        for t in [0.3, 0.5, 0.7] {
+        for t in [0.15, 0.3, 0.5, 0.7, 0.85] {
             let o = 1.0 - t;
             let f = |a: f64, m: f64, b: f64| o * o * a + 2.0 * o * t * m + t * t * b;
-            path.push(Stop { x: f(p.x, c.0, q.x), z: f(p.z, c.1, q.z), h: node.h + 0.04, gate: 0 });
+            let (x, z) = (f(p.x, c.0, q.x), f(p.z, c.1, q.z));
+            path.push(Stop { x, z, h: self.corner_height(node, x, z) + 0.04, gate: 0 });
         }
     }
 
@@ -3658,6 +3680,94 @@ mod tests {
             bad.iter().step_by((bad.len() / 6).max(1)).take(6).for_each(|b| println!("   {:.2} m {}", b.0, b.1));
         }
         assert!(all.iter().all(|a| a.2.len() * 5000 <= a.1), "people walk through the ground");
+    }
+
+    /// Around the corners of the junctions, also on a slope, feet are on the pavement that is drawn there.
+    #[test]
+    fn feet_are_on_the_pavement_at_corners() {
+        let spots = [(30.7, -109.9), (44.365, -120.595), (35.0, 139.0), (30.0434, -107.00781), (54.18, 1.04)];
+        let all: Vec<(String, usize, Vec<(f64, String)>)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = spots.iter().map(|&(lat, lon)| s.spawn(move || {
+                let c = city_near(lat, lon);
+                let k = crate::tiles::TileKey { face: c.id.0, level: 11, ix: c.id.1 as u32, iy: c.id.2 as u32 };
+                let mut out = Vec::new();
+                for hub in crate::settlement::settlements_around(k, 3).into_iter().take(12) {
+                    let t = TownLife::new(hub, TownSheet::draw(&hub), 1000.0, 7.7, false);
+                    // Triangles of the pavement, in the plane of the town, by squares of 8 m
+                    let mut grid: HashMap<(i32, i32), Vec<[[f64; 3]; 3]>> = HashMap::new();
+                    let mut keys = std::collections::HashSet::new();
+                    let near: Vec<_> = t.sheet.nodes.iter().filter(|n| n.x.hypot(n.z) < 260.0 && n.count >= 2).collect();
+                    for n in &near {
+                        for (dx, dz) in [(0.0, 0.0), (45.0, 0.0), (-45.0, 0.0), (0.0, 45.0), (0.0, -45.0)] {
+                            keys.insert(crate::tiles::sphere_dir_to_tile_key(tangent_to_dir(hub.dir, hub.east, hub.north, n.x + dx, n.z + dz), 13));
+                        }
+                    }
+                    for key in keys {
+                        let dir = key.middle();
+                        let center = dir.scale(R_EARTH);
+                        let (net, _) = crate::road_net::build_cell_road_network(key, dir, center);
+                        let v = |i: u32| {
+                            let q = &net.verts[i as usize * crate::road_net::ROAD_VERTEX_STRIDE..];
+                            let p = center.add(DVec3::new(q[0] as f64, q[1] as f64, q[2] as f64));
+                            let (x, z) = crate::city_plan::dir_to_tangent(hub.dir, hub.east, hub.north, p.normalize());
+                            ([x, z, p.len() - R_EARTH], q[8])
+                        };
+                        for i in net.indices.chunks(3) {
+                            let q = [v(i[0]), v(i[1]), v(i[2])];
+                            let p = q.map(|q| q.0);
+                            let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+                            if q[0].1 != 3.0 || area.abs() < 0.02 { continue }
+                            // Not the skirts at its edges
+                            let n = [1, 2].map(|k| DVec3::new(p[k][0] - p[0][0], p[k][2] - p[0][2], p[k][1] - p[0][1]));
+                            if n[0].cross(n[1]).normalize().y.abs() < 0.75 { continue }
+                            let (lo, hi) = (|a: usize| p.iter().map(|q| q[a]).fold(f64::MAX, f64::min), |a: usize| p.iter().map(|q| q[a]).fold(f64::MIN, f64::max));
+                            for gx in (lo(0) / 8.0).floor() as i32..=(hi(0) / 8.0).floor() as i32 {
+                                for gz in (lo(1) / 8.0).floor() as i32..=(hi(1) / 8.0).floor() as i32 { grid.entry((gx, gz)).or_default().push(p) }
+                            }
+                        }
+                    }
+                    let on = |x: f64, z: f64| grid.get(&((x / 8.0).floor() as i32, (z / 8.0).floor() as i32)).into_iter().flatten().filter_map(|p| {
+                        let e = |a: usize, b: usize| (p[b][0] - p[a][0]) * (z - p[a][1]) - (p[b][1] - p[a][1]) * (x - p[a][0]);
+                        let (u, v, w) = (e(1, 2), e(2, 0), e(0, 1));
+                        let s = u + v + w;
+                        (u / s >= 0.0 && v / s >= 0.0 && w / s >= 0.0).then(|| (p[0][2] * u + p[1][2] * v + p[2][2] * w) / s)
+                    }).reduce(f64::max);
+                    let (mut n, mut off) = (0, Vec::new());
+                    for node in &near {
+                        for i in 0..node.count {
+                            for sway in [-0.7, 0.7] {
+                                let (a, b) = (node.first + i, node.first + (i + 1) % node.count);
+                                let side = if t.sheet.arms[a as usize].starts { 1.0 } else { -1.0 };
+                                let mut path = Vec::new();
+                                t.round_corner(a, b, side, None, sway, &mut path);
+                                for w in path.windows(2).filter(|w| w[0].gate == 0) {
+                                    for f in [0.0, 0.5] {
+                                        let (x, z, h) = (lerp(w[0].x, w[1].x, f), lerp(w[0].z, w[1].z, f), lerp(w[0].h, w[1].h, f));
+                                        let Some(g) = on(x, z) else { continue };
+                                        n += 1;
+                                        let d = tangent_to_dir(hub.dir, hub.east, hub.north, x, z);
+                                        if (h - g - 0.04).abs() > 0.10 {
+                                            off.push((h - g - 0.04, format!("round {:.0} of {} gap {:.2} set {:.0} f {f} at {:.6},{:.6}", node.walk_r, node.count, (t.sheet.arms[b as usize].angle - t.sheet.arms[a as usize].angle).rem_euclid(TAU), t.sheet.arms[a as usize].setback, d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees())));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+                    out.push((hub.name(), n, off));
+                }
+                out
+            })).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        for (name, n, off) in &all {
+            println!("CORNER {name}: {} of {n} off the pavement", off.len());
+            off.iter().take(3).for_each(|b| println!("   {:+.2} m {}", b.0, b.1));
+        }
+        let (n, off) = (all.iter().map(|a| a.1).sum::<usize>(), all.iter().map(|a| a.2.len()).sum::<usize>());
+        println!("CORNERS {off} of {n}, at most {:.2} m", all.iter().filter_map(|a| a.2.first()).map(|b| b.0.abs()).fold(0.0, f64::max));
+        assert!(n > 1000 && off * 100 <= n, "feet are not on the pavement");
     }
 
     /// Residents go in by the door, do something inside, and come out again the way they went.

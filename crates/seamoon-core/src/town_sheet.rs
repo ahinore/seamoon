@@ -33,6 +33,21 @@ pub struct SheetNode {
     /// Radius of the driving circle and of the walk around it; 0 at ordinary junctions.
     pub circle: f64,
     pub walk_r: f64,
+    /// Slope of the ground on a grid of 3 x 3 points, `reach` apart: the junction is raised by as much as it needs there.
+    pub slope: [f32; 9],
+    pub reach: f64,
+}
+
+impl SheetNode {
+    /// How far the junction lies above the ground at `(x, z)`.
+    pub fn lift(&self, x: f64, z: f64) -> f64 {
+        let (u, v) = (((x - self.x) / self.reach + 1.0).clamp(0.0, 1.999), ((z - self.z) / self.reach + 1.0).clamp(0.0, 1.999));
+        let (i, j) = (u as usize, v as usize);
+        let (a, b) = (u - i as f64, v - j as f64);
+        let q = |i: usize, j: usize| self.slope[j * 3 + i] as f64;
+        let s = (q(i, j) * (1.0 - a) + q(i + 1, j) * a) * (1.0 - b) + (q(i, j + 1) * (1.0 - a) + q(i + 1, j + 1) * a) * b;
+        crate::road_net::road_base_lift(s) + 0.015
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -283,7 +298,9 @@ impl TownSheet {
             let (ri, ra, rw, sb, ..) = roundabout_dims(n.arms.len(), highway);
             let grown = n.arms.first().map_or(0.0, |a| a.setback) - sb;
             let (circle, walk_r) = if n.roundabout { ((ri + ra) * 0.5 + grown, (ra + rw) * 0.5 + grown) } else { (0.0, 0.0) };
-            t.nodes.push(SheetNode { x: n.x, z: n.z, h: p.node_height(ni), first, count: t.arms.len() as u32 - first, circle, walk_r });
+            let reach = n.arms.iter().map(|a| a.setback).fold(8.0, f64::max);
+            let slope = std::array::from_fn(|k| p.ground_at(n.x + (k % 3) as f64 * reach - reach, n.z + (k / 3) as f64 * reach - reach).map_or(0.0, |g| g.slope as f32));
+            t.nodes.push(SheetNode { x: n.x, z: n.z, h: p.node_height(ni), first, count: t.arms.len() as u32 - first, circle, walk_r, slope, reach });
         }
 
         let mut grid = LotGrid::default();
