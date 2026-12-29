@@ -9,7 +9,7 @@ pub const VERTEX_FLOATS: usize = 10;
 
 /// How a piece moves; the numbers are read by `wildMove` in the shaders.
 #[derive(Clone, Copy)]
-enum Move {
+pub(crate) enum Move {
     Still,
     /// Bends in the wind, most at this height.
     Wind(f32),
@@ -33,18 +33,18 @@ enum Move {
 #[derive(Default)]
 pub struct Shapes {
     pub verts: Vec<f32>,
-    pub indices: Vec<u16>,
+    pub indices: Vec<u32>,
     /// First index and number of indices of each kind.
     pub parts: Vec<(i32, i32)>,
 }
 
-fn add(a: P, b: P) -> P { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
-fn sub(a: P, b: P) -> P { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn mul(a: P, k: f32) -> P { [a[0] * k, a[1] * k, a[2] * k] }
-fn cross(a: P, b: P) -> P { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn unit(a: P) -> P { mul(a, 1.0 / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-6)) }
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb { [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t.clamp(0.0, 1.0)) }
-fn rnd(n: u32) -> f32 {
+pub(crate) fn add(a: P, b: P) -> P { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+pub(crate) fn sub(a: P, b: P) -> P { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub(crate) fn mul(a: P, k: f32) -> P { [a[0] * k, a[1] * k, a[2] * k] }
+pub(crate) fn cross(a: P, b: P) -> P { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub(crate) fn unit(a: P) -> P { mul(a, 1.0 / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12)) }
+pub(crate) fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb { [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t.clamp(0.0, 1.0)) }
+pub(crate) fn rnd(n: u32) -> f32 {
     let mut h = n.wrapping_mul(374761393) ^ 0x5bd1e995;
     h = (h ^ (h >> 13)).wrapping_mul(1274126177);
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
@@ -55,7 +55,7 @@ const TAU: f32 = std::f32::consts::TAU;
 type Ring = [f32; 4];
 
 impl Shapes {
-    fn vert(&mut self, p: P, n: P, c: Rgb, m: Move) -> u16 {
+    pub(crate) fn vert(&mut self, p: P, n: P, c: Rgb, m: Move) -> u32 {
         let w = match m {
             Move::Still => 0.0,
             Move::Wind(h) => -1.0 - (p[1] / h).clamp(0.0, 1.0).powf(1.5) * 0.99,
@@ -69,25 +69,25 @@ impl Shapes {
             Move::Glow(g) => g,
         };
         self.verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], w]);
-        (self.verts.len() / VERTEX_FLOATS - 1) as u16
+        (self.verts.len() / VERTEX_FLOATS - 1) as u32
     }
 
     /// Flat polygon, seen from both sides.
-    fn flat(&mut self, pts: &[P], c: Rgb, m: Move) {
+    pub(crate) fn flat(&mut self, pts: &[P], c: Rgb, m: Move) {
         let n = unit(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])));
         let base = self.vert(pts[0], n, c, m);
         for p in &pts[1..] {
             self.vert(*p, n, c, m);
         }
-        for k in 1..pts.len() as u16 - 1 {
+        for k in 1..pts.len() as u32 - 1 {
             self.indices.extend([base, base + k, base + k + 1]);
         }
     }
 
     /// Round tube through points of given radius, colour running from `c0` to `c1`.
-    fn tube(&mut self, path: &[(P, f32)], n: usize, c0: Rgb, c1: Rgb, m: Move) {
+    pub(crate) fn tube(&mut self, path: &[(P, f32)], n: usize, c0: Rgb, c1: Rgb, m: Move) {
         let last = path.len() - 1;
-        let start = (self.verts.len() / VERTEX_FLOATS) as u16;
+        let start = (self.verts.len() / VERTEX_FLOATS) as u32;
         for (k, (p, r)) in path.iter().enumerate() {
             let d = unit(sub(path[(k + 1).min(last)].0, path[k.max(1) - 1].0));
             let u = unit(cross(d, if d[1].abs() > 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
@@ -98,10 +98,10 @@ impl Shapes {
                 self.vert(add(*p, mul(o, *r)), o, mix(c0, c1, k as f32 / last as f32), m);
             }
         }
-        for k in 0..last as u16 {
-            for i in 0..n as u16 {
-                let (a, b) = (start + k * n as u16 + i, start + k * n as u16 + (i + 1) % n as u16);
-                self.indices.extend([a, b, a + n as u16, b, b + n as u16, a + n as u16]);
+        for k in 0..last as u32 {
+            for i in 0..n as u32 {
+                let (a, b) = (start + k * n as u32 + i, start + k * n as u32 + (i + 1) % n as u32);
+                self.indices.extend([a, b, a + n as u32, b, b + n as u32, a + n as u32]);
             }
         }
         // Close the far end
@@ -109,18 +109,18 @@ impl Shapes {
         if r > 0.004 {
             let d = unit(sub(p, path[last - 1].0));
             let tip = self.vert(add(p, mul(d, r * 0.5)), d, c1, m);
-            let ring = start + (last * n) as u16;
-            for i in 0..n as u16 {
-                self.indices.extend([ring + i, ring + (i + 1) % n as u16, tip]);
+            let ring = start + (last * n) as u32;
+            for i in 0..n as u32 {
+                self.indices.extend([ring + i, ring + (i + 1) % n as u32, tip]);
             }
         }
     }
 
     /// Lumpy ball: `lo` below, `hi` on top. `rough` is the size of the lumps relative to it.
     #[allow(clippy::too_many_arguments)]
-    fn ball(&mut self, c: P, r: P, rough: f32, seed: u32, lo: Rgb, hi: Rgb, m: Move) {
+    pub(crate) fn ball(&mut self, c: P, r: P, rough: f32, seed: u32, lo: Rgb, hi: Rgb, m: Move) {
         let (n, rows) = (if rough > 0.0 { 9 } else { 8 }, 5);
-        let start = (self.verts.len() / VERTEX_FLOATS) as u16;
+        let start = (self.verts.len() / VERTEX_FLOATS) as u32;
         for j in 0..=rows {
             let (sy, cy) = ((j as f32 / rows as f32 - 0.5) * std::f32::consts::PI).sin_cos();
             for i in 0..n {
@@ -132,8 +132,8 @@ impl Shapes {
                 self.vert(p, nn, mix(lo, hi, 0.5 + 0.5 * o[1] + (lump - 1.0)), m);
             }
         }
-        let n = n as u16;
-        for j in 0..rows as u16 {
+        let n = n as u32;
+        for j in 0..rows as u32 {
             for i in 0..n {
                 let (a, b) = (start + j * n + i, start + j * n + (i + 1) % n);
                 self.indices.extend([a, b, a + n, b, b + n, a + n]);
@@ -173,7 +173,7 @@ impl Shapes {
     }
 
     /// Broken rock of the Moon, a little smaller than its splats so that it throws their shadow and not one on them.
-    fn crag(&mut self, b: &crate::splat_things::Block, n: usize, rows: usize, lo: Rgb, hi: Rgb) {
+    pub(crate) fn crag(&mut self, b: &crate::splat_things::Block, n: usize, rows: usize, lo: Rgb, hi: Rgb) {
         let at = |i: usize, j: usize| -> P {
             let (sy, cy) = ((j as f32 / rows as f32 - 0.5) * 3.0).sin_cos();
             let (s, k) = ((i % n) as f32 / n as f32 * TAU).sin_cos();
@@ -209,10 +209,10 @@ impl Shapes {
 
     /// Arching leaf from `p` towards `yaw`: rises by `rise` and hangs by `droop` at the tip.
     #[allow(clippy::too_many_arguments)]
-    fn leaf(&mut self, p: P, yaw: f32, len: f32, w: f32, rise: f32, droop: f32, c0: Rgb, c1: Rgb, m: Move) {
+    pub(crate) fn leaf(&mut self, p: P, yaw: f32, len: f32, w: f32, rise: f32, droop: f32, c0: Rgb, c1: Rgb, m: Move) {
         let (s, c) = yaw.sin_cos();
         let at = |t: f32| add(p, [c * len * t, rise * t * (2.0 - t) - droop * t * t, s * len * t]);
-        let start = (self.verts.len() / VERTEX_FLOATS) as u16;
+        let start = (self.verts.len() / VERTEX_FLOATS) as u32;
         for k in 0..4 {
             let t = k as f32 / 3.0;
             let q = at(t);
@@ -224,7 +224,7 @@ impl Shapes {
                 self.vert(add(q, mul(side, e * hw)), n, mix(c0, c1, t), m);
             }
         }
-        for k in 0..3u16 {
+        for k in 0..3u32 {
             let a = start + k * 2;
             self.indices.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
         }
@@ -260,7 +260,7 @@ impl Shapes {
         }
     }
 
-    fn part(&mut self, f: impl FnOnce(&mut Self)) {
+    pub(crate) fn part(&mut self, f: impl FnOnce(&mut Self)) {
         let first = self.indices.len();
         f(self);
         self.parts.push((first as i32, (self.indices.len() - first) as i32));
@@ -310,7 +310,7 @@ pub fn flora() -> Shapes {
     s
 }
 
-fn plant(s: &mut Shapes, k: Flora) {
+pub(crate) fn plant(s: &mut Shapes, k: Flora) {
     use Flora::*;
     let ring = |n: usize, i: usize| (i as f32 / n as f32 * TAU) + 0.7 * rnd(i as u32 + 5);
     match k {
@@ -1398,14 +1398,14 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_sound_mesh() {
-        for (s, n) in [(flora(), Flora::ALL.len()), (beasts(), Beast::ALL.len())] {
+        for (s, n) in [(flora(), Flora::ALL.len()), (beasts(), Beast::ALL.len()), (crate::wild_fine::flora(), Flora::ALL.len())] {
             assert_eq!(s.parts.len(), n);
             let verts = s.verts.len() / VERTEX_FLOATS;
-            assert!(verts < 65_536, "{verts} vertices");
+            assert!(verts < 200_000, "{verts} vertices");
             assert!(s.verts.iter().all(|v| v.is_finite()));
             assert!(s.indices.iter().all(|i| (*i as usize) < verts));
             for (k, (_, n)) in s.parts.iter().enumerate() {
-                assert!((30..12_000).contains(n), "kind {k} has {n} indices");
+                assert!((30..45_000).contains(n), "kind {k} has {n} indices");
             }
             for v in s.verts.chunks_exact(VERTEX_FLOATS) {
                 let l = (v[3] * v[3] + v[4] * v[4] + v[5] * v[5]).sqrt();

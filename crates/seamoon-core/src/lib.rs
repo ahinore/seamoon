@@ -44,6 +44,7 @@ mod shore;
 mod herd;
 mod halt;
 mod farm;
+pub mod wild_fine;
 mod alley;
 pub mod rail_net;
 pub mod biome;

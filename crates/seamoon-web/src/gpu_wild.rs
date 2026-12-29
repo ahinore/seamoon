@@ -14,12 +14,17 @@ use seamoon_core::wild::{cells_around, cells_on, moon_patch, patch, reach, tint,
 use seamoon_core::wild_mesh::{beasts, flora, Flora, Shapes};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
 
-use crate::gl_utils::{upload_f32_buffer, upload_u16_buffer};
+use crate::gl_utils::{upload_f32_buffer, upload_u32_buffer};
 use crate::gpu_scatter::{GpuScatterSystem, ViewCull};
 use crate::towns::Towns;
 
 /// What is closer casts shadows (m).
 const SHADOW_M: f32 = 70.0;
+
+/// Distance up to which something of this size is drawn in its fine shape (m).
+fn close_up(size: f32) -> f32 {
+    24.0 + 16.0 * size
+}
 
 /// Kinds of plants that have models of splats.
 pub const SHRUBS: usize = 8;
@@ -47,26 +52,19 @@ fn lasting(k: Flora) -> f32 {
     }
 }
 
-pub struct WildLayer {
+struct Net {
     vao: WebGlVertexArrayObject,
-    _vbo: WebGlBuffer,
-    _ibo: WebGlBuffer,
-    inst: WebGlBuffer,
+    _buffers: [WebGlBuffer; 2],
     parts: Vec<(i32, i32)>,
-    /// First instance, number that cast shadows, number in all.
-    runs: Vec<[i32; 3]>,
-    all: Vec<f32>,
-    pub count: usize,
 }
 
-impl WildLayer {
+impl Net {
     fn new(gl: &GL, m: Shapes) -> Result<Self, String> {
         let vao = gl.create_vertex_array().ok_or("wild vao")?;
-        let [vbo, ibo, inst] = [(); 3].map(|_| gl.create_buffer());
-        let (vbo, ibo, inst) = (vbo.ok_or("wild vbo")?, ibo.ok_or("wild ibo")?, inst.ok_or("wild instances")?);
+        let (vbo, ibo) = (gl.create_buffer().ok_or("wild vbo")?, gl.create_buffer().ok_or("wild ibo")?);
         gl.bind_vertex_array(Some(&vao));
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &m.verts, GL::STATIC_DRAW);
-        upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &m.indices, GL::STATIC_DRAW);
+        upload_u32_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &m.indices, GL::STATIC_DRAW);
         for (loc, n, at) in [(0, 3, 0), (1, 3, 12), (2, 4, 24)] {
             gl.enable_vertex_attrib_array(loc);
             gl.vertex_attrib_pointer_with_i32(loc, n, GL::FLOAT, false, 40, at);
@@ -76,17 +74,35 @@ impl WildLayer {
             gl.vertex_attrib_divisor(loc, 1);
         }
         gl.bind_vertex_array(None);
-        Ok(Self { vao, _vbo: vbo, _ibo: ibo, inst, runs: vec![[0; 3]; m.parts.len()], parts: m.parts, all: Vec::new(), count: 0 })
+        Ok(Self { vao, _buffers: [vbo, ibo], parts: m.parts })
+    }
+}
+
+pub struct WildLayer {
+    net: Net,
+    /// The shapes for what is close by, once there is any.
+    detail: Option<Net>,
+    inst: WebGlBuffer,
+    /// First instance, number that are close by, number that cast shadows, number in all.
+    runs: Vec<[i32; 4]>,
+    all: Vec<f32>,
+    pub count: usize,
+}
+
+impl WildLayer {
+    fn new(gl: &GL, m: Shapes) -> Result<Self, String> {
+        let net = Net::new(gl, m)?;
+        Ok(Self { runs: vec![[0; 4]; net.parts.len()], net, detail: None, inst: gl.create_buffer().ok_or("wild instances")?, all: Vec::new(), count: 0 })
     }
 
-    /// `near` and `far` hold the instances of every kind.
-    fn upload<'a>(&mut self, gl: &GL, lists: impl Iterator<Item = (&'a [f32], &'a [f32])>) {
+    /// `near`, whose first `close` numbers are close by, and `far` hold the instances of every kind.
+    fn upload<'a>(&mut self, gl: &GL, lists: impl Iterator<Item = (&'a [f32], &'a [f32], usize)>) {
         self.all.clear();
-        for ((near, far), run) in lists.zip(&mut self.runs) {
+        for ((near, far, close), run) in lists.zip(&mut self.runs) {
             let first = self.all.len() / WILD_STRIDE;
             self.all.extend_from_slice(near);
             self.all.extend_from_slice(far);
-            *run = [first as i32, (near.len() / WILD_STRIDE) as i32, ((near.len() + far.len()) / WILD_STRIDE) as i32];
+            *run = [first as i32, (close / WILD_STRIDE) as i32, (near.len() / WILD_STRIDE) as i32, ((near.len() + far.len()) / WILD_STRIDE) as i32];
         }
         self.count = self.all.len() / WILD_STRIDE;
         if self.count > 0 {
@@ -99,21 +115,25 @@ impl WildLayer {
         if self.count == 0 {
             return 0;
         }
-        gl.bind_vertex_array(Some(&self.vao));
         gl.bind_buffer(GL::ARRAY_BUFFER, Some(&self.inst));
         let mut calls = 0;
-        for (k, (run, (first, n))) in self.runs.iter().zip(&self.parts).enumerate() {
-            let skip = if splats.is_some_and(|w| SPLATTED.iter().zip(w).any(|(s, on)| on && *s as usize == k)) { run[1] } else { 0 };
-            let count = if shadow { run[1] } else { run[2] } - skip;
-            if count == 0 {
-                continue;
+        for (net, close) in [(Some(&self.net), false), (self.detail.as_ref(), true)] {
+            let Some(net) = net else { continue };
+            gl.bind_vertex_array(Some(&net.vao));
+            for (k, (run, (first, n))) in self.runs.iter().zip(&net.parts).enumerate() {
+                let skip = if splats.is_some_and(|w| SPLATTED.iter().zip(w).any(|(s, on)| on && *s as usize == k)) { run[2] } else { 0 };
+                let part = if self.detail.is_some() { run[1] } else { 0 };
+                let (from, to) = if close { (skip, part) } else { (skip.max(part), if shadow { run[2] } else { run[3] }) };
+                if to <= from {
+                    continue;
+                }
+                let at = (run[0] + from) * WILD_STRIDE as i32 * 4;
+                for k in 0..3 {
+                    gl.vertex_attrib_pointer_with_i32(3 + k, 4, GL::FLOAT, false, WILD_STRIDE as i32 * 4, at + k as i32 * 16);
+                }
+                gl.draw_elements_instanced_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_INT, first * 4, to - from);
+                calls += 1;
             }
-            let at = (run[0] + skip) * WILD_STRIDE as i32 * 4;
-            for k in 0..3 {
-                gl.vertex_attrib_pointer_with_i32(3 + k, 4, GL::FLOAT, false, WILD_STRIDE as i32 * 4, at + k as i32 * 16);
-            }
-            gl.draw_elements_instanced_with_i32(GL::TRIANGLES, *n, GL::UNSIGNED_SHORT, first * 2, count);
-            calls += 1;
         }
         calls
     }
@@ -140,7 +160,14 @@ pub struct Wild {
     /// Those with four legs, with bones and hair.
     pub creatures: Option<crate::gpu_creatures::Creatures>,
     fauna: Fauna,
-    lists: Vec<[Vec<f32>; 2]>,
+    /// Close by, near enough for a shadow, and the rest.
+    lists: Vec<[Vec<f32>; 3]>,
+    /// Whether what is close by has a finer shape.
+    detail: bool,
+    /// Never use those shapes.
+    pub plain: bool,
+    /// Lengths of the first of `lists`, used while they are handed over.
+    closest: Vec<usize>,
     split: Vec<[Vec<f32>; 2]>,
     seen: Option<(DVec3, DVec3, ViewCull)>,
     dirty: bool,
@@ -176,7 +203,13 @@ impl Wild {
         let creatures = Some(crate::gpu_creatures::Creatures::new(gl, mobile)?);
         let (f, b) = (WildLayer::new(gl, flora())?, WildLayer::new(gl, beasts())?);
         let empty = |n: usize| (0..n).map(|_| [Vec::new(), Vec::new()]).collect::<Vec<_>>();
-        Ok(Self { patches: HashMap::new(), lists: empty(f.parts.len()), split: empty(b.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
+        Ok(Self { patches: HashMap::new(), lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
+    }
+
+    pub fn set_detail(&mut self, on: bool) {
+        let on = on && !self.plain;
+        self.dirty |= on != self.detail;
+        self.detail = on;
     }
 
     /// Plant what has come near and move the animals.
@@ -287,7 +320,7 @@ impl Wild {
             if let Some(c) = &mut self.creatures {
                 c.take(gl, &mut self.split, cam);
             }
-            self.beasts.upload(gl, self.split.iter().map(|[a, b]| (a.as_slice(), b.as_slice())));
+            self.beasts.upload(gl, self.split.iter().map(|[a, b]| (a.as_slice(), b.as_slice(), 0)));
         }
     }
 
@@ -355,7 +388,7 @@ impl Wild {
                 if wet && sunk(sim.origin, q, i[3]) {
                     continue;
                 }
-                let near = d2 < (SHADOW_M + i[3] * if self.fine { lasting(*kind) } else { 1.0 }).powi(2);
+                let near = d2 < (if self.detail { close_up(i[3]) } else { 0.0 }).max(SHADOW_M + i[3] * if self.fine { lasting(*kind) } else { 1.0 }).powi(2);
                 if !near && !view.visible(q, i[3] * 1.6 + 3.0 + d2.sqrt() * 0.04, f32::MAX) {
                     continue;
                 }
@@ -370,15 +403,18 @@ impl Wild {
                         self.surf.push((at.normalize().scale(R_EARTH + 0.1), size * wide * (1.0 - 0.5 * deep / size)));
                     }
                 }
-                let l = &mut self.lists[*kind as usize][!near as usize];
+                let close = self.detail && d2 < close_up(i[3]).powi(2);
+                let l = &mut self.lists[*kind as usize][if close { 0 } else { 2 - near as usize }];
                 l.extend_from_slice(&q);
                 l.extend_from_slice(&i[3..]);
             }
         }
         for (near, k) in self.near.iter_mut().zip(SPLATTED) {
-            let list = &self.lists[k as usize][0];
-            if near != list {
-                near.clone_from(list);
+            let [close, rest, _] = &self.lists[k as usize];
+            if near.len() != close.len() + rest.len() || near[..close.len()] != close[..] || near[close.len()..] != rest[..] {
+                near.clear();
+                near.extend_from_slice(close);
+                near.extend_from_slice(rest);
                 self.changes += 1;
             }
         }
@@ -386,7 +422,17 @@ impl Wild {
         self.vents.truncate(6);
         self.surf.sort_by(|a, b| a.0.dist(eye).total_cmp(&b.0.dist(eye)));
         self.surf.truncate(10);
-        self.flora.upload(gl, self.lists.iter().map(|[a, b]| (a.as_slice(), b.as_slice())));
+        if self.detail && self.flora.detail.is_none() && self.lists.iter().any(|l| !l[0].is_empty()) {
+            self.flora.detail = Net::new(gl, seamoon_core::wild_fine::flora()).ok();
+        }
+        for [close, rest, _] in &mut self.lists {
+            self.closest.push(close.len());
+            close.append(rest);
+        }
+        let close = std::mem::take(&mut self.closest);
+        self.flora.upload(gl, self.lists.iter().zip(&close).map(|([a, _, b], n)| (a.as_slice(), b.as_slice(), *n)));
+        self.closest = close;
+        self.closest.clear();
     }
 
     /// Push out of rocks and cacti: `(way, normal)` for a body of radius `r` whose feet are at `p` from the middle of the globe.

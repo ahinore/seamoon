@@ -1206,6 +1206,7 @@ impl WebGlRenderer {
 
         let under_roof = walking.is_some_and(|p| self.towns.lives.indoors(p)) || sim.ride.is_some();
         self.wild.fine = self.quality > 0 && self.splats.is_some();
+        self.wild.set_detail(self.quality > 0 && !self.mobile);
         self.wild.update(gl, sim, &view, &self.towns, &self.scatter, if self.mobile { 0.6 } else { 1.0 }, !in_voyage && !hopping);
         self.wild.fetch(gl, &mut self.jobs, if self.mobile { 0 } else { [0, 7, 12][self.quality.min(2) as usize] });
         self.nature.update(sim, sun_h_cam as f64, under_roof);

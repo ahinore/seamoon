@@ -5958,7 +5958,8 @@ void main() {
   vAmbSky = (max(sampleMultiScatter(uMultiScatterLut, max(rKm, ATMO_RE + 0.01), sunH) * uSunDirInt.w * 0.50, vec3(0.003, 0.005, 0.011)) * (0.08 + 0.92 * dayAmt) + nightLight(uPlanetUpTime.xyz, dayAmt)) * dim;
   float k = mod(iFwdCode.w, 32768.0);
   vec3 hue = vec3(mod(k, 32.0), floor(mod(k, 1024.0) / 32.0), floor(k / 1024.0)) / 15.5;
-  vCol = vec4(aColMove.rgb * hue, max(aColMove.a, 0.0));
+  // What sways in the wind is leaf or stalk: 0.004 tells `wild_fs`
+  vCol = vec4(aColMove.rgb * hue, aColMove.a < 0.0 && aColMove.a > -4.0 ? 0.004 : max(aColMove.a, 0.0));
   vWorld = wPos;
   vNormal = n;
   // Plants grow out of the ground at the end of their reach
@@ -6333,7 +6334,7 @@ void main() {
 
 pub fn wild_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{DEEP_GLSL}\n{MOON_ROCK_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{DEEP_GLSL}\n{MOON_ROCK_GLSL}\n{PERIODIC_NOISE_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec4 vCol;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFade;\n\
          out vec4 fragColor;\n{}",
         r#"
@@ -6341,22 +6342,41 @@ void main() {
   if (vFade < 0.995 && fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) >= vFade) discard;
   vec3 V = normalize(uCamPosAlt.xyz - vWorld);
   vec3 N = normalize(vNormal);
-  // Leaves and fins are seen from both sides
-  if (dot(N, V) < 0.0) N = -N;
+  // Leaves and fins are seen from both sides; light that falls on a leaf shines through to the other
+  bool leaf = vCol.a > 0.003 && vCol.a < 0.005;
+  if (leaf ? dot(N, uPlanetUpTime.xyz) < 0.0 : dot(N, V) < 0.0) N = -N;
   vec3 sunDir = uSunDirInt.xyz;
+  float dist = distance(uCamPosAlt.xyz, vWorld), facing = dot(N, sunDir);
+  vec3 albedo = vCol.rgb;
+  if (vCol.a > 0.001 && vCol.a < 0.003 && dist < 120.0) {
+    // Stone and bark: grain in three sizes, each while it is larger than a pixel
+    vec3 q = vWorld + uOriginModMobile.xyz, slope = vec3(0.0);
+    float tone = 0.0, f = 1.5;
+    for (int i = 0; i < 3; i++) {
+      float w = 1.0 - smoothstep(0.12, 0.5, f * dist * 0.0013);
+      if (w > 0.0) {
+        vec4 n = pNoise3Grad(q * f, 4096.0 * f);
+        slope += n.yzw * w * (0.30 + 0.10 * float(i));
+        tone += (n.x - 0.5) * w;
+      }
+      f *= 4.0;
+    }
+    N = normalize(N - (slope - N * dot(slope, N)));
+    albedo *= 1.0 + 0.75 * tone;
+  }
   if (dot(uMoonUp, uMoonUp) > 0.5) {
-    float s = distance(uCamPosAlt.xyz, vWorld) < 700.0 ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
-    fragColor = vec4(moonRock(vCol.rgb, 1.0, N, V, sunDir, s), 1.0);
+    float s = dist < 700.0 ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
+    fragColor = vec4(moonRock(albedo, 1.0, N, V, sunDir, s), 1.0);
     return;
   }
   vec3 up = uPlanetUpTime.xyz;
   float sunH = dot(up, sunDir);
-  float dist = distance(uCamPosAlt.xyz, vWorld);
   float ndl = dot(N, sunDir);
   float lit = clamp(ndl * 0.80 + 0.20, 0.0, 1.0);
+  // Stone lets no light through, and its far side is dark whatever the shadow map says
+  if (vCol.a > 0.001 && vCol.a < 0.003) lit = max(ndl, 0.0) * smoothstep(-0.06, 0.10, facing);
   float sunVis = (sunH > -0.02 && dist < 700.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   float sky = 0.62 + 0.38 * dot(N, up);
-  vec3 albedo = vCol.rgb;
   vec3 col = albedo * (vSunLit * lit * sunVis + vAmbSky * sky);
   vec3 H = normalize(sunDir + V);
   col += vSunLit * sunVis * pow(max(dot(N, H), 0.0), 26.0) * 0.10 * step(0.0, ndl);

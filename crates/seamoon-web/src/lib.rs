@@ -346,6 +346,9 @@ impl SeamoonEngine {
     /// Animals of tubes and balls, as they were before they had bones.
     pub fn simple_beasts(&mut self) { self.renderer.wild.creatures = None; }
 
+    /// Plants and rocks of few corners also from close by.
+    pub fn simple_plants(&mut self) { self.renderer.wild.plain = true; }
+
     /// Line up people, or animals `beasts..beasts + n`, `dist` metres ahead to judge the models by. `pose` as in `personPose`,
     /// 7 for one of each; `turn` 0 to see them from the front, 1 from the side, 2 from behind.
     pub fn parade(&mut self, people: u32, beasts: i32, n: u32, dist: f64, seed: u32, pose: f32, turn: f64) {
