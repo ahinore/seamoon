@@ -7641,7 +7641,7 @@ void main() {
       vec3 far = vCol * (0.75 + 0.5 * soft2(uv / 23.0)) * (0.85 + 0.3 * soft2(uv / 6.0));
       albedo = mix(far, lawn(uv, v1, v2) * (0.6 + 2.2 * vCol.g), 0.75);
     } else {
-      bool sand = vCol.r > vCol.b * 1.55;
+      bool sand = vCol.r > vCol.b * 1.55, loose = vMat > 10.2;
       vec3 slope = vec3(0.0);
       float tone = 0.0, amp = 0.5;
       vec3 q = p / 27.0;
@@ -7650,12 +7650,12 @@ void main() {
         float v = 1.0 - smoothstep(0.12, 0.6, px / size);
         if (v <= 0.0) break;
         vec4 s = soft3(q + float(i) * 11.0);
-        slope += s.xyz * v * (sand ? 0.12 : 0.30);
-        tone += (s.w - 0.5) * amp * v;
+        slope += s.xyz * v * (sand ? 0.12 : (loose ? 0.05 + 0.06 * float(i) : 0.30));
+        tone += (s.w - 0.5) * amp * v * (loose ? 0.45 : 1.0);
         amp *= 0.82;
         q *= 3.294;
       }
-      if (!sand && !city) {
+      if (!sand && !city && !loose) {
         vec4 b1 = bowl(p / 74.0), b2 = bowl(p / 21.0 + 5.0), b3 = bowl(p / 6.3 + 11.0);
         float w3 = 1.0 - smoothstep(0.3, 1.2, px);
         slope -= (b1.xyz + b2.xyz + b3.xyz * w3) * 0.85;
@@ -7665,7 +7665,7 @@ void main() {
       ndl = max(dot(N, sunDir), 0.0);
       sun = ndl * seen;
       albedo *= 0.92 + 1.05 * tone;
-      albedo = mix(albedo, albedo * vec3(1.12, 0.98, 0.84), smoothstep(0.45, 0.7, soft2(uv / 13.0)));
+      albedo = mix(albedo, albedo * vec3(1.12, 0.98, 0.84), smoothstep(0.45, 0.7, soft2(uv / 13.0)) * (loose ? 0.0 : 1.0));
     }
     vec3 fill = city ? vec3(0.03, 0.033, 0.045) * (0.5 + night) : (vec3(0.030, 0.034, 0.045) + uNeon.rgb * 0.02);
     fragColor = vec4(albedo * (sun * 1.44 + shine + fill), 1.0);

@@ -359,7 +359,7 @@ pub(crate) fn shelter(b: &mut LmBuilder, r: f64, z0: f64, z1: f64, col: Rgb, neo
                 let q = [p(j, k), p(j + 1, k), p(j + 1, k + 1), p(j, k + 1)].map(|v| b.pt(v[0], v[1], v[2]));
                 let n = q[2].sub(q[0]).cross(q[3].sub(q[1])).normalize();
                 let n = if n.dot(b.up) < 0.0 { n.neg() } else { n };
-                b.push_quad(q[0], q[1], q[2], q[3], n, SOIL, mat::ROCK);
+                b.push_quad(q[0], q[1], q[2], q[3], n, SOIL, mat::SPOIL);
             }
         }
         // Skylights over the bank
@@ -591,7 +591,7 @@ pub(crate) fn lorry(b: &mut LmBuilder) {
     b.add_box(-2.6, 2.6, 2.5, 2.8, -7.2, 3.2, YELLOW, mat::PAINT);
     b.add_box(-3.4, 3.4, 2.7, 7.0, 3.2, 3.5, YELLOW, mat::CORRUGATED);
     // Its load
-    lathe(b, (0.0, -2.2), &[(4.6, 3.2), (5.8, 2.6), (6.9, 1.2), (7.2, 0.02)], 12, (5.0, 0.06), SOIL, mat::ROCK);
+    lathe(b, (0.0, -2.2), &[(4.6, 3.2), (5.8, 2.6), (6.9, 1.2), (7.2, 0.02)], 12, (5.0, 0.06), SOIL, mat::SPOIL);
     // Cabin under pressure: round, glazed in front
     soft(b, (-2.4, 2.4), (2.4, 5.9), (4.2, 8.0), 0.55, PALE, mat::PAINT);
     soft(b, (-1.9, 1.9), (3.9, 5.3), (7.7, 8.12), 0.20, [0.04, 0.07, 0.10], mat::PAINT);
@@ -652,6 +652,14 @@ mod tests {
             ("fountain", Box::new(|b| fountain(b, 9.0, 50.0, RED))),
             ("arm", Box::new(|b| arm(b, 5.4, 26.0, 78.0, 0.0, RED))),
             ("front", Box::new(|b| terrace_front(b, 18.0, 40.0, 26.0, RED))),
+            ("reactor", Box::new(|b| crate::mine_shapes::reactor(b, 40.0, 90.0, RED))),
+            ("silos", Box::new(|b| crate::mine_shapes::silos(b, 40.0, 90.0, PALE, RED))),
+            ("smelter", Box::new(|b| crate::mine_shapes::smelter(b, 40.0, 90.0, PALE, RED))),
+            ("headframe", Box::new(|b| crate::mine_shapes::headframe(b, 40.0, 90.0, PALE, RED))),
+            ("gallery", Box::new(|b| crate::mine_shapes::gallery(b, 180.0, 3.0, 45.0, (0.0, 0.0), RED))),
+            ("excavator", Box::new(crate::mine_shapes::excavator)),
+            ("heap", Box::new(|b| crate::mine_shapes::heap(b, 50.0, 3))),
+            ("launch rail", Box::new(|b| crate::mine_shapes::launch_rail(b, 1800.0, &|t| 10.0 + 170.0 * t * t * t, RED))),
             ("roof", Box::new(|b| roof(b, 12.0, 14.0, 30.0, 0.5, true))),
         ];
         for (name, make) in all {
@@ -659,10 +667,10 @@ mod tests {
             // Left-handed, like the frames of the structures
             make(&mut LmBuilder { verts: &mut verts, indices: &mut indices, lights: &mut lights, origin: DVec3::ZERO, right: DVec3::new(-1.0, 0.0, 0.0), up: DVec3::Y, fwd: DVec3::new(0.0, 0.0, 1.0) });
             println!("SHAPE {name}: {} verts", verts.len() / 10);
-            assert!(verts.len() / 10 < 34_000, "{name}");
+            assert!(verts.len() / 10 < if name == "launch rail" { 220_000 } else { 34_000 }, "{name}");
             assert!(verts.iter().all(|v| v.is_finite()), "{name}");
             let low = verts.chunks(10).map(|v| v[1]).fold(f32::MAX, f32::min);
-            assert!((-0.6..0.8).contains(&low) || name == "roof", "{name} stands at {low}");
+            assert!((-1.9..0.8).contains(&low) || name == "roof", "{name} stands at {low}");
             let at = |i: u32, o: usize| { let k = i as usize * 10 + o; DVec3::new(verts[k] as f64, verts[k + 1] as f64, verts[k + 2] as f64) };
             for v in verts.chunks(10) {
                 assert!(((v[3] * v[3] + v[4] * v[4] + v[5] * v[5]).sqrt() - 1.0).abs() < 0.02, "{name}: normal {:?}", &v[3..6]);

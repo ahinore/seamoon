@@ -41,6 +41,8 @@ pub(crate) mod mat {
     /// Glass whose frame is modelled.
     pub const GLASS_PLAIN: f32 = 9.0;
     pub const ROCK: f32 = 10.0;
+    /// Loose soil, dug and tipped: no craters in it.
+    pub const SPOIL: f32 = 10.3;
     /// Smooth paint, wood or cloth.
     pub const PAINT: f32 = 11.0;
     /// The same as sheet metal with ridges, and as crinkled foil. Only the shader tells them apart.

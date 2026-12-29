@@ -1,7 +1,7 @@
 //! Lunar settlements: where they lie, how the ground is shaped for them, and what they are built of. Towers in a crater,
 //! a cluster of glass domes, terraces down a shaft, a mine with its mass driver, and a spaceport.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::sync::OnceLock;
 
 use crate::habitat::{trade, Plot, Pose, SHELL_H};
@@ -1196,15 +1196,31 @@ impl Structure {
                 (d * a.sin(), d * a.cos(), 20.0 + 26.0 * r.at(12, i))
             })
             .collect();
+        // What came to stand: number, place, size, height and which way it looks
+        let mut built: Vec<(usize, f64, f64, f64, f64, f64)> = Vec::new();
         for (i, &(x, z, w)) in works.iter().enumerate() {
             // The way from the barracks to the ships is kept free
             if z + w > f * 0.10 || works[..i].iter().any(|o| (o.0 - x).hypot(o.1 - z) < o.2 + w + 26.0) {
                 continue;
             }
             let y = drop(x, z) + 0.4;
-            let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), r.at(13, i as i32) * TAU);
+            let yaw = r.at(13, i as i32) * TAU;
+            let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), yaw);
             let h = w * (1.2 + 1.6 * r.at(14, i as i32));
             let col = HULLS[(r.at(15, i as i32) * 6.0) as usize % 6];
+            if !plain() {
+                use crate::mine_shapes as m;
+                match i % 4 {
+                    0 => m::reactor(&mut b, w, h, self.neon),
+                    1 => m::silos(&mut b, w, h, col, self.neon),
+                    2 => m::smelter(&mut b, w, h, col, self.neon),
+                    _ => m::headframe(&mut b, w, h, col, self.neon),
+                }
+                let (hx, hz, top) = [(0.72, 0.72, 0.7), (0.92, 0.92, 1.1), (1.0, 0.6, 0.6), (0.42, 0.34, 0.1)][i % 4];
+                g.add_solid(x, z, w * hx, w * hz, yaw, y - 1.0, y + h * top);
+                built.push((i, x, z, w, h, yaw));
+                continue;
+            }
             match i % 4 {
                 0 => {
                     // Reactor
@@ -1254,6 +1270,38 @@ impl Structure {
                 b.add_strut([p[0], p[1] + 3.2, p[2]], [q[0], q[1] + 3.2, q[2]], 0.4, WARM, mat::GLOW);
             }
         }
+        // Belts from the shafts to the silos and on to the smelters, where the way is free
+        let mut belts: Vec<[(f64, f64); 2]> = Vec::new();
+        for (from, to) in [(3, 1), (3, 2), (1, 2)] {
+            for &(i, x, z, w, ..) in built.iter().filter(|o| o.0 % 4 == from) {
+                let mut ends: Vec<_> = built.iter().filter(|o| o.0 % 4 == to && o.0 != i).collect();
+                ends.sort_by(|a, b| (a.1 - x).hypot(a.2 - z).total_cmp(&(b.1 - x).hypot(b.2 - z)));
+                for &&(j, x1, z1, w1, h1, look) in ends.iter() {
+                    let l = (x1 - x).hypot(z1 - z);
+                    let (ex, ez) = ((x1 - x) / l, (z1 - z) / l);
+                    // From the edge of the one into the wall of the other
+                    let (a, c) = (w * 1.02 + 4.0, l - w1 * 0.58);
+                    let (p, q) = ((x + ex * a, z + ez * a), (x + ex * c, z + ez * c));
+                    let near = |o: (f64, f64)| {
+                        let t = (((o.0 - p.0) * ex + (o.1 - p.1) * ez) / (c - a)).clamp(0.0, 1.0);
+                        (p.0 + (q.0 - p.0) * t - o.0).hypot(p.1 + (q.1 - p.1) * t - o.1)
+                    };
+                    let side = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) > 0.0;
+                    // The pour of a smelter is kept free
+                    if c - a < 25.0 || (to == 2 && ex * look.sin() - ez * look.cos() > 0.35)
+                        || built.iter().any(|o| o.0 != i && o.0 != j && near((o.1, o.2)) < o.3 * 1.05 + 5.0)
+                        || belts.iter().any(|&[u, v]| (side(p, q, u) != side(p, q, v) && side(u, v, p) != side(u, v, q)) || near(u) < 9.0 || near(v) < 9.0)
+                    {
+                        continue;
+                    }
+                    let (g0, g1) = (drop(p.0, p.1) + 0.4, drop(q.0, q.1) + 0.4);
+                    let mut b = self.at(g, &mut lights, DVec3::new(p.0, g0, p.1), -ex.atan2(ez));
+                    crate::mine_shapes::gallery(&mut b, c - a, 3.0, 3.0 + (0.28 * (c - a)).min(h1 * 0.40), (0.0, g1 - g0), self.neon);
+                    belts.push([p, q]);
+                    break;
+                }
+            }
+        }
         // Mass driver: a rail through coils that throws its loads into orbit
         let side = if r.at(1, 0) < 0.5 { -1.0 } else { 1.0 };
         let yaw = side * (0.45 + 0.3 * r.at(1, 1));
@@ -1262,7 +1310,10 @@ impl Structure {
         {
             let mut b = self.at(g, &mut lights, origin, -yaw * 0.4);
             let y = |t: f64| 10.0 + 170.0 * t * t * t;
-            let n = 40;
+            if !plain() {
+                crate::mine_shapes::launch_rail(&mut b, len, &y, self.neon);
+            }
+            let n = if plain() { 40 } else { 0 };
             for i in 0..n {
                 let (t0, t1) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
                 for s in [-5.0, 5.0] {
@@ -1341,8 +1392,20 @@ impl Structure {
             let (x, z) = (d * a.sin(), d * a.cos());
             let w = 30.0 + 34.0 * r.at(32, i);
             let mut b = self.at(g, &mut lights, DVec3::new(x, drop(x, z), z), 0.0);
-            b.add_frustum(0.0, 0.0, -1.0, w * 0.55, w, w * 0.12, 11, [0.30, 0.29, 0.28], mat::ROCK, true);
+            if plain() {
+                b.add_frustum(0.0, 0.0, -1.0, w * 0.55, w, w * 0.12, 11, [0.30, 0.29, 0.28], mat::ROCK, true);
+            } else {
+                crate::mine_shapes::heap(&mut b, w, i as usize);
+            }
             g.add_solid(x, z, w * 0.5, w * 0.5, 0.0, -2.0, w * 0.4);
+            // An excavator digs into some of them
+            if i % 4 == 1 && !plain() {
+                let d = w * 0.62 + 62.0;
+                let (ex, ez) = (x + d * a.sin(), z + d * a.cos());
+                let mut b = self.at(g, &mut lights, DVec3::new(ex, drop(ex, ez) + 0.2, ez), PI - a);
+                crate::mine_shapes::excavator(&mut b);
+                g.add_solid(ex, ez, 11.0, 13.0, PI - a, -2.0, 16.0);
+            }
             let mut b = self.at(g, &mut lights, DVec3::new(x + w + 14.0, drop(x, z) + 0.4, z), a);
             if !plain() {
                 crate::moon_shapes::lorry(&mut b);

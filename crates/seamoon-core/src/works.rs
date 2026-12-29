@@ -65,7 +65,7 @@ pub(crate) fn turned(b: &mut LmBuilder, at: [f64; 3], yaw: f64, tip: f64, make: 
 }
 
 /// Round railing: posts and two rails.
-fn rail_ring(b: &mut LmBuilder, c: (f64, f64), y: f64, r: f64, n: usize, col: Rgb) {
+pub(crate) fn rail_ring(b: &mut LmBuilder, c: (f64, f64), y: f64, r: f64, n: usize, col: Rgb) {
     for k in 0..n {
         let p = |k: usize| { let (s, cs) = (k as f64 / n as f64 * TAU).sin_cos(); (c.0 + cs * r, c.1 + s * r) };
         let (u, v) = (p(k), p(k + 1));
@@ -86,7 +86,7 @@ pub(crate) fn rail(b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], col: Rgb) {
 }
 
 /// Stair that winds round a tank, or a tower.
-fn winding(b: &mut LmBuilder, c: (f64, f64), r: f64, y: (f64, f64), turn: (f64, f64), col: Rgb) {
+pub(crate) fn winding(b: &mut LmBuilder, c: (f64, f64), r: f64, y: (f64, f64), turn: (f64, f64), col: Rgb) {
     let n = ((y.1 - y.0) / 0.55).ceil() as i32;
     let at = |t: f64, r: f64| { let (s, cs) = (turn.0 + (turn.1 - turn.0) * t).sin_cos(); (c.0 + cs * r, c.1 + s * r) };
     for i in 0..n {
