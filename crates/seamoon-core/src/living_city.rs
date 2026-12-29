@@ -547,11 +547,11 @@ pub fn build_all_actor_meshes(plain: bool) -> Vec<(Vec<f32>, Vec<u16>)> {
         if plain { build_voxel_sailboat() } else { crate::player_body::yacht() },
         if plain { crate::rural::build_cow() } else { crate::herd::cow() },
         if plain { crate::rural::build_fishing_boat() } else { crate::herd::fishing_boat() },
-        crate::craft_mesh::build_ship(),
-        crate::craft_mesh::build_sub(),
-        crate::craft_mesh::build_spaceship(),
-        crate::craft_mesh::build_liner(),
-        crate::craft_mesh::build_rover(),
+        crate::craft_mesh::build_ship(!plain),
+        crate::craft_mesh::build_sub(!plain),
+        crate::craft_mesh::build_spaceship(!plain),
+        crate::craft_mesh::build_liner(!plain),
+        crate::craft_mesh::build_rover(!plain),
     ]
 }
 

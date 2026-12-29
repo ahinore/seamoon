@@ -38,11 +38,22 @@ fn limb(b: &mut VoxelActorBuilder, path: &[(V3, f32, f32)], segs: usize, col: &d
 }
 
 /// A facet; slopes that turn away from it are laid flat.
-fn face(b: &mut VoxelActorBuilder, q: [(V3, V3); 4], col: V3, flag: f32) { tinted(b, q, [col; 4], flag) }
+pub(crate) fn face(b: &mut VoxelActorBuilder, q: [(V3, V3); 4], col: V3, flag: f32) { tinted(b, q, [col; 4], flag) }
 
 fn tinted(b: &mut VoxelActorBuilder, q: [(V3, V3); 4], col: [V3; 4], flag: f32) {
     let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let sum = [0, 1, 2].map(|j| q.iter().map(|q| q.1[j]).sum::<f32>());
+    // Four corners in one piece, if they agree with both halves
+    let half = |t: [usize; 3]| cross(sub(q[t[1]].0, q[t[0]].0), sub(q[t[2]].0, q[t[0]].0));
+    let whole = [[0usize, 1, 2], [0, 2, 3]].into_iter().all(|t| {
+        let x = half(t);
+        let l = dot(x, x).sqrt();
+        let s = if dot(half([0, 1, 2]), sum) < 0.0 { -1.0 } else { 1.0 };
+        l > 1e-6 && t.iter().all(|&k| dot(q[k].1, x) * s > 0.08 * l)
+    });
+    if whole {
+        return b.push_tinted(q.map(|q| q.0), q.map(|q| q.1), col, flag);
+    }
     for t in [[0usize, 1, 2], [0, 2, 3]] {
         let x = cross(sub(q[t[1]].0, q[t[0]].0), sub(q[t[2]].0, q[t[0]].0));
         if dot(x, x) < 1e-12 { continue }
