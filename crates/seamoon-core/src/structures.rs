@@ -601,23 +601,27 @@ impl Structure {
         let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
         let rr = 900.0 + 330.0 * r.at(80, 0);
         let (hw, th) = (70.0 + 40.0 * r.at(80, 1), 62.0);
-        const N: usize = 72;
+        const M: usize = 72;
+        // Each of its cells in so many pieces
+        let fine = if crate::habitat_shapes::plain() { 1usize } else { 3 };
+        let n = M * fine;
         let p = |i: usize, rad: f64, z: f64| {
-            let a = i as f64 * TAU / N as f64;
+            let a = i as f64 * TAU / n as f64;
             [rad * a.sin(), yc - rad * a.cos(), z]
         };
-        for i in 0..N {
-            let am = (i as f64 + 0.5) * TAU / N as f64;
+        for i in 0..n {
+            let (j, first) = (i / fine, i % fine == 0);
+            let am = (i as f64 + 0.5) * TAU / n as f64;
             let out = b.right.scale(am.sin()).sub(b.up.scale(am.cos()));
             let f = b.fwd;
-            let town = r.at(81, i as i32 / 6) < 0.6;
+            let town = r.at(81, j as i32 / 6) < 0.6;
             let land = if town { [0.34, 0.34, 0.36] } else { [0.06, 0.20, 0.07] };
             // Cross section: floor outside, slanted walls, glass towards the hub
             let side = |s: f64| out.scale(-0.4).add(f.scale(s)).normalize();
             for (a, c, nr, col, m) in [
                 ((rr + th, -hw), (rr + th, hw), out, hull, mat::HULL),
                 ((rr + th - 6.0, -hw), (rr + th - 6.0, hw), out.neg(), land, mat::ROCK),
-                ((rr + th, hw), (rr + 8.0, hw * 1.18), f, if i % 6 == 0 { self.neon.map(|c| c * 0.4) } else { hull }, mat::HULL),
+                ((rr + th, hw), (rr + 8.0, hw * 1.18), f, if j % 6 == 0 { self.neon.map(|c| c * 0.4) } else { hull }, mat::HULL),
                 ((rr + th, -hw), (rr + 8.0, -hw * 1.18), f.neg(), hull, mat::HULL),
                 ((rr + 8.0, hw * 1.18), (rr - 42.0, hw * 0.62), side(1.0), dim, mat::HULL),
                 ((rr + 8.0, -hw * 1.18), (rr - 42.0, -hw * 0.62), side(-1.0), dim, mat::HULL),
@@ -629,32 +633,56 @@ impl Structure {
             for z in [-hw * 0.62, hw * 0.62] {
                 b.add_strut(p(i, rr - 42.0, z), p(i + 1, rr - 42.0, z), 1.6, self.neon, mat::GLOW);
             }
-            if i % 3 == 0 {
+            if first && j % 3 == 0 {
                 b.add_strut(p(i, rr - 42.0, -hw * 0.62), p(i, rr - 42.0, hw * 0.62), 2.2, dim, mat::HULL);
             }
             // Paddles of a water wheel
-            if i % 3 == 0 {
+            if first && j % 3 == 0 {
                 let q = [p(i, rr + th - 4.0, -hw), p(i, rr + th - 4.0, hw), p(i, rr + th + 58.0, hw * 1.1), p(i, rr + th + 58.0, -hw * 1.1)].map(|v| b.pt(v[0], v[1], v[2]));
                 let n = q[1].sub(q[0]).cross(q[3].sub(q[0])).normalize();
                 for n in [n, n.neg()] {
                     b.push_quad(q[0], q[1], q[2], q[3], n, [0.38, 0.24, 0.13], mat::PAINT);
                 }
-                for z in [-hw * 0.8, hw * 0.8] {
-                    b.add_strut(p(i, rr + th + 46.0, z), p(i + 3, rr + th + 46.0, z), 2.4, [0.80, 0.76, 0.66], mat::PAINT);
+                if fine > 1 {
+                    // Frame of the paddle and its stays
+                    let e = |r: f64, z: f64| p(i, r, z);
+                    for z in [-hw, 0.0, hw] { b.add_strut(e(rr + th - 4.0, z), e(rr + th + 59.0, z * 1.1), 1.3, [0.30, 0.19, 0.11], mat::PAINT); }
+                    for r in [14.0, 36.0, 59.0] { b.add_strut(e(rr + th + r, -hw * 1.08), e(rr + th + r, hw * 1.08), 1.0, [0.30, 0.19, 0.11], mat::PAINT); }
                 }
+            }
+            for z in [-hw * 0.8, hw * 0.8] {
+                b.add_strut(p(i, rr + th + 46.0, z), p(i + 1, rr + th + 46.0, z), 2.4, [0.80, 0.76, 0.66], mat::PAINT);
+            }
+            if !first {
+                continue;
             }
             // Lit windows in the flanks, houses inside
             for s in [-1.0, 1.0] {
-                let q = |rad: f64, k: f64| { let a = (i as f64 + k) * TAU / N as f64; [rad * a.sin(), yc - rad * a.cos(), s * hw * 1.10] };
-                b.add_strut(q(rr + 36.0, 0.15), q(rr + 36.0, 0.85), 2.4, if r.at(82, i as i32) < 0.7 { [1.0, 0.74, 0.42] } else { [0.5, 0.8, 1.0] }, mat::GLOW);
+                let q = |rad: f64, k: f64| { let a = (j as f64 + k) * TAU / M as f64; [rad * a.sin(), yc - rad * a.cos(), s * hw * 1.10] };
+                b.add_strut(q(rr + 36.0, 0.15), q(rr + 36.0, 0.85), 2.4, if r.at(82, j as i32) < 0.7 { [1.0, 0.74, 0.42] } else { [0.5, 0.8, 1.0] }, mat::GLOW);
+            }
+            if fine > 1 && !town {
+                // Woods between the towns, tops towards the hub
+                for k in 0..7 {
+                    let s = |n: i32| r.at(700 + j as i32 * 7 + k, n);
+                    let (a, z, h) = ((j as f64 + s(0)) * TAU / M as f64, (s(1) - 0.5) * hw * 1.7, 9.0 + 9.0 * s(2));
+                    crate::works::turned(&mut b, [(rr + th - 6.0) * a.sin(), yc - (rr + th - 6.0) * a.cos(), z], -0.25 * TAU, a, |b| {
+                        crate::monuments::lathe(b, (0.0, 0.0), &[(0.0, 0.7), (h * 0.3, 0.5), (h * 0.32, h * 0.30), (h * 0.55, h * 0.36), (h * 0.85, h * 0.22), (h, 0.05)], 8, (0.0, 0.0), [0.07 + 0.05 * s(3) as f32, 0.20, 0.06], mat::ROCK);
+                    });
+                }
             }
             if town {
                 for k in 0..4 {
-                    let s = |n: i32| r.at(300 + i as i32 * 4 + k, n);
+                    let s = |n: i32| r.at(300 + j as i32 * 4 + k, n);
                     let (z, w, h) = ((s(0) - 0.5) * hw * 1.5, 6.0 + 7.0 * s(1), 14.0 + 40.0 * s(2));
-                    let a = (i as f64 + 0.15 + 0.7 * s(3)) * TAU / N as f64;
+                    let a = (j as f64 + 0.15 + 0.7 * s(3)) * TAU / M as f64;
                     let at = |rad: f64| [rad * a.sin(), yc - rad * a.cos(), z];
-                    b.add_strut(at(rr + th - 6.0), at(rr + th - 6.0 - h), w, [0.55, 0.56, 0.60], mat::FACADE);
+                    let wall = if fine > 1 { [[0.72, 0.69, 0.62], [0.60, 0.42, 0.33], [0.55, 0.56, 0.60], [0.70, 0.60, 0.42]][(s(4) * 4.0) as usize % 4] } else { [0.55, 0.56, 0.60] };
+                    b.add_strut(at(rr + th - 6.0), at(rr + th - 6.0 - h), w, wall, mat::FACADE);
+                    if fine > 1 {
+                        b.add_strut(at(rr + th - 6.0 - h), at(rr + th - 7.0 - h), w + 0.7, [0.34, 0.20, 0.15], mat::PAINT);
+                        b.add_strut(at(rr + th - 7.0 - h), at(rr + th - 9.5 - h), w * 0.4, [0.62, 0.64, 0.68], mat::PAINT);
+                    }
                 }
             }
         }
@@ -947,7 +975,7 @@ impl Structure {
                     [q * o.0 + w * t.0, yc + q * o.1 + w * t.1, z - sweep * long * u * u]
                 };
                 let fine = !crate::habitat_shapes::plain();
-                let m = if fine { 20 } else { 6 };
+                let m = if fine { 24 } else { 6 };
                 // Pointed like a real one, hollow along the middle
                 let p = |u: f64, v: f64| {
                     if !fine { return p(u, v) }
@@ -958,7 +986,8 @@ impl Structure {
                 };
                 let across: Vec<f64> = if fine { (0..=12).map(|k| k as f64 / 6.0 - 1.0).collect() } else { vec![-1.0, 0.0, 1.0] };
                 for k in 0..m {
-                    let (u0, u1) = (k as f64 / m as f64, (k + 1) as f64 / m as f64);
+                    let step = |k: usize| { let t = k as f64 / m as f64; if fine { 1.0 - (1.0 - t).powf(2.1) } else { t } };
+                    let (u0, u1) = (step(k), step(k + 1));
                     for v in across.windows(2) {
                         let (v0, v1) = (v[0], v[1]);
                         let q = [p(u0, v0), p(u0, v1), p(u1, v1), p(u1, v0)].map(|v| b.pt(v[0], v[1], v[2]));
@@ -971,6 +1000,13 @@ impl Structure {
                         b.push_quad(q[0], q[1], q[2], q[3], nr.neg(), blush, mat::PAINT);
                     }
                     b.add_strut(p(u0, 0.0), p(u1, 0.0), 3.4 - 2.2 * u0, hull, mat::HULL);
+                    if fine && k % 3 == 1 && u0 < 0.9 {
+                        // Side veins run ahead towards the edges
+                        for s in [-1.0, 1.0] {
+                            let f = |v: f64| p(u0 + (0.97 - u0) * 0.30 * v, s * v * 0.97);
+                            for j in 0..4 { b.add_strut(f(j as f64 / 4.0), f((j + 1) as f64 / 4.0), 1.1 - 0.2 * j as f64, dim, mat::HULL); }
+                        }
+                    }
                     for v in [-1.0, 1.0] {
                         b.add_strut(p(u0, v), p(u1, v), 1.0, self.neon, mat::GLOW);
                     }

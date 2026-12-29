@@ -58,7 +58,7 @@ fn stand(b: &mut LmBuilder, mesh: &(Vec<f32>, Vec<u16>), k: f64, col: Rgb) {
 }
 
 /// A triangle turned so as to face the way of the normal at its first corner.
-fn push_facing(b: &mut LmBuilder, t: [u32; 3]) {
+pub(crate) fn push_facing(b: &mut LmBuilder, t: [u32; 3]) {
     let at = |i: u32, o: usize| -> [f32; 3] { std::array::from_fn(|k| b.verts[i as usize * 10 + o + k]) };
     let (p, q, r, n) = (at(t[0], 0), at(t[1], 0), at(t[2], 0), at(t[0], 3));
     let (u, v): ([f32; 3], [f32; 3]) = (std::array::from_fn(|k| q[k] - p[k]), std::array::from_fn(|k| r[k] - p[k]));

@@ -7707,6 +7707,8 @@ void main() {
         vec4 s = soft3(q + float(i) * 11.0);
         slope += s.xyz * v * (sand ? 0.12 : (loose ? 0.05 + 0.06 * float(i) : 0.30));
         tone += (s.w - 0.5) * amp * v * (loose ? 0.45 : 1.0);
+        // Cracks
+        if (!city && !sand && !loose && i > 0 && i < 4) tone -= 0.20 * v * (1.0 - smoothstep(0.0, 0.05, abs(s.w - 0.5)));
         amp *= 0.82;
         q *= 3.294;
       }
@@ -7720,7 +7722,7 @@ void main() {
       ndl = max(dot(N, sunDir), 0.0);
       sun = ndl * seen;
       albedo *= 0.92 + 1.05 * tone;
-      albedo = mix(albedo, albedo * vec3(1.12, 0.98, 0.84), smoothstep(0.45, 0.7, soft2(uv / 13.0)) * (loose ? 0.0 : 1.0));
+      albedo = mix(albedo, albedo * vec3(1.12, 0.98, 0.84), smoothstep(0.45, 0.7, soft2(uv / 13.0)) * (loose ? 0.0 : city ? 1.0 : 0.4));
     }
     vec3 fill = city ? vec3(0.03, 0.033, 0.045) * (0.5 + night) : (vec3(0.030, 0.034, 0.045) + uNeon.rgb * 0.02);
     fragColor = vec4(albedo * (sun * 1.44 + shine + fill), 1.0);

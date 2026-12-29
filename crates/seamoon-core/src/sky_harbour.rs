@@ -312,7 +312,8 @@ impl Structure {
             Form::Isle => self.isle(g, r, trim),
             Form::Wheel => self.wheel(g, r, hull, inr),
             Form::Cylinders => self.cylinders(g, r, hull, inr),
-            Form::Asteroid => self.asteroid(g, r, 106.0),
+            Form::Asteroid if crate::habitat_shapes::plain() => self.asteroid(g, r, 106.0),
+            Form::Asteroid => crate::rock_station::build(&mut self.at(g, &mut Vec::new(), DVec3::ZERO, 0.0), self.seed, self.bay_half_len, hull, self.neon),
             Form::Yard => self.yard(g, r, hull, inr),
             Form::Petals => self.petals(g, r, hull, inr),
             _ => unreachable!("not a station"),
@@ -455,8 +456,16 @@ impl Structure {
                 // Gold letters on a painted board
                 let look = Sign { form: crate::signs::Form::Bulbs, ..name }.code(true).1;
                 let half = 4.5 * name.chars();
-                b.add_box(-half - 1.0, half + 1.0, 73.0, 84.0, z - 0.6, z + 0.6, trim, mat::PAINT);
-                b.add_panel(0.0, z + s * 0.8, 74.0, 83.0, b.fwd.scale(s), half, id, look);
+                // In front of the rock, above its gate
+                let (y, zb) = if self.form == Form::Asteroid && !crate::habitat_shapes::plain() { (87.0, z + s * 16.0) } else { (73.0, z) };
+                if y > 80.0 {
+                    for x in [-0.7, 0.7] {
+                        b.add_strut([x * half, y - 6.0, z + s * 12.0], [x * half, y + 8.0, zb], 0.8, SLATE, mat::PAINT);
+                        b.add_strut([x * half, y + 8.0, zb - s * 1.0], [x * half, y + 10.0, z - s * 6.0], 0.5, SLATE, mat::PAINT);
+                    }
+                }
+                b.add_box(-half - 1.0, half + 1.0, y, y + 11.0, zb - 0.6, zb + 0.6, trim, mat::PAINT);
+                b.add_panel(0.0, zb + s * 0.8, y + 1.0, y + 10.0, b.fwd.scale(s), half, id, look);
                 // Harbour lights: green to port, red to starboard for those who come in
                 for x in [-1.0f64, 1.0] {
                     let c = if x * s < 0.0 { RED } else { GREEN };
