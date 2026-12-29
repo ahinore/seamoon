@@ -600,6 +600,104 @@ pub(crate) fn lorry(b: &mut LmBuilder) {
     soft(b, (-1.4, 1.4), (6.0, 6.3), (7.0, 7.4), 0.08, LAMP, mat::GLOW);
 }
 
+/// Covered bridge ahead from `z0` to `z1`, its deck at the level of the origin; hung from the tower it starts at.
+pub(crate) fn bridge(b: &mut LmBuilder, z0: f64, z1: f64, core: f64, neon: Rgb) {
+    use crate::mine_shapes::truss;
+    let l = z1 - z0;
+    b.add_box(-4.5, 4.5, -0.7, 0.0, z0, z1, [0.34, 0.35, 0.38], mat::INTERIOR);
+    truss(b, (-3.4, 3.4), (-4.6, -0.9), (z0, z1), (l / 9.0).round().max(2.0) as usize, 0.26, STEEL);
+    for s in [-1.0, 1.0] {
+        b.add_box((s * 4.3f64).min(s * 4.7), (s * 4.3f64).max(s * 4.7), -1.0, 0.9, z0, z1, PALE, mat::PAINT);
+        b.add_box((s * 4.7f64).min(s * 4.76), (s * 4.7f64).max(s * 4.76), -0.4, -0.1, z0, z1, neon, mat::GLOW);
+        tube(b, [s * 4.35, 1.25, z0], [s * 4.35, 1.25, z1], 0.06, 5, STEEL, mat::PAINT);
+    }
+    // Ribs, with panes between them
+    let arc = |k: usize| { let (s, c) = (k as f64 / 8.0 * PI).sin_cos(); (-4.5 * c, 0.9 + 4.3 * s) };
+    let n = (l / 7.0).round().max(2.0) as usize;
+    for i in 0..=n {
+        let z = z0 + l * i as f64 / n as f64;
+        for k in 0..8 { let (p, q) = (arc(k), arc(k + 1)); tube(b, [p.0, p.1, z], [q.0, q.1, z], 0.16, 6, PALE, mat::PAINT); }
+        if i % 2 == 1 { soft(b, (-0.6, 0.6), (4.85, 5.0), (z - 0.4, z + 0.4), 0.05, WARM, mat::GLOW); }
+    }
+    for k in 0..8 {
+        let (p, q) = (arc(k), arc(k + 1));
+        let out = b.right.scale(p.0 + q.0).add(b.up.scale(p.1 + q.1 - 1.8)).normalize();
+        let v = [b.pt(p.0, p.1, z0), b.pt(q.0, q.1, z0), b.pt(q.0, q.1, z1), b.pt(p.0, p.1, z1)];
+        b.push_quad(v[0], v[1], v[2], v[3], out, [0.45, 0.75, 0.95], mat::GLASS_PLAIN);
+        if k > 0 { tube(b, [p.0, p.1, z0], [p.0, p.1, z1], 0.09, 5, PALE, mat::PAINT); }
+    }
+    // Stays
+    for s in [-1.0, 1.0] {
+        for t in [0.30, 0.55, 0.80] {
+            let z = core + (z1 - core) * t;
+            tube(b, [s * 2.0, 10.0 + 26.0 * t, core * 0.92], [s * 4.5, 0.2, z], 0.14, 6, STEEL, mat::PAINT);
+        }
+    }
+    // Portal at the terrace
+    for s in [-1.0, 1.0] { soft(b, (s * 5.3 - 0.7, s * 5.3 + 0.7), (-1.0, 6.2), (z1 - 2.2, z1 - 0.6), 0.15, PALE, mat::PAINT); }
+    soft(b, (-6.0, 6.0), (5.4, 6.8), (z1 - 2.3, z1 - 0.5), 0.15, PALE, mat::PAINT);
+    b.add_box(-3.0, 3.0, 5.9, 6.3, z1 - 0.5, z1 - 0.42, neon, mat::GLOW);
+}
+
+/// Column of lifts from `y0` to `top` with a landing at each of the `decks`, the look-out on its head.
+pub(crate) fn lift_column(b: &mut LmBuilder, y0: f64, top: f64, r: f64, decks: &[f64], neon: Rgb) {
+    const N: usize = 20;
+    let at = |y: f64| r * (1.0 - 0.2 * (y - y0) / (top - y0));
+    b.add_frustum(0.0, 0.0, y0, top, r, r * 0.8, N, [0.50, 0.54, 0.62], mat::FACADE, true);
+    lathe(b, (0.0, 0.0), &[(y0 - 0.5, r * 1.5), (y0 + 1.0, r * 1.5), (y0 + 1.6, r * 1.42), (y0 + 9.0, r * 1.06), (y0 + 14.0, r * 1.02)], 40, NONE, PALE, mat::HULL);
+    // Fins on the edges, and between some of them the lifts in tubes of glass
+    for k in 0..N {
+        let (s, c) = (k as f64 / N as f64 * TAU).sin_cos();
+        let e = |y: f64, d: f64| [(at(y) + d) * c, y, (at(y) + d) * s];
+        b.add_strut(e(y0 + 8.0, 0.25), e(top, 0.25), 0.45, PALE, mat::PAINT);
+    }
+    for k in 0..4 {
+        let (s, c) = ((k as f64 + 0.5) / 4.0 * TAU + 0.157).sin_cos();
+        let e = |y: f64| [(at(y) + 2.4) * c, y, (at(y) + 2.4) * s];
+        for d in [-1.0, 1.0] {
+            let f = |y: f64| { let p = e(y); [p[0] - s * 1.9 * d, p[1], p[2] + c * 1.9 * d] };
+            tube(b, f(y0 + 2.0), f(top), 0.22, 6, STEEL, mat::PAINT);
+        }
+        tube(b, e(y0 + 2.0), e(top), 1.75, 12, [0.05, 0.08, 0.11], mat::GLASS_PLAIN);
+        for i in 0..3 {
+            let y = y0 + (top - y0) * (0.08 + 0.28 * i as f64 + 0.2 * luck(k * 3 + i, 31));
+            let p = e(y);
+            lathe(b, (p[0], p[2]), &[(y, 0.02), (y, 2.0), (y + 0.5, 2.05), (y + 0.5, 1.95), (y + 3.0, 1.95), (y + 3.0, 2.05), (y + 3.5, 2.0), (y + 3.6, 0.02)], 16, NONE, WARM, mat::GLOW);
+        }
+    }
+    for (i, &y) in decks.iter().enumerate() {
+        let q = at(y);
+        lathe(b, (0.0, 0.0), &[(y - 3.4, q), (y - 1.2, q + 6.6), (y - 0.9, q + 7.0), (y - 0.1, q + 7.0), (y, q + 6.8), (y, q)], 48, NONE, PALE, mat::PAINT);
+        lathe(b, (0.0, 0.0), &[(y - 0.75, q + 7.04), (y - 0.35, q + 7.04)], 48, NONE, if i % 2 == 0 { neon } else { WARM }, mat::GLOW);
+        crate::works::rail_ring(b, (0.0, 0.0), y, q + 6.7, 40, STEEL);
+        // Rooms of the landing
+        lathe(b, (0.0, 0.0), &[(y, q + 2.2), (y + 0.9, q + 2.2), (y + 0.9, q + 2.1), (y + 3.4, q + 2.1), (y + 3.4, q + 3.4), (y + 4.0, q + 3.4), (y + 4.2, q)], 48, NONE, STEEL, mat::PAINT);
+        for k in 0..24 { turned(b, [0.0; 3], (k as f64 + 0.5) / 24.0 * TAU, 0.0, |b| b.add_box(-1.6, 1.6, y + 1.0, y + 3.2, q + 2.1, q + 2.2, WARM, mat::GLOW)); }
+    }
+    // Head: a dish of three storeys under a shallow roof
+    let (h, w) = (top, r * 2.0);
+    lathe(b, (0.0, 0.0), &[(h - 10.0, r * 0.82), (h - 2.0, r * 0.95), (h + 6.0, w * 0.72), (h + 11.0, w * 0.95), (h + 12.0, w), (h + 12.6, w)], 56, NONE, PALE, mat::HULL);
+    b.add_frustum(0.0, 0.0, h + 12.6, h + 21.0, w * 0.985, w * 0.985, 40, [0.5, 0.54, 0.6], mat::FACADE, false);
+    for y in [16.6, 21.0] { lathe(b, (0.0, 0.0), &[(h + y, w * 0.98), (h + y, w + 1.0), (h + y + 0.7, w + 1.0), (h + y + 0.7, w * 0.98)], 56, NONE, PALE, mat::PAINT); }
+    lathe(b, (0.0, 0.0), &[(h + 11.2, w * 0.965), (h + 11.8, w * 0.995)], 56, NONE, neon, mat::GLOW);
+    lathe(b, (0.0, 0.0), &[(h + 21.7, w), (h + 24.0, w * 0.72), (h + 24.6, w * 0.40), (h + 30.0, w * 0.34), (h + 31.5, w * 0.24), (h + 31.6, 0.02)], 56, NONE, PALE, mat::HULL);
+    crate::works::rail_ring(b, (0.0, 0.0), h + 21.7, w + 0.8, 64, STEEL);
+    turned(b, [0.0, h + 31.4, 0.0], 0.0, 0.0, |b| mast(b, 60.0));
+    for k in 0..3 {
+        turned(b, [0.0, h + 24.4, 0.0], k as f64 / 3.0 * TAU, 0.0, |b| {
+            tube(b, [0.0, 0.0, w * 0.56], [0.0, 4.6, w * 0.56], 0.35, 8, STEEL, mat::PAINT);
+            turned(b, [0.0, 6.0, w * 0.56], 0.0, 0.9, |b| lathe(b, (0.0, 0.0), &[(-0.4, 0.02), (0.0, 1.6), (1.2, 3.6), (1.35, 3.6), (0.25, 1.5), (-0.1, 0.02)], 24, NONE, PALE, mat::PAINT));
+        });
+    }
+}
+
+/// Tub with a tree in it.
+pub(crate) fn tub(b: &mut LmBuilder, h: f64, fir: bool) {
+    lathe(b, (0.0, 0.0), &[(0.0, 1.25), (0.1, 1.3), (1.1, 1.6), (1.35, 1.72), (1.45, 1.72), (1.45, 1.5), (1.15, 1.45), (1.15, 0.02)], 20, NONE, [0.40, 0.40, 0.41], mat::PAINT);
+    lathe(b, (0.0, 0.0), &[(1.16, 1.45), (1.24, 0.02)], 16, NONE, [0.10, 0.07, 0.045], mat::PAINT);
+    crate::habitat_shapes::tree(b, 0.0, 1.1, 0.0, h, 1.2 + 0.20 * h, fir, true, [0.09, 0.32, 0.11], mat::PAINT);
+}
+
 /// What stands on the flat roof of a tower: few corners, there are thousands of them.
 pub(crate) fn roof(b: &mut LmBuilder, hx: f64, hz: f64, y: f64, s: f64, tall: bool) {
     let e = 0.45;
@@ -652,6 +750,10 @@ mod tests {
             ("fountain", Box::new(|b| fountain(b, 9.0, 50.0, RED))),
             ("arm", Box::new(|b| arm(b, 5.4, 26.0, 78.0, 0.0, RED))),
             ("front", Box::new(|b| terrace_front(b, 18.0, 40.0, 26.0, RED))),
+            ("bridge", Box::new(|b| bridge(b, 30.0, 300.0, 42.0, RED))),
+            ("lift column", Box::new(|b| lift_column(b, 0.0, 500.0, 42.0, &[50.0, 100.0, 150.0], RED))),
+            ("tub", Box::new(|b| tub(b, 7.0, false))),
+            ("tub with a fir", Box::new(|b| tub(b, 7.0, true))),
             ("reactor", Box::new(|b| crate::mine_shapes::reactor(b, 40.0, 90.0, RED))),
             ("silos", Box::new(|b| crate::mine_shapes::silos(b, 40.0, 90.0, PALE, RED))),
             ("smelter", Box::new(|b| crate::mine_shapes::smelter(b, 40.0, 90.0, PALE, RED))),
@@ -670,7 +772,7 @@ mod tests {
             assert!(verts.len() / 10 < if name == "launch rail" { 220_000 } else { 34_000 }, "{name}");
             assert!(verts.iter().all(|v| v.is_finite()), "{name}");
             let low = verts.chunks(10).map(|v| v[1]).fold(f32::MAX, f32::min);
-            assert!((-1.9..0.8).contains(&low) || name == "roof", "{name} stands at {low}");
+            assert!((-1.9..0.8).contains(&low) || ["roof", "bridge"].contains(&name), "{name} stands at {low}");
             let at = |i: u32, o: usize| { let k = i as usize * 10 + o; DVec3::new(verts[k] as f64, verts[k + 1] as f64, verts[k + 2] as f64) };
             for v in verts.chunks(10) {
                 assert!(((v[3] * v[3] + v[4] * v[4] + v[5] * v[5]).sqrt() - 1.0).abs() < 0.02, "{name}: normal {:?}", &v[3..6]);
@@ -681,7 +783,8 @@ mod tests {
                 let c = q.sub(p).cross(r.sub(p));
                 c.len() > 1e-7 && c.normalize().dot(n) < -0.05
             }).count();
-            assert!(wrong * 100 <= indices.len() / 3, "{name}: {wrong} of {} triangles face inwards", indices.len() / 3);
+            // Foliage is seen from both sides
+            assert!(wrong * 100 <= indices.len() / 3 || name.starts_with("tub"), "{name}: {wrong} of {} triangles face inwards", indices.len() / 3);
         }
     }
 }

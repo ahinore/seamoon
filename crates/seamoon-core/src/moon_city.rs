@@ -1017,7 +1017,22 @@ impl Structure {
                         let a = i as f64 * TAU / N as f64;
                         [(ro - 0.6) * a.sin(), y, (ro - 0.6) * a.cos()]
                     };
-                    b.add_strut(e(y1 + 0.9, i), e(y1 + 0.9, i + 1), 0.55, if k % 2 == 0 { self.neon } else { WARM }, mat::GLOW);
+                    let line = if k % 2 == 0 { self.neon } else { WARM };
+                    if plain() {
+                        b.add_strut(e(y1 + 0.9, i), e(y1 + 0.9, i + 1), 0.55, line, mat::GLOW);
+                    } else {
+                        // Coping of the parapet with a thin line of light under it
+                        b.add_strut(e(y1 + 0.6, i), e(y1 + 0.6, i + 1), 0.45, [0.50, 0.50, 0.51], mat::PAINT);
+                        b.add_strut(e(y1 + 1.12, i), e(y1 + 1.12, i + 1), 0.10, STEEL, mat::PAINT);
+                        let u = |y: f64, i: i32| { let p = e(y, i); [p[0] * (1.0 - 0.5 / ro), p[1], p[2] * (1.0 - 0.5 / ro)] };
+                        b.add_strut(u(y1 + 0.35, i), u(y1 + 0.35, i + 1), 0.10, line, mat::GLOW);
+                    }
+                }
+                if k + 1 == TERRACES && !plain() {
+                    // Paths through the garden at the bottom
+                    for q in [0.30, 0.62] {
+                        ring(&mut b, ro * q, ro * q + 5.0, y0 + 0.06, N, [0.30, 0.27, 0.22], mat::INTERIOR);
+                    }
                 }
                 ring(&mut b, ri, ro, y0, N, if k + 1 == TERRACES { [0.05, 0.14, 0.06] } else { [0.26, 0.26, 0.27] }, mat::INTERIOR);
             }
@@ -1068,6 +1083,10 @@ impl Structure {
                 if ri > 0.0 && s(11) < 0.6 {
                     let rho = ri + 5.0;
                     let mut b = self.at(g, &mut lights, DVec3::new(rho * a.sin(), y0, rho * a.cos()), 0.0);
+                    if !plain() {
+                        crate::moon_shapes::tub(&mut b, 5.0 + 4.0 * s(12), s(13) < 0.3);
+                        continue;
+                    }
                     b.add_frustum(0.0, 0.0, 0.0, 2.0, 1.6, 1.6, 6, STEEL, mat::INTERIOR, false);
                     b.add_frustum(0.0, 0.0, 1.5, 6.0 + 4.0 * s(12), 2.8, 0.4, 6, [0.06, 0.28, 0.09], mat::INTERIOR, false);
                 }
@@ -1076,7 +1095,22 @@ impl Structure {
         // Column of lifts through the middle, with bridges to some of the terraces
         let (bottom, top) = (-(TERRACES as f64) * step, p * (0.30 + 0.25 * r.at(1, 0)));
         let core = p * 0.075;
-        {
+        if !plain() {
+            // Trees of the garden at the bottom, clear of the paths
+            let ro = p - (TERRACES - 1) as f64 * width;
+            for i in 0..110 {
+                let (a, q) = (TAU * r.at(6000, i), 0.24 + 0.48 * r.at(6001, i).sqrt());
+                if [0.30, 0.62].iter().any(|c| (ro * (q - c) - 2.5).abs() < 6.0) {
+                    continue;
+                }
+                let mut b = self.at(g, &mut lights, DVec3::new(ro * q * a.sin(), bottom, ro * q * a.cos()), a);
+                let h = 7.0 + 8.0 * r.at(6002, i);
+                crate::habitat_shapes::tree(&mut b, 0.0, 0.0, 0.0, h, 1.6 + 0.2 * h, r.at(6003, i) < 0.3, true, [0.09, 0.32, 0.11], mat::PAINT);
+            }
+            let decks: Vec<f64> = (0..TERRACES - 1).map(|k| -(k + 1) as f64 * step).collect();
+            let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
+            crate::moon_shapes::lift_column(&mut b, bottom, top, core, &decks, self.neon);
+        } else {
             let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
             b.add_frustum(0.0, 0.0, bottom, top, core, core * 0.8, 16, [0.50, 0.54, 0.62], mat::FACADE, true);
             for i in 0..12 {
@@ -1095,8 +1129,12 @@ impl Structure {
             for i in 0..(2 + k % 2) {
                 let a = k as f64 * 0.9 + r.at(5, k) + i as f64 * TAU / (2 + k % 2) as f64;
                 let mut b = self.at(g, &mut lights, DVec3::new(0.0, y0, 0.0), -a);
-                b.add_box(-4.5, 4.5, -1.6, 0.0, core * 0.7, reach, [0.34, 0.35, 0.38], mat::INTERIOR);
-                for s in [-4.5, 4.5] {
+                if !plain() {
+                    crate::moon_shapes::bridge(&mut b, core * 0.9, reach, core, self.neon);
+                } else {
+                    b.add_box(-4.5, 4.5, -1.6, 0.0, core * 0.7, reach, [0.34, 0.35, 0.38], mat::INTERIOR);
+                }
+                for s in if plain() { vec![-4.5, 4.5] } else { vec![] } {
                     b.add_box(s - 0.2, s + 0.2, 0.0, 1.1, core, reach, self.neon, mat::GLOW);
                 }
                 let m = (core * 0.7 + reach) * 0.5;

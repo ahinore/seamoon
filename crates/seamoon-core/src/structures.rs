@@ -1244,9 +1244,13 @@ impl StructureWorld {
 mod tests {
     use super::*;
 
+    /// The shapes for phones are switched on for all threads: tests that build wait for each other.
+    static SHAPES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// What phones get has not grown with the detailed trees, benches and stalls.
     #[test]
     fn lean_structures_are_small() {
+        let _own = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
         crate::habitat_shapes::set_lean(true);
         for s in all_structures().iter() {
             let n = s.build().verts.len() / 10;
@@ -1257,6 +1261,7 @@ mod tests {
 
     #[test]
     fn stations_are_varied_finite_and_have_a_clear_runway() {
+        let _own = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
         let mut sizes = std::collections::HashSet::new();
         for s in all_structures().iter().filter(|s| s.afloat()) {
             let g = s.build();
@@ -1280,6 +1285,7 @@ mod tests {
 
     #[test]
     fn moon_cities_are_varied_and_stand_on_level_ground() {
+        let _own = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
         let mut forms = std::collections::HashMap::new();
         let mut names = std::collections::HashSet::new();
         for s in all_structures() {

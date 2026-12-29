@@ -137,10 +137,10 @@ pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fi
         b.add_frustum(x, z, y, y + h * 0.92, w, 0.02, 7, bark, m, false);
         // Whorls of boughs, each bough a row of sprays
         if many {
-            for k in 0..9 {
-                let t = k as f64 / 9.0;
+            for k in 0..7 {
+                let t = k as f64 / 7.0;
                 let (yy, rr) = (y + h * (0.15 + 0.82 * t), r * (1.0 - t).powf(0.85) * 0.92 + 0.10 * r);
-                let n = 7 - k / 3;
+                let n = 6 - k / 3;
                 for i in 0..n {
                     let a = (i as f64 + 0.7 * luck(i, salt + k)) / n as f64 * TAU + k as f64;
                     let (s, c) = a.sin_cos();
@@ -148,9 +148,10 @@ pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fi
                     let tone = 0.70 + 0.35 * luck(i, salt + 40 + k) as f32;
                     // A bough sags outwards; a second sheet hangs under it
                     let (mid, u) = ([x + c * l * 0.5, yy - 0.16 * l, z + s * l * 0.5], [c * l * 0.5, -0.17 * l, s * l * 0.5]);
-                    let e = 0.40 * l;
+                    let e = 0.46 * l;
                     let v = [-s * e, 0.10 * e, c * e];
                     spray(b, mid, u, v, [c * 0.7, 0.75, s * 0.7], col.map(|v| v * tone), mat::NEEDLE);
+                    if k > 3 { continue }
                     spray(b, [mid[0], mid[1] - 0.10 * l, mid[2]], u, [-s * e * 0.3, 0.16 * l, c * e * 0.3], [c * 0.8, 0.3, s * 0.8], col.map(|v| v * tone * 0.8), mat::NEEDLE);
                 }
             }
@@ -184,14 +185,14 @@ pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fi
         let top = [x + c * r * 0.52, y + h * (0.60 + 0.10 * luck(i, salt + 9)), z + s * r * 0.52];
         tube(b, [x, fork - 0.1, z], top, w * 0.42, if many { 3 } else { 5 }, bark, m);
         if many {
-            sprays(b, top, [r * 0.64, h * 0.19, r * 0.64], 11, r * 0.36, col, salt + 10 * i);
+            sprays(b, top, [r * 0.64, h * 0.19, r * 0.64], 9, r * 0.39, col, salt + 10 * i);
         } else {
             crown(b, top, [r * 0.60, h * 0.18, r * 0.60], 46, r * 0.30, col, m, salt + 10 * i);
         }
     }
     tube(b, [x, fork - 0.1, z], [x, y + h * 0.74, z], w * 0.5, 5, bark, m);
     if many {
-        sprays(b, [x, y + h * 0.77, z], [r * 0.70, h * 0.23, r * 0.70], 16, r * 0.38, col.map(|v| v * 1.08), salt + 77);
+        sprays(b, [x, y + h * 0.77, z], [r * 0.70, h * 0.23, r * 0.70], 13, r * 0.41, col.map(|v| v * 1.08), salt + 77);
         return;
     }
     crown(b, [x, y + h * 0.78, z], [r * 0.66, h * 0.22, r * 0.66], 69, r * 0.32, col.map(|v| v * 1.08), m, salt + 77);
