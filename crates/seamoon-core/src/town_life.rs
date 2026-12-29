@@ -22,6 +22,7 @@ use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
 use crate::math::DVec3;
 use crate::noise::hash3a;
 use crate::person::{dress, Look, INDOORS};
+use crate::wheel::rolling;
 use crate::road_net::{tangent_to_dir, RoadKind, SettlementTier};
 use crate::rural::Rural;
 use crate::settlement::CityHubInfo;
@@ -50,6 +51,14 @@ const AT_WHEEL: f64 = 0.66;
 const AXLE: f64 = 1.5;
 
 type Put<'a> = dyn FnMut(ActorKind, [f64; 3], P2, f64, f64, f32, [f32; 3], f32, f32) + 'a;
+
+/// Radius of the wheels (m).
+fn tyre(kind: ActorKind) -> f64 {
+    match kind {
+        ActorKind::Sedan => 0.34,
+        _ => 0.465,
+    }
+}
 
 /// Who sits in a car or lorry at `p`: `driver`, and in some of them company.
 fn crew(put: &mut Put, kind: ActorKind, (p, dir, pitch, scale): ([f64; 3], P2, f64, f64), driver: &Look, seed: u32) {
@@ -169,10 +178,26 @@ struct Trip {
     pitch: f64,
     scale: f64,
     braking: bool,
+    /// How far the car has come (m), and where its wheels point (radians to the right).
+    rolled: f64,
+    steer: f64,
     idle: bool,
     /// Step aside from the planned way, to pass people and posts, and how much of the usual pace is possible.
     aside: P2,
     pace: f64,
+}
+
+impl Trip {
+    /// Turn the wheels by the way from `was`, and point them along the curve.
+    fn roll(&mut self, (p, d): ([f64; 3], P2)) {
+        let on = (self.pos[0] - p[0]) * self.dir.0 + (self.pos[1] - p[1]) * self.dir.1;
+        if on.abs() > 0.004 && on.abs() < 6.0 {
+            self.rolled += on;
+            let bend = self.dir.0 * d.1 - self.dir.1 * d.0;
+            let want = (2.7 * bend / on).atan().clamp(-0.6, 0.6);
+            self.steer += (want - self.steer) * (on.abs() / 0.5).min(1.0);
+        }
+    }
 }
 
 enum Leg {
@@ -713,7 +738,7 @@ impl TownLife {
                     let p = self.on_lane(lane, s);
                     self.people[id as usize].trip = Some(Box::new(Trip {
                         dest, legs: VecDeque::from([Leg::Drive(Box::new(Drive { route, i: 0, end_s: f64::INFINITY, end_v: 3.0, v: 5.0, turn: None, granted: false }))]),
-                        t: self.t, waited: 0.0, crossing: NONE, pos: [p.0, p.1, p.2], dir: p.3, pitch: 0.0, scale: 1.0, braking: false, idle: false, aside: (0.0, 0.0), pace: 1.0,
+                        t: self.t, waited: 0.0, crossing: NONE, pos: [p.0, p.1, p.2], dir: p.3, pitch: 0.0, scale: 1.0, braking: false, rolled: 0.0, steer: 0.0, idle: false, aside: (0.0, 0.0), pace: 1.0,
                     }));
                     self.movers.push(id);
                     self.enter_lane(id, lane, s);
@@ -1398,7 +1423,7 @@ impl TownLife {
         }
         let scale = matches!(at, Place::Lot(_)) as u32 as f64;
         self.people[id as usize].trip = Some(Box::new(Trip {
-            dest, legs, t: self.t, waited: 0.0, crossing: NONE, pos: p, dir, pitch: 0.0, scale, braking: false, idle: true, aside, pace: 1.0,
+            dest, legs, t: self.t, waited: 0.0, crossing: NONE, pos: p, dir, pitch: 0.0, scale, braking: false, rolled: 0.0, steer: 0.0, idle: true, aside, pace: 1.0,
         }));
         self.movers.push(id);
         for r in self.rooms.iter_mut().filter(|r| Place::Lot(r.lot) == at) {
@@ -1814,7 +1839,9 @@ impl TownLife {
             let mut trip = self.people[id as usize].trip.take().unwrap();
             let step = (self.t - trip.t).clamp(0.0, 1.0);
             trip.t = self.t;
+            let was = (trip.pos, trip.dir);
             let mut done = step > 0.0 && self.advance(id, &mut trip, step, player);
+            trip.roll(was);
             // Nobody watches a jam far away: spare them the rest of it
             if !done && trip.waited > 60.0 && away > 600.0 && !matches!(self.people[id as usize].role, Role::Driver(_)) && matches!(trip.dest, Place::Lot(_)) && matches!(trip.legs.front(), Some(Leg::Drive(_))) {
                 self.park_now(id, &trip);
@@ -3056,7 +3083,7 @@ impl TownLife {
                         continue;
                     }
                     let kind = self.vehicle(m);
-                    put(kind, trip.pos, trip.dir, trip.pitch, trip.scale, trip.braking as u32 as f32, paint, 0.0, 0.0);
+                    put(kind, trip.pos, trip.dir, trip.pitch, trip.scale, trip.braking as u32 as f32, paint, rolling(trip.rolled, tyre(kind), trip.steer), 0.0);
                     if kind != ActorKind::Bus && near(&trip.pos, if mobile { 45.0 } else { 90.0 }) {
                         crew(&mut put, kind, (trip.pos, trip.dir, trip.pitch, trip.scale), &me.dress, me.look);
                     }
@@ -3235,7 +3262,7 @@ impl TownLife {
                         // Ramps end in the streets below
                         let edge = if closed { 99.0 } else { s.min(len - s) };
                         let (dir, pitch, scale, look) = ((tx * sg, tz * sg), (ahead - y) / 6.0, (edge / 10.0).clamp(0.0, 1.0), (r * 4.0e6) as u32);
-                        put(k, p, dir, pitch, scale, 0.0, car_paint(look), 0.0, 0.0);
+                        put(k, p, dir, pitch, scale, 0.0, car_paint(look), rolling(u, tyre(k), 0.0), 0.0);
                         if scale > 0.05 && near(&p, if mobile { 45.0 } else { 90.0 }) {
                             crew(&mut put, k, (p, dir, pitch, scale), &dress(look, false, false), look);
                         }

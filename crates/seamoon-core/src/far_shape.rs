@@ -163,7 +163,7 @@ mod tests {
             assert!(far.1.len() <= m.1.len() && far.1.len() > 60);
             // The thin arms of the pantograph may go
             let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).filter(|c| (c[9] + 0.2).abs() > 0.01).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
-            assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.03 + reach(m).into_iter().fold(0.0, f32::max) / side as f32), "vehicle {k} changed its size");
+            assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.03 + reach(m).into_iter().fold(0.0, f32::max) / side as f32), "vehicle {k} changed its size: {:?} {:?}", reach(m), reach(&far));
         }
     }
 

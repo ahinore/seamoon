@@ -5414,6 +5414,7 @@ void craftPart(inout vec3 p, inout vec3 n, float flag, float pack) {
 // Saloons and estate cars share a mesh: which parts this one has follows from its paint
 // Cars of a train have a code: which of their ends are joined to another, and whether they bear the pantograph
 bool carPart(float flag, vec3 paint, float pack, float z) {
+  if (flag > 29.5 && flag < 30.07) return (fract(sin(dot(paint, vec3(127.1, 311.7, 74.7))) * 4375.85) > 0.56) == (flag > 30.03);
   if (flag < -1.5 || flag > 2.5) return true;
   float k = flag - floor(flag + 0.5);
   if (pack < -7.5) {
@@ -5427,6 +5428,26 @@ bool carPart(float flag, vec3 paint, float pack, float z) {
   }
   bool estate = fract(sin(dot(paint, vec3(127.1, 311.7, 74.7))) * 4375.85) > 0.56;
   return abs(k - 0.2) < 0.02 ? !estate : abs(k - 0.4) < 0.02 ? estate : true;
+}
+
+// Wheels of the traffic (`wheel.rs`), at the same places as there; `pack` below zero holds where they point and how far they have turned
+void roadWheel(inout vec3 p, inout vec3 n, float flag, float pack) {
+  if (pack > -0.5) return;
+  int at = int((flag - 30.0) * 50.0 + 0.5);
+  vec2 hub = at < 4 ? vec2(0.34, at % 2 == 0 ? 1.32 : -1.32) : at < 6 ? vec2(0.46, at == 4 ? 1.72 : -2.85) : vec2(0.47, at == 6 ? 2.75 : at == 7 ? -1.85 : -3.05);
+  float a = fract(-pack) * 6.2831853, s = sin(a), c = cos(a);
+  vec2 q = p.yz - hub;
+  p.yz = vec2(q.x * c - q.y * s, q.x * s + q.y * c);
+  n.yz = vec2(n.y * c - n.z * s, n.y * s + n.z * c);
+  if (at % 2 == 0) {
+    float way = (floor(-pack) - 32.0) / 31.0 * 0.6, x = p.x > 0.0 ? 0.77 : -0.77;
+    s = sin(way);
+    c = cos(way);
+    float dx = p.x - x;
+    p = vec3(x + dx * c + p.z * s, p.y, p.z * c - dx * s);
+    n = vec3(n.x * c + n.z * s, n.y, n.z * c - n.x * s);
+  }
+  p.yz += hub;
 }
 
 // `code` = 10 x number of the vehicle (1 car .. 5 spaceship) + how far it is unfolded. At 0 all of them are the same
@@ -5492,6 +5513,8 @@ void main() {
   // PlayerBuggy spinning/steering wheels (`flag = -4..-7`), and walking/sitting citizens (`flag = -2 / -3`)!
   if (person) {
     lp = personPose(lp, ln, flag, iUpPad.w, iTintPad.w, iFwdPhase.w, uPlanetUpTime.w);
+  } else if (flag > 29.5) {
+    roadWheel(lp, ln, flag, iTintPad.w);
   } else if (flag < -12.5) {
     craftPart(lp, ln, flag, iTintPad.w);
   } else if (flag < -10.5) {
@@ -5661,7 +5684,10 @@ void main() {
   float specStr = (flag < -0.5 && flag > -1.5) ? 0.42 : 0.20;
   float specPow = (flag < -0.5 && flag > -1.5) ? 46.0 : 24.0;
 
-  if (flag > 2.5) {
+  if (flag > 29.5) {
+    // Rubber and rims
+    specStr = 0.10 + 0.5 * smoothstep(0.3, 0.6, albedo.g);
+  } else if (flag > 2.5) {
     // Jet engine afterburner / exhaust glow (boosts strongly with throttle/afterburner in `vPhase`!)
     float pulse = 0.86 + 0.14 * sin(uPlanetUpTime.w * 28.0);
     emissive = albedo * (1.2 + 4.8 * clamp(vPhase, 0.2, 1.6)) * pulse;
@@ -8872,6 +8898,8 @@ void main() {
   vec3 ln = vec3(0.0);
   if (flag < -19.5) {
     lp = personPose(lp, ln, flag, iUpPad.w, iTintPad.w, iFwdPhase.w, uPlanetUpTime.w);
+  } else if (flag > 29.5) {
+    roadWheel(lp, ln, flag, iTintPad.w);
   } else if (flag < -12.5) {
     craftPart(lp, ln, flag, iTintPad.w);
   } else if (flag < -10.5) {

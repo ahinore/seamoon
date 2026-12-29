@@ -38,10 +38,14 @@ pub(crate) fn dashboard(b: &mut VoxelActorBuilder, hw: f32, dx: f32, y: f32, z: 
     }
     // Steering wheel: rim, spokes, column
     let (wy, wz, r) = (y - 0.02, z - 0.27, 0.17);
-    for k in 0..18 {
-        let a = k as f32 * std::f32::consts::TAU / 18.0;
-        let (cx, cy) = (dx + a.cos() * r, wy + a.sin() * r);
-        b.add_box(cx - 0.024, cx + 0.024, cy - 0.024, cy + 0.024, wz - 0.014, wz + 0.014, [0.09, 0.09, 0.10], 0.0);
+    let round = |i: usize, j: usize| {
+        let ((s, c), (t, u)) = ((i as f32 * std::f32::consts::TAU / 24.0).sin_cos(), (j as f32 * std::f32::consts::TAU / 7.0).sin_cos());
+        let n = [c * u, s * u, t];
+        ([dx + c * (r + 0.017 * u), wy + s * (r + 0.017 * u), wz + 0.017 * t], n)
+    };
+    for (i, j) in (0..24).flat_map(|i| (0..7).map(move |j| (i, j))) {
+        let q = [round(i, j), round(i + 1, j), round(i + 1, j + 1), round(i, j + 1)];
+        b.push_smooth(q.map(|q| q.0), q.map(|q| q.1), [0.09, 0.09, 0.10], 0.0);
     }
     b.add_box(dx - r, dx + r, wy - 0.02, wy + 0.02, wz - 0.01, wz + 0.01, [0.13, 0.13, 0.15], 0.0);
     b.add_box(dx - 0.05, dx + 0.05, wy - 0.05, wy + 0.05, wz - 0.02, z - 0.12, [0.13, 0.13, 0.15], 0.0);
@@ -132,6 +136,11 @@ const BUS_FLOOR: f32 = 0.62;
 /// Rows of double seats in a bus, front edge of the backrest.
 const BUS_ROWS: [f32; 6] = [-3.85, -2.90, -1.95, -1.00, -0.05, 0.90];
 
+/// Is there a seat by the window in the row at `z`, or a wheel below?
+fn by_the_window(z: f32) -> bool {
+    (-2.0..0.5).contains(&z)
+}
+
 pub(crate) fn build_bus() -> Mesh {
     let mut b = VoxelActorBuilder::new();
     let cream = [0.92, 0.93, 0.90];
@@ -218,7 +227,7 @@ pub(crate) fn bus_inside(b: &mut VoxelActorBuilder, plain: bool) {
     for (r, &z) in BUS_ROWS.iter().enumerate() {
         for m in [-1.0f32, 1.0] {
             if !plain {
-                for x in [0.52f32, 0.90] {
+                for x in [0.52f32, 0.90].into_iter().filter(|x| *x < 0.8 || by_the_window(z)) {
                     crate::vehicle_body::bus_seat(b, m * x, BUS_FLOOR, z, cloth);
                 }
                 let gx = m * 0.345;
@@ -556,7 +565,7 @@ pub fn cabin(kind: ActorKind) -> Option<&'static Cabin> {
             doors: vec![(1.0, 3.15, 0.60)], seats: vec![], roomy: true,
         };
         for &z in BUS_ROWS.iter().rev() {
-            for x in [-0.90, 0.90, -0.52, 0.52] {
+            for x in [-0.90f64, 0.90, -0.52, 0.52].into_iter().filter(|x| x.abs() < 0.8 || by_the_window(z)) {
                 bus.seats.push(seat(x, BUS_FLOOR as f64, z as f64 + 0.20, (0.0, 1.0), 1.72));
             }
             bus.blocks.push([-1.1, -0.33, z as f64 - 0.11, z as f64 + 0.48, 0.45]);

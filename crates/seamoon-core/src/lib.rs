@@ -46,6 +46,7 @@ mod monuments;
 mod works;
 mod shore;
 mod goods;
+mod wheel;
 mod herd;
 mod halt;
 mod farm;

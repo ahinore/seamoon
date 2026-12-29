@@ -241,7 +241,7 @@ pub(crate) fn rally() -> Mesh {
             }
         }
     };
-    let zs = stations(z0, z1, &wheels, &[d0, d1, -0.72, 0.74, 0.0, -2.06, 2.08], 14);
+    let zs = stations(z0, z1, &wheels, &[d0, d1, -0.72, 0.74, 0.0, -2.06, 2.08], 14, 10);
     let vs = [0.0, 0.16, 0.34, 0.52, 0.66, 0.78, 0.88, 0.95, 1.0];
     for m in [-1.0f32, 1.0] {
         let out = [m, 0.0, 0.0];
@@ -494,7 +494,7 @@ pub(crate) fn rally() -> Mesh {
     plate(&mut b, &(0..20).map(|k| glass(k as f32 * std::f32::consts::TAU / 20.0, 1.0)).collect::<Vec<_>>(), [0.0, 0.0, -1.0], [0.42, 0.50, 0.56], 0.0);
     bar(&mut b, [0.0, 1.40, 0.42], [0.0, 1.47, 0.40], 0.008, 6, BLACK, 0.0);
     for (x, z, out, flag) in [(-0.98f32, 1.38f32, -1.0f32, -4.0f32), (0.98, 1.38, 1.0, -5.0), (-0.98, -1.38, -1.0, -6.0), (0.98, -1.38, 1.0, -7.0)] {
-        b.add_round_wheel(x, 0.38, z, 0.39, 0.27, 0.155, out, gold, flag);
+        crate::wheel::wheel_with(&mut b, [x, 0.38, z], flag, 0.39, 0.27, 0.155, out, crate::wheel::Rim::Ten, gold);
     }
     b.finish()
 }
