@@ -61,7 +61,9 @@ async function boot() {
   // `quality=low`, `standard` or `high`, or their numbers
   const wished = (params.get('quality') ?? '').toLowerCase();
   const level = Math.max(['low', 'standard', 'high'].indexOf(wished), ['0', '1', '2'].indexOf(wished));
-  let quality = level >= 0 ? level : isPhone ? 0 : 1;
+  // A PC gets the best picture unless the address says otherwise: WebGPU and high quality. Phones start light
+  const wantsGpu = params.get('gpu') === '1' || (!isPhone && params.get('gpu') !== '0');
+  let quality = level >= 0 ? level : isPhone ? 0 : wantsGpu ? 2 : 1;
   // Automatic resolution: fraction of the quality preset's pixel size per axis
   const SCALES = [1, 0.86, 0.74, 0.62];
   let scaleStep = isPhone ? 1 : 0;
@@ -87,23 +89,30 @@ async function boot() {
   if (params.get('town') === 'old') plain_towns();
   const rehearse = () => {
     const e = new SeamoonEngine(canvas, isPhone, forceForwardZ);
-    if (level >= 0) e.set_quality(quality);
+    if (level >= 0 || !isPhone) e.set_quality(quality);
     for (let i = 0; i < 8; i++) e.step_and_render(1 / 60);
     e.free();
   };
   // The last few take longest: time moves the bar a little too
   const compiling = performance.now();
   const compiled = (done: number, all: number) => loading.at('shaders', (0.75 * done) / Math.max(all, 1) + 0.25 * (1 - Math.exp((compiling - performance.now()) / 5000)), `${done} / ${all}`);
-  // The same renderer on WebGPU, if asked for
+  // The same renderer on WebGPU, where there is one
   let why: string | null = 'not asked for';
-  if (params.get('gpu') === '1') {
+  if (wantsGpu) {
     why = await (await import('./gpu/gl')).useGpu(canvas, rehearse, compiled);
-    if (why) console.warn('WebGPU cannot be used here:', why);
+    if (why) {
+      console.warn('WebGPU cannot be used here:', why);
+      // Probably no strong graphics card either
+      if (level < 0 && !isPhone) {
+        quality = 1;
+        applyCanvasSize();
+      }
+    }
   }
   if (why && params.get('ahead') !== '0') await compileAhead(canvas, rehearse, compiled);
   await loading.before('engine');
   const engine = new SeamoonEngine(canvas, isPhone, forceForwardZ);
-  if (level >= 0) engine.set_quality(quality);
+  if (level >= 0 || !isPhone) engine.set_quality(quality);
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
   if (params.get('stars') === 'old') engine.simple_stars();

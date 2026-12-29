@@ -2,9 +2,9 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2585 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2594 KB to load)
 
-✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
+✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (what a PC gets without any parameters; leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
 [![SEAMOON trailer (silent, sped up)](docs/seamoon-promo.webp)](https://ahinore.github.io/seamoon/seamoon-promo.mp4)
 
@@ -42,7 +42,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2585 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2632 KB` gzipped / ~`8034 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2594 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2641 KB` gzipped / ~`8065 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -100,7 +100,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 ### Runtime Download Size
 
-Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2585 KB`** (the WebGPU version of `?gpu=1` loads two more files):
+Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2594 KB`** (the WebGPU version, the default on a PC, loads two more files):
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
@@ -109,8 +109,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `assets/worker-*.js` (background world building) | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
 | `assets/gl-*.js` + `splat-*.js` (loaded by the WebGPU version only) | `49.17 KB` | `136.85 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2526.78 KB` | `7730.35 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~2632 KB` (`2.57 MB`)** | **`~8034 KB` (`7.85 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2536.19 KB` | `7761.76 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~2641 KB` (`2.58 MB`)** | **`~8065 KB` (`7.88 MB`)** |
 
 ---
 
@@ -169,9 +169,9 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?mode=walk` | Start on foot (in the air you fall and land) |
 | `?markers=1` | Start with markers over stations, lunar cities and ruins (hidden by default; also in the menu under 見え方 → 施設・遺跡のマーカー, which is remembered) |
 | `?details=1` | Start with detailed numbers shown |
-| `?quality=high` | Open with this picture quality (`low`, `standard` or `high`) |
+| `?quality=high` | Open with this picture quality (`low`, `standard` or `high`; by default `high` on a PC, lighter on phones and on PCs without WebGPU) |
 | `?grass=near` | Draw grass close by only (to make high quality with `?gpu=1` lighter) |
-| `?gpu=1` | Render with WebGPU (on trial): leaves, grass, flowers and seaweed close by become Gaussian splats (made from our own shapes, not trained), trunks solid elliptical ones, stones, driftwood and corals splats that melt into each other, except at `low`. `&splat=hard` gives all of them hard edges again. Can be combined, as in `?gpu=1&quality=high` |
+| `?gpu=1` / `?gpu=0` | Render with WebGPU (default on a PC) / with WebGL2 (default on phones). With WebGPU, leaves, grass, flowers and seaweed close by become Gaussian splats (made from our own shapes, not trained), trunks solid elliptical ones, stones, driftwood and corals splats that melt into each other, except at `low`. `&splat=hard` gives all of them hard edges again. Can be combined, as in `?gpu=1&quality=high` |
 | `?moon=1` | Spawn directly on the sunlit lunar surface looking at half-lit Earth |
 | `?station=0` | Start in front of a space station (`0` is the orbital terminal; `0`–`51`; add `&mode=cruise` to fly the aircraft) |
 | `?mooncity=0` | Start above a Moon city (`0`–`25`) |
@@ -202,7 +202,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | How trees grow / how they answer the wind / pictures of leaves and bark, and drawing trees |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | Trial forest of splats: making them out of trees / the WebGPU page and its shaders (apart from the simulator) |
 | `gpu_splats.rs` / `web/gpu/forest.ts` / `web/gpu/forest.wgsl` | The forest of splats with WebGPU: choosing trees, undergrowth and shrubs / handing them to the card / drawing them and the dappled light; leaves and grass fade as Gaussians, take pixels with the chance of their opacity and become translucent over a few frames (`?gpu=1&tree=mesh` goes back to triangles) |
-| `web/gpu/gl.ts` / `web/gpu/translate.ts` | Rendering with WebGPU (`?gpu=1`, on trial): the WebGL2 calls of the renderer carried out with WebGPU / a translator from GLSL to WGSL |
+| `web/gpu/gl.ts` / `web/gpu/translate.ts` | Rendering with WebGPU (default on a PC): the WebGL2 calls of the renderer carried out with WebGPU / a translator from GLSL to WGSL |
 | `web/start.ts` | The bar shown while loading, and compiling shaders side by side (`?ahead=0` turns that off) |
 | `crates/seamoon-core/src/convection.rs` / `crates/seamoon-web/src/gpu_clouds.rs` / `cloud_shaders.rs` | Convection of the air that clouds come from / drawing the clouds / their shaders |
 | `crates/seamoon-core/examples/cloud_light.rs` / `src/cloud_net.rs` | Tool that finds the true light in clouds and teaches it to a small network / its weights |
@@ -237,6 +237,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/roofs.rs` / `alley.rs` / `mall.rs` / `room_shapes.rs` | Pitched roofs / lane of bars / shopping centre / shapes of furniture |
 | `crates/seamoon-core/src/vehicle_body.rs` / `far_shape.rs` / `player_body.rs` | Bodies of cars, buses and lorries / lighter shapes for distant ones / the player's car and plane |
 | `crates/seamoon-core/src/wheel.rs` | Wheels of cars, buses and lorries that roll and steer |
+| `crates/seamoon-core/src/spire_shapes.rs` | Crater cities of the Moon: three towers for their middle, and the light masts |
 | `crates/seamoon-core/src/mine_shapes.rs` | Mines of the Moon: smelter, headframe, silos, reactor, belts, excavator, launch rail |
 | `crates/seamoon-web/src/town_shaders.rs` | Wall materials, rooms behind windows, roads and pavements, dirt and reflections |
 | `crates/seamoon-core/src/languages.rs` | Languages, scripts and words of the cultures |

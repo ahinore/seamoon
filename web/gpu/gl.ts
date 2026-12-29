@@ -763,7 +763,7 @@ export async function useGpu(canvas: HTMLCanvasElement, rehearse: () => void, te
     if (e.reason === 'destroyed') return;
     console.error('WebGPU: card lost', e.message);
     const u = new URL(location.href);
-    u.searchParams.delete('gpu');
+    u.searchParams.set('gpu', '0');
     location.replace(u);
   });
   const store = new Store(), dry = new GpuGl(canvas, device, store, true);
