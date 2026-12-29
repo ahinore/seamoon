@@ -1626,7 +1626,7 @@ impl WebGlRenderer {
         }
 
         // 4e'. Space stations & lunar cities, ahead of the regolith they hide
-        draw_calls += self.structures.draw(gl, sim);
+        draw_calls += self.structures.draw(gl, sim, &view);
         draw_calls += self.space.draw_rocks(gl, sim, &view, h as f64 / (2.0 * (fov_y * 0.5).tan()))?;
 
         // 4f. Moon (high-detail tiles near Moon + global fallback sphere)

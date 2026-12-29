@@ -14,7 +14,7 @@ use seamoon_core::structures::{all_structures, Structure, StructureKind};
 use seamoon_core::terrain::R_EARTH;
 use web_sys::{WebGl2RenderingContext as GL, WebGlProgram, WebGlUniformLocation};
 
-use crate::gpu_scatter::{MeshLayout, StaticMesh};
+use crate::gpu_scatter::{MeshLayout, StaticMesh, ViewCull};
 use seamoon_core::jobs::pack_mesh;
 
 /// A kilometre-sized station is about a pixel across at this range.
@@ -42,6 +42,70 @@ impl RuinMesh {
     }
 }
 
+/// A structure in two meshes: what is made of large triangles, and the small ones, drawn near the eye only.
+struct Large {
+    walls: StaticMesh,
+    detail: Option<StaticMesh>,
+}
+
+/// Longest edge of a triangle that counts as small, and how far these are drawn.
+const SMALL_M: f32 = 1.8;
+const DETAIL_DIST: f32 = 1_500.0;
+
+/// Part of a map of shadows: its middle relative to the origin, its axes and half its width.
+pub struct ShadowBox {
+    pub mid: DVec3,
+    pub right: DVec3,
+    pub up: DVec3,
+    pub half: f64,
+    /// Leave out the small things.
+    pub coarse: bool,
+}
+
+impl Large {
+    fn new(gl: &GL, verts: Vec<f32>, indices: Vec<u32>) -> Option<Self> {
+        const N: usize = PROP_VERTEX_STRIDE;
+        let edge = |a: u32, b: u32| (0..3).map(|k| (verts[a as usize * N + k] - verts[b as usize * N + k]).powi(2)).sum::<f32>();
+        let mut parts = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+        let mut known = vec![[u32::MAX; 2]; verts.len() / N];
+        for t in indices.chunks_exact(3) {
+            let small = (edge(t[0], t[1]).max(edge(t[1], t[2])).max(edge(t[2], t[0])) < SMALL_M * SMALL_M) as usize;
+            let part: &mut (Vec<f32>, Vec<u32>) = &mut parts[small];
+            for &i in t {
+                let id = &mut known[i as usize][small];
+                if *id == u32::MAX {
+                    *id = (part.0.len() / N) as u32;
+                    part.0.extend_from_slice(&verts[i as usize * N..(i as usize + 1) * N]);
+                }
+                part.1.push(*id);
+            }
+        }
+        let [walls, detail] = parts.map(|(v, i)| if i.is_empty() { None } else { StaticMesh::upload(gl, &pack_mesh(v, i, N), MeshLayout::Prop) });
+        Some(Self { walls: walls?, detail })
+    }
+
+    fn draw(&self, gl: &GL, at: [f32; 3], view: &ViewCull) -> usize {
+        self.walls.draw_visible(gl, at, view, f32::MAX.sqrt()) + self.detail.as_ref().map_or(0, |d| d.draw_visible(gl, at, view, DETAIL_DIST))
+    }
+
+    fn draw_shadow(&self, gl: &GL, at: DVec3, b: &ShadowBox) -> usize {
+        let o = at.sub(b.mid);
+        let (x, y, right, up) = (o.dot(b.right) as f32, o.dot(b.up) as f32, b.right.to_f32(), b.up.to_f32());
+        let inside = |c: [f32; 3], r: f32| {
+            let along = |a: [f32; 3]| a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+            (x + along(right)).abs() < b.half as f32 + r && (y + along(up)).abs() < b.half as f32 + r
+        };
+        self.walls.draw_where(gl, inside) + self.detail.as_ref().filter(|_| !b.coarse).map_or(0, |d| d.draw_where(gl, inside))
+    }
+
+    fn dispose(&self, gl: &GL) {
+        self.walls.dispose(gl);
+        if let Some(d) = &self.detail {
+            d.dispose(gl);
+        }
+    }
+}
+
 fn reach(s: &Structure) -> f64 {
     if s.kind == StructureKind::Spaceport { PORT_DIST } else { DRAW_DIST }
 }
@@ -53,7 +117,7 @@ pub struct GpuStructures {
     u_struct: Option<WebGlUniformLocation>,
     u_neon: Option<WebGlUniformLocation>,
     u_air: Option<WebGlUniformLocation>,
-    loaded: Vec<(usize, StaticMesh)>,
+    loaded: Vec<(usize, Large)>,
     /// Whoever is at home in the structure around the player.
     pub life: SpaceLife,
     /// Furniture of the houses close by.
@@ -240,7 +304,7 @@ impl GpuStructures {
             self.loaded.swap_remove(k).1.dispose(gl);
         }
         let g = list[i].build();
-        if let Some(m) = StaticMesh::upload(gl, &pack_mesh(g.verts, g.indices, PROP_VERTEX_STRIDE), MeshLayout::Prop) {
+        if let Some(m) = Large::new(gl, g.verts, g.indices) {
             self.loaded.push((i, m));
         }
     }
@@ -249,12 +313,12 @@ impl GpuStructures {
         all_structures()[i].center_abs(sim.moon_center).sub(sim.origin).to_f32()
     }
 
-    pub fn draw(&self, gl: &GL, sim: &FlightSim) -> usize {
+    pub fn draw(&self, gl: &GL, sim: &FlightSim, view: &ViewCull) -> usize {
         if self.loaded.is_empty() && self.ruins.is_empty() {
             return 0;
         }
         gl.use_program(Some(&self.prog));
-        let more = self.draw_ruins(gl, sim);
+        let mut calls = self.draw_ruins(gl, sim);
         for (i, m) in &self.loaded {
             let s = &all_structures()[*i];
             let c = s.center_abs(sim.moon_center);
@@ -287,24 +351,23 @@ impl GpuStructures {
             gl.uniform_matrix3fv_with_f32_array(self.u_axes.as_ref(), false, &[r, u, f].concat());
             gl.uniform4f(self.u_struct.as_ref(), city as u8 as f32, if port { 400.0 } else { (s.bay_half_len + s.flat) as f32 }, lit as f32, night as f32);
             gl.uniform4f(self.u_neon.as_ref(), s.neon[0], s.neon[1], s.neon[2], shine as f32);
-            m.draw(gl);
+            calls += m.draw(gl, o, view);
             if self.furnished.0 == Some(*i) {
                 self.rooms.iter().filter_map(|r| r.1.as_ref()).for_each(|m| m.draw(gl));
             }
         }
-        self.loaded.len() + more
+        calls
     }
 
     /// Cast city shadows into the current cascade (`u_offset` belongs to the bound shadow program).
-    pub fn draw_shadow(&self, gl: &GL, sim: &FlightSim, u_offset: Option<&WebGlUniformLocation>) -> usize {
+    pub fn draw_shadow(&self, gl: &GL, sim: &FlightSim, u_offset: Option<&WebGlUniformLocation>, area: &ShadowBox) -> usize {
         let mut n = self.draw_ruin_shadows(gl, sim, u_offset);
         for (i, m) in &self.loaded {
             let s = &all_structures()[*i];
             if !s.afloat() && s.center_abs(sim.moon_center).dist(sim.cam_abs) < 16_000.0 {
                 let o = Self::offset(*i, sim);
                 gl.uniform3f(u_offset, o[0], o[1], o[2]);
-                m.draw(gl);
-                n += 1;
+                n += m.draw_shadow(gl, s.center_abs(sim.moon_center).sub(sim.origin), area);
             }
         }
         n

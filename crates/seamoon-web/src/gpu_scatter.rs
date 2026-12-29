@@ -251,7 +251,12 @@ impl StaticMesh {
     }
 
     /// Draw only the blocks inside the view and within `max_dist`; returns the draw-call count.
-    fn draw_visible(&self, gl: &GL, rel: [f32; 3], view: &ViewCull, max_dist: f32) -> usize {
+    pub fn draw_visible(&self, gl: &GL, rel: [f32; 3], view: &ViewCull, max_dist: f32) -> usize {
+        self.draw_where(gl, |c, r| view.visible([c[0] + rel[0], c[1] + rel[1], c[2] + rel[2]], r, max_dist))
+    }
+
+    /// Draw the blocks that `wanted` picks by their middle and radius.
+    pub fn draw_where(&self, gl: &GL, wanted: impl Fn([f32; 3], f32) -> bool) -> usize {
         let mut calls = 0;
         let mut run = (0, 0);
         let mut flush = |run: (i32, i32)| {
@@ -264,7 +269,7 @@ impl StaticMesh {
             }
         };
         for &MeshChunk { first, count, center: c, radius: r } in &self.chunks {
-            if !view.visible([c[0] + rel[0], c[1] + rel[1], c[2] + rel[2]], r, max_dist) {
+            if !wanted(c, r) {
                 continue;
             }
             if run.0 + run.1 == first {

@@ -26,12 +26,16 @@ use crate::terrain::R_EARTH;
 pub(crate) mod mat {
     pub const HULL: f32 = 0.0;
     pub const INTERIOR: f32 = 1.0;
+    /// Still water of a basin, level.
+    pub const POND: f32 = 1.25;
     pub const GLOW: f32 = 2.0;
     /// Ground of concrete slabs.
     pub const PAVING: f32 = 3.0;
     pub const FACADE: f32 = 4.0;
     pub const GLASS: f32 = 5.0;
     pub const SOLAR: f32 = 6.0;
+    /// Cells whose frames are modelled.
+    pub const CELLS: f32 = 6.25;
     pub const CITY_FLOOR: f32 = 7.0;
     pub const BEACON: f32 = 8.0;
     /// Glass whose frame is modelled.
@@ -39,6 +43,9 @@ pub(crate) mod mat {
     pub const ROCK: f32 = 10.0;
     /// Smooth paint, wood or cloth.
     pub const PAINT: f32 = 11.0;
+    /// The same as sheet metal with ridges, and as crinkled foil. Only the shader tells them apart.
+    pub const CORRUGATED: f32 = 11.25;
+    pub const FOIL: f32 = 11.4375;
     /// Walls and furniture of a lit room, shelves full of things, and floors.
     pub const ROOM: f32 = 12.0;
     pub const GOODS: f32 = 13.0;
@@ -945,6 +952,14 @@ pub(crate) fn city_blocks(r: f64) -> i32 {
     12 << ((TAU * r / 12.0 / 100.0).log2().floor().max(0.0) as i32)
 }
 
+/// Box without a bottom face, anywhere.
+pub(crate) fn tower_plain(b: &mut LmBuilder<'_>, x: (f64, f64), z: (f64, f64), y0: f64, y1: f64, col: [f32; 3], m: f32) {
+    let (hx, hz) = ((x.1 - x.0) * 0.5, (z.1 - z.0) * 0.5);
+    let origin = b.pt(x.0 + hx, 0.0, z.0 + hz);
+    let mut b = LmBuilder { verts: &mut *b.verts, indices: &mut *b.indices, lights: &mut *b.lights, origin, right: b.right, up: b.up, fwd: b.fwd };
+    tower(&mut b, hx, hz, y0, y1, col, m);
+}
+
 /// Box without a bottom face.
 pub(crate) fn tower(b: &mut LmBuilder<'_>, hx: f64, hz: f64, y0: f64, y1: f64, col: [f32; 3], m: f32) {
     let c = [(-hx, -hz), (hx, -hz), (hx, hz), (-hx, hz)];
@@ -961,6 +976,9 @@ pub(crate) fn tower(b: &mut LmBuilder<'_>, hx: f64, hz: f64, y0: f64, y1: f64, c
 
 /// Small spacecraft standing on its skids, nose along local `+fwd`.
 pub(crate) fn parked_ship(b: &mut LmBuilder<'_>, k: f64, col: [f32; 3], glow: [f32; 3], shape: f64) {
+    if !crate::habitat_shapes::plain() {
+        return crate::moon_shapes::ship(b, k, col, glow, shape);
+    }
     let dark = col.map(|c| c * 0.4);
     let mut bx = |x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, c: [f32; 3], m: f32| {
         b.add_box(x0 * k, x1 * k, y0 * k, y1 * k, z0 * k, z1 * k, c, m);
@@ -1189,7 +1207,7 @@ mod tests {
             );
             assert!(g.verts.iter().all(|v| v.is_finite()));
             assert!(g.solids.len() > 300, "{} solids", g.solids.len());
-            assert!(g.verts.len() / 10 < 1_200_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 1_600_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
             // The runway is clear, and there is ground under it
             for i in 0..100 {

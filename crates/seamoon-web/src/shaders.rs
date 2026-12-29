@@ -7158,6 +7158,17 @@ float signs(vec2 g) {
   float dotR = length(q - vec2(2.0, 0.55 + 2.9 * step(0.5, fract(r * 7.0))));
   return max(on, (1.0 - smoothstep(0.26, 0.26 + w, dotR)) * step(0.6, fract(r * 13.0)));
 }
+// Smooth noise, 0..1
+float soft2(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), f.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+// Slope of a plate towards its edge at every integer of x; w: width of the bevel in cells
+float bevel(float x, float w) {
+  float d = fract(x - 0.5) - 0.5;
+  return (abs(d) < w) ? sign(d) * (1.0 - abs(d) / w) : 0.0;
+}
 const float BAY_W = 62.0;
 const float BAY_H = 52.0;
 
@@ -7203,8 +7214,9 @@ void main() {
   }
 
   float ndl = max(dot(N, sunDir), 0.0);
-  float sun = ndl * uStruct.z;
-  if (city && sun > 0.0) sun *= sampleSunShadow(vWorld, N, sunDir);
+  float seen = uStruct.z;
+  if (city && ndl * seen > 0.0) seen *= sampleSunShadow(vWorld, N, sunDir);
+  float sun = ndl * seen;
   // uAir: light of the sky over a spaceport on the Earth
   vec3 shine = vec3(uNeon.w * (0.5 - 0.5 * n.y) + 0.004) + uAir.rgb * (0.62 + 0.38 * n.y);
   // Floodlights of the port after dark
@@ -7274,6 +7286,63 @@ void main() {
     fragColor = vec4(albedo * (lamp + shine * 0.3 + sun * 0.25), 1.0);
     return;
   }
+  if (vMat > 1.1 && vMat < 1.4) {
+    // Basin: tiles below, slow rings on the water, the light of the lamps in it
+    float px = length(fwidth(p.xz));
+    float v = 1.0 - smoothstep(0.05, 0.5, px);
+    vec3 vl = normalize(V * uAxes);
+    vec2 sl = vec2(0.0);
+    for (int i = 0; i < 4; i++) {
+      float fi = float(i);
+      vec2 d = vec2(cos(fi * 2.4 + 0.6), sin(fi * 2.4 + 0.6));
+      sl += d * cos(dot(p.xz, d) * (3.0 + 2.3 * fi) + T * (1.1 + 0.35 * fi)) * 0.035;
+    }
+    vec3 wn = normalize(vec3(sl.x * v, 1.0, sl.y * v));
+    vec3 wnW = uAxes * wn;
+    vec2 q = (p.xz - vl.xz / max(vl.y, 0.25) * 0.35 + sl * 1.2) / 0.45;
+    float tile = mix(0.75, (0.72 + 0.4 * h21(floor(q))) * (1.0 - 0.5 * max(gridLine(q.x, 0.03), gridLine(q.y, 0.03))), v);
+    float net = pow(1.0 - abs(sin(p.x * 2.1 + sl.x * 30.0 + T * 0.6) * sin(p.z * 2.3 + sl.y * 30.0 - T * 0.5)), 6.0);
+    vec3 c = mix(vec3(0.20, 0.42, 0.46), vCol, 0.45) * tile * (sun * 0.9 + 0.30 + 0.25 * net * v);
+    float fr = 0.03 + 0.97 * pow(1.0 - clamp(dot(vl, wn), 0.0, 1.0), 5.0);
+    vec3 rl = reflect(-V, wnW);
+    c = mix(c, vec3(0.05, 0.055, 0.07) + uNeon.rgb * 0.05, fr) + vec3(1.6, 1.5, 1.3) * pow(max(dot(rl, sunDir), 0.0), 220.0) * seen;
+    fragColor = vec4(c, 1.0);
+    return;
+  }
+  if (m == 1 && city && n.y > 0.7 && max(vCol.r, vCol.g) > 0.09) {
+    float px = max(length(fwidth(p.xz)), 0.001);
+    float v1 = 1.0 - smoothstep(0.10, 0.9, px), v2 = 1.0 - smoothstep(0.012, 0.09, px);
+    if (vCol.g > vCol.r * 1.6) {
+      // Lawn: clumps, worn patches, clover, single blades close by
+      float broad = soft2(p.xz / 11.0) * 0.6 + soft2(p.xz / 3.1) * 0.4;
+      float clump = soft2(p.xz / 0.55) * 0.6 + soft2(p.xz / 0.19) * 0.4;
+      float lean = soft2(p.xz / 1.7) * 6.2831853;
+      vec2 bd = vec2(cos(lean), sin(lean));
+      float blade = soft2(vec2(dot(p.xz, bd) / 0.012, dot(p.xz, vec2(-bd.y, bd.x)) / 0.09));
+      vec3 lush = vec3(0.045, 0.125, 0.030), dry = vec3(0.165, 0.175, 0.060);
+      albedo = mix(lush, dry, smoothstep(0.35, 0.85, broad * 0.75 + 0.25 * mix(0.5, clump, v1)));
+      albedo *= mix(1.0, 0.55 + 0.9 * clump, v1) * mix(1.0, 0.55 + 0.9 * blade, v2);
+      float bare = smoothstep(0.80, 0.90, soft2(p.xz / 4.3 + 70.0) + 0.15 * clump);
+      albedo = mix(albedo, vec3(0.15, 0.115, 0.08) * (0.7 + 0.6 * clump), bare * 0.8);
+      float daisy = step(0.90, h21(floor(p.xz / 0.24) + 3.0)) * smoothstep(0.55, 0.75, soft2(p.xz / 2.6 + 12.0));
+      vec2 fc = fract(p.xz / 0.24) - 0.5;
+      albedo = mix(albedo, vec3(0.72, 0.70, 0.60), daisy * smoothstep(0.16, 0.10, length(fc)) * v2);
+    } else {
+      // Stones laid in courses, sand between them
+      vec2 q = p.xz / vec2(0.62, 0.31);
+      q.x += 0.5 * mod(floor(q.y), 2.0);
+      float tone = mix(0.5, h21(floor(q) + 13.0), v1);
+      float joint = max(gridLine(q.x, 0.022), gridLine(q.y, 0.040));
+      float worn = soft2(p.xz / 5.0) * 0.6 + soft2(p.xz / 0.8) * 0.4;
+      albedo *= (0.66 + 0.30 * tone) * (0.80 + 0.35 * worn) * (1.0 - 0.42 * joint * v1);
+      albedo *= mix(1.0, 0.82 + 0.36 * soft2(p.xz / 0.035), v2);
+      vec2 b = vec2(bevel(q.x, 0.05), bevel(q.y, 0.10)) * v2;
+      N = normalize(N + (uAxes * vec3(b.x, 0.0, b.y)) * 0.4);
+      sun = max(dot(N, sunDir), 0.0) * seen;
+    }
+    fragColor = vec4(albedo * (vec3(0.50, 0.52, 0.48) + sun * 1.3 + shine), 1.0);
+    return;
+  }
   if (m == 1) {
     // Bay interior: closed to the sun, lit by its own strips
     vec3 lit;
@@ -7335,12 +7404,53 @@ void main() {
     float fine = 1.0 - smoothstep(1.5, 9.0, px);
     float kerb = grid ? max(exp(-pow((inBand - 22.0) / 0.5, 2.0)) * (1.0 - radial), exp(-pow((side - hw) / 0.5, 2.0)) * (1.0 - ringRoad)) : 0.0;
     vec3 warm = vec3(1.0, 0.62, 0.28);
-    glow += mix(uNeon.rgb, warm, 0.35) * kerb * 0.9 * fine;
+    vec3 pool = vec3(0.0);
+    if (k >= 0.0 && k < 6.0 && grid) {
+      float lampN = floor(6.2831853 * (240.0 + k * 118.0 + 23.4) / 38.0);
+      float al = (fract(a / 6.2831853 * lampN) - 0.5) * 6.2831853 * r / lampN;
+      float dn = inBand - 20.5;
+      pool = vec3(1.0, 0.86, 0.64) * 2.2 * exp(-(al * al + dn * dn) / 90.0) * mix(0.35, 1.0, night) * ((p.z > 0.0 && abs(p.x) < 46.0) ? 0.0 : 1.0);
+    }
+    glow += mix(uNeon.rgb, warm, 0.35) * kerb * 0.45 * fine;
+    float near = 1.0 - smoothstep(0.12, 1.0, px);
+    float haze = 1.0 - near;
+    if (near > 0.0 && r > 240.0) {
+      // Up close: grit, patches, painted lines, crossings, covers; slabs beside the road
+      float fineG = 1.0 - smoothstep(0.01, 0.07, px);
+      float grit = mix(0.5, soft2(p.xz / 0.035), fineG);
+      float broad = soft2(p.xz / 7.0) * 0.6 + soft2(p.xz / 1.4) * 0.4;
+      vec3 tar = vec3(0.070, 0.071, 0.076) * (0.65 + 0.45 * broad) * (0.70 + 0.60 * grit);
+      float mend = step(0.88, h21(floor(p.xz / vec2(5.3, 3.1)) + 31.0));
+      tar *= 1.0 - 0.28 * mend;
+      float w = max(0.07, px * 0.7);
+      float paint = 0.0;
+      if (radial < 0.5) {
+        paint = max(smoothstep(w + px, w, abs(inBand - 11.0)) * step(0.45, fract(a * r / 9.0)), smoothstep(w + px, w, min(abs(inBand - 0.9), abs(inBand - 21.1))));
+        paint *= step(0.5, ringRoad);
+      } else {
+        float cross = step(22.6, inBand) * step(inBand, 26.0);
+        paint = max(smoothstep(w + px, w, side) * step(0.45, fract(r / 9.0)) * step(26.5, inBand), cross * step(0.5, fract(side / 1.1)));
+        paint = max(paint, smoothstep(w + px, w, abs(side - hw + 0.9)) * step(26.5, inBand));
+      }
+      tar = mix(tar, vec3(0.50, 0.49, 0.46), clamp(paint, 0.0, 1.0) * (0.35 + 0.5 * broad));
+      vec2 mc = p.xz / 19.0, mi = floor(mc);
+      vec2 mo = (fract(mc) - 0.2 - 0.6 * vec2(h21(mi), h21(mi + 9.0))) * 19.0;
+      float lid = length(mo);
+      tar = mix(tar, vec3(0.10, 0.10, 0.11) * (0.7 + 0.6 * step(0.5, fract((mo.x + mo.y) * 6.0))), smoothstep(0.46 + px, 0.44, lid));
+      tar *= 1.0 - 0.6 * smoothstep(0.05 + px, 0.03, abs(lid - 0.47));
+      vec2 q = p.xz / 1.2;
+      vec3 walk = vec3(0.21, 0.21, 0.215) * (0.75 + 0.35 * h21(floor(q))) * (1.0 - 0.45 * max(gridLine(q.x, 0.012), gridLine(q.y, 0.012))) * (0.80 + 0.35 * broad) * (0.85 + 0.30 * grit);
+      float rim = max(smoothstep(0.35, 0.25, abs(inBand - 22.3)) * (1.0 - radial), smoothstep(0.35, 0.25, abs(side - hw - 0.3)) * (1.0 - ringRoad));
+      walk = mix(walk, vec3(0.34, 0.33, 0.32), rim * (grid ? 1.0 : 0.0));
+      float dust = smoothstep(0.55, 0.85, soft2(p.xz / 4.1 + 17.0) * 0.6 + broad * 0.4);
+      vec3 close = mix(mix(walk, tar, road), vec3(0.24, 0.235, 0.23), dust * 0.40);
+      albedo = mix(albedo, close, near * (1.0 - runway));
+    }
     float lane = (inBand < 11.0) ? 1.0 : -1.0;
     float cars = step(0.86, h21(vec2(floor((a * r * lane + T * 22.0) / 14.0), k * 2.0 + lane))) * step(0.3, fract((a * r * lane + T * 22.0) / 14.0));
-    glow += ((lane > 0.0) ? vec3(1.0, 0.90, 0.75) : vec3(1.0, 0.10, 0.06)) * cars * exp(-pow((abs(inBand - 11.0) - 5.0) / 1.2, 2.0)) * ringRoad * 1.6 * fine;
+    glow += ((lane > 0.0) ? vec3(1.0, 0.90, 0.75) : vec3(1.0, 0.10, 0.06)) * cars * exp(-pow((abs(inBand - 11.0) - 5.0) / 1.2, 2.0)) * ringRoad * 1.6 * fine * haze;
     // From afar individual lamps merge into glowing streets
-    glow += mix(warm, uNeon.rgb, radial * 0.7) * road * (0.12 + 0.45 * (1.0 - fine)) * (1.0 - runway);
+    glow += mix(warm, uNeon.rgb, radial * 0.7) * road * (0.12 * haze + 0.45 * (1.0 - fine)) * (1.0 - runway);
     if (runway > 0.0) {
       float dash = step(abs(p.x), 0.6) * step(0.5, fract(p.z / 50.0));
       float th = step(abs(abs(p.x) - 17.0), 13.0) * step(0.5, fract(p.x / 7.0)) * step(abs(p.z - uStruct.y + 160.0), 18.0);
@@ -7352,7 +7462,7 @@ void main() {
     float rings = (r < 240.0) ? gridLine(r / 24.0, 0.03) : 0.0;
     glow += uNeon.rgb * rings * 0.8;
     // Everything here also stands in the light of thousands of windows
-    vec3 c = albedo * (sun * 1.44 + shine + vec3(0.13, 0.15, 0.24) * night * (1.0 - 0.6 * r / uStruct.y));
+    vec3 c = albedo * (sun * 1.44 + shine + vec3(0.17, 0.165, 0.20) * mix(0.42, 1.0, night) * (1.0 - 0.6 * r / uStruct.y) + pool);
     fragColor = vec4(c + glow * mix(0.18, 1.0, night), 1.0);
     return;
   }
@@ -7363,6 +7473,18 @@ void main() {
     float fine = 1.0 - smoothstep(0.25, 1.1, fwidth(s1.x) + fwidth(s1.y));
     float joints = max(gridLine(s1.x, 0.010), gridLine(s1.y, 0.010)) * 0.45 * fine + max(gridLine(s2.x, 0.004), gridLine(s2.y, 0.004)) * 0.5;
     albedo *= (0.82 + 0.26 * mix(0.5, h21(floor(s1)), fine) + 0.16 * (h21(floor(s2)) - 0.5)) * (1.0 - joints);
+    float px0 = max(length(fwidth(p.xz)), 0.001);
+    float near = 1.0 - smoothstep(0.15, 1.2, px0);
+    // Dust drifts over the slabs, thicker in patches and along the joints; oil and scorched spots
+    float drift = soft2(p.xz / 31.0) * 0.6 + soft2(p.xz / 6.3) * 0.4;
+    float cover = smoothstep(0.46, 0.78, drift + joints * 0.25 * near);
+    float grain = mix(0.5, soft2(p.xz / 0.11) * 0.5 + soft2(p.xz / 0.031) * 0.5, 1.0 - smoothstep(0.008, 0.08, px0));
+    albedo = mix(albedo, vec3(0.30, 0.295, 0.285) * (0.75 + 0.5 * grain), cover * 0.62);
+    // Oil: small, ragged, and only on some of the slabs
+    float ragged = soft2(p.xz / 1.9 + 40.0) + 0.45 * soft2(p.xz / 0.45) + 0.22 * soft2(p.xz / 0.12);
+    float spot = smoothstep(1.16, 1.34, ragged) * step(0.62, h21(floor(s1) + 5.0));
+    albedo *= 1.0 - 0.34 * spot * near;
+    albedo *= 0.94 + 0.12 * grain;
     float r = length(p.xz) / max(uStruct.y, 1.0);
     vec3 lamps = mix(vec3(0.20, 0.17, 0.13), uNeon.rgb * 0.16, 0.35) * night * exp(-2.2 * r * r) * (city ? 1.0 : 0.4);
     if (city && r > 0.02) {
@@ -7382,6 +7504,16 @@ void main() {
       lamps += vec3(1.0, 0.72, 0.44) * (max(onRing, onWay) * 0.9 + 0.035) * night * smoothstep(0.98, 0.90, r);
       float lane = max(smoothstep(7.0 + px, 7.0, off), smoothstep(7.0 + px, 7.0, side));
       albedo *= 1.0 - 0.45 * lane;
+      // Wheels have worn two pairs of tracks into the dust of each road
+      float best = min(off, side);
+      float along2 = (off < side) ? ang * 6.2831853 * rad : rad;
+      float wheel = min(abs(abs(best - 3.4) - 0.95), 4.0);
+      float worn = smoothstep(0.42 + px0, 0.30, wheel) * (0.55 + 0.45 * soft2(vec2(along2 / 9.0, best)));
+      float tread = 1.0 - 0.35 * step(0.5, fract(along2 / 0.34 + abs(fract(best * 1.6) - 0.5))) * (1.0 - smoothstep(0.04, 0.16, px0));
+      albedo *= 1.0 - 0.34 * worn * tread * near;
+      // Line in the middle and along the edge
+      float edge = exp(-pow((best - 6.4) / max(0.10, px0), 2.0));
+      albedo = mix(albedo, vec3(0.62, 0.60, 0.54), edge * 0.55 * near * (0.6 + 0.4 * soft2(p.xz / 1.3)));
     }
     fragColor = vec4(albedo * (sun * 1.44 + shine + lamps + vec3(0.02, 0.022, 0.03)), 1.0);
     return;
@@ -7389,9 +7521,34 @@ void main() {
   if (m == 11) {
     // Paint, wood and cloth; under the roof the lanterns light it
     float inside = (1.0 - uAir.w) * step(abs(p.z), uStruct.y + 4.0) * step(abs(p.x), BAY_W + 4.0) * step(-1.0, p.y) * step(p.y, 86.0);
-    vec3 fill = vec3(0.034, 0.038, 0.050) + uNeon.rgb * 0.03 + inside * (vec3(0.50, 0.44, 0.36) + uNeon.rgb * 0.12) * (0.75 + 0.25 * n.y);
+    vec3 fill = vec3(0.034, 0.038, 0.050) + uNeon.rgb * (city ? 0.010 : 0.03) + inside * (vec3(0.50, 0.44, 0.36) + uNeon.rgb * 0.12) * (0.75 + 0.25 * n.y);
+    if (vMat > 11.1) {
+      vec3 t = normalize(cross(abs(n.y) < 0.8 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
+      vec3 k = cross(n, t);
+      vec3 q = vec3(dot(p, t), dot(p, k), 0.0);
+      if (vMat < 11.35) {
+        // Ridges of sheet metal, 0.28 m apart
+        float w = q.x / 0.28, v = 1.0 - smoothstep(0.15, 0.6, fwidth(w));
+        float s = sin(w * 6.2831853);
+        N = normalize(N + uAxes * t * clamp(s * 1.8, -0.75, 0.75) * v);
+        albedo *= 1.0 - 0.22 * v * smoothstep(0.2, -0.9, cos(w * 6.2831853));
+        float rust = smoothstep(0.55, 0.85, soft2(vec2(q.x / 0.35, p.y / 2.6)) * 0.6 + soft2(q.xy / 1.7) * 0.4);
+        albedo = mix(albedo, vec3(0.20, 0.15, 0.12), rust * 0.35);
+      } else {
+        // Crinkled foil
+        float v = 1.0 - smoothstep(0.03, 0.20, length(fwidth(q.xy)));
+        vec2 a = q.xy / 0.17, c = q.xy / 0.07 + 9.0;
+        vec2 g = vec2(soft2(a) + 0.6 * soft2(c), soft2(a + 31.0) + 0.6 * soft2(c + 17.0)) - 0.8;
+        N = normalize(N + uAxes * (t * g.x + k * g.y) * 1.5 * v);
+        vec3 R = reflect(-V, N);
+        glow = albedo * (0.10 + 0.55 * pow(max(dot(R, sunDir), 0.0), 5.0) * seen);
+        albedo *= 0.75;
+      }
+      ndl = max(dot(N, sunDir), 0.0);
+      sun = ndl * seen;
+    }
     vec3 H = normalize(sunDir + V);
-    fragColor = vec4(albedo * (sun * mix(1.44, 0.8, inside) + shine + fill) + vec3(0.06) * pow(max(dot(N, H), 0.0), 40.0) * sun, 1.0);
+    fragColor = vec4(glow + albedo * (sun * mix(1.44, 0.8, inside) + shine + fill) + vec3(0.06) * pow(max(dot(N, H), 0.0), 40.0) * sun, 1.0);
     return;
   }
   if (m == 10) {
@@ -7428,17 +7585,95 @@ void main() {
       // Farther out, clusters of lit rooms stand in for single windows
       vec2 w2 = w / vec2(4.0, 3.0);
       float v2 = 1.0 - smoothstep(0.4, 1.2, max(fw.x / 4.0, fw.y / 3.0));
+      float close = 1.0 - smoothstep(0.035, 0.11, max(fw.x, fw.y));
+      vec3 pic = vec3(0.0);
+      if (close > 0.0) {
+        // Up close the panes lie deep in the wall, with a frame, and behind them there are rooms
+        vec3 vl = normalize(V * uAxes);
+        float vn = max(dot(vl, n), 0.06);
+        vec2 slide = vec2(dot(vl, t), vl.y) / vn;
+        vec2 q = f - slide * 0.30 / vec2(3.6, 4.0);
+        vec2 lo = vec2(0.10, 0.26), hi = vec2(0.90, 0.84);
+        vec2 inq = step(lo, q) * step(q, hi);
+        float deep = inq.x * inq.y;
+        vec2 c0 = min(q - lo, hi - q);
+        float rim = min(min(c0.x * 3.6, c0.y * 4.0), min(abs(q.x - 0.5) * 3.6, abs(q.y - 0.66) * 4.0 + step(0.5, h21(vec2(bseed, 3.0)))));
+        float bar = (1.0 - smoothstep(0.045, 0.06, rim)) * deep;
+        // The room: 3.6 m wide, 3.3 m high and 4.5 m deep
+        vec3 o = vec3(q.x * 3.6, q.y * 4.0 - 0.35, 0.0);
+        vec3 d = vec3(-slide, 1.0);
+        float tx = ((d.x > 0.0 ? 3.55 : 0.05) - o.x) / (abs(d.x) < 1e-3 ? 1e-3 : d.x);
+        float ty = ((d.y > 0.0 ? 3.30 : 0.0) - o.y) / (abs(d.y) < 1e-3 ? 1e-3 : d.y);
+        float tz = 4.5;
+        float th = min(min(abs(tx), abs(ty)), tz);
+        vec3 hit = o + d * th;
+        float who = h21(cell * 2.3 + bseed * 41.0);
+        vec3 wall = mix(vec3(0.62, 0.58, 0.52), vec3(0.42, 0.48, 0.54), step(0.5, who));
+        vec3 rc = wall * (0.55 + 0.45 * hit.y / 3.3);
+        if (th == abs(ty)) {
+          rc = (d.y > 0.0) ? vec3(0.75) + 1.8 * step(abs(hit.x - 1.8), 0.7) * step(abs(hit.z - 2.0), 0.18) : vec3(0.26, 0.20, 0.15);
+        } else if (th == tz) {
+          // Shelves, a door or a picture on the far wall
+          vec2 s = hit.xy;
+          if (who < 0.4) rc *= mix(1.0, 0.25 + 0.75 * h21(floor(s / vec2(0.14, 0.42)) + who), step(s.x, 2.4) * step(s.y, 2.1));
+          else if (who < 0.7) rc = mix(rc, vec3(0.16, 0.13, 0.11), step(abs(s.x - 2.6), 0.45) * step(s.y, 2.1));
+          else rc = mix(rc, 0.3 + 0.4 * cos(who * 40.0 + vec3(0.0, 2.0, 4.0)), step(abs(s.x - 1.6), 0.6) * step(abs(s.y - 1.7), 0.35));
+        }
+        // A table with a lamp halfway in
+        vec3 mid = o + d * 1.7;
+        if (th > 1.7 && who > 0.3) {
+          float desk = step(abs(mid.x - 1.8 - (who - 0.6)), 0.75) * step(mid.y, 0.76) * max(step(0.70, mid.y), step(abs(abs(mid.x - 1.8 - (who - 0.6)) - 0.70), 0.04));
+          rc = mix(rc, vec3(0.20, 0.14, 0.09), desk);
+          rc += vec3(1.4, 1.0, 0.6) * step(length(mid.xy - vec2(1.5 + who * 0.4, 1.02)), 0.11);
+        }
+        // Blinds, drawn down some way
+        float blind = step(0.55, h21(cell * 3.1 + 8.0)) * step(0.84 - 0.58 * h21(cell + 21.0), q.y);
+        rc = mix(rc, vec3(0.62, 0.60, 0.55) * (0.72 + 0.28 * step(0.3, fract(q.y * 40.0))), blind);
+        float power = on * mix(0.30, 1.25, night) * (0.6 + 0.6 * ht);
+        pic = (rc * tint * (power + 0.02) + rc * 0.10 * sun) * deep * (1.0 - bar);
+        vec3 cheek = vCol * 0.42;
+        vec3 inwall = mix(cheek, vec3(0.30, 0.31, 0.33), bar);
+        float hole = pane * vis;
+        albedo = mix(albedo, mix(inwall, vec3(0.02), deep * (1.0 - bar)), hole * close);
+        // The upper edge and the sunny side throw a shadow on what lies deeper
+        vec3 sl = normalize(sunDir * uAxes);
+        vec2 thrown = f + vec2(dot(sl, t), sl.y) / max(dot(sl, n), 0.08) * 0.30 / vec2(3.6, 4.0);
+        float open = step(lo.x, thrown.x) * step(thrown.x, hi.x) * step(lo.y, thrown.y) * step(thrown.y, hi.y);
+        sun *= mix(1.0, open, hole * close);
+        // Sill, joints of the wall, piers between the bays, streaks under the sills
+        float wallOnly = (1.0 - pane) * close;
+        vec2 j2 = vec2(w.x * 0.5, w.y);
+        float slope = bevel(j2.y, 0.016) + bevel(w.y - 0.23, 0.02);
+        float slopeX = bevel(j2.x, 0.012) + bevel(w.x - 0.08, 0.02) + bevel(w.x + 0.08, 0.02);
+        N = normalize(N + (uAxes * vec3(0.0, 1.0, 0.0) * slope + uAxes * t * slopeX) * 0.55 * wallOnly);
+        ndl = max(dot(N, sunDir), 0.0);
+        sun = mix(sun, ndl * seen, wallOnly);
+        albedo *= 1.0 - 0.45 * wallOnly * max(gridLine(j2.x, 0.004), gridLine(j2.y, 0.005));
+        float streak = soft2(vec2(w.x * 14.0, w.y * 0.6)) * smoothstep(0.0, 0.26, f.y) * step(f.y, 0.27);
+        albedo *= 1.0 - 0.28 * streak * wallOnly;
+        albedo *= 0.90 + 0.20 * mix(0.5, soft2(vec2(w.x, w.y) * 5.0), close);
+      }
       float room = mix(0.42, step(0.52, h21(floor(w2) + bseed * 31.0)) * (0.5 + 0.7 * h21(floor(w2) + 5.0)), v2);
       glow = tint * mix(0.62 * room, pane * on * (0.55 + 0.6 * ht), vis) * mix(0.08, 1.7, night);
+      glow = mix(glow, pic * pane, close * vis);
       gloss = 0.5 * pane * vis;
     } else {
       albedo *= 0.55 + 0.35 * h21(floor(uv / 6.0));
+      float v = 1.0 - smoothstep(0.05, 0.5, length(fwidth(uv)));
+      albedo *= 1.0 - 0.35 * v * max(gridLine(uv.x / 2.0, 0.012), gridLine(uv.y / 3.0, 0.008));
+      albedo = mix(albedo, vec3(0.27, 0.265, 0.26), 0.5 * smoothstep(0.45, 0.8, soft2(uv / 3.1)));
     }
   } else if (m == 6) {
     // Solar cells
     float g = max(gridLine(uv.x / 4.0, 0.03), gridLine(uv.y / 4.0, 0.03));
     float big = max(gridLine(uv.x / 44.0 + 0.5, 0.012), gridLine(uv.y / 22.0, 0.02));
-    albedo = mix(vCol * (0.8 + 0.5 * h21(floor(uv / 4.0))), vec3(0.45, 0.47, 0.50), max(g * 0.5, big));
+    if (vMat > 6.1) {
+      // Cells of a hand's breadth with their fine wires
+      vec2 q = uv / 0.6;
+      g = max(gridLine(q.x, 0.02), gridLine(q.y, 0.02));
+      big = 0.35 * max(gridLine(q.x * 3.0, 0.03), 0.0);
+    }
+    albedo = mix(vCol * (0.8 + 0.5 * h21(floor(uv / (vMat > 6.1 ? 0.6 : 4.0)))), vec3(0.45, 0.47, 0.50), max(g * 0.5, big));
     gloss = 0.9;
   } else if (m == 5 || m == 9) {
     // Dome glass, screen-door blended (TAA resolves it)
@@ -7458,6 +7693,47 @@ void main() {
     float tone = 0.80 + 0.28 * h21(floor(a1)) + (h21(floor(a2)) - 0.5) * 0.18 * far;
     float seam = max(gridLine(a1.x, 0.008), gridLine(a1.y, 0.014)) * 0.6 + max(gridLine(a2.x, 0.012), gridLine(a2.y, 0.016)) * 0.3 * far;
     albedo *= tone * (1.0 - seam);
+    float near = 1.0 - smoothstep(0.02, 0.12, max(fwidth(uv.x), fwidth(uv.y)));
+    if (near > 0.0) {
+      // Up close: plates with bevelled edges and rivets, hatches, gills, dust and scratches
+      vec3 e1 = (abs(n.y) > 0.7 || abs(n.x) <= abs(n.z)) ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+      vec3 e2 = (abs(n.y) > 0.7) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+      vec2 cell = floor(a2), f = fract(a2) * vec2(5.5, 3.7);
+      float kind = h21(cell + 71.0);
+      vec2 tilt = vec2(bevel(a2.x, 0.018), bevel(a2.y, 0.026)) * 0.7;
+      vec2 edge = min(f, vec2(5.5, 3.7) - f);
+      // Rivets in a row along the edges
+      vec2 rv = vec2(abs(fract((edge.y < edge.x ? f.x : f.y) / 0.42) - 0.5) * 0.42, min(edge.x, edge.y) - 0.20);
+      float rd = length(rv);
+      float fineR = near * (1.0 - smoothstep(0.012, 0.05, max(fwidth(uv.x), fwidth(uv.y))));
+      albedo *= 1.0 - 0.35 * fineR * smoothstep(0.045, 0.030, abs(rd - 0.02));
+      if (kind < 0.10) {
+        // Hatch
+        vec2 b = abs(f - vec2(2.75, 1.85)) - vec2(1.0, 0.72);
+        float d = length(max(b, vec2(0.0))) + min(max(b.x, b.y), 0.0);
+        albedo *= 1.0 - 0.5 * smoothstep(0.05, 0.02, abs(d));
+        albedo = mix(albedo, vec3(0.62, 0.44, 0.08), 0.8 * step(abs(d + 0.16), 0.035) * step(0.5, fract((f.x + f.y) * 3.0)));
+        albedo *= 1.0 - 0.6 * step(abs(f.x - 3.35), 0.06) * step(abs(f.y - 1.85), 0.26);
+      } else if (kind < 0.20) {
+        // Gills
+        vec2 b = abs(f - vec2(2.75, 1.85)) - vec2(1.7, 0.9);
+        float in1 = step(max(b.x, b.y), 0.0);
+        float s = fract(f.y / 0.20);
+        albedo *= 1.0 - in1 * 0.65 * smoothstep(0.35, 0.95, s);
+        tilt.y += in1 * 0.5 * (0.5 - s);
+      } else if (kind < 0.27) {
+        // Pipes along the plate
+        float s = (f.y - 1.2) / 0.34;
+        float on2 = step(0.0, s) * step(s, 4.0);
+        tilt.y += on2 * (fract(s) - 0.5) * 1.9;
+        albedo *= 1.0 - on2 * 0.5 * smoothstep(0.34, 0.5, abs(fract(s) - 0.5));
+      }
+      N = normalize(N + uAxes * (e1 * tilt.x + e2 * tilt.y) * near);
+      ndl = max(dot(N, sunDir), 0.0);
+      sun = ndl * seen;
+      float wear = soft2(uv * vec2(0.9, 0.35)) * 0.6 + soft2(uv * vec2(7.0, 1.2)) * 0.4;
+      albedo *= 1.0 - 0.22 * near * smoothstep(0.45, 0.8, wear);
+    }
     if (!city && abs(n.y) < 0.8 && dist < 9000.0) {
       vec2 w = uv / vec2(3.2, 5.5);
       float deck = step(0.80, h21(vec2(floor(w.y), floor(uv.x / 110.0))));
@@ -7474,7 +7750,7 @@ void main() {
 
   vec3 H = normalize(sunDir + V);
   float spec = pow(max(dot(N, H), 0.0), mix(24.0, 180.0, gloss)) * gloss;
-  vec3 spill = city ? vec3(0.10, 0.12, 0.20) * night * exp(-max(p.y, 0.0) / 60.0) + vec3(0.012, 0.016, 0.030)
+  vec3 spill = city ? vec3(0.135, 0.13, 0.155) * mix(0.38, 1.0, night) * exp(-max(p.y, 0.0) / 60.0) + vec3(0.012, 0.016, 0.030)
                     : (vec3(0.030, 0.036, 0.050) + uNeon.rgb * 0.035) * (0.35 + 0.65 * night); // work lights on the hull
   vec3 c = albedo * (sun * 1.44 + shine + spill) + vec3(1.2, 1.15, 1.05) * spec * sun + glow;
   fragColor = vec4(max(c, vec3(0.0)), 1.0);

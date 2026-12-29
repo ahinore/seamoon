@@ -460,7 +460,7 @@ impl ShadowCascades {
                     }
                     gl.use_program(Some(&self.hero_prog));
                     gl.uniform_matrix4fv_with_f32_array(self.u_hero_vp.as_ref(), false, &l_vp_draw.0);
-                    draw_calls += structures.draw_shadow(gl, sim, self.u_hero_offset.as_ref());
+                    draw_calls += structures.draw_shadow(gl, sim, self.u_hero_offset.as_ref(), &crate::gpu_structures::ShadowBox { mid: snap_abs.sub(sim.origin), right: l_right, up: l_up, half: r, coarse: c >= 2 });
                     if c <= 1 && wild.flora.count > 0 {
                         gl.disable(GL::CULL_FACE);
                         gl.use_program(Some(&self.wild_prog));
