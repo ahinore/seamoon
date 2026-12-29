@@ -1188,7 +1188,18 @@ pub fn build_cell_landmarks(
                 up,
                 fwd,
             };
+            let real = !crate::room_shapes::is_plain();
+            let own = (variant * 1e6) as i32;
             match slot_id {
+                0 if real && variant >= 0.58 => {
+                    if variant < 0.82 {
+                        crate::monuments::sanctuary(&mut lb, plan.hub.culture() as u8, own);
+                    } else if variant < 0.91 {
+                        crate::monuments::arch(&mut lb, own);
+                    } else {
+                        crate::monuments::clock_tower(&mut lb, own);
+                    }
+                }
                 0 => {
                     // Curated SINGLE signature tourist icon per city!
                     if variant < 0.34 {

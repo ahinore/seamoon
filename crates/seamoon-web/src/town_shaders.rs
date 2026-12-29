@@ -595,10 +595,11 @@ vec3 offTheStreet(vec3 N, vec3 up, vec3 L, vec3 sun) {
 pub const PANE_GLSL: &str = r#"
   float paneOf = 0.0;
   vec3 paneAt = baseCol;
-  if (emisFlag > 0.58 && emisFlag < 0.74) {
+  if (emisFlag > 0.58 && emisFlag < 0.78) {
     paneOf = floor((emisFlag - 0.58) / 0.04) + 1.0;
     baseCol = paneOf < 2.5 ? vec3(1.0, 0.86, 0.60) : vec3(0.16, 0.24, 0.32);
     emisFlag = paneOf < 2.5 ? 0.40 : 0.12;
+    if (paneOf > 4.5) { baseCol = vec3(0.05); emisFlag = 0.0; }
   }
 "#;
 
@@ -936,7 +937,24 @@ pub const GLASS_GLSL: &str = r#"
 
 /// Goes into `prop_fs` after the light: windows painted on whatever was built of boxes get rooms.
 pub const SHOP_GLSL: &str = r#"
-  if (paneOf > 0.5 && camP < 260.0) {
+  if (paneOf > 4.5) {
+    // Leaded glass: pictures in churches, small clear panes elsewhere
+    vec2 q = paneAt.xy, w = max(fwidth(q), vec2(1e-4));
+    float big_ = max(w.x, w.y), clear_ = step(0.5, paneAt.z);
+    vec2 d = clear_ > 0.5 ? q / vec2(0.26, 0.34) : vec2(q.x + q.y, q.x - q.y) / 0.42;
+    vec2 e = abs(fract(d) - 0.5);
+    float h = tHash(floor(d) + paneAt.z * 91.0), lead = smoothstep(0.46 - big_ * 1.6, 0.47, max(e.x, e.y)) * (1.0 - smoothstep(0.08, 0.3, big_));
+    float m = length(vec2(q.x * 1.05, (fract(q.y / 1.5) - 0.5) * 1.5)), k = fract(paneAt.z * 7.3);
+    vec3 pic = m < 0.34 ? vec3(0.92, 0.62, 0.16) : m < 0.52 ? vec3(0.62, 0.05, 0.06) : m < 0.62 ? vec3(0.90, 0.84, 0.62) : mix(vec3(0.05, 0.13, 0.55), vec3(0.06, 0.36, 0.20), step(0.55, k));
+    pic *= 0.55 + 0.9 * h;
+    if (h > 0.90) pic = pic.zxy;
+    vec3 glass = clear_ > 0.5 ? vec3(0.98, 0.72, 0.38) * (0.65 + 0.5 * h) : pic;
+    glass *= 1.0 - 0.94 * lead;
+    vec3 n2 = normalize(N + (vec3(h, fract(h * 7.0), fract(h * 13.0)) - 0.5) * 0.07);
+    float F = 0.06 + 0.9 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    col = glass * (vAmbSky * 0.09 + vSunLit * ndl * sunVis * 0.05) + glass * night * 1.5 + aroundTown(reflect(-V, n2), upP, sunDir, vAmbSky, vSunLit, 0.12, 2.0) * F * (1.0 - lead) + lead * 0.03 * vAmbSky;
+  }
+  if (paneOf > 0.5 && paneOf < 4.5 && camP < 260.0) {
     vec3 t = normalize(cross(upP, N)), ray = -V, lamp, light = vAmbSky * 0.85 + vSunLit * ndl * 0.22;
     float kind = floor(paneAt.z / 8.0), wide = paneAt.z - kind * 8.0, tallR = paneOf < 2.5 ? 3.1 : 2.75;
     vec2 pv = max(fwidth(vec2(dot(vWorld, t), dot(vWorld, upP))), vec2(1e-4));

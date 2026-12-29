@@ -38,6 +38,7 @@ pub mod regional;
 pub mod street_props;
 pub mod landmarks;
 mod mall;
+mod monuments;
 mod alley;
 pub mod rail_net;
 pub mod biome;
