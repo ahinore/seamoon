@@ -313,7 +313,7 @@ fn arrival(goal: &Goal, from: DVec3) -> (DVec3, DVec3, DVec3) {
             // Under water things begin just above the waves
             let (s, d) = (&SIGHTS[*i], SIGHTS[*i].dir());
             let raw = terrain_height(d.x, d.y, d.z, 0.0);
-            let place = d.scale(R_EARTH + raw.max(0.0) + if raw < 0.0 { 5.0 } else { s.high });
+            let place = d.scale(R_EARTH + raw.max(0.0) + if raw < 0.0 && s.realm == 5 { 5.0 } else { s.high });
             (place, place.add(s.view().scale(200.0)), d)
         }
         Goal::Body(i) => bodies().get(*i).map_or_else(|| satellites()[*i - bodies().len()].approach(), |b| b.approach()),
@@ -451,7 +451,7 @@ impl Hop {
         }).unwrap_or(duration);
         let dive = match goal {
             Goal::Sight(i) => {
-                let deep = -terrain_height(up.x, up.y, up.z, 0.0) - SIGHTS[i].high;
+                let deep = if SIGHTS[i].realm == 5 { -terrain_height(up.x, up.y, up.z, 0.0) - SIGHTS[i].high } else { 0.0 };
                 if deep > 0.0 { (deep + 5.0, 3.0 + 1.1 * (1.0 + deep / 8.0).ln()) } else { (0.0, 0.0) }
             }
             Goal::Ruin(id) => match ruins::get(id).filter(|r| r.sunken) {

@@ -3,7 +3,7 @@
 //! Panels that move with a door carry 0.2 behind the point of the door's flag if they are painted, and 0.4 if they are
 //! glass, so that they shine like the rest of the body.
 
-use crate::cabin::{bucket_seat, HEAD, PAINT, STEEL, TAIL};
+use crate::cabin::{HEAD, PAINT, STEEL, TAIL};
 use crate::living_city::VoxelActorBuilder;
 use crate::vehicle_body::{all, cross, dot, lower_edge, plate, ramp, sheet, stations, steps, sub, unit, wheel_house, Look, V3};
 
@@ -481,7 +481,7 @@ pub(crate) fn rally() -> Mesh {
     bar(&mut b, [-0.66, 1.42, -0.67], [0.68, 0.50, -0.70], 0.018, 8, [0.42, 0.43, 0.45], 0.0);
     cockpit(&mut b, 0.84, 0.38, 0.985, 0.54);
     for x in [-0.38, 0.38] {
-        bucket_seat(&mut b, x, 0.64, -0.10, [0.62, 0.12, 0.11]);
+        crate::vehicle_body::car_seat(&mut b, x, 0.64, -0.10, [0.62, 0.12, 0.11]);
         for s in [-0.13, 0.09] {
             b.add_box(x + s, x + s + 0.05, 0.66, 1.12, -0.22, -0.205, [0.12, 0.34, 0.72], 0.0);
         }

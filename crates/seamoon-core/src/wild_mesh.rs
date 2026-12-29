@@ -287,7 +287,7 @@ kinds!(
         Saguaro, Boulder, Hoodoo, Arch, TermiteMound, Basalt, Steam, IceBlock, SeaStack, Iceberg, DeadTree, Crystal,
         BrainCoral, StagCoral, TableCoral, FanCoral, TubeSponge, Anemone, GiantClam, Urchin, Starfish, SeaGrass,
         SoftCoral, SeaRock, GlowCoral, TubeWorms, SeaPen, GardenEels, Bommie, Kelp, Smoker, Wreck, WhaleBones, Skerry, Litter, Wrack,
-        MoonRock, MoonSlab, MoonRubble, MoonStones, Shingle,
+        MoonRock, MoonSlab, MoonRubble, MoonStones, Shingle, IceTable, IcePeak,
     }
 );
 
@@ -569,6 +569,7 @@ pub(crate) fn plant(s: &mut Shapes, k: Flora) {
                 s.rock([(i as f32 * 1.3).cos() * 0.45, 0.02, (i as f32 * 1.3).sin() * 0.42], [0.09, 0.05, 0.08], 0.2, i + 40, [0.62, 0.44, 0.10], [0.80, 0.66, 0.24]);
             }
         }
+        IceTable | IcePeak => crate::wild_fine::berg(s, k, (30, 14)),
         IceBlock | Iceberg => {
             let (lo, hi) = ([0.30, 0.58, 0.72], [0.88, 0.93, 0.96]);
             s.rock([0.0, 0.18, 0.0], [0.62, 0.62, 0.50], 0.22, 5, lo, hi);

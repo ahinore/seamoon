@@ -282,7 +282,8 @@ fn ring(b: &mut VoxelActorBuilder, c: V3, big: f32, small: f32, axis: V3, col: V
 }
 
 /// Container wagon, 10.7 m: frame on two bogies, two boxes with ribbed sides.
-pub(crate) fn wagon() -> Mesh {
+/// Wheels, springs and brakes of a wagon, and below a `wagon` its underframe too.
+pub(crate) fn undercarriage(wagon: bool) -> Mesh {
     let mut b = VoxelActorBuilder::new();
     let (iron, frame, tread) = ([0.055, 0.055, 0.06], [0.15, 0.15, 0.155], [0.36, 0.35, 0.34]);
     // Wheels, axle boxes, springs
@@ -299,6 +300,7 @@ pub(crate) fn wagon() -> Mesh {
         for m in [-1.0f32, 1.0] { b.add_box(m * 0.98 - 0.06, m * 0.98 + 0.06, 0.58, 0.84, bz - 1.25, bz + 1.25, frame, 0.0); }
         b.add_box(-1.0, 1.0, 0.62, 0.90, bz - 0.22, bz + 0.22, frame, 0.0);
     }
+    if !wagon { return b.finish() }
     // Underframe: sills that are deep in the middle, cross members, buffers, brake wheel
     for m in [-1.0f32, 1.0] {
         b.add_box(m * 1.26 - 0.06, m * 1.26 + 0.06, 0.86, 1.10, -5.3, 5.3, frame, 0.0);
@@ -308,8 +310,14 @@ pub(crate) fn wagon() -> Mesh {
     }
     for k in 0..12 { let z = -5.2 + 0.945 * k as f32; b.add_box(-1.2, 1.2, 0.92, 1.06, z - 0.05, z + 0.05, frame, 0.0); }
     b.add_box(-0.22, 0.22, 0.78, 1.08, -5.3, 5.3, frame, 0.0);
-    // Boxes
-    for (z0, z1, col, flag) in [(-4.95f32, -0.20f32, [1.0f32, 1.0, 1.0], -1.0f32), (0.20, 4.95, [0.46, 0.17, 0.035], 0.0)] {
+    b.finish()
+}
+
+/// Two containers, one of them in the colour of the wagon.
+pub(crate) fn boxes() -> Mesh {
+    let mut b = VoxelActorBuilder::new();
+    let (iron, tread) = ([0.055, 0.055, 0.06], [0.36, 0.35, 0.34]);
+    for (z0, z1, col, flag) in [(-4.95f32, -0.20f32, [1.0f32, 1.0, 1.0], -1.0f32), (0.20, 4.95, [0.30, 0.095, 0.05], 0.0)] {
         let (y0, y1, w) = (1.15, 3.68, 1.22);
         let n = 34;
         for m in [-1.0f32, 1.0] {

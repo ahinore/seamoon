@@ -502,7 +502,7 @@ impl TownSheet {
                 plaza: [fx, fz, ground(fx, fz) + 0.12], link, s, side,
             });
         }
-        for r in &p.rails {
+        for r in p.rails.iter().filter(|r| !r.goods) {
             let ends = r.ends.map(|(id, i)| if id == hub.id { i as u32 } else { NONE });
             if ends != [NONE; 2] {
                 t.lines.push(SheetLine { timetable: line_timetable(r), ends, calls: r.ends.map(|(id, i)| (id, i as u32)) });

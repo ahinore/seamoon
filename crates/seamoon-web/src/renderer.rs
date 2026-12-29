@@ -1116,7 +1116,8 @@ impl WebGlRenderer {
             (sim.near_plane, sim.far_plane)
         } else {
             let max_n = if has_3p_craft { 1.5 } else { 50_000.0 };
-            let n = (sim.agl_m.abs() * 0.14).clamp(1.0, max_n);
+            let room = if !sim.on_moon && sim.altitude_m < 0.0 { sim.agl_m.abs().min(5.0) } else { sim.agl_m.abs() };
+            let n = (room * 0.14).clamp(1.0, max_n);
             let f = if !sim.on_moon && earth_alt_km < 500.0 {
                 (earth_alt_km as f64 * 1000.0 + 4_500_000.0).max(2_500_000.0)
             } else if sim.on_moon && moon_alt_km < 500.0 {

@@ -577,7 +577,7 @@ pub fn cabin(kind: ActorKind) -> Option<&'static Cabin> {
                 }
             }
         }
-        [small(seat(-0.38, 0.30, -0.10, (0.0, 1.0), 1.19)), bus, small(seat(-0.52, 1.22, 2.55, (0.0, 1.0), 2.24)), train]
+        [small(seat(-0.38, 0.30, -0.10, (0.0, 1.0), 1.19)), bus, small(seat(-0.52, 1.22, 2.90, (0.0, 1.0), 2.24)), train]
     });
     match kind {
         ActorKind::Sedan => Some(&all[0]),

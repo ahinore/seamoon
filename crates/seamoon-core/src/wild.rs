@@ -577,13 +577,39 @@ fn extras(out: &mut Patch, sites: &[(Biome, Site)], coarse: usize, land: &dyn La
     for m in 0..5 {
         let d = sample(key, r(m, 10), r(m, 11), 1.0);
         let h = height(d);
-        if h < -25.0 && r(m, 12) < 0.9 * (1.0 - (warm + 0.02) / 0.16).clamp(0.0, 1.0) && m < 3 {
-            let size = 6.0 + 38.0 * r(m, 13).powi(3);
-            push(out, Flora::Iceberg, d, -0.06 * size, size, r(m, 14) * 6.3, NO_TINT, r(m, 15), [0.0; 2], east, north);
-        }
         if (-16.0..-2.5).contains(&h) && warm > 0.12 && r(m, 16) < 0.16 {
             let size = 12.0 + 26.0 * r(m, 17);
             push(out, Flora::SeaStack, d, h, size - h, r(m, 18) * 6.3, hue(&[[1.0, 1.0, 1.0], [1.4, 1.25, 1.05], [0.6, 0.6, 0.65]], r(m, 19), 0.5), 0.0, [0.0; 2], east, north);
+        }
+    }
+    // The currents bring icebergs together
+    let k = R_EARTH / 7_000.0;
+    let drift = 0.5 + 1.1 * crate::noise::grad_fbm3(mid.x * k, mid.y * k, mid.z * k, SEED + 5_419, 2, 0.0, 0.0);
+    let cold = (1.0 - (warm - 0.04) / 0.22).clamp(0.0, 1.0);
+    for m in 0..6 {
+        let d = sample(key, r(m, 60), r(m, 61), 1.0);
+        let h = height(d);
+        if h > -9.0 || r(m, 62) > cold * (drift - 0.18).clamp(0.02, 0.9) || crate::rivers::running(d) {
+            continue;
+        }
+        let q = r(m, 63);
+        let kind = if q < 0.42 { Flora::IcePeak } else if q < 0.74 { Flora::IceTable } else { Flora::Iceberg };
+        // No larger than the water is deep
+        let most = if kind == Flora::Iceberg { 9.0 } else { 58.0 };
+        let size = ((if kind == Flora::Iceberg { 3.0 } else { 9.0 }) + most * r(m, 64).powi(2)).min(-h * 1.6);
+        let shade = 0.94 + 0.08 * r(m, 65);
+        let y = if kind == Flora::Iceberg { -0.06 * size } else { 0.0 };
+        push(out, kind, d, y, size, r(m, 66) * 6.3, [shade, shade, shade * 1.01], r(m, 67), [0.0; 2], east, north);
+        out.solids.push((d.scale(R_EARTH).sub(out.center), size * match kind { Flora::IceTable => 0.95, Flora::IcePeak => 0.62, _ => 0.70 }));
+        // What has broken off it
+        for i in 0..3 + (r(m, 68) * 6.0) as i32 {
+            let k = |n: i32| r(m * 16 + i, 70 + n);
+            let (a, far) = (k(0) * std::f64::consts::TAU, size * (1.2 + 1.6 * k(1)) + 3.0);
+            let p = d.add(east.scale(a.cos() * far / R_EARTH)).add(north.scale(a.sin() * far / R_EARTH)).normalize();
+            let bit = 0.7 + (0.09 * size + 1.0) * k(2) * k(2);
+            if height(p) < -3.0 {
+                push(out, Flora::IceBlock, p, -0.10 * bit, bit, k(3) * 6.3, [shade, shade, shade * 1.01], k(4), [0.0; 2], east, north);
+            }
         }
     }
     // Reefs of rock before the shore, their tops about where the tide ends
@@ -713,7 +739,7 @@ mod tests {
                     let q = p.normalize();
                     let off = p.len() - R_EARTH - drawn_height(q);
                     let size = i[3] as f64;
-                    assert!(*kind == Flora::Iceberg || (-0.8 - size * 0.9..0.8 + size * 0.4).contains(&off), "{kind:?} of {size} m lies {off} m off");
+                    assert!(matches!(kind, Flora::Iceberg | Flora::IceTable | Flora::IcePeak | Flora::IceBlock) || (-0.8 - size * 0.9..0.8 + size * 0.4).contains(&off), "{kind:?} of {size} m lies {off} m off");
                     assert!(size > 0.0 && i[7] < 32768.0);
                 }
             }

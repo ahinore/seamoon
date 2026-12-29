@@ -21,7 +21,7 @@ use crate::interior::Act;
 use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
 use crate::math::DVec3;
 use crate::noise::hash3a;
-use crate::person::{dress, INDOORS};
+use crate::person::{dress, Look, INDOORS};
 use crate::road_net::{tangent_to_dir, RoadKind, SettlementTier};
 use crate::rural::Rural;
 use crate::settlement::CityHubInfo;
@@ -46,6 +46,38 @@ const ROOM_M: f64 = 38.0;
 const WALK_MAX_M: f64 = 460.0;
 /// Height of the hips at the wheel of a car.
 const AT_WHEEL: f64 = 0.66;
+/// From the middle of a vehicle to its axles, about.
+const AXLE: f64 = 1.5;
+
+type Put<'a> = dyn FnMut(ActorKind, [f64; 3], P2, f64, f64, f32, [f32; 3], f32, f32) + 'a;
+
+/// Who sits in a car or lorry at `p`: `driver`, and in some of them company.
+fn crew(put: &mut Put, kind: ActorKind, (p, dir, pitch, scale): ([f64; 3], P2, f64, f64), driver: &Look, seed: u32) {
+    let r = (dir.1, -dir.0);
+    let mut sit = |x: f64, y: f64, z: f64, low: f64, pose: f32, look: &Look, i: u32| {
+        let tall = (look.height as f64).min(low) * scale;
+        let (x, y, z) = (x * scale, y * scale - SITTING.1 * tall, z * scale);
+        let at = [p[0] + r.0 * x + dir.0 * z, p[1] + r.1 * x + dir.1 * z, p[2] + y + pitch * z];
+        put(ActorKind::Pedestrian, at, dir, pitch, tall, (seed % 628) as f32 * 0.01 + i as f32, look.top, pose, look.code);
+    };
+    let company = |i: u32| dress(seed.wrapping_mul(29).wrapping_add(i).wrapping_mul(0x9e37_79b1), false, i > 1 && seed & 64 != 0);
+    if kind == ActorKind::Truck {
+        sit(0.52, 1.70, 2.88, 0.96, 10.0, driver, 0);
+        if seed % 5 == 0 {
+            sit(-0.52, 1.70, 2.88, 0.96, 2.0, &company(1), 1);
+        }
+        return;
+    }
+    sit(0.36, AT_WHEEL, -0.08, 0.86, 8.0, driver, 0);
+    if seed % 5 < 2 {
+        sit(-0.38, AT_WHEEL, -0.10, 0.86, 9.0, &company(1), 1);
+    }
+    for i in [2, 3] {
+        if seed % 5 == 1 && (seed >> i) & 1 == 0 {
+            sit(if i == 2 { -0.40 } else { 0.40 }, AT_WHEEL, -0.76, 0.80, 9.0, &company(i), i);
+        }
+    }
+}
 /// Colour of somebody's car, never quite the same twice: the shaders take the body shape from it as well.
 fn car_paint(look: u32) -> [f32; 3] {
     let age = 0.94 + 0.12 * ((look >> 15) % 97) as f32 / 97.0;
@@ -243,6 +275,11 @@ impl CarBody {
     }
 }
 
+/// Heights on the way from `a` over `m` to `b`.
+fn between(a: f64, m: f64, b: f64) -> [f64; 9] {
+    std::array::from_fn(|k| if k < 4 { lerp(a, m, k as f64 / 4.0) } else { lerp(m, b, k as f64 / 4.0 - 1.0) })
+}
+
 /// Way across a junction.
 struct Turn {
     node: u32,
@@ -253,7 +290,8 @@ struct Turn {
     len: f64,
     p: [P2; 2],
     t: [P2; 2],
-    h: [f64; 3],
+    /// Height of the road at even steps of the way.
+    h: [f64; 9],
     /// `(centre, radius, start angle, sweep)` on roundabouts.
     circle: Option<(P2, f64, f64, f64)>,
 }
@@ -1170,8 +1208,12 @@ impl TownLife {
         let (x, z, h, tx, tz) = sample(pts, at);
         let (tx, tz) = if fwd { (tx, tz) } else { (-tx, -tz) };
         let off = lane_offset(l.kind);
-        let ahead = sample(pts, if fwd { at + 4.0 } else { at - 4.0 }).2;
-        (x - tz * off, z + tx * off, h + 0.05, (tx, tz), (ahead - h) / 4.0)
+        // On all four wheels, also over a crest or through a dip
+        let (d0, d1) = (at.clamp(0.0, AXLE), (l.len - at).clamp(0.0, AXLE));
+        let (h0, h1) = (sample(pts, at - d0).2, sample(pts, at + d1).2);
+        let rise = (h1 - h0) / (d0 + d1).max(0.1);
+        let h = if d0 + d1 > 0.1 { h0 + rise * d0 } else { h };
+        (x - tz * off, z + tx * off, h + 0.05, (tx, tz), if fwd { rise } else { -rise })
     }
 
     fn lane_s(&self, lane: u32, s: f64) -> f64 {
@@ -1660,7 +1702,17 @@ impl TownLife {
         t.len = if t.circle.is_none() { curve_len(&turn_curve([(x, z), t.p[1]], [dir, t.t[1]])) } else { t.len + half };
         t.p[0] = (x, z);
         t.t[0] = dir;
-        t.h[0] = h;
+        t.h = between(h, t.h[4], t.h[8]);
+        t
+    }
+
+    /// The same with the road under it as it is: junctions follow the ground.
+    fn on_the_ground(&self, mut t: Turn) -> Turn {
+        let hub = &self.hub;
+        let ground = |p: P2| { let d = tangent_to_dir(hub.dir, hub.east, hub.north, p.0, p.1); crate::terrain::terrain_height(d.x, d.y, d.z, 5.45) };
+        let g: [f64; 9] = std::array::from_fn(|k| ground(t.at(k as f64 / 8.0).0));
+        let (e0, e1) = (t.h[0] - g[0], t.h[8] - g[8]);
+        t.h = std::array::from_fn(|k| g[k] + lerp(e0, e1, k as f64 / 8.0));
         t
     }
 
@@ -1682,7 +1734,7 @@ impl TownLife {
             circle = Some(((node.x, node.z), node.circle, a0, sweep));
             len = (x0 - node.x).hypot(z0 - node.z) - node.circle + (x1 - node.x).hypot(z1 - node.z) - node.circle + sweep.abs() * node.circle;
         }
-        Turn { node: arm.node, from: lane, to: next, u: 0.0, len, p: [(x0, z0), (x1, z1)], t: [t0, t1], h: [h0, node.h + 0.05, h1], circle }
+        Turn { node: arm.node, from: lane, to: next, u: 0.0, len, p: [(x0, z0), (x1, z1)], t: [t0, t1], h: between(h0, node.h + 0.05, h1), circle }
     }
 
     // ------------------------------------------------------------------------------------------- Stepping
@@ -2253,7 +2305,7 @@ impl TownLife {
                     trip.pos = [p.0, p.1, lerp(h.0, h.1, u)];
                     trip.dir = (t.0 * sign, t.1 * sign);
                 }
-                trip.pitch = 0.0;
+                trip.pitch += ((h.1 - h.0) / len.max(1.0) * sign - trip.pitch) * (3.0 * dt).min(1.0);
                 trip.scale = 1.0;
                 self.car_pos[id as usize] = [trip.pos[0] as f32, trip.pos[1] as f32];
                 self.car_dir[id as usize] = trip.dir;
@@ -2585,10 +2637,12 @@ impl TownLife {
             let u = turn.u.min(1.0);
             self.car_u[me] = u as f32;
             let (p, t) = turn.at(u);
-            let h = if u < 0.5 { lerp(turn.h[0], turn.h[1], smooth(u * 2.0)) } else { lerp(turn.h[1], turn.h[2], smooth(u * 2.0 - 1.0)) };
-            trip.pos = [p.0, p.1, h];
+            let road = |u: f64| { let k = (u * 8.0).floor().clamp(0.0, 7.0); lerp(turn.h[k as usize], turn.h[k as usize + 1], u * 8.0 - k) };
+            let w = AXLE / turn.len.max(2.0 * AXLE);
+            let (h0, h1) = (road(u - w), road(u + w));
+            trip.pos = [p.0, p.1, 0.5 * (h0 + h1)];
             trip.dir = t;
-            trip.pitch = 0.0;
+            trip.pitch = (h1 - h0) / (2.0 * w * turn.len.max(2.0 * AXLE));
             if turn.u >= 1.0 {
                 self.inside[node].retain(|q| q.0 != id);
                 let over = (turn.u - 1.0) * turn.len;
@@ -2713,7 +2767,7 @@ impl TownLife {
                 }
             } else if s + half >= len && dr.granted {
                 let next = dr.route[dr.i + 1];
-                let t = self.turn_from(lane, next, half);
+                let t = self.on_the_ground(self.turn_from(lane, next, half));
                 self.quit_lane(id, lane);
                 self.car_u[me] = 1e-4;
                 dr.turn = Some(t);
@@ -3003,11 +3057,8 @@ impl TownLife {
                     }
                     let kind = self.vehicle(m);
                     put(kind, trip.pos, trip.dir, trip.pitch, trip.scale, trip.braking as u32 as f32, paint, 0.0, 0.0);
-                    if kind == ActorKind::Sedan && near(&trip.pos, 90.0) {
-                        let r = (trip.dir.1, -trip.dir.0);
-                        let tall = tall.min(0.86) * trip.scale;
-                        let p = [trip.pos[0] + r.0 * 0.36 - trip.dir.0 * 0.08, trip.pos[1] + r.1 * 0.36 - trip.dir.1 * 0.08, trip.pos[2] + AT_WHEEL * trip.scale - SITTING.1 * tall];
-                        put(ActorKind::Pedestrian, p, trip.dir, trip.pitch, tall, phase, coat, 8.0, code);
+                    if kind != ActorKind::Bus && near(&trip.pos, if mobile { 45.0 } else { 90.0 }) {
+                        crew(&mut put, kind, (trip.pos, trip.dir, trip.pitch, trip.scale), &me.dress, me.look);
                     }
                     // Who drives a bus, and who rides in it
                     if kind == ActorKind::Bus && trip.scale > 0.95 && near(&trip.pos, if mobile { 45.0 } else { 90.0 }) {
@@ -3183,7 +3234,11 @@ impl TownLife {
                         let k = if r < 0.12 { ActorKind::Truck } else { ActorKind::Sedan };
                         // Ramps end in the streets below
                         let edge = if closed { 99.0 } else { s.min(len - s) };
-                        put(k, p, (tx * sg, tz * sg), (ahead - y) / 6.0, (edge / 10.0).clamp(0.0, 1.0), 0.0, car_paint((r * 4.0e6) as u32), 0.0, 0.0);
+                        let (dir, pitch, scale, look) = ((tx * sg, tz * sg), (ahead - y) / 6.0, (edge / 10.0).clamp(0.0, 1.0), (r * 4.0e6) as u32);
+                        put(k, p, dir, pitch, scale, 0.0, car_paint(look), 0.0, 0.0);
+                        if scale > 0.05 && near(&p, if mobile { 45.0 } else { 90.0 }) {
+                            crew(&mut put, k, (p, dir, pitch, scale), &dress(look, false, false), look);
+                        }
                     }
                 }
             }

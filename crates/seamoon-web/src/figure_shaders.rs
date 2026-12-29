@@ -90,7 +90,8 @@ vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 
   }
   if (suit && limb < 5.5) p += n * 0.020 * (limb > 0.5 && joint > 1.9 ? 0.5 : 1.0);
 
-  bool car = pose > 6.9;
+  // 7..8 getting in to drive a car, 9 beside or behind who drives, 10 at the wheel of a lorry
+  bool car = pose > 6.9, wheel = car && (pose < 8.5 || pose > 9.5);
   int does = pose > 1.5 && !car ? int(pose + 0.5) : 0;
   bool feet = does == 0 || does > 4;
   float sit = does > 0 ? (feet ? 0.0 : 1.0) : clamp(car ? pose - 7.0 : pose, 0.0, 1.0);
@@ -109,7 +110,7 @@ vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 
     legR = vec3(0.10, 0.20, 0.10) * max(side, 0.0);
   }
   // In a car the feet are out ahead
-  vec3 seated = car ? vec3(1.75, 1.0, -0.30) : vec3(1.5708, 1.5708, 0.0);
+  vec3 seated = car && pose < 9.5 ? vec3(1.75, 1.0, -0.30) : vec3(1.5708, 1.5708, 0.0);
   legL = mix(legL, seated, sit);
   legR = mix(legR, seated, sit);
   vec2 knees = vec2(0.500, 0.012), hips = vec2(0.915, 0.0);
@@ -120,9 +121,9 @@ vec3 figPose(vec3 p, inout vec3 n, float material, float limb, vec4 woman, vec4 
     float swing = -s * wave;
     float shoulder = 0.02 + (0.36 * -swing - 0.02) * (1.0 + 0.5 * run), elbow = 0.20 + min(far, 1.0) * (0.16 + 0.16 * max(-swing, 0.0)) + run * 1.15;
     float in_ = 0.10 + run * 0.35;
-    shoulder = mix(shoulder, car ? 0.75 : 0.26, sit);
-    elbow = mix(elbow, car ? 0.80 : 0.92, sit);
-    in_ = mix(in_, 0.24, sit);
+    shoulder = mix(shoulder, wheel ? 0.75 : 0.26, sit);
+    elbow = mix(elbow, wheel ? 0.80 : 0.92, sit);
+    in_ = mix(in_, car && !wheel ? 0.42 : 0.24, sit);
     if (does == 2) { shoulder = 0.30; elbow = 0.95; in_ = 0.42; }
     else if (does == 3) { shoulder = 0.42; elbow = 1.08 + 0.05 * sin(t * 13.0 + s * 1.7) * step(0.0, sin(t * 0.9)); in_ = 0.30; }
     else if (does == 4) {

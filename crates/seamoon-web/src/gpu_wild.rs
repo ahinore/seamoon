@@ -219,7 +219,7 @@ impl Wild {
         self.frame = self.frame.wrapping_add(1);
         let dt = (sim.sim_time - self.clock).clamp(0.0, 0.1);
         self.clock = sim.sim_time;
-        let high = !sim.on_moon && sim.altitude_m > 12_000.0 || sim.agl_m > 3_000.0;
+        let high = !sim.on_moon && sim.altitude_m > 12_000.0 || sim.agl_m > 3_000.0 && !(sim.altitude_m < 0.0 && !sim.on_moon);
         if high || self.moon != sim.on_moon {
             self.moon = sim.on_moon;
             if !self.patches.is_empty() || self.beasts.count > 0 {
@@ -384,8 +384,10 @@ impl Wild {
             let rel = p.center.sub(origin).to_f32();
             let small = p.key.level >= MOON_SMALL;
             let r = if small { 75.0 } else { 520.0 };
-            let d = (0..3).map(|k| (rel[k] - cam[k]).powi(2)).sum::<f32>().sqrt();
-            if d > SHADOW_M + r && !view.visible(rel, r + 20.0, f32::MAX) {
+            // From above the sea what floats on it counts, however deep the floor is
+            let mid = if eye.len() > R_EARTH - 60.0 && !self.moon && p.center.len() < R_EARTH - 60.0 { p.center.normalize().scale(R_EARTH).sub(origin).to_f32() } else { rel };
+            let d = (0..3).map(|k| (mid[k] - cam[k]).powi(2)).sum::<f32>().sqrt();
+            if d > SHADOW_M + r && !view.visible(mid, r + 20.0, f32::MAX) {
                 continue;
             }
             let wet = self.dry && p.center.len() < R_EARTH + r as f64;

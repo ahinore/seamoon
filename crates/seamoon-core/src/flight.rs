@@ -1872,6 +1872,9 @@ impl FlightSim {
             (self.altitude_m - self.vehicle.chassis_alt).abs().min(self.agl_m.abs())
         } else if self.mode == FlightMode::Walk || self.mode == FlightMode::Cruise && self.aero.on_ground {
             2.0
+        } else if !self.on_moon && self.altitude_m < 0.0 {
+            // In the water things are close on all sides, however deep it is
+            self.agl_m.abs().min(5.0)
         } else {
             // Station hulls count as ground too, or they would vanish behind a kilometre-scale near plane
             let structure = if self.clearance_m > 110.0 { self.clearance_m } else { 8.0 };

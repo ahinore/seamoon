@@ -537,7 +537,7 @@ pub fn build_all_actor_meshes(plain: bool) -> Vec<(Vec<f32>, Vec<u16>)> {
         if plain { crate::cabin::build_bus() } else { crate::vehicle_body::bus() },
         if plain { crate::cabin::build_truck() } else { crate::vehicle_body::truck() },
         crate::cabin::build_train_car(plain),
-        if plain { build_voxel_freight_car() } else { crate::herd::wagon() },
+        if plain { build_voxel_freight_car() } else { crate::goods::cars() },
         crate::person::build_person(),
         if plain { build_voxel_player_buggy() } else { crate::player_body::rally() },
         if plain { build_voxel_player_airplane() } else { crate::player_body::jet() },
@@ -826,6 +826,8 @@ pub struct TrainPiece {
     pub stopped: bool,
     pub freight: bool,
     pub dir: f64,
+    /// Number of the last car.
+    pub last: usize,
 }
 
 /// Every car of the trains around `near` that stands or runs in a loaded cell.
@@ -838,16 +840,17 @@ pub fn train_cars(cells: &[TrainCell<'_>], near: DVec3, reach: f64, sim_time: f6
             continue;
         }
         let len = track.total_len as f64;
-        let table = Timetable::new(track.run, len, track.is_freight);
+        let table = Timetable::new(track.run, len, false);
         let (center_s, dir_sgn, is_stopped) = table.at(sim_time);
         if at(cell, track, center_s).0.dist(near) > reach {
             continue;
         }
         let open = if track.is_freight { 0.0 } else { table.door(sim_time) as f64 };
-        for car in 0..TRAIN_CARS {
+        let cars = if track.is_freight && !crate::habitat_shapes::plain() { GOODS_CARS } else { TRAIN_CARS };
+        for car in 0..cars {
             // Symmetric around `center_s`, so a stopped train sits dead-centre between the platforms. Cars keep
             // their number and their front when the train turns round.
-            let s = (center_s - (car as f64 - 0.5 * (TRAIN_CARS - 1) as f64) * CAR_PITCH_M).clamp(0.5, (len - 0.5).max(0.5));
+            let s = (center_s - (car as f64 - 0.5 * (cars - 1) as f64) * CAR_PITCH_M).clamp(0.5, (len - 0.5).max(0.5));
             let here = sphere_dir_to_tile_key(at(cell, track, s).0.normalize(), cell.key.level);
             let Some((c, t)) = cells
                 .iter()
@@ -858,10 +861,10 @@ pub fn train_cars(cells: &[TrainCell<'_>], near: DVec3, reach: f64, sim_time: f6
             };
             let (pos, fwd, up) = at(c, t, s);
             let front = if dir_sgn > 0.0 { car == 0 } else { car == TRAIN_CARS - 1 };
-            let kind = if track.is_freight && !front { ActorKind::FreightCar } else { ActorKind::TrainCar };
+            let kind = if track.is_freight && (!front || !crate::habitat_shapes::plain()) { ActorKind::FreightCar } else { ActorKind::TrainCar };
             out.push(TrainPiece {
                 body: Carrier { id: RideId::Train { line: track.route_id, car }, kind, pos, fwd, up, open },
-                stopped: is_stopped, freight: track.is_freight, dir: dir_sgn,
+                stopped: is_stopped, freight: track.is_freight, dir: dir_sgn, last: cars - 1,
             });
         }
     }
@@ -871,6 +874,23 @@ pub fn train_cars(cells: &[TrainCell<'_>], near: DVec3, reach: f64, sim_time: f6
 /// Cars of 11.4 m; three fit inside both the 36 m and the 48 m platforms.
 const TRAIN_CARS: usize = 3;
 const CAR_PITCH_M: f64 = 11.4;
+/// With a locomotive at either end.
+pub(crate) const GOODS_CARS: usize = 5;
+
+/// Which way a car of a goods train faces, whatever way that is going, its code and its paint.
+fn goods(line: u64, car: usize, last: usize) -> (f64, f32, [f32; 3]) {
+    use crate::goods::{BOXES, COAL, LOCOMOTIVE, TANK, TIMBER};
+    let code = |what: u32| -8.0 - 8.0 * what as f32;
+    if car == 0 || car == last {
+        let paint = [[0.52, 0.06, 0.05], [0.05, 0.17, 0.36], [0.06, 0.25, 0.17]][(line % 3) as usize];
+        return (if car == 0 { 1.0 } else { -1.0 }, code(LOCOMOTIVE), paint);
+    }
+    // The same all through, or a bit of everything
+    let h = (line as u32 ^ (line >> 32) as u32).wrapping_mul(0x9e37_79b1) >> 12;
+    let load = [BOXES, TANK, COAL, TIMBER][(h as usize + if h & 16 == 0 { car } else { 0 }) % 4];
+    let paint = [[0.62, 0.12, 0.07], [0.06, 0.24, 0.46], [0.10, 0.34, 0.22], [0.72, 0.46, 0.06], [0.44, 0.45, 0.47]][(h as usize / 7 + car * 3) % 5];
+    (1.0, code(load), paint)
+}
 
 /// Code of a car for `carPart` in the shaders: -8, less 1 if another car is ahead of it, 2 if one follows, 4 if it
 /// carries the pantograph.
@@ -893,7 +913,7 @@ pub fn populate_trains(
     out_buckets: &mut [Vec<f32>; NUM_ACTOR_KINDS],
 ) {
     let train_max_d = if mobile { 950.0 } else { 1500.0 };
-    for TrainPiece { body: c, stopped, freight, dir } in train_cars(cells, cam_abs, train_max_d, sim_time) {
+    for TrainPiece { body: c, stopped, freight, dir, last } in train_cars(cells, cam_abs, train_max_d, sim_time) {
         let RideId::Train { line, car } = c.id else { continue };
         let tint = if freight {
             [0.82, 0.22, 0.16]
@@ -902,6 +922,11 @@ pub fn populate_trains(
         } else {
             [0.18, 0.72, 0.34]
         };
+        if freight && !crate::habitat_shapes::plain() {
+            let (face, code, paint) = goods(line, car, last);
+            push_actor_instance_full(&mut out_buckets[c.kind as usize], c.pos.sub(origin), 1.0, c.fwd.scale(face), stopped as u32 as f32, c.up, code, paint, 0.0);
+            continue;
+        }
         push_actor_instance_full(
             &mut out_buckets[c.kind as usize], c.pos.sub(origin), 1.0, c.fwd.scale(dir), stopped as u32 as f32, c.up, coupled(car, dir, freight), tint, c.open as f32,
         );

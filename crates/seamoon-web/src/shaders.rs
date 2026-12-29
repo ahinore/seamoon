@@ -5298,9 +5298,9 @@ vec3 personPose(vec3 p, inout vec3 n, float flag, float code, float pose, float 
   float z0 = abs(p.z);
   if (p.y < 1.43) p.xz *= 0.90 + 0.09 * float(personBits(code, 19, 3));
   if (flag > -20.5) return p;
-  // At the wheel of a car
-  if (pose > 6.9) pose = clamp(pose - 7.0, 0.0, 1.0);
   bool arm = flag > -22.5;
+  // At the wheel of a car; 9 beside or behind it, hands in the lap; 10 at that of a lorry
+  if (pose > 6.9) pose = pose > 9.5 != arm && pose > 8.5 ? 2.0 : clamp(pose - 7.0, 0.0, 1.0);
   float sgn = (flag > -21.5 || (flag < -23.5)) ? -1.0 : 1.0;
   if (pose > 1.5) {
     // Seated: 2 hands in the lap, 3 typing, 4 eating. On their feet: 5 hands at work, 6 taking things off a shelf
@@ -5418,6 +5418,9 @@ bool carPart(float flag, vec3 paint, float pack, float z) {
   float k = flag - floor(flag + 0.5);
   if (pack < -7.5) {
     float code = floor(0.5 - pack) - 8.0;
+    // Goods trains: locomotive, boxes, tank, coal, timber
+    float load = floor(code * 0.125);
+    if (load > 0.5) return abs(k - (load < 1.5 ? 0.22 : load < 2.5 ? 0.42 : load < 3.5 ? 0.32 : load < 4.5 ? -0.42 : 0.12)) < 0.02 || load > 1.5 && abs(k + 0.32) < 0.02;
     if (abs(k + 0.2) < 0.02) return code > 3.5;
     bool joined = mod(floor(code / (z > 0.0 ? 1.0 : 2.0)), 2.0) > 0.5;
     return abs(k - 0.1) < 0.02 ? !joined : abs(k + 0.1) < 0.02 ? joined : true;
@@ -5628,7 +5631,7 @@ void main() {
   // In a lit room, brighter from above
   if (person && personBits(iUpPad.w, 21, 1) == 1) vAmbSky = vAmbSky * 0.45 + vec3(0.36, 0.315, 0.255) * (0.80 + 0.30 * dot(wNorm, up0));
   // A ship under the lamps of its berth
-  if (!person && iUpPad.w < -7.5) vAmbSky += vec3(0.30, 0.31, 0.34) * (0.72 + 0.28 * dot(wNorm, up0));
+  if (!person && iUpPad.w < -7.5 && camAltKm > 120.0) vAmbSky += vec3(0.30, 0.31, 0.34) * (0.72 + 0.28 * dot(wNorm, up0));
   gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
 "#
@@ -6376,6 +6379,18 @@ void main() {
   vec3 sunDir = uSunDirInt.xyz;
   float dist = distance(uCamPosAlt.xyz, vWorld), facing = dot(N, sunDir);
   vec3 albedo = vCol.rgb;
+  bool ice = vCol.a > 0.006 && vCol.a < 0.008;
+  if (ice && dist < 400.0) {
+    // Firn: hollows as wide as a hand and wider, hardly any darker
+    vec3 q = vWorld + uOriginModMobile.xyz, slope = vec3(0.0);
+    float f = 0.25;
+    for (int i = 0; i < 4; i++) {
+      float w = 1.0 - smoothstep(0.12, 0.5, f * dist * 0.0013);
+      if (w > 0.0) slope += pNoise3Grad(q * f, 4096.0 * f).yzw * w * (0.20 - 0.03 * float(i));
+      f *= 4.0;
+    }
+    N = normalize(N - (slope - N * dot(slope, N)));
+  }
   if (vCol.a > 0.001 && vCol.a < 0.003 && dist < 120.0) {
     // Stone and bark: grain in three sizes, each while it is larger than a pixel
     vec3 q = vWorld + uOriginModMobile.xyz, slope = vec3(0.0);
@@ -6407,6 +6422,11 @@ void main() {
   float sunVis = (sunH > -0.02 && dist < 700.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   float sky = 0.62 + 0.38 * dot(N, up);
   vec3 col = albedo * (vSunLit * lit * sunVis + vAmbSky * sky);
+  if (ice) {
+    // What has gone through it comes out blue, on the far side and at the thin rims
+    float thin = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.0), against = pow(max(-dot(V, sunDir), 0.0), 3.0);
+    col += albedo * vSunLit * vec3(0.10, 0.30, 0.40) * (0.20 * (1.0 - lit * sunVis) + 0.4 * thin * against);
+  }
   vec3 H = normalize(sunDir + V);
   col += vSunLit * sunVis * pow(max(dot(N, H), 0.0), 26.0) * 0.10 * step(0.0, ndl);
   if (uFlags.z > 0.01) {

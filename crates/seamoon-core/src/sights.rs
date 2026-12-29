@@ -25,7 +25,7 @@ const fn s(realm: usize, name: &'static str, what: &'static str, biome: Biome, l
     Sight { name, what, realm, biome, lat, lon, high, heading, pitch }
 }
 
-pub const SIGHTS: [Sight; 46] = [
+pub const SIGHTS: [Sight; 47] = [
     s(0, "金の砂の海", "砂丘", Biome::Dunes, 33.756, 131.991, 30.0, 192.0, -8.0),
     s(0, "風紋の谷", "砂丘", Biome::Dunes, 28.492, 139.518, 26.0, 108.0, -8.0),
     s(0, "赤い石門の荒野", "奇岩とサボテン", Biome::Badlands, 38.348, 104.598, 7.0, 40.0, -3.0),
@@ -72,6 +72,7 @@ pub const SIGHTS: [Sight; 46] = [
     s(2, "千の島の海", "多島海", Biome::Rainforest, 12.8744, 37.4958, 67.0, 30.0, -10.0),
     s(1, "うねる大河の密林", "大河の密林", Biome::Rainforest, -11.7089, -156.0389, 120.0, 103.0, -16.0),
     s(1, "百合の眠る古い川", "大河の密林", Biome::Rainforest, -11.9385, -168.9251, 7.0, 315.0, -6.0),
+    s(4, "漂う氷山の海", "氷山", Biome::Abyss, 67.9697, -12.3368, 18.0, 270.0, -2.0),
 ];
 
 impl Sight {
@@ -109,7 +110,7 @@ mod tests {
             let coast = crate::coasts::near(s.dir()).map(|c| crate::coasts::WHAT[c.kind as usize]);
             assert_eq!(coast, crate::coasts::WHAT.into_iter().find(|w| *w == s.what), "{}", s.name);
             assert_eq!(crate::basin::near(s.dir()).is_some(), s.what == crate::basin::WHAT, "{}", s.name);
-            assert!((s.realm == 5) == (q.h < 0.0), "{} at {:.0} m", s.name, q.h);
+            assert!((s.realm == 5 || s.what == "氷山") == (q.h < 0.0), "{} at {:.0} m", s.name, q.h);
         }
         assert!(bad.is_empty(), "{bad:#?}");
         assert!(crate::wild::live_volcano(SIGHTS[20].dir()).is_some());

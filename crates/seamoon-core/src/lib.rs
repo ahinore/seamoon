@@ -45,6 +45,7 @@ mod mall;
 mod monuments;
 mod works;
 mod shore;
+mod goods;
 mod herd;
 mod halt;
 mod farm;

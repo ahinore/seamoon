@@ -1238,6 +1238,8 @@ pub struct PlannedRoute {
     /// Station cores whose rails belong to another line.
     skip: Vec<(f64, f64)>,
     pub run: TrainRun,
+    /// Goods trains run here, and nobody gets on.
+    pub goods: bool,
 }
 
 impl PlannedRoute {
@@ -1285,6 +1287,16 @@ fn place_station(center: DVec3, east: DVec3, north: DVec3, h: &CityHubInfo, s: &
 /// How far a trunk line swings out, seen from the town with the lesser number.
 fn trunk_bow(h: &CityHubInfo, g: &CityHubInfo) -> f64 {
     if hash3a(1, 7, 23, h.seed() ^ g.seed()) > 0.5 { 0.05 } else { -0.05 }
+}
+
+/// Is the trunk line from `h` to `g` one for goods? No town has more than one of them, nor nothing else.
+fn for_goods(h: &CityHubInfo, g: &CityHubInfo) -> bool {
+    let rank = |a: &CityHubInfo, b: &CityHubInfo| hash3a(2, 9, 41, a.seed() ^ b.seed());
+    let mine = rank(h, g);
+    [h, g].into_iter().all(|t| {
+        let all = rail_neighbours(t);
+        all.len() > 1 && all.iter().all(|o| o.id == h.id || o.id == g.id || rank(t, o) < mine)
+    })
 }
 
 /// Slots at Central of every line of a town: first those to its other stations, then those to `rail_neighbours`.
@@ -1403,7 +1415,7 @@ pub fn plan_routes(hubs: &[CityHubInfo], center: DVec3, east: DVec3, north: DVec
     };
     // The line that lays the rails through Central; all others merge into its throat
     let owner = |h: &CityHubInfo| if stations_of(h).len() > 1 { None } else { rail_neighbours(h).first().map(|g| g.id) };
-    let mut add = |a: (&CityHubInfo, usize), b: (&CityHubInfo, usize), bow: f64, owns: [bool; 2], slots: [Option<Slot>; 2]| {
+    let mut add = |a: (&CityHubInfo, usize), b: (&CityHubInfo, usize), bow: f64, owns: [bool; 2], slots: [Option<Slot>; 2], goods: bool| {
         let (Some(sa), Some(sb)) = (stations_of(a.0).get(a.1).copied(), stations_of(b.0).get(b.1).copied()) else { return };
         let (pa, pb) = (place(a.0, &sa), place(b.0, &sb));
         let pts = build_station_aligned_track(pa.0, Some(pa.1), pb.0, Some(pb.1), bow);
@@ -1420,6 +1432,7 @@ pub fn plan_routes(hubs: &[CityHubInfo], center: DVec3, east: DVec3, north: DVec
         if lo.0 < reach && hi.0 > -reach && lo.1 < reach && hi.1 > -reach {
             out.push(PlannedRoute {
                 run: TrainRun::new(line_len(&pts), false, slots, 0.0),
+                goods,
                 id: hash_route_id(tangent_to_dir(center, east, north, pa.0 .0, pa.0 .1), tangent_to_dir(center, east, north, pb.0 .0, pb.0 .1), 3),
                 pts,
                 ends: [(a.0.id, a.1), (b.0.id, b.1)],
@@ -1430,12 +1443,12 @@ pub fn plan_routes(hubs: &[CityHubInfo], center: DVec3, east: DVec3, north: DVec
     };
     for h in hubs {
         for i in 1..stations_of(h).len() {
-            add((h, 0), (h, i), 0.0, [i == 1, true], [central_slots(h).get(i - 1).copied().flatten(), None]);
+            add((h, 0), (h, i), 0.0, [i == 1, true], [central_slots(h).get(i - 1).copied().flatten(), None], false);
         }
         // From the lesser number, unless that end is too far away to be listed
         for g in rail_neighbours(h).iter().filter(|g| h.id < g.id || hubs.iter().all(|k| k.id != g.id)) {
             let (h, g) = if h.id < g.id { (h, g) } else { (g, h) };
-            add((h, 0), (g, 0), trunk_bow(h, g), [owner(h) == Some(g.id), owner(g) == Some(h.id)], [trunk_slot(h, g), trunk_slot(g, h)]);
+            add((h, 0), (g, 0), trunk_bow(h, g), [owner(h) == Some(g.id), owner(g) == Some(h.id)], [trunk_slot(h, g), trunk_slot(g, h)], for_goods(h, g));
         }
     }
     out
@@ -1565,7 +1578,7 @@ pub fn build_cell_rail_network(
         let w = &ways[k];
         let ends = [!goes_on(k, w[0]), !goes_on(k, w[w.len() - 1])];
         emit_rail_geometry(&mut out, key, road_segments, &mut placed_crossings, &route.skip, cell_dir, cell_center, east, north, w, false, mobile, ends);
-        register_full_train_route(&mut out, route.id, road_segments, cell_dir, east, north, &route.pts, false, route.run);
+        register_full_train_route(&mut out, route.id, road_segments, cell_dir, east, north, &route.pts, route.goods, route.run);
     }
 
     out
@@ -1605,11 +1618,11 @@ mod tests {
                         let n = ((w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) / 4.0).ceil() as usize;
                         fine.extend((0..n).map(|i| lerp2(w[0], w[1], i as f64 / n as f64)));
                     }
-                    (fine, len, Timetable::new(r.run, len + 2.0 * OVERRUN_M, false))
+                    (fine, len, Timetable::new(r.run, len + 2.0 * OVERRUN_M, false), if r.goods { crate::living_city::GOODS_CARS as i32 / 2 } else { 1 })
                 }).collect();
                 for i in 0..rs.len() {
                     for j in 0..i {
-                        let ((pa, la, ta), (pb, lb, tb)) = (&lines[i], &lines[j]);
+                        let ((pa, la, ta, na), (pb, lb, tb, nb)) = (&lines[i], &lines[j]);
                         if !pa.iter().step_by(4).any(|p| rs[j].dist_to(p.0, p.1) < 12.0) {
                             continue;
                         }
@@ -1623,8 +1636,8 @@ mod tests {
                             };
                             let (sa, sb) = (ta.at(t).0 - OVERRUN_M, tb.at(t).0 - OVERRUN_M);
                             let (a, b) = (car(pa, *la, sa, 0), car(pb, *lb, sb, 0));
-                            if (a.0 - b.0).hypot(a.1 - b.1) < 50.0 {
-                                let near = (-1..=1).any(|c| (-1..=1).any(|e| {
+                            if (a.0 - b.0).hypot(a.1 - b.1) < 75.0 {
+                                let near = (-na..=*na).any(|c| (-nb..=*nb).any(|e| {
                                     let (a, b) = (car(pa, *la, sa, c), car(pb, *lb, sb, e));
                                     let ahead = car(pa, *la, sa + 5.0, c);
                                     let l = (ahead.0 - a.0).hypot(ahead.1 - a.1).max(1e-6);
@@ -1649,6 +1662,7 @@ mod tests {
         });
         let pairs: usize = parts.iter().map(|p| p.0).sum();
         let bad: Vec<_> = parts.into_iter().flat_map(|p| p.1).collect();
+        println!("GOODS {}", towns.iter().filter(|h| rail_neighbours(h).iter().any(|g| for_goods(h, g))).count());
         println!("TRAINS {} towns, {pairs} pairs of lines that meet, {} collide: {:?}", towns.len(), bad.len(), &bad[..bad.len().min(12)]);
         assert!(pairs > 100);
         assert!(bad.is_empty());

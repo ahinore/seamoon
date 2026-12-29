@@ -56,7 +56,8 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
     let make = |i: u16| {
         let flag = v[i as usize * STRIDE + 9];
         let f = flag - (flag + 0.5).floor();
-        if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.03 { 1 } else if (f - 0.4).abs() < 0.03 { 2 } else if (f - 0.1).abs() < 0.03 { 3 } else if (f + 0.1).abs() < 0.03 { 4 } else { 0 }
+        if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.03 { 1 } else if (f - 0.4).abs() < 0.03 { 2 } else if (f - 0.1).abs() < 0.03 { 3 } else if (f + 0.1).abs() < 0.03 { 4 }
+            else if (f - 0.32).abs() < 0.015 { 5 } else if (f + 0.42).abs() < 0.03 { 6 } else if (f + 0.32).abs() < 0.03 { 7 } else { 0 }
     };
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for &i in idx {
@@ -74,8 +75,9 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
     let mut makes: Vec<u8> = idx.iter().map(|&i| make(i)).collect();
     makes.sort_unstable();
     makes.dedup();
-    if makes.len() > 1 {
-        makes.remove(0);
+    // What every kind has is no kind of its own
+    if makes.iter().any(|m| !matches!(m, 0 | 7)) {
+        makes.retain(|m| !matches!(m, 0 | 7));
     }
     for which in makes {
         for turn in 0..9 {
@@ -97,7 +99,8 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
                     if (0..3).map(|k| g[k] * n[k]).sum::<f32>() < 0.0 {
                         g = g.map(|x| -x);
                     }
-                    if (m > 0 && m != which) || (0..3).map(|k| g[k] * eye[k]).sum::<f32>() <= 0.0 {
+                    // The frame below all the wagons (7) is there with every load, but not with the locomotive (1)
+                    if (m > 0 && m != which && (m != 7 || which == 1)) || (0..3).map(|k| g[k] * eye[k]).sum::<f32>() <= 0.0 {
                         continue;
                     }
                     let q = [a, b, d].map(|p| [on(right, p) * scale + side as f32 * 0.5, on(up, p) * scale + side as f32 * 0.5, on(eye, p)]);
@@ -161,6 +164,18 @@ mod tests {
             // The thin arms of the pantograph may go
             let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).filter(|c| (c[9] + 0.2).abs() > 0.01).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
             assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.03 + reach(m).into_iter().fold(0.0, f32::max) / side as f32), "vehicle {k} changed its size");
+        }
+    }
+
+    #[test]
+    fn all_goods_cars_are_there_from_afar() {
+        let mesh = crate::goods::cars();
+        for side in [100, 40, 20] {
+            let far = super::from_afar(&mesh, side);
+            for mark in [0.22f32, 0.42, 0.32, -0.42, 0.12] {
+                let n = far.0.chunks(super::STRIDE).filter(|v| { let f = v[9]; (f - (f + 0.5).floor() - mark).abs() < 0.015 }).count();
+                assert!(n > 20, "only {n} corners left of {mark} at {side}");
+            }
         }
     }
 }

@@ -194,6 +194,96 @@ fn beds(seed: u32, f: f32, a: Rgb, b: Rgb) -> impl Fn(P, P) -> Rgb {
     }
 }
 
+/// An iceberg about its waterline, as fine as `net` says: a slab off the edge of the shelf, or one that has turned over
+/// and split into pinnacles.
+pub(crate) fn berg(s: &mut Shapes, k: Flora, (nu, nv): (usize, usize)) {
+    let snow = [0.90, 0.925, 0.945];
+    let below = |p: P, n: P| mix(mix([0.16, 0.50, 0.62], [0.66, 0.90, 0.95], 0.80 + 0.9 * p[1] + 0.25 * n[1]), [0.95, 1.0, 1.0], 0.5 * step(0.1, 0.4, n3(p, 5.0, 60)));
+    if k == Flora::IceTable {
+        // Straight breaks between corners, each with bites taken out of it
+        let edge = |a: f32| {
+            let r = (0..9u32).map(|i| {
+                let (s, c) = (i as f32 * TAU / 9.0 + 0.5 * rnd(i + 3)).sin_cos();
+                (0.80 + 0.38 * rnd(i + 21)) / (a.cos() * c + a.sin() * s * 1.35).max(0.05)
+            }).fold(1.5f32, f32::min);
+            let q = [a.cos() * r, 0.0, a.sin() * r];
+            r * (1.0 - 0.05 * step(0.05, 0.4, n3(q, 5.0, 3)) - 0.022 * step(0.0, 0.3, n3(q, 15.0, 4)))
+        };
+        let top = |x: f32, z: f32| {
+            let crack = |f: f32, seed: u32| 1.0 - step(0.0, 0.045, n3([x, 0.0, z * 0.45], f, seed).abs());
+            0.300 + 0.030 * x - 0.018 * z + 0.012 * n3([x, 0.0, z], 2.2, 8) - 0.045 * crack(2.3, 9) * step(0.2, 0.9, x.hypot(z))
+        };
+        let shape = |u: f32, v: f32| -> P {
+            let (sn, c) = (u * TAU).sin_cos();
+            let r = edge(u * TAU);
+            // From the foot below over the wall to the middle of the top
+            if v < 0.62 {
+                let t = v / 0.62;
+                let q = [c * r, 0.0, sn * r];
+                let h = top(q[0], q[2]);
+                let y = -0.55 + (h + 0.55) * t.powf(0.85);
+                // The waves have eaten a notch, above it the wall leans out a little and has flaked
+                let notch = 0.035 * (-((y - 0.012) / 0.022).powi(2)).exp();
+                let flake = 0.020 * n3([q[0] * 7.0, y * 1.6, q[2] * 7.0], 1.0, 12) * step(0.02, 0.06, y);
+                let foot = 0.10 * step(-0.02, -0.30, y);
+                let w = 1.0 - notch + flake + foot;
+                [q[0] * w, y, q[2] * w]
+            } else {
+                let t = (1.0 - (v - 0.62) / 0.38).powf(0.8);
+                let (x, z) = (c * r * t * 0.997, sn * r * t * 0.997);
+                [x, top(x, z), z]
+            }
+        };
+        s.grid((nu, nv), shape, |p, n| {
+            if p[1] < -0.004 { return below(p, n) }
+            let layer = 0.5 + 0.5 * n3([p[0] * 0.25, p[1] * 11.0, p[2] * 0.25], 4.0, 30);
+            let wall = mix([0.42, 0.66, 0.78], [0.80, 0.885, 0.925], 0.25 + 0.55 * layer + 1.1 * (p[1] - 0.05));
+            let blue = step(0.22, 0.42, n3([p[0], p[1] * 0.35, p[2]], 6.5, 31));
+            let wall = mix(wall, [0.17, 0.47, 0.66], 0.55 * blue);
+            let wet = 1.0 - step(0.010, 0.030, p[1]);
+            let c = mix(wall, snow, step(0.45, 0.80, n[1]));
+            mix(c, [0.20, 0.50, 0.60], 0.75 * wet)
+        }, Move::Still);
+        return;
+    }
+    // Blocks that lean against each other: each a tilted top between steep walls; `(x, z, top, tilt along x and z, reach)`
+    let blocks: [([f32; 2], f32, [f32; 2], f32); 7] = [
+        ([-0.16, 0.05], 0.60, [0.62, 0.22], 0.30), ([-0.02, -0.04], 0.46, [-0.75, 0.30], 0.34), ([0.34, 0.12], 0.34, [0.55, -0.42], 0.26),
+        ([-0.48, 0.10], 0.24, [-0.35, 0.55], 0.27), ([0.08, -0.38], 0.22, [0.20, 0.62], 0.30), ([0.58, -0.10], 0.13, [-0.45, -0.20], 0.24), ([0.14, 0.42], 0.10, [0.10, -0.30], 0.30),
+    ];
+    let height = |x: f32, z: f32| {
+        let (dx, dz) = (0.050 * n3([x, 0.0, z], 3.4, 40) + 0.016 * n3([x, 0.0, z], 11.0, 42), 0.050 * n3([x, 0.0, z], 3.4, 41) + 0.016 * n3([x, 0.0, z], 11.0, 43));
+        let (x, z) = (x + dx, z + dz);
+        let mut h = 0.02 - 1.10 * (x.hypot(z * 1.15)).powi(4);
+        for (i, (c, top, tilt, wide)) in blocks.into_iter().enumerate() {
+            let (dx, dz) = (x - c[0], z - c[1]);
+            let lid = top + tilt[0] * dx + tilt[1] * dz + 0.35 * tilt[0].abs() * wide;
+            let wall = (0..6u32).map(|k| {
+                let (s, c) = (k as f32 * TAU / 6.0 + 0.9 * rnd(i as u32 * 9 + k)).sin_cos();
+                let steep = 2.2 + 5.0 * rnd(i as u32 * 13 + k + 50);
+                (wide * (0.75 + 0.5 * rnd(i as u32 * 7 + k + 90)) - dx * c - dz * s) * steep
+            }).fold(f32::MAX, f32::min);
+            h = h.max(lid.min(wall));
+        }
+        // Gullies where the melt runs down
+        h - 0.022 * step(0.10, 0.34, n3([x * 1.4, h * 0.4, z], 8.0, 49)) * step(0.02, 0.12, h) + 0.016 * fbm([x, h, z], 7.0, 44)
+    };
+    s.grid((nu, nv), |u, v| {
+        let (sn, c) = (u * TAU).sin_cos();
+        let r = 1.12 * (1.0 - v).powf(0.8) * (1.0 + 0.12 * n3([c, 0.0, sn], 1.3, 46));
+        let (x, z) = (c * r - 0.10 * v, sn * r * 0.86 + 0.02 * v);
+        [x, height(x, z).max(-0.75), z]
+    }, |p, n| {
+        if p[1] < -0.004 { return below(p, n) }
+        let n = [n[0], n[1] + 0.25 * n3(p, 13.0, 50), n[2]];
+        let tilt = n3([p[0] * 0.5, p[1] + 0.35 * p[0], p[2] * 0.5], 7.0, 47);
+        let blue = step(0.16, 0.30, tilt);
+        let wall = mix([0.44, 0.69, 0.81], [0.84, 0.91, 0.945], 0.35 + 0.8 * p[1] + 0.8 * fbm(p, 4.0, 48));
+        let c = mix(mix(wall, [0.13, 0.44, 0.66], 0.62 * blue), snow, step(0.42, 0.72, n[1]));
+        mix(c, [0.20, 0.50, 0.60], 0.75 * (1.0 - step(0.010, 0.045, p[1])))
+    }, Move::Still);
+}
+
 /// Everything that has a finer shape; the others keep their plain one.
 pub fn flora() -> Shapes {
     let mut s = Shapes::default();
@@ -204,12 +294,17 @@ pub fn flora() -> Shapes {
         if matches!(k, Log | Driftwood | Stump | Pebbles | Boulder | Hoodoo | Arch | TermiteMound | SeaStack | DeadTree | SeaRock | Skerry | Smoker | TableCoral | Bommie | Basalt | Skull | WhaleBones | MoonRock | MoonSlab | MoonRubble | MoonStones) {
             s.verts[first..].chunks_exact_mut(VERTEX_FLOATS).filter(|v| v[9] == 0.0).for_each(|v| v[9] = GRAINY);
         }
+        if matches!(k, IceTable | IcePeak | IceBlock | Iceberg) {
+            s.verts[first..].chunks_exact_mut(VERTEX_FLOATS).filter(|v| v[9] == 0.0).for_each(|v| v[9] = ICY);
+        }
     }
     s
 }
 
 /// A glow too weak to see: `wild_fs` takes it as the sign of stone, earth or bark and roughens the surface.
 const GRAINY: f32 = 0.002;
+/// Likewise for ice, which light enters and leaves blue.
+const ICY: f32 = 0.007;
 
 fn plant(s: &mut Shapes, k: Flora) {
     use Flora::*;
@@ -489,6 +584,7 @@ fn plant(s: &mut Shapes, k: Flora) {
             }, Move::Still);
             for i in 0..11u32 { let (sn, c) = (i as f32 * 2.1).sin_cos(); let q = 0.02 + 0.035 * rnd(i); let r = 0.44 + 0.09 * rnd(i + 9); s.stone([c * r, 0.01, sn * r], [q * 1.3, q * 0.7, q], i + 40, (10, 6), 5, 0.12, &grey(i, [0.48, 0.42, 0.33], [0.78, 0.74, 0.64], 0.0)); }
         }
+        IceTable | IcePeak => berg(s, k, (120, 60)),
         IceBlock | Iceberg => {
             let ice = |p: P, n: P| {
                 let band = step(0.10, 0.22, n3([p[0] * 0.3, p[1] + p[0] * 0.25, p[2] * 0.3], 6.0, 4));

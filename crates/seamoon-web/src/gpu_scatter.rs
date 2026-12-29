@@ -338,7 +338,7 @@ pub struct BatchedActorMesh {
 impl BatchedActorMesh {
     /// With `clear` panes that let one see into the vehicle.
     fn new(gl: &GL, verts: &[f32], indices: &[u16], init_cap: usize, clear: bool) -> Result<Self, String> {
-        let pane = |t: &&[u16]| clear && seamoon_core::vehicle_body::clear_pane(verts[t[0] as usize * ACTOR_VERTEX_STRIDE + 9]);
+        let pane = |t: &&[u16]| clear && { let k = t[0] as usize * ACTOR_VERTEX_STRIDE; seamoon_core::vehicle_body::clear_pane(verts[k + 8], verts[k + 9]) };
         let (panes, solid): (Vec<&[u16]>, Vec<&[u16]>) = indices.chunks_exact(3).partition(pane);
         let clear = panes.len() as i32 * 3;
         let indices = &[solid, panes].concat().concat()[..];

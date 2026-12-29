@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2570 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2600 KB to load)
 
 ✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
@@ -26,7 +26,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 - **Walk** through towns, from metropolis to village, whose residents commute, shop and go home. Step into shops, offices and stations, and ride the buses and trains.
 - **Ride** five vehicles: car, aircraft, ship, submarine and spaceship. Call one and it comes to you; on the move it changes into another.
-- **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 46 sights, great canyons and falls, drowned valleys and a great river of the jungle among them.
+- **Explore** 28 environments, from deserts and rainforest to glaciers, coral reefs and the deep sea, with 60 kinds of animals and 47 sights, great canyons and falls, drowned valleys and a great river of the jungle among them.
 - **Go to space**: 52 stations, 26 cities on the Moon, 12 named satellites, an asteroid belt and comets. Pick any place from the list and fly there without a break, or board a passenger ship at a spaceport on Earth.
 - **Search for ruins** of an unknown people on the Earth and on the Moon: pyramids, giant faces, gates and machines. On the Moon the car becomes a lunar rover.
 
@@ -42,7 +42,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2570 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2617 KB` gzipped / ~`8056 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2600 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2647 KB` gzipped / ~`8166 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -69,7 +69,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **Environments**: dunes, red badlands, salt flats and oases; rainforest, savanna, meadow, steppe, woods, bamboo, cherry blossom, autumn colours and taiga; marsh, mangrove, lakes and beaches; alpine heights, volcanoes, glaciers, tundra and pack ice; coral reefs, sea grass, kelp forests, sandy floors, the abyss and hot vents.
   - **Living things**: 63 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
   - **Weather and sky**: rain, snow, sandstorms, mist, lightning, rainbows, aurora, petals, falling leaves, fireflies, and volcanoes with smoke and lava. It follows the environment, or your choice under Weather in the menu. The clouds seen from space are still there on the way down, and rain or snow falls where they are thick.
-  - **Sights (`sights.rs`)**: 46 natural places in the list of destinations. At those in the sea the flight ends with a dive.
+  - **Sights (`sights.rs`)**: 47 natural places in the list of destinations. At those in the sea the flight ends with a dive.
   - **Great canyons and falls (`wonders.rs`)**: Stepped canyons about 40 km long, and horseshoe falls 1 km wide and 95 m high, with a broad river above and a gorge below.
   - **Rocky mountains and snow (`crest.rs` / `tread.rs`)**: High mountains are cut by branching valleys, and their walls show beds and joints of rock. Snow lies according to height, latitude and slope. Feet leave prints and wheels leave ruts in snow and on beaches.
   - **Rivers down the valleys (`rivers.rs`)**: Rivers seek the low ground at the foot of the ridges and run from their springs to the sea, between banks of gravel with boulders and driftwood.
@@ -100,7 +100,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 ### Runtime Download Size
 
-Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2570 KB`** (the WebGPU version of `?gpu=1` loads two more files):
+Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2600 KB`** (the WebGPU version of `?gpu=1` loads two more files):
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
@@ -109,8 +109,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `assets/worker-*.js` (background world building) | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
 | `assets/gl-*.js` + `splat-*.js` (loaded by the WebGPU version only) | `49.17 KB` | `136.85 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2511.55 KB` | `7751.85 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~2617 KB` (`2.56 MB`)** | **`~8056 KB` (`7.87 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2541.61 KB` | `7862.13 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~2647 KB` (`2.59 MB`)** | **`~8166 KB` (`7.97 MB`)** |
 
 ---
 
@@ -197,7 +197,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/biome.rs` / `trees.rs` | The 28 environments, and the trees of each |
 | `crates/seamoon-core/src/wild_mesh.rs` | Shapes of 63 plants, rocks and corals and 60 animals |
 | `crates/seamoon-core/src/wild.rs` / `fauna.rs` | Where plants and rocks stand / groups of animals and how they move |
-| `crates/seamoon-core/src/sights.rs` | The 46 natural sights |
+| `crates/seamoon-core/src/sights.rs` | The 47 natural sights |
 | `crates/seamoon-core/src/rivers.rs` / `crates/seamoon-web/src/gpu_river.rs` | Courses, currents and boulders of rivers / shallow water worked out around the camera, for rivers and beaches |
 | `crates/seamoon-core/src/tree_growth.rs` / `sway.rs` / `crates/seamoon-web/src/gpu_trees.rs` | How trees grow / how they answer the wind / pictures of leaves and bark, and drawing trees |
 | `crates/seamoon-core/src/splats.rs` / `splat.html` / `web/splat.ts` / `web/splat.wgsl` | Trial forest of splats: making them out of trees / the WebGPU page and its shaders (apart from the simulator) |
