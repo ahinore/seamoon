@@ -154,41 +154,73 @@ pub fn set_corners(res: usize) {
 /// The ground as it is drawn close by: flat between the corners of the mesh, which cuts the tops of sharp ridges off by up
 /// to a metre. What stands on the ground has to stand on this.
 pub fn drawn_height(d: DVec3) -> f64 {
-    use crate::road_bed::FINE_M;
     if crate::rivers::unseen() {
-        return terrain_height(d.x, d.y, d.z, FINE_M);
+        return terrain_height(d.x, d.y, d.z, crate::road_bed::FINE_M);
     }
+    corners_around(d).iter().map(|&(c, w)| natural_corner(c) * w).sum()
+}
+
+/// Height of a corner before roads and rails shape it.
+fn natural_corner(c: u64) -> f64 {
     thread_local! {
         static KNOWN: std::cell::RefCell<std::collections::HashMap<u64, f64>> = Default::default();
     }
+    KNOWN.with_borrow_mut(|known| {
+        if known.len() > 30_000 {
+            known.clear();
+        }
+        *known.entry(c).or_insert_with(|| {
+            let p = corner_dir(c);
+            terrain_height(p.x, p.y, p.z, crate::road_bed::FINE_M)
+        })
+    })
+}
+
+fn corners_along() -> u64 {
+    (1u64 << FINEST) * (CORNERS.load(std::sync::atomic::Ordering::Relaxed) as u64 - 1)
+}
+
+fn corner_dir(c: u64) -> DVec3 {
+    let at = |i: u64| -1.0 + 2.0 * (i & 0x3fff_ffff) as f64 / corners_along() as f64;
+    cube_to_sphere_dir((c >> 60) as u8, at(c >> 30), at(c))
+}
+
+/// The corners of the triangle of the finest mesh that a point lies in, and the share of each.
+fn corners_around(d: DVec3) -> [(u64, f64); 3] {
     let (face, u, v) = face_spot(d);
-    let n = (1u64 << FINEST) * (CORNERS.load(std::sync::atomic::Ordering::Relaxed) as u64 - 1);
+    let n = corners_along();
     let at = |u: f64| {
         let q = (u + 1.0) * 0.5 * n as f64;
         let i = q.floor().clamp(0.0, n as f64 - 1.0);
         (i as u64, q - i)
     };
     let ((i, a), (j, b)) = (at(u), at(v));
-    KNOWN.with_borrow_mut(|known| {
-        if known.len() > 30_000 {
+    let c = |i: u64, j: u64| (face as u64) << 60 | i << 30 | j;
+    // The two triangles of `build_shared_indices`
+    if a > b {
+        [(c(i, j), 1.0 - a), (c(i + 1, j), a - b), (c(i + 1, j + 1), b)]
+    } else {
+        [(c(i, j), 1.0 - b), (c(i, j + 1), b - a), (c(i + 1, j + 1), a)]
+    }
+}
+
+/// The ground as it is drawn where roads and rails shape it: they move the corners of the mesh, and it is flat between
+/// them. Remembers the corners, so one of these belongs to one `RoadBed`.
+#[derive(Default)]
+pub struct ShapedGround(std::cell::RefCell<std::collections::HashMap<u64, f32>>);
+
+impl ShapedGround {
+    /// `grade` tells how high the roads want a point to be, from its natural height.
+    pub fn height(&self, d: DVec3, grade: impl Fn(DVec3, f64) -> f64) -> f64 {
+        if crate::rivers::unseen() {
+            return grade(d, terrain_height(d.x, d.y, d.z, crate::road_bed::FINE_M));
+        }
+        let mut known = self.0.borrow_mut();
+        if known.len() > 60_000 {
             known.clear();
         }
-        let mut corner = |i: u64, j: u64| {
-            *known.entry((face as u64) << 60 ^ i << 30 ^ j).or_insert_with(|| {
-                let p = cube_to_sphere_dir(face, -1.0 + 2.0 * i as f64 / n as f64, -1.0 + 2.0 * j as f64 / n as f64);
-                terrain_height(p.x, p.y, p.z, FINE_M)
-            })
-        };
-        // The two triangles of `build_shared_indices`
-        let (o, q) = (corner(i, j), corner(i + 1, j + 1));
-        if a > b {
-            let r = corner(i + 1, j);
-            o + (r - o) * a + (q - r) * b
-        } else {
-            let r = corner(i, j + 1);
-            o + (r - o) * b + (q - r) * a
-        }
-    })
+        corners_around(d).iter().map(|&(c, w)| *known.entry(c).or_insert_with(|| grade(corner_dir(c), natural_corner(c)) as f32) as f64 * w).sum()
+    }
 }
 
 /// Metres between the corners of an Earth tile's mesh.

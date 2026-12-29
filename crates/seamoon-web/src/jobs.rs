@@ -122,6 +122,10 @@ impl JobQueue {
 
 /// Executed on a worker.
 pub fn run(job: &[u32], mobile: bool) -> Vec<u8> {
+    if mobile {
+        // The grid of the ground as phones draw it, see `renderer`
+        seamoon_core::tiles::set_corners(21);
+    }
     let (kind, key, res) = parse(job);
     let body = match kind {
         JobKind::Cell => return encode_cell(&build_cell(key, mobile)),

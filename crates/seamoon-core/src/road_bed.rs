@@ -199,6 +199,11 @@ impl RoadBed {
         self.segs.is_empty() && self.quays.is_empty()
     }
 
+    /// Distance to the nearest kerb.
+    pub fn kerb(&self, x: f64, z: f64) -> f64 {
+        self.grade(x, z, 0.0, FINE_M).1
+    }
+
     /// Height of the ground at a point whose natural height is `raw`, and the distance to the nearest kerb.
     pub fn grade(&self, x: f64, z: f64, raw: f64, spacing: f64) -> (f64, f64) {
         let (mut h, mut kerb) = self.grade_roads(x, z, raw, spacing);

@@ -1941,8 +1941,8 @@ void main() {
                     * (1.0 + (n4.x - 0.5) * 0.16 * w4);
       float corePave = smoothstep(0.45, 0.80, urbanPlanetary);
       vec3 nearUCol = mix(mix(yardLawn, concrete, 0.24), concrete, corePave);
-      float lawnW = 0.0;
-/*LAWN*/      nearUCol = mix(nearUCol, cityGround, uCity.x * step(0.001, cityGround.r));
+      float lawnW = 0.0, bank = 0.0;
+/*LAWN*/      nearUCol = mix(nearUCol, cityGround, uCity.x * step(0.001, cityGround.r) * (1.0 - bank));
       albedo = mix(albedo, nearUCol, mix(urbanW * 0.82, smoothstep(0.02, 0.30, urbanW), lawnW));
 
       // Aerial 2D City Map Far-View (dissolves seamlessly from 3D skyline -> crisp 2D metropolitan plan!)

@@ -803,7 +803,11 @@ pub const PICTURE_GLSL: &str = r#"
 
 /// Goes into `earth_fs` where towns have lawns: mown grass, clover and worn patches.
 pub const LAWN_GLSL: &str = r#"
-      float stony = smoothstep(0.80, 0.90, urbanPlanetary);
+      // Nobody lays slabs on a steep bank: grass, or bare earth where it is dry
+      float tilt = vBiome.y - 0.215, rise = max(fwidth(vBiome.y) / max(pxM, 1e-4), 0.004), inB = tilt / rise;
+      bank = uCity.x * mix(smoothstep(-0.02, 0.02, tilt), smoothstep(-pxM, pxM, inB), 1.0 - smoothstep(30.0, 90.0, dist));
+      float stony = smoothstep(0.80, 0.90, urbanPlanetary) * (1.0 - bank), dryB = bank * smoothstep(-0.05, -0.25, moist);
+      nearUCol = mix(nearUCol, mix(vec3(0.120, 0.150, 0.056), vec3(0.235, 0.195, 0.135), dryB) * (0.85 + 0.30 * n16.x), bank);
       if (dist < 140.0 && stony < 1.0) {
         float nearL = 1.0 - smoothstep(60.0, 140.0, dist), blade = 1.0 - smoothstep(0.008, 0.030, pxM), clump = 1.0 - smoothstep(0.03, 0.10, pxM);
         vec3 patchy = tNoise(surfXY * 0.55), tuft = tNoise(surfXY * 5.3 + 11.0);
@@ -815,7 +819,11 @@ pub const LAWN_GLSL: &str = r#"
         // Clover, and stalks gone dry
         fresh = mix(fresh, fresh * vec3(0.72, 0.90, 0.80), smoothstep(0.52, 0.86, tNoise(surfXY * 1.7 + 71.0).x + 0.35 * (heap.x - 0.5)));
         fresh = mix(fresh, vec3(0.25, 0.225, 0.13), 0.45 * blade * smoothstep(0.74, 0.90, cut));
+        fresh = mix(fresh, vec3(0.235, 0.195, 0.135) * (0.62 + 0.45 * heap.x + 0.30 * cut), dryB * (0.55 + 0.45 * smoothstep(0.35, 0.60, tuft.x)));
         nearUCol = mix(nearUCol, fresh, nearL * (1.0 - stony));
+        // Kerb stones around it
+        float rim = bank * (1.0 - smoothstep(0.17 - pxM, 0.17 + pxM, inB)) * (1.0 - smoothstep(30.0, 90.0, dist));
+        nearUCol = mix(nearUCol, vec3(0.36, 0.35, 0.33) * (0.75 + 0.35 * heap.x) * (0.55 + 0.45 * smoothstep(0.0, 0.05, 0.17 - inB)), rim);
         lawnW = nearL * (1.0 - stony);
       }
 "#;

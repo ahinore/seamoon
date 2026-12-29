@@ -670,6 +670,7 @@ struct CachedCell {
     /// What stands here begins and ends this far above it.
     high: [f64; 2],
     data: TileScatter,
+    ground: seamoon_core::tiles::ShapedGround,
     last_used: u64,
     /// Indexed by `CellLayer`; filled the first time the cell is visible.
     gpu: Option<[Option<StaticMesh>; 4]>,
@@ -693,7 +694,7 @@ impl CachedCell {
         if high[0] > high[1] {
             high = [0.0; 2];
         }
-        Self { center: b.center, high, data: b.data, last_used, gpu: None, meshes: Some(b.meshes), is_city: b.is_city }
+        Self { center: b.center, high, data: b.data, ground: Default::default(), last_used, gpu: None, meshes: Some(b.meshes), is_city: b.is_city }
     }
 
     /// How far `p` is from the middle, on whichever level of the mountain is nearest.
@@ -997,7 +998,11 @@ impl GpuScatterSystem {
             return (raw, f64::MAX);
         }
         let (x, z) = dir_to_tangent(c.up, c.east, c.north, dir);
-        c.bed.grade(x, z, raw, FINE_M)
+        let height = cell.ground.height(dir, |d, raw| {
+            let (x, z) = dir_to_tangent(c.up, c.east, c.north, d);
+            c.bed.grade(x, z, raw, FINE_M).0
+        });
+        (height, c.bed.kerb(x, z))
     }
 
     /// Which of the cells around a point can be asked for their ground.

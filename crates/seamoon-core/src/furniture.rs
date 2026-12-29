@@ -1020,6 +1020,11 @@ fn vacant(w: &mut Furnisher, seed: i32, zone_at: ZoneAt) {
             let (x, z) = (x + c * 1.25, z + s * 1.25);
             let it = if (k + (r(10) * 3.0) as i32) % 3 == 0 { Item::Flowers } else { Item::Shrub };
             if w.free(x, z, 0.5) && w.street(x, z).is_none_or(|s| s.1 > 0.8) {
+                // Beds lie along the slope
+                let rise = |a: f64, b: f64| (w.ground)(x + a, z + b).0 - (w.ground)(x - a, z - b).0;
+                let (gx, gz) = (rise(0.6, 0.0), rise(0.0, 0.6));
+                let steep = gx.hypot(gz);
+                let f = if it == Item::Flowers && steep > 0.05 { (-gz / steep, gx / steep) } else { f };
                 w.put(it, x, z, f, 0.8 + 0.5 * r(11 + k), petals);
             }
         }
@@ -1431,6 +1436,43 @@ pub fn sort_blocks(mut raw: Vec<Placed>, items: &mut Vec<f32>, blocks: &mut Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bushes and flower beds stand on the ground as it is drawn, also where a road is cut into a slope.
+    #[test]
+    fn bushes_stand_on_the_drawn_ground() {
+        use crate::tiles::{build_body_tile, face_spot, sphere_dir_to_tile_key, BodyKind, FINEST, TERRAIN_STRIDE_FLOATS};
+        const N: usize = 29;
+        let mut off: Vec<(f64, Item, f64, f64)> = Vec::new();
+        for (lat, lon) in [(54.153057f64, 0.963561f64), (44.365, -120.595), (30.7, -109.9)] {
+            let (la, lo) = (lat.to_radians(), lon.to_radians());
+            let key = sphere_dir_to_tile_key(DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()), crate::scatter::SCATTER_LEVEL);
+            let s = crate::scatter::build_tile_scatter(key, false).1;
+            let mut tiles = HashMap::new();
+            for p in s.items.chunks(ITEM_STRIDE) {
+                let code = (p[7] / TINTS) as u8;
+                let Some(it) = [Item::Shrub, Item::Flowers].into_iter().find(|i| *i as u8 == code) else { continue };
+                let q = s.collider.center.add(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                let d = q.normalize();
+                let k = sphere_dir_to_tile_key(d, FINEST);
+                let t = tiles.entry(k).or_insert_with(|| build_body_tile(k, N, BodyKind::Earth));
+                let (_, u, v) = face_spot(d);
+                let at = |u: f64, i: u32| { let q = ((u + 1.0) * 0.5 * (1u64 << FINEST) as f64 - i as f64) * (N - 1) as f64; ((q.floor() as usize).min(N - 2), q - q.floor()) };
+                let ((i, a), (j, b)) = (at(u, k.ix), at(v, k.iy));
+                let h = |i: usize, j: usize| {
+                    let k = ((j + 1) * (N + 2) + i + 1) * TERRAIN_STRIDE_FLOATS;
+                    t.center.add(DVec3::new(t.vertices[k] as f64, t.vertices[k + 1] as f64, t.vertices[k + 2] as f64)).len()
+                };
+                let g = if a > b { h(i, j) * (1.0 - a) + h(i + 1, j) * (a - b) + h(i + 1, j + 1) * b } else { h(i, j) * (1.0 - b) + h(i, j + 1) * (b - a) + h(i + 1, j + 1) * a };
+                off.push((q.len() - g, it, d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees()));
+            }
+        }
+        off.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let n = off.len();
+        println!("BUSHES {n}: {:?}", [0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.95].map(|q| off[(q * n as f64) as usize].0));
+        // A few stand on islands and in gardens a step higher
+        let wrong = off.iter().filter(|o| o.0.abs() > 0.05).count();
+        assert!(n > 1000 && wrong * 16 < n, "{wrong} of {n}");
+    }
 
     /// Lamps, trees, poles and whatever else stands along the streets keep off the lanes, also where these bend.
     #[test]

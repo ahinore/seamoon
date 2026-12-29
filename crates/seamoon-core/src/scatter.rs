@@ -307,9 +307,12 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
         bed.grade(x, z, terrain_height(d.x, d.y, d.z, FINE_M), FINE_M).0
     };
     // Trees stand on the ground as it is drawn
+    let shaped = crate::tiles::ShapedGround::default();
     let drawn = |d: DVec3| {
-        let (x, z) = dir_to_tangent(cd, r_east, r_north, d);
-        bed.grade(x, z, crate::tiles::drawn_height(d), FINE_M).0
+        shaped.height(d, |d, raw| {
+            let (x, z) = dir_to_tangent(cd, r_east, r_north, d);
+            bed.grade(x, z, raw, FINE_M).0
+        })
     };
     let in_cell = |d: DVec3| sphere_dir_to_tile_key(d, SCATTER_LEVEL) == key;
     let plans = terrain_cache.plans.clone();
@@ -814,24 +817,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
             let zone = crate::street_props::prop_zone(&terrain_cache, d).filter(|_| in_cell(d))?;
             Some((zone as u8, terrain_cache.town(d).2.is_some_and(|p| p.hub.is_neon())))
         };
-        // Natural heights come from a grid filled in as needed: most of the work would be asking for them
-        let side = (half_cell_m * 2.4 / FINE_M) as usize + 2;
-        let heights = vec![std::cell::Cell::new(f32::NAN); side * side];
-        let soil = |x: f64, z: f64| {
-            let (u, v) = (x / FINE_M + side as f64 * 0.5, z / FINE_M + side as f64 * 0.5);
-            let (i, j) = ((u.max(0.0) as usize).min(side - 2), (v.max(0.0) as usize).min(side - 2));
-            let node = |i: usize, j: usize| {
-                let c = &heights[j * side + i];
-                if c.get().is_nan() {
-                    let d = dir_of((i as f64 - side as f64 * 0.5) * FINE_M, (j as f64 - side as f64 * 0.5) * FINE_M);
-                    c.set(terrain_height(d.x, d.y, d.z, FINE_M) as f32);
-                }
-                c.get() as f64
-            };
-            let (a, b) = (u - i as f64, v - j as f64);
-            let raw = (node(i, j) * (1.0 - a) + node(i + 1, j) * a) * (1.0 - b) + (node(i, j + 1) * (1.0 - a) + node(i + 1, j + 1) * a) * b;
-            bed.grade(x, z, raw, FINE_M)
-        };
+        let soil = |x: f64, z: f64| (drawn(dir_of(x, z)), bed.kerb(x, z));
         
         let f = crate::furniture::furnish(
             &road_net, cd, cell_center, seed_base, mobile, &soil, &zone_at, &sites, &parks, &solids, &park_trees, &|i| decked[i],
