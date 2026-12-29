@@ -762,6 +762,10 @@ mod tests {
             ("excavator", Box::new(crate::mine_shapes::excavator)),
             ("heap", Box::new(|b| crate::mine_shapes::heap(b, 50.0, 3))),
             ("launch rail", Box::new(|b| crate::mine_shapes::launch_rail(b, 1800.0, &|t| 10.0 + 170.0 * t * t * t, RED))),
+            ("stepped tower", Box::new(|b| crate::spire_shapes::stepped(b, 1.0, RED, WARM))),
+            ("three towers", Box::new(|b| crate::spire_shapes::three_towers(b, 1.0, RED, WARM))),
+            ("needle", Box::new(|b| crate::spire_shapes::needle(b, 1.0, RED, WARM))),
+            ("light mast", Box::new(|b| crate::spire_shapes::light_mast(b, RED))),
             ("roof", Box::new(|b| roof(b, 12.0, 14.0, 30.0, 0.5, true))),
         ];
         for (name, make) in all {
@@ -769,7 +773,7 @@ mod tests {
             // Left-handed, like the frames of the structures
             make(&mut LmBuilder { verts: &mut verts, indices: &mut indices, lights: &mut lights, origin: DVec3::ZERO, right: DVec3::new(-1.0, 0.0, 0.0), up: DVec3::Y, fwd: DVec3::new(0.0, 0.0, 1.0) });
             println!("SHAPE {name}: {} verts", verts.len() / 10);
-            assert!(verts.len() / 10 < if name == "launch rail" { 220_000 } else { 34_000 }, "{name}");
+            assert!(verts.len() / 10 < if name == "launch rail" { 220_000 } else if name.contains("tower") { 60_000 } else { 34_000 }, "{name}");
             assert!(verts.iter().all(|v| v.is_finite()), "{name}");
             let low = verts.chunks(10).map(|v| v[1]).fold(f32::MAX, f32::min);
             assert!((-1.9..0.8).contains(&low) || ["roof", "bridge"].contains(&name), "{name} stands at {low}");
@@ -777,14 +781,15 @@ mod tests {
             for v in verts.chunks(10) {
                 assert!(((v[3] * v[3] + v[4] * v[4] + v[5] * v[5]).sqrt() - 1.0).abs() < 0.02, "{name}: normal {:?}", &v[3..6]);
             }
-            let wrong = indices.chunks(3).filter(|t| {
+            // Foliage is seen from both sides
+            let leaf = |i: u32| { let m = verts[i as usize * 10 + 9]; m == mat::LEAF || m == mat::NEEDLE };
+            let wrong = indices.chunks(3).filter(|t| !leaf(t[0])).filter(|t| {
                 let (p, q, r) = (at(t[0], 0), at(t[1], 0), at(t[2], 0));
                 let n = at(t[0], 3).add(at(t[1], 3)).add(at(t[2], 3));
                 let c = q.sub(p).cross(r.sub(p));
                 c.len() > 1e-7 && c.normalize().dot(n) < -0.05
             }).count();
-            // Foliage is seen from both sides
-            assert!(wrong * 100 <= indices.len() / 3 || name.starts_with("tub"), "{name}: {wrong} of {} triangles face inwards", indices.len() / 3);
+            assert!(wrong * 100 <= indices.len() / 3, "{name}: {wrong} of {} triangles face inwards", indices.len() / 3);
         }
     }
 }

@@ -1313,7 +1313,7 @@ mod tests {
             );
             assert!(g.verts.iter().all(|v| v.is_finite()));
             assert!(g.solids.len() > 300, "{} solids", g.solids.len());
-            assert!(g.verts.len() / 10 < 1_600_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 1_720_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
             // The runway is clear, and there is ground under it
             for i in 0..100 {

@@ -299,16 +299,30 @@ impl Structure {
         if round {
             // Drum with a set-back crown
             let r = hx.min(hz);
-            b.add_frustum(0.0, 0.0, -1.0, step, r, r * 0.94, 10, col, mat::FACADE, true);
+            let n = if plain() { 10 } else { 14 };
+            b.add_frustum(0.0, 0.0, -1.0, step, r, r * 0.94, n, col, mat::FACADE, true);
+            if !plain() {
+                for (y, r) in [(step, r * 0.94), (hgt, r * 0.55)].into_iter().take(if step < hgt { 2 } else { 1 }) {
+                    crate::monuments::lathe(&mut b, (0.0, 0.0), &[(y - 0.4, r + 0.35), (y + 0.9, r + 0.5), (y + 0.92, r - 0.1), (y, r - 0.2)], 16, (0.0, 0.0), PALE, mat::PAINT);
+                }
+            }
             if step < hgt {
-                b.add_frustum(0.0, 0.0, step, hgt, r * 0.7, r * 0.55, 10, col, mat::FACADE, true);
-                b.add_frustum(0.0, 0.0, step - 1.6, step + 0.4, r + 0.4, r + 0.4, 10, NEON[(s(9) * 6.0) as usize % 6], mat::GLOW, false);
+                b.add_frustum(0.0, 0.0, step, hgt, r * 0.7, r * 0.55, n, col, mat::FACADE, true);
+                if plain() {
+                    b.add_frustum(0.0, 0.0, step - 1.6, step + 0.4, r + 0.4, r + 0.4, 10, NEON[(s(9) * 6.0) as usize % 6], mat::GLOW, false);
+                } else {
+                    b.add_frustum(0.0, 0.0, step - 1.15, step - 0.45, r * 0.94 + 0.35, r * 0.94 + 0.35, 14, NEON[(s(9) * 6.0) as usize % 6], mat::GLOW, false);
+                }
             }
         } else {
             tower(&mut b, hx, hz, -1.0, step, col, mat::FACADE);
             if step < hgt {
                 tower(&mut b, hx * 0.70, hz * 0.70, step, hgt, col, mat::FACADE);
-                if s(8) < 0.5 {
+                if s(8) < 0.5 && !plain() {
+                    // Edge of the roof garden, a thin line of light under it
+                    tower(&mut b, hx + 0.45, hz + 0.45, step - 0.45, step + 0.35, PALE, mat::PAINT);
+                    tower(&mut b, hx + 0.3, hz + 0.3, step - 1.15, step - 0.45, NEON[(s(9) * 6.0) as usize % 6], mat::GLOW);
+                } else if s(8) < 0.5 {
                     tower(&mut b, hx + 0.5, hz + 0.5, step - 1.6, step + 0.4, NEON[(s(9) * 6.0) as usize % 6], mat::GLOW);
                 }
             }
@@ -317,7 +331,10 @@ impl Structure {
             let k = if step < hgt { 0.70 } else { 1.0 };
             crate::moon_shapes::roof(&mut b, hx * k, hz * k, hgt, s(15), hgt > 48.0 && hgt <= 150.0);
         }
-        if hgt > 150.0 {
+        if hgt > 150.0 && !plain() {
+            crate::monuments::lathe(&mut b, (0.0, 0.0), &[(hgt, 1.5), (hgt + 1.0, 0.8), (hgt + 14.0, 0.5), (hgt + 33.6, 0.14)], 7, (0.0, 0.0), PALE, mat::PAINT);
+            tower(&mut b, 0.42, 0.42, hgt + 33.5, hgt + 34.5, RED, mat::BEACON);
+        } else if hgt > 150.0 {
             tower(&mut b, 0.7, 0.7, hgt, hgt + 34.0, [0.4, 0.4, 0.45], mat::HULL);
             tower(&mut b, 1.5, 1.5, hgt + 33.0, hgt + 36.0, RED, mat::BEACON);
         }
@@ -562,6 +579,11 @@ impl Structure {
             let (x, z) = ((city_r - 45.0) * a.sin(), (city_r - 45.0) * a.cos());
             let y = drop(x, z);
             let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), a);
+            if !plain() {
+                crate::spire_shapes::light_mast(&mut b, self.neon);
+                g.add_solid(x, z, 4.5, 4.5, a, y - 2.0, y + 96.0);
+                continue;
+            }
             b.add_frustum(0.0, 0.0, -2.0, 96.0, 15.0, 6.0, 6, [0.45, 0.48, 0.55], mat::HULL, true);
             for yy in [30.0, 62.0, 94.0] {
                 b.add_frustum(0.0, 0.0, yy, yy + 2.0, 16.0 - yy * 0.09, 16.0 - yy * 0.09, 6, self.neon, mat::GLOW, true);
@@ -586,6 +608,15 @@ impl Structure {
             b.add_strut([0.0, y, 0.0], [0.0, y + h, 0.0], 2.0, [0.5, 0.5, 0.55], mat::HULL);
             b.add_box(-3.0, 3.0, y + h - 2.0, y + h + 4.0, -3.0, 3.0, RED, mat::BEACON);
         };
+        if !plain() && kind != 2 {
+            let other = NEON[(self.seed as usize + 3) % 6];
+            match kind {
+                1 => crate::spire_shapes::three_towers(b, k, self.neon, other),
+                3 => crate::spire_shapes::needle(b, k, self.neon, other),
+                _ => crate::spire_shapes::stepped(b, k, self.neon, other),
+            }
+            return;
+        }
         match kind {
             1 => {
                 // Three towers holding a ring between them
