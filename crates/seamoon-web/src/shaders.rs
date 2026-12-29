@@ -7633,7 +7633,8 @@ void main() {
   }
   if (m == 11) {
     // Paint, wood and cloth; under the roof the lanterns light it
-    float inside = (1.0 - uAir.w) * step(abs(p.z), uStruct.y + 4.0) * step(abs(p.x), BAY_W + 4.0) * step(-1.0, p.y) * step(p.y, 86.0);
+    // Only stations have that hall; the cities of the Moon stand under the sky
+    float inside = (city ? 0.0 : 1.0 - uAir.w) * step(abs(p.z), uStruct.y + 4.0) * step(abs(p.x), BAY_W + 4.0) * step(-1.0, p.y) * step(p.y, 86.0);
     vec3 fill = vec3(0.034, 0.038, 0.050) + uNeon.rgb * (city ? 0.010 : 0.03) + inside * (vec3(0.50, 0.44, 0.36) + uNeon.rgb * 0.12) * (0.75 + 0.25 * n.y);
     if (vMat > 11.1) {
       vec3 t = normalize(cross(abs(n.y) < 0.8 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));

@@ -1548,7 +1548,12 @@ impl Structure {
             if gate {
                 let (x, z) = ((rad + 96.0) * a.sin(), (rad + 96.0) * a.cos());
                 let mut b = self.at(g, &mut lights, DVec3::new(x, drop(x, z) + 0.45, z), -a);
-                ring(&mut b, 26.0, 27.2, 0.1, 28, self.neon, mat::GLOW);
+                if plain() {
+                    ring(&mut b, 26.0, 27.2, 0.1, 28, self.neon, mat::GLOW);
+                } else {
+                    ring(&mut b, 26.0, 26.7, 0.1, 64, [0.78, 0.55, 0.08], mat::PAINT);
+                    ring(&mut b, 27.1, 27.3, 0.1, 64, self.neon, mat::GLOW);
+                }
                 parked_ship(&mut b, 2.4, HULLS[i as usize % 6], NEON[i as usize % 6], r.at(2, i));
                 g.add_solid(x, z, 11.0, 18.0, -a, 0.0, 10.0);
             }
@@ -1615,8 +1620,13 @@ impl Structure {
             let y = drop(x, z) + 0.4;
             let yaw = r.at(41, i) * TAU;
             let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), yaw);
-            b.add_frustum(0.0, 0.0, 0.0, 3.0, 50.0, 46.0, 28, [0.30, 0.30, 0.32], mat::PAVING, true);
-            ring(&mut b, 36.0, 38.0, 3.1, 28, if i % 3 == 0 { [1.0, 0.45, 0.10] } else { self.neon }, mat::GLOW);
+            let light = if i % 3 == 0 { [1.0, 0.45, 0.10] } else { self.neon };
+            if plain() {
+                b.add_frustum(0.0, 0.0, 0.0, 3.0, 50.0, 46.0, 28, [0.30, 0.30, 0.32], mat::PAVING, true);
+                ring(&mut b, 36.0, 38.0, 3.1, 28, light, mat::GLOW);
+            } else {
+                crate::moon_shapes::pad(&mut b, light);
+            }
             g.add_solid(x, z, 33.0, 33.0, 0.0, y - 1.0, y + 3.0);
             if r.at(42, i) < 0.75 {
                 let k = 0.9 + 0.7 * r.at(43, i);
@@ -1648,8 +1658,13 @@ impl Structure {
             let y = drop(x, z) + 0.4;
             let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), 0.0);
             let w = f * 0.044;
-            vault(&mut b, w, -70.0, 70.0, if i % 2 == 0 { PALE } else { [0.52, 0.54, 0.58] }, mat::HULL, true);
-            b.add_box(-w, w, 0.0, w, -71.0, -70.0, STEEL, mat::HULL);
+            let col = if i % 2 == 0 { PALE } else { [0.52, 0.54, 0.58] };
+            if plain() {
+                vault(&mut b, w, -70.0, 70.0, col, mat::HULL, true);
+                b.add_box(-w, w, 0.0, w, -71.0, -70.0, STEEL, mat::HULL);
+            } else {
+                crate::moon_shapes::hangar(&mut b, w, col, self.neon, i as usize);
+            }
             let first = b.verts.len();
             if !plain() {
                 // Lit floor with a landing circle, frames of the vault, things along the walls
@@ -1659,11 +1674,17 @@ impl Structure {
                     b.add_box(-w + 1.0, w - 1.0, 0.10, 0.11, zz - 0.06, zz + 0.06, [0.16, 0.16, 0.17], mat::ROOM);
                 }
                 ring(&mut b, 27.0, 27.8, 0.14, 40, [0.80, 0.56, 0.08], mat::ROOM);
-                b.add_box(-w * 0.95, w * 0.95, 0.0, w * 0.9, -69.9, -69.6, [0.34, 0.35, 0.37], mat::ROOM);
+                let inner = b.fwd;
+                for k in 0..24 {
+                    let p = |k: i32| { let a = k as f64 * TAU / 48.0; (-(w - 1.6) * a.cos(), (w - 1.6) * a.sin()) };
+                    let (p, q) = (p(k), p(k + 1));
+                    let v = [b.pt(p.0, 0.0, -69.5), b.pt(q.0, 0.0, -69.5), b.pt(q.0, q.1, -69.5), b.pt(p.0, p.1, -69.5)];
+                    b.push_quad(v[0], v[1], v[2], v[3], inner, [0.34, 0.35, 0.37], mat::ROOM);
+                }
                 for j in 0..8 {
                     let zz = -62.0 + 17.6 * j as f64;
-                    for k in 0..10 {
-                        let p = |k: i32| { let a = k as f64 * TAU * 0.05; [-w * 0.955 * a.cos(), w * 0.955 * a.sin(), zz] };
+                    for k in 0..24 {
+                        let p = |k: i32| { let a = k as f64 * TAU / 48.0; [-w * 0.965 * a.cos(), w * 0.965 * a.sin(), zz] };
                         b.add_strut(p(k), p(k + 1), 0.7, [0.40, 0.41, 0.44], mat::ROOM);
                     }
                     for s in [-1.0, 1.0] {

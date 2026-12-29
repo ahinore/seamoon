@@ -698,6 +698,161 @@ pub(crate) fn tub(b: &mut LmBuilder, h: f64, fir: bool) {
     crate::habitat_shapes::tree(b, 0.0, 1.1, 0.0, h, 1.2 + 0.20 * h, fir, true, [0.09, 0.32, 0.11], mat::PAINT);
 }
 
+/// Half a pipe along local z, seen from outside or from within.
+fn shell(b: &mut LmBuilder, r: f64, z: &[f64], within: bool, col: Rgb, m: f32) {
+    const N: usize = 36;
+    let e = if within { -1.0 } else { 1.0 };
+    for w in z.windows(2) {
+        let base = (b.verts.len() / 10) as u32;
+        for i in 0..=N {
+            let (s, c) = (i as f64 / N as f64 * PI).sin_cos();
+            let n = b.up.scale(s * e).sub(b.right.scale(c * e));
+            for z in w {
+                let p = b.pt(-r * c, r * s, *z);
+                b.verts.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, n.x as f32, n.y as f32, n.z as f32, col[0], col[1], col[2], m]);
+            }
+        }
+        for i in 0..N as u32 {
+            let p = base + 2 * i;
+            for t in [[p, p + 1, p + 3], [p, p + 3, p + 2]] { push_facing(b, t); }
+        }
+    }
+}
+
+/// Hangar over local z from -70 to 70, `w` wide to either side and as high, its gate in front half open.
+pub(crate) fn hangar(b: &mut LmBuilder, w: f64, col: Rgb, neon: Rgb, salt: usize) {
+    let on = |x: f64, r: f64| (r * r - x * x).max(0.0).sqrt();
+    shell(b, w, &[-70.0, 70.0], false, col, mat::HULL);
+    shell(b, w - 1.6, &[-69.5, 70.0], true, [0.36, 0.37, 0.39], mat::ROOM);
+    // Ribs outside, heavier ones around the gate and the back
+    const N: usize = 28;
+    for k in 0..=10 {
+        let z = -70.0 + 14.0 * k as f64;
+        let (hw, r) = if k % 10 == 0 { (1.5, w + 0.5) } else { (0.55, w + 0.4) };
+        for i in 0..N {
+            let p = |i: usize| { let (s, c) = (i as f64 / N as f64 * PI).sin_cos(); [-r * c, r * s, z] };
+            b.add_strut(p(i), p(i + 1), hw, if k % 10 == 0 { PALE } else { STEEL }, mat::PAINT);
+        }
+    }
+    // Long roof lights and the vents between them
+    for a in [0.36, 0.44, 0.56, 0.64] {
+        let (s, c) = (a * PI).sin_cos();
+        for k in 0..10 {
+            if k == 0 || k == 9 { continue }
+            let z = -70.0 + 14.0 * k as f64;
+            let at = |r: f64, z: f64| [-r * c, r * s, z];
+            b.add_strut(at(w + 0.1, z + 2.0), at(w + 0.1, z + 12.0), 1.0, STEEL, mat::PAINT);
+            b.add_strut(at(w + 0.45, z + 2.4), at(w + 0.45, z + 11.6), 0.72, [0.05, 0.08, 0.11], mat::GLASS);
+        }
+    }
+    for k in 0..4 {
+        let z = -49.0 + 28.0 * k as f64 + 7.0;
+        lathe(b, (0.0, z), &[(w - 0.5, 1.7), (w + 2.6, 1.6), (w + 2.7, 2.5), (w + 3.3, 2.5), (w + 4.1, 1.4), (w + 4.2, 0.02)], 18, NONE, STEEL, mat::PAINT);
+    }
+    b.add_box(-0.4, 0.4, w + 1.9, w + 3.0, 69.6, 70.4, RED, mat::BEACON);
+    // Footings along the sides, with lockers, pipes and lamps
+    for s in [-1.0, 1.0] {
+        let x = |p: f64, q: f64| ((s * p).min(s * q), (s * p).max(s * q));
+        let e = x(w - 2.0, w + 3.0);
+        b.add_box(e.0, e.1, -1.0, 4.2, -71.0, 71.0, [0.44, 0.44, 0.45], mat::PAINT);
+        for y in [1.4, 2.4] { tube(b, [s * (w + 3.5), y, -68.0], [s * (w + 3.5), y, 68.0], 0.28, 8, if y < 2.0 { STEEL } else { GOLD }, mat::PAINT); }
+        for k in 0..9 {
+            let z = -62.0 + 15.5 * k as f64;
+            let e = x(w + 3.0, w + 3.9);
+            b.add_box(e.0, e.1, 1.0, 2.9, z - 0.2, z + 0.2, DARK, mat::PAINT);
+            if luck(salt * 9 + k, 71) < 0.45 {
+                let e = x(w + 3.0, w + 5.6);
+                b.add_box(e.0, e.1, 0.0, 3.2, z + 3.0, z + 9.0, PALE, mat::CORRUGATED);
+            }
+            let e = x(w + 2.9, w + 3.1);
+            b.add_box(e.0, e.1, 3.4, 3.8, z + 6.0, z + 7.6, WARM, mat::GLOW);
+        }
+    }
+    // Back: a wall under the arch, piers, rows of windows, a door for people and one for lorries
+    let up = b.fwd.neg();
+    for i in 0..N {
+        let p = |i: usize| { let (s, c) = (i as f64 / N as f64 * PI).sin_cos(); (-w * c, w * s) };
+        let (p, q) = (p(i), p(i + 1));
+        let v = [b.pt(p.0, 0.0, -70.0), b.pt(q.0, 0.0, -70.0), b.pt(q.0, q.1, -70.0), b.pt(p.0, p.1, -70.0)];
+        b.push_quad(v[0], v[1], v[2], v[3], up, [0.50, 0.52, 0.55], mat::CORRUGATED);
+    }
+    for i in -5i32..=5 {
+        let x = i as f64 * w * 0.165;
+        b.add_box(x - 0.8, x + 0.8, 0.0, on(x, w - 0.6), -71.6, -70.0, PALE, mat::PAINT);
+    }
+    for (j, y) in [0.30, 0.42, 0.54, 0.72].into_iter().enumerate() {
+        let h = w * y;
+        let e = on(h, w - 2.5);
+        b.add_box(-e, e, h - 0.7, h, -71.0, -70.0, STEEL, mat::PAINT);
+        for i in -14i32..14 {
+            let x = (i as f64 + 0.5) * w * 0.066;
+            // Not where a pier stands
+            let pier = (x / (w * 0.165)).round() * w * 0.165;
+            if j == 3 || x.abs() + 2.4 > e || (x - pier).abs() < 3.0 || on(x.abs() + 2.4, w - 2.5) < h + 4.4 { continue }
+            b.add_box(x - 2.3, x + 2.3, h + 0.6, h + 4.0, -70.35, -70.0, DARK, mat::PAINT);
+            let lit = luck(salt * 131 + j * 31 + (i + 14) as usize, 73) < 0.4;
+            b.add_box(x - 2.0, x + 2.0, h + 0.9, h + 3.7, -70.42, -70.35, if lit { WARM } else { [0.05, 0.08, 0.11] }, if lit { mat::GLOW } else { mat::GLASS });
+        }
+    }
+    b.add_box(-w * 0.62, w * 0.62, w * 0.72 + 1.0, w * 0.72 + 1.5, -70.5, -70.0, neon, mat::GLOW);
+    let g = w * 0.0825;
+    for s in [-1.0, 1.0] {
+        let c = s * g;
+        soft(b, (c - 5.6, c + 5.6), (0.0, 9.6), (-71.2, -70.0), 0.2, STEEL, mat::PAINT);
+        for k in 0..7 { b.add_box(c - 4.8, c + 4.8, 0.2 + 1.25 * k as f64, 1.35 + 1.25 * k as f64, -71.4, -71.2, if s > 0.0 { YELLOW } else { PALE }, mat::PAINT); }
+        soft(b, (c - 6.2, c + 6.2), (10.0, 10.5), (-74.0, -70.0), 0.12, PALE, mat::PAINT);
+        b.add_box(c - 2.0, c + 2.0, 9.75, 9.95, -73.0, -72.6, LAMP, mat::GLOW);
+    }
+    // Gate: leaves pushed to the sides, one behind the other, on a rail in the ground
+    b.add_box(-w - 2.0, w + 2.0, 0.0, 0.12, 64.0, 69.0, [0.20, 0.20, 0.21], mat::PAINT);
+    for s in [-1.0, 1.0] {
+        for (j, (x0, x1)) in [(0.80, 0.985), (0.64, 0.83)].into_iter().enumerate() {
+            let z = 67.6 - 2.0 * j as f64;
+            for k in 0..5 {
+                let x = |k: usize| w * (x0 + (x1 - x0) * k as f64 / 5.0);
+                let (p, q) = (x(k), x(k + 1));
+                let (hp, hq) = (on(p, w - 1.8), on(q, w - 1.8));
+                for (z, n) in [(z, b.fwd), (z - 1.2, b.fwd.neg())] {
+                    let v = [b.pt(s * p, 0.1, z), b.pt(s * q, 0.1, z), b.pt(s * q, hq, z), b.pt(s * p, hp, z)];
+                    b.push_quad(v[0], v[1], v[2], v[3], n, PALE, mat::CORRUGATED);
+                }
+                let e = ((s * (p - 0.35)).min(s * (p + 0.35)), (s * (p - 0.35)).max(s * (p + 0.35)));
+                b.add_box(e.0, e.1, 0.1, hp - 0.3, z - 1.4, z + 0.35, STEEL, mat::PAINT);
+            }
+            let e = ((s * w * x0).min(s * w * x1), (s * w * x0).max(s * w * x1));
+            b.add_box(e.0, e.1, 0.3, 2.4, z, z + 0.12, YELLOW, mat::PAINT);
+            for k in 0..3 { let x = s * w * (x0 + (x1 - x0) * (0.2 + 0.3 * k as f64)); b.add_box(x - 0.9, x + 0.9, 0.3, 2.4, z + 0.12, z + 0.16, DARK, mat::PAINT); }
+        }
+    }
+    // Lamps along the edge of the gate
+    for i in 1..12 {
+        let (s, c) = (i as f64 / 12.0 * PI).sin_cos();
+        let p = |r: f64, z: f64| [-r * c, r * s, z];
+        b.add_strut(p(w - 1.2, 71.4), p(w - 1.2, 72.0), 0.7, DARK, mat::PAINT);
+        b.add_strut(p(w - 1.35, 72.0), p(w - 1.35, 72.08), 0.55, LAMP, mat::GLOW);
+    }
+}
+
+/// Launch pad 3 m high: rounded edge, scorched middle, painted circles, lamps around it and steps up.
+pub(crate) fn pad(b: &mut LmBuilder, neon: Rgb) {
+    let grey = [0.34, 0.34, 0.35];
+    lathe(b, (0.0, 0.0), &[(-1.0, 50.5), (0.4, 50.2), (2.6, 47.0), (3.0, 46.2), (3.0, 34.0), (3.0, 16.0)], 72, NONE, grey, mat::PAINT);
+    lathe(b, (0.0, 0.0), &[(3.0, 16.0), (2.94, 15.6), (2.92, 0.02)], 48, NONE, [0.11, 0.11, 0.115], mat::PAINT);
+    for (q, w, col) in [(37.0, 0.7, [0.70, 0.70, 0.68]), (24.0, 0.35, [0.70, 0.70, 0.68]), (16.6, 0.6, YELLOW)] {
+        lathe(b, (0.0, 0.0), &[(3.02, q + w), (3.02, q)], 72, NONE, col, mat::PAINT);
+    }
+    for i in 0..24 {
+        turned(b, [0.0; 3], i as f64 / 24.0 * TAU, 0.0, |b| {
+            b.add_box(-0.55, 0.55, 3.0, 3.35, 42.4, 43.6, DARK, mat::PAINT);
+            b.add_box(-0.4, 0.4, 3.35, 3.42, 42.6, 43.4, if i % 6 == 0 { LAMP } else { neon }, mat::GLOW);
+            if i % 2 == 0 { b.add_box(-0.06, 0.06, 3.0, 3.03, 17.4, 42.0, [0.20, 0.20, 0.21], mat::PAINT); }
+            if i % 6 == 3 {
+                for k in 0..8 { let y = 0.375 * k as f64; b.add_box(-2.4, 2.4, y - 0.3, y + 0.375, 52.6 - 0.8 * k as f64, 53.4 - 0.8 * k as f64, PALE, mat::PAINT); }
+            }
+        });
+    }
+}
+
 /// What stands on the flat roof of a tower: few corners, there are thousands of them.
 pub(crate) fn roof(b: &mut LmBuilder, hx: f64, hz: f64, y: f64, s: f64, tall: bool) {
     let e = 0.45;
@@ -750,6 +905,8 @@ mod tests {
             ("fountain", Box::new(|b| fountain(b, 9.0, 50.0, RED))),
             ("arm", Box::new(|b| arm(b, 5.4, 26.0, 78.0, 0.0, RED))),
             ("front", Box::new(|b| terrace_front(b, 18.0, 40.0, 26.0, RED))),
+            ("hangar", Box::new(|b| hangar(b, 86.0, PALE, RED, 3))),
+            ("pad", Box::new(|b| pad(b, RED))),
             ("bridge", Box::new(|b| bridge(b, 30.0, 300.0, 42.0, RED))),
             ("lift column", Box::new(|b| lift_column(b, 0.0, 500.0, 42.0, &[50.0, 100.0, 150.0], RED))),
             ("tub", Box::new(|b| tub(b, 7.0, false))),
