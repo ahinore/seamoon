@@ -93,7 +93,7 @@ impl Solid {
         }
     }
 
-    fn soft(q: &Brick, r: f64) -> Solid {
+    pub(crate) fn soft(q: &Brick, r: f64) -> Solid {
         let mut s = Solid::default();
         // Each corner three times, once for every face that meets there
         let mut at = [[0u32; 3]; 8];
@@ -234,7 +234,7 @@ impl Solid {
         s
     }
 
-    fn heap(q: &Brick) -> Solid {
+    pub(crate) fn heap(q: &Brick) -> Solid {
         let mut s = Solid::default();
         let c = [(q.a[0] + q.b[0]) * 0.5, q.a[1], (q.a[2] + q.b[2]) * 0.5];
         let r = [(q.b[0] - q.a[0]) * 0.5, q.b[1] - q.a[1], (q.b[2] - q.a[2]) * 0.5];

@@ -339,6 +339,10 @@ impl Structure {
         for t in 0..n {
             let (ta, tr) = (q(20 + t) * TAU, rad * 0.8 * q(40 + t).sqrt());
             let th = 5.0 + 9.0 * q(60 + t);
+            if !crate::habitat_shapes::plain() {
+                crate::habitat_shapes::tree(b, tr * ta.cos(), 1.1, tr * ta.sin(), th, 1.4 + 0.18 * th, q(80 + t) < 0.35, true, [0.09, 0.32, 0.11], mat::PAINT);
+                continue;
+            }
             b.add_frustum(tr * ta.cos(), tr * ta.sin(), 1.0, th, 3.4, 0.4, 5, [0.05, 0.26, 0.09], mat::INTERIOR, false);
         }
     }
@@ -686,6 +690,10 @@ impl Structure {
                     for t in 0..4 {
                         let (tx, tz) = ((s(20 + t) - 0.5) * 20.0, (s(30 + t) - 0.5) * 20.0);
                         let h = 6.0 + 7.0 * s(40 + t);
+                        if !crate::habitat_shapes::plain() {
+                            crate::habitat_shapes::tree(&mut b, tx, 0.0, tz, h, 3.2, t == 3, true, [0.09, 0.32, 0.11], mat::PAINT);
+                            continue;
+                        }
                         b.add_frustum(tx, tz, 0.0, h * 0.3, 0.4, 0.3, 4, [0.20, 0.13, 0.08], mat::INTERIOR, false);
                         b.add_frustum(tx, tz, h * 0.3, h, 3.2, 0.5, 6, [0.06, 0.28, 0.09], mat::INTERIOR, true);
                     }

@@ -6,6 +6,7 @@
 
 use crate::hero_building::EnterableSpec;
 use crate::interior::{Facility, Interior};
+use crate::habitat_shapes as shapes;
 use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
 use crate::signs::{Place, Sign};
@@ -394,10 +395,14 @@ impl<'a> Plot<'a> {
     /// Bench along `x` for `n`, looking towards `+z` or `-z`.
     pub fn bench(&mut self, x: f64, z: f64, n: i32, look: f64, gate: bool) {
         let w = n as f64 * 0.36;
-        self.part((x - w, x + w), (0.38, 0.48), (z - 0.24, z + 0.24), WOOD, mat::PAINT);
-        self.part((x - w, x + w), (0.55, 0.92), (z - look * 0.27 - 0.03, z - look * 0.27 + 0.03), WOOD, mat::PAINT);
-        for u in [x - w + 0.2, x + w - 0.2] {
-            self.part((u - 0.04, u + 0.04), (0.0, 0.92), (z - 0.22, z + 0.22), STEEL, mat::PAINT);
+        if shapes::plain() {
+            self.part((x - w, x + w), (0.38, 0.48), (z - 0.24, z + 0.24), WOOD, mat::PAINT);
+            self.part((x - w, x + w), (0.55, 0.92), (z - look * 0.27 - 0.03, z - look * 0.27 + 0.03), WOOD, mat::PAINT);
+            for u in [x - w + 0.2, x + w - 0.2] {
+                self.part((u - 0.04, u + 0.04), (0.0, 0.92), (z - 0.22, z + 0.22), STEEL, mat::PAINT);
+            }
+        } else {
+            self.build(|b| shapes::bench(b, x, w, z, look, WOOD, STEEL.map(|c| c * 0.6)));
         }
         self.solid((x - w, x + w), (0.0, 0.92), (z - 0.26, z + 0.20));
         for i in 0..n {
@@ -407,16 +412,21 @@ impl<'a> Plot<'a> {
 
     /// Market stall with its keeper; customers come from `+z`.
     pub fn stall(&mut self, col: Rgb, goods: Rgb) {
-        self.part((-1.5, 1.5), (0.0, 0.85), (-0.45, 0.45), WOOD, mat::PAINT);
-        self.part((-1.5, 1.5), (0.85, 1.12), (-0.40, 0.40), goods, mat::GOODS);
-        for (x, z) in [(-1.45, -0.95), (1.45, -0.95), (-1.45, 0.75), (1.45, 0.75)] {
-            self.part((x - 0.04, x + 0.04), (0.0, 2.45), (z - 0.04, z + 0.04), STEEL, mat::PAINT);
+        if shapes::plain() {
+            self.part((-1.5, 1.5), (0.0, 0.85), (-0.45, 0.45), WOOD, mat::PAINT);
+            self.part((-1.5, 1.5), (0.85, 1.12), (-0.40, 0.40), goods, mat::GOODS);
+            for (x, z) in [(-1.45, -0.95), (1.45, -0.95), (-1.45, 0.75), (1.45, 0.75)] {
+                self.part((x - 0.04, x + 0.04), (0.0, 2.45), (z - 0.04, z + 0.04), STEEL, mat::PAINT);
+            }
+            for i in 0..6 {
+                let x = -1.65 + 0.55 * i as f64;
+                self.part((x, x + 0.55), (2.45, 2.55), (-1.15, 1.0), if i % 2 == 0 { col } else { [0.82, 0.80, 0.74] }, mat::PAINT);
+            }
+            self.part((-0.12, 0.12), (2.2, 2.4), (-0.1, 0.1), WARM, mat::GLOW);
+        } else {
+            let salt = (self.p.x * 3.0 + self.p.z * 7.0).abs() as usize;
+            self.build(|b| shapes::stall(b, col, WOOD, STEEL.map(|c| c * 0.6), salt));
         }
-        for i in 0..6 {
-            let x = -1.65 + 0.55 * i as f64;
-            self.part((x, x + 0.55), (2.45, 2.55), (-1.15, 1.0), if i % 2 == 0 { col } else { [0.82, 0.80, 0.74] }, mat::PAINT);
-        }
-        self.part((-0.12, 0.12), (2.2, 2.4), (-0.1, 0.1), WARM, mat::GLOW);
         self.solid((-1.5, 1.5), (0.0, 1.1), (-0.45, 0.45));
         self.perch(0.0, -0.85, (0.0, 1.0), Pose::Serve, false);
         for x in [-0.9, 0.5] {
@@ -594,8 +604,13 @@ impl<'a> Plot<'a> {
             // Desks where one checks in
             for i in 0..2 {
                 let u = s * (7.0 + 4.0 * i as f64);
-                self.wall((u - 1.3, u + 1.3), (0.0, 1.1), (-9.6, -8.9), WOOD, mat::ROOM);
-                self.part((u - 0.35, u + 0.35), (1.1, 1.5), (-9.4, -9.3), [0.25, 0.75, 1.0], mat::GLOW);
+                if shapes::plain() {
+                    self.part((u - 1.3, u + 1.3), (0.0, 1.1), (-9.6, -8.9), WOOD, mat::ROOM);
+                    self.part((u - 0.35, u + 0.35), (1.1, 1.5), (-9.4, -9.3), [0.25, 0.75, 1.0], mat::GLOW);
+                } else {
+                    self.build(|b| shapes::desk(b, (u - 1.3, u + 1.3), (-9.6, -8.9), WOOD, neon));
+                }
+                self.solid((u - 1.3, u + 1.3), (0.0, 1.1), (-9.6, -8.9));
                 self.part((u - 1.3, u + 1.3), (2.6, 3.1), (-12.5, -12.4), neon, mat::GLOW);
                 self.perch(u, -10.3, (0.0, 1.0), Pose::Serve, false);
                 self.perch(u, -8.2, (0.0, -1.0), Pose::Browse, true);
@@ -603,8 +618,12 @@ impl<'a> Plot<'a> {
             for i in 0..3 {
                 self.bench(s * 8.5, 3.0 + 3.0 * i as f64, 6, 1.0, true);
             }
-            self.part((s * 15.6 - 0.4, s * 15.6 + 0.4), (0.0, 0.7), (9.6, 10.4), STEEL, mat::ROOM);
-            self.part((s * 15.6 - 0.7, s * 15.6 + 0.7), (0.7, 2.3), (9.3, 10.7), [0.08, 0.30, 0.11], mat::ROOM);
+            if shapes::plain() {
+                self.part((s * 15.6 - 0.4, s * 15.6 + 0.4), (0.0, 0.7), (9.6, 10.4), STEEL, mat::ROOM);
+                self.part((s * 15.6 - 0.7, s * 15.6 + 0.7), (0.7, 2.3), (9.3, 10.7), [0.08, 0.30, 0.11], mat::ROOM);
+            } else {
+                self.build(|b| shapes::potted(b, s * 15.6, 10.0, 2.6, [0.62, 0.60, 0.56], [0.10, 0.34, 0.12], mat::ROOM));
+            }
             self.solid((s * 15.6 - 0.5, s * 15.6 + 0.5), (0.0, 2.3), (9.5, 10.5));
         }
         self.wall((-hw - 0.6, hw + 0.6), (h, h + 0.5), (-hd - 0.6, hd + 0.6), PALE, mat::HULL);
@@ -656,7 +675,19 @@ pub fn furniture(s: &Structure, h: &House, plan: &Interior) -> (Vec<f32>, Vec<u3
     let mut g = StructureGeo::default();
     let mut lot = Plot::new(s, &mut g, h.p, h.yaw);
     for (i, q) in plan.bricks.iter().enumerate() {
-        let (col, m) = crate::interior::paint(q.mat, i + (h.seed * 977.0) as usize);
+        let n = i + (h.seed * 977.0) as usize;
+        let (col, m) = crate::interior::paint(q.mat, n);
+        if let Some(s) = crate::room_shapes::solid(q).filter(|_| !shapes::plain()) {
+            // Wares are printed on boxes; what is round has a colour of its own
+            let (col, m) = match q.mat as i32 {
+                16 => (shapes::food(n), mat::ROOM),
+                12 => ([[0.80, 0.78, 0.72], [0.28, 0.42, 0.50], [0.62, 0.32, 0.20]][n % 3], mat::ROOM),
+                15 => crate::interior::paint(11.0, n),
+                _ => (col, m),
+            };
+            lot.build(|b| shapes::put(b, &s, [0.0; 3], col, m));
+            continue;
+        }
         lot.part((q.a[0], q.b[0]), (q.a[1], q.b[1]), (q.a[2], q.b[2]), col, m);
     }
     (g.verts, g.indices)

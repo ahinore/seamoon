@@ -550,8 +550,12 @@ impl Structure {
                 continue;
             }
             let mut m = self.at(g, &mut lights, DVec3::new(p[0], p[1] - 0.035, p[2]), 0.0);
-            m.add_box(-0.07, 0.07, 0.0, 3.4, -0.07, 0.07, [0.20, 0.23, 0.28], mat::PAINT);
-            m.add_box(-0.24, 0.24, 3.4, 3.62, -0.24, 0.24, [1.0, 0.84, 0.58], mat::GLOW);
+            if crate::habitat_shapes::plain() {
+                m.add_box(-0.07, 0.07, 0.0, 3.4, -0.07, 0.07, [0.20, 0.23, 0.28], mat::PAINT);
+                m.add_box(-0.24, 0.24, 3.4, 3.62, -0.24, 0.24, [1.0, 0.84, 0.58], mat::GLOW);
+            } else {
+                crate::habitat_shapes::lantern(&mut m, [0.12, 0.14, 0.17]);
+            }
             g.add_solid(p[0], p[2], 0.09, 0.09, 0.0, p[1], p[1] + 3.6);
         }
     }
@@ -1122,13 +1126,24 @@ impl StructureWorld {
 mod tests {
     use super::*;
 
+    /// What phones get has not grown with the detailed trees, benches and stalls.
+    #[test]
+    fn lean_structures_are_small() {
+        crate::habitat_shapes::set_lean(true);
+        for s in all_structures().iter() {
+            let n = s.build().verts.len() / 10;
+            assert!(n < if s.afloat() { 130_000 } else { 480_000 }, "{}: {n} verts", s.label());
+        }
+        crate::habitat_shapes::set_lean(false);
+    }
+
     #[test]
     fn stations_are_varied_finite_and_have_a_clear_runway() {
         let mut sizes = std::collections::HashSet::new();
         for s in all_structures().iter().filter(|s| s.afloat()) {
             let g = s.build();
             assert!(g.verts.iter().all(|v| v.is_finite()));
-            assert!(g.verts.len() / 10 < 130_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 450_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
             println!("STATION {} {:?} region {} pop {} verts {} solids {}", s.label(), s.form, s.region(), s.population(), g.verts.len() / 10, g.solids.len());
             sizes.insert(g.verts.len());
@@ -1174,7 +1189,7 @@ mod tests {
             );
             assert!(g.verts.iter().all(|v| v.is_finite()));
             assert!(g.solids.len() > 300, "{} solids", g.solids.len());
-            assert!(g.verts.len() / 10 < 480_000, "{} verts", g.verts.len() / 10);
+            assert!(g.verts.len() / 10 < 1_200_000, "{} verts", g.verts.len() / 10);
             assert!(g.verts.chunks(10).all(|v| (v[0].hypot(v[1]).hypot(v[2]) as f64) < s.radius));
             // The runway is clear, and there is ground under it
             for i in 0..100 {

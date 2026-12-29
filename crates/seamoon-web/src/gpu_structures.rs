@@ -79,6 +79,7 @@ fn sun_visibility(p: DVec3, sun: DVec3, c: DVec3, r: f64) -> f64 {
 
 impl GpuStructures {
     pub fn new(gl: &GL, prog: WebGlProgram, mobile: bool) -> Self {
+        seamoon_core::habitat_shapes::set_lean(mobile);
         let u = |n: &str| gl.get_uniform_location(&prog, n);
         let (u_offset, u_axes, u_struct, u_neon, u_air) = (u("uCellOffset"), u("uAxes"), u("uStruct"), u("uNeon"), u("uAir"));
         Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0), ruins: Vec::new(), near: Vec::new(), found: HashSet::new() }

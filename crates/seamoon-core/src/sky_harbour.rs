@@ -160,6 +160,9 @@ fn cottage(b: &mut LmBuilder, x: f64, y: f64, z: f64, hx: f64, hz: f64, h: f64, 
 }
 
 fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, k: f64, fir: bool) {
+    if !crate::habitat_shapes::plain() {
+        return crate::habitat_shapes::tree(b, x, y, z, if fir { 7.0 } else { 5.6 } * k, 2.1 * k, fir, false, LEAF.map(|c| c * 1.35), mat::PAINT);
+    }
     b.add_frustum(x, z, y, y + 2.0 * k, 0.35 * k, 0.28 * k, 4, WOOD, mat::PAINT, false);
     if fir {
         b.add_frustum(x, z, y + 1.4 * k, y + 7.0 * k, 2.0 * k, 0.05, 6, LEAF, mat::PAINT, false);
@@ -305,7 +308,11 @@ impl Structure {
                     z += 2.0 * hz + 0.4;
                     i += 1;
                     if q(1) < 0.2 {
-                        b.add_box(s * 56.0 - 4.0, s * 56.0 + 4.0, 0.0, 0.9, zc - hz + 0.6, zc + hz - 0.6, SLATE, mat::PAINT);
+                        if crate::habitat_shapes::plain() {
+                            b.add_box(s * 56.0 - 4.0, s * 56.0 + 4.0, 0.0, 0.9, zc - hz + 0.6, zc + hz - 0.6, SLATE, mat::PAINT);
+                        } else {
+                            crate::habitat_shapes::bed(&mut b, (s * 56.0 - 4.0, s * 56.0 + 4.0), 0.9, (zc - hz + 0.6, zc + hz - 0.6), SLATE, LEAF.map(|c| c * 1.3), mat::PAINT);
+                        }
                         for t in [-0.5, 0.5] {
                             tree(&mut b, s * (56.0 + 1.4 * q(3)), 0.8, zc + t * hz, 0.9 + 0.5 * q(4), q(5) < 0.4);
                         }
@@ -523,7 +530,16 @@ impl Structure {
                     lot.bench(3.6, z, 8, 1.0, true);
                 }
                 for (u, v) in [(-7.6, -1.4), (7.6, -1.4), (-7.6, 4.6), (7.6, 4.6)] {
-                    lot.wall((u - 0.12, u + 0.12), (0.0, 3.4), (v - 0.12, v + 0.12), SLATE, mat::PAINT);
+                    if crate::habitat_shapes::plain() {
+                        lot.part((u - 0.12, u + 0.12), (0.0, 3.4), (v - 0.12, v + 0.12), SLATE, mat::PAINT);
+                    } else {
+                        lot.build(|b| {
+                            for (y0, y1, r0, r1) in [(0.0, 0.14, 0.24, 0.22), (0.14, 3.0, 0.115, 0.10), (3.0, 3.4, 0.10, 0.26)] {
+                                b.add_frustum(u, v, y0, y1, r0, r1, 14, SLATE, mat::PAINT, true);
+                            }
+                        });
+                    }
+                    lot.solid((u - 0.12, u + 0.12), (0.0, 3.4), (v - 0.12, v + 0.12));
                 }
                 for k in 0..8 {
                     let u = -8.0 + 2.0 * k as f64;
@@ -539,7 +555,12 @@ impl Structure {
                 }
                 // A ticket desk on the way there
                 let u = x * s * 10.6;
-                lot.wall((u - 0.7, u + 0.7), (0.0, 1.1), (-0.4, 0.4), WOOD, mat::PAINT);
+                if crate::habitat_shapes::plain() {
+                    lot.part((u - 0.7, u + 0.7), (0.0, 1.1), (-0.4, 0.4), WOOD, mat::PAINT);
+                } else {
+                    lot.build(|b| crate::habitat_shapes::desk(b, (u - 0.7, u + 0.7), (-0.4, 0.4), WOOD.map(|c| c * 1.3), WARM));
+                }
+                lot.solid((u - 0.7, u + 0.7), (0.0, 1.1), (-0.4, 0.4));
                 lot.perch(u, -1.0, (0.0, 1.0), Pose::Serve, false);
                 Plot::new(self, g, [0.0, 0.0, s * (l + 42.0)], yaw).berth(x * 38.0, 0.0);
                 if terminal {
