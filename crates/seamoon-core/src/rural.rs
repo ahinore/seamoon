@@ -110,6 +110,7 @@ pub fn buildings(kind: Rural) -> &'static [(f64, f64, f64, f64, f64)] {
 /// Builds one plot. `ground` gives the terrain height at `(r, f)` relative to the origin of `b`, whose `right` and
 /// `fwd` are the plot's; `rough` drops detail for phones.
 pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn Fn(f64, f64) -> f64, rough: bool) {
+    let fine = !rough && !crate::room_shapes::is_plain();
     let hw = kind.width() * 0.5 - if kind.is_field() { 0.8 } else { 0.3 };
     let rnd = |k: i32| hash3a(seed, k, 31, 977) as f32;
     let tone = |c: [f32; 3], v: f32| [c[0] * v, c[1] * v, c[2] * v];
@@ -135,11 +136,20 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn F
             for i in 0..=n {
                 let r = -(hw - 1.2) + i as f64 * step;
                 let v = 0.86 + 0.28 * hash3a(seed, i, 7, 978) as f32;
+                if fine {
+                    crate::farm::row(b, r, half, tall * (0.85 + 0.3 * rnd(2) as f64), hw - 1.0, tone(col, v), ground, kind != Rural::Vegetables, seed);
+                    continue;
+                }
                 ridge(b, r, half, tall * (0.85 + 0.3 * rnd(2) as f64), hw - 1.0, tone(col, v), ground, if rough { 2 } else { 4 });
             }
             if kind == Rural::Paddy {
                 // Banks that hold the water
                 for (r, f, a, c) in [(-hw, 0.0, 0.35, hw), (hw, 0.0, 0.35, hw), (0.0, -hw, hw, 0.35), (0.0, hw, hw, 0.35)] {
+                    if fine {
+                        let e = if c > a { (0.0, hw) } else { (hw, 0.0) };
+                        crate::farm::dyke(b, (r - e.0, f - e.1), (r + e.0, f + e.1), ground);
+                        continue;
+                    }
                     bank(b, r, f, a, c, ground);
                 }
             }
@@ -156,9 +166,13 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn F
             barn(b, buildings(kind)[0], red, [0.30, 0.31, 0.33], true, ground);
             barn(b, buildings(kind)[1], [0.80, 0.76, 0.68], [0.32, 0.19, 0.15], false, ground);
             tunnel(b, 9.6, -8.0, 3.4, 5.6, ground);
-            let y = ground(-1.0, -11.0);
-            b.add_frustum(-1.0, -11.0, y - 1.0, y + 9.5, 2.0, 2.0, 10, [0.72, 0.74, 0.76], 0.0, false);
-            b.add_frustum(-1.0, -11.0, y + 9.5, y + 10.8, 2.0, 0.5, 10, [0.58, 0.60, 0.63], 0.0, true);
+            if fine {
+                crate::farm::silo(b, -1.0, -11.0, 9.5, [0.62, 0.63, 0.63], ground);
+            } else {
+                let y = ground(-1.0, -11.0);
+                b.add_frustum(-1.0, -11.0, y - 1.0, y + 9.5, 2.0, 2.0, 10, [0.72, 0.74, 0.76], 0.0, false);
+                b.add_frustum(-1.0, -11.0, y + 9.5, y + 10.8, 2.0, 0.5, 10, [0.58, 0.60, 0.63], 0.0, true);
+            }
             tractor(b, 1.5, 9.5, ground);
             for k in 0..4 {
                 bale(b, -11.5 + 1.7 * k as f64, 9.0, ground);
@@ -166,9 +180,13 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn F
         }
         Rural::Ranch => {
             barn(b, buildings(kind)[0], [0.55, 0.16, 0.12], [0.62, 0.64, 0.66], true, ground);
-            let y = ground(13.0, -15.0);
-            b.add_frustum(13.0, -15.0, y - 1.0, y + 8.5, 2.0, 2.0, 10, [0.30, 0.42, 0.56], 0.0, false);
-            b.add_frustum(13.0, -15.0, y + 8.5, y + 9.8, 2.0, 0.4, 10, [0.24, 0.34, 0.46], 0.0, true);
+            if fine {
+                crate::farm::silo(b, 13.0, -15.0, 8.5, [0.16, 0.25, 0.36], ground);
+            } else {
+                let y = ground(13.0, -15.0);
+                b.add_frustum(13.0, -15.0, y - 1.0, y + 8.5, 2.0, 2.0, 10, [0.30, 0.42, 0.56], 0.0, false);
+                b.add_frustum(13.0, -15.0, y + 8.5, y + 9.8, 2.0, 0.4, 10, [0.24, 0.34, 0.46], 0.0, true);
+            }
             // White fence round the pasture, open at the gate
             let e = hw - 0.4;
             let posts = if rough { 6 } else { 11 };
@@ -197,6 +215,18 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, kind: Rural, seed: i32, ground: &dyn F
             b.add_box(-13.6, -10.4, y - 0.3, y + 0.6, 1.5, 2.5, [0.36, 0.38, 0.40], 0.0);
         }
         Rural::Harbour => {
+            if fine {
+                crate::farm::harbour(b, buildings(kind)[0], hw, ground(0.0, f64::NEG_INFINITY), ground);
+                for k in 0..12 {
+                    let (r, f) = (-18.0 + 2.1 * k as f64 + rnd(k + 20) as f64, -17.0 + 2.5 * rnd(k + 40) as f64);
+                    crate::farm::crates(b, r, f, ground(r, f) + 0.15, 1 + k % 3, [[0.12, 0.40, 0.66], [0.84, 0.46, 0.12], [0.86, 0.86, 0.84]][k as usize % 3]);
+                }
+                for k in 0..2 {
+                    let r = 6.0 + 6.5 * k as f64;
+                    crate::farm::net(b, r, (ground(r, 0.0), ground(r + 5.0, 0.0)));
+                }
+                return;
+            }
             barn(b, buildings(kind)[0], [0.78, 0.80, 0.80], [0.12, 0.32, 0.52], false, ground);
             let y = ground(14.0, 9.5);
             // Ice house
@@ -286,6 +316,9 @@ fn bank(b: &mut LmBuilder<'_>, r: f64, f: f64, hr: f64, hf: f64, ground: &dyn Fn
 
 /// Gabled building with its ridge along the longer side.
 fn barn(b: &mut LmBuilder<'_>, (r, f, hr, hf, h): (f64, f64, f64, f64, f64), wall: [f32; 3], roof: [f32; 3], doors: bool, ground: &dyn Fn(f64, f64) -> f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::farm::barn(b, (r, f, hr, hf, h), wall, roof, doors, ground);
+    }
     let ys = [(-hr, -hf), (hr, -hf), (-hr, hf), (hr, hf)].map(|c| ground(r + c.0, f + c.1));
     let (lo, hi) = (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max));
     let eave = hi + h * 0.62;
@@ -327,6 +360,9 @@ fn barn(b: &mut LmBuilder<'_>, (r, f, hr, hf, h): (f64, f64, f64, f64, f64), wal
 
 /// Polytunnel along `f`.
 fn tunnel(b: &mut LmBuilder<'_>, r: f64, f: f64, hw: f64, hl: f64, ground: &dyn Fn(f64, f64) -> f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::farm::tunnel(b, r, f, hw, hl, ground);
+    }
     let y = [-hl, 0.0, hl].iter().map(|d| ground(r, f + d)).fold(f64::MIN, f64::max) - 0.1;
     let film = [0.80, 0.86, 0.86];
     let n = 6;
@@ -350,11 +386,17 @@ fn tunnel(b: &mut LmBuilder<'_>, r: f64, f: f64, hw: f64, hl: f64, ground: &dyn 
 }
 
 fn bale(b: &mut LmBuilder<'_>, r: f64, f: f64, ground: &dyn Fn(f64, f64) -> f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::farm::bale(b, r, f, ground);
+    }
     let y = ground(r, f);
     b.add_frustum(r, f, y - 0.1, y + 1.25, 0.75, 0.75, 8, [0.72, 0.58, 0.28], 0.0, true);
 }
 
 fn tractor(b: &mut LmBuilder<'_>, r: f64, f: f64, ground: &dyn Fn(f64, f64) -> f64) {
+    if !crate::room_shapes::is_plain() {
+        return crate::farm::tractor(b, r, f, ground);
+    }
     let y = ground(r, f) + 0.15;
     let paint = [0.16, 0.44, 0.18];
     b.add_box(r - 0.45, r + 0.45, y + 0.7, y + 1.5, f - 0.2, f + 2.0, paint, 0.0);

@@ -27,7 +27,7 @@ const NONE: (f64, f64) = (0.0, 0.0);
 fn luck(k: i32, seed: i32) -> f64 { hash3a(k, seed, 67, 6091) }
 
 /// Round bar between two points.
-fn tube(b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], r: f64, segs: usize, col: Rgb, emis: f32) {
+pub(crate) fn tube(b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], r: f64, segs: usize, col: Rgb, emis: f32) {
     let (a, c) = (b.pt(p[0], p[1], p[2]), b.pt(q[0], q[1], q[2]));
     let d = c.sub(a);
     if d.len_sq() < 1e-6 { return }
@@ -55,7 +55,7 @@ fn run(b: &mut LmBuilder, p: &[[f64; 3]], r: f64, segs: usize, col: Rgb) {
 }
 
 /// Work in a frame that stands at `at`, turned by `yaw` about the upright and tipped forwards by `tip`.
-fn turned(b: &mut LmBuilder, at: [f64; 3], yaw: f64, tip: f64, make: impl FnOnce(&mut LmBuilder)) {
+pub(crate) fn turned(b: &mut LmBuilder, at: [f64; 3], yaw: f64, tip: f64, make: impl FnOnce(&mut LmBuilder)) {
     let origin = b.pt(at[0], at[1], at[2]);
     let (s, c) = yaw.sin_cos();
     let (right, fwd) = (b.right.scale(c).sub(b.fwd.scale(s)), b.fwd.scale(c).add(b.right.scale(s)));
@@ -74,7 +74,7 @@ fn rail_ring(b: &mut LmBuilder, c: (f64, f64), y: f64, r: f64, n: usize, col: Rg
     }
 }
 
-fn rail(b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], col: Rgb) {
+pub(crate) fn rail(b: &mut LmBuilder, p: [f64; 3], q: [f64; 3], col: Rgb) {
     let l = ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)).sqrt();
     let n = (l / 1.8).ceil().max(1.0) as i32;
     for h in [0.55, 1.05] { b.add_strut([p[0], p[1] + h, p[2]], [q[0], q[1] + h, q[2]], 0.03, col, 0.0); }
@@ -104,7 +104,7 @@ fn winding(b: &mut LmBuilder, c: (f64, f64), r: f64, y: (f64, f64), turn: (f64, 
 
 /// Row of windows with their bars; rooms behind.
 #[allow(clippy::too_many_arguments)]
-fn windows(b: &mut LmBuilder, f: Face, a: (f64, f64), y: (f64, f64), floor: f64, n: i32, kind: f32, seed: i32) {
+pub(crate) fn windows(b: &mut LmBuilder, f: Face, a: (f64, f64), y: (f64, f64), floor: f64, n: i32, kind: f32, seed: i32) {
     let w = (a.1 - a.0) / n as f64;
     let out = f.out(b);
     for i in 0..n {
@@ -1054,16 +1054,14 @@ pub(crate) fn container_port(b: &mut LmBuilder, seed: f64) {
     b.push_light(-36.0, 20.0, -22.0, 1.0);
 }
 
-pub(crate) fn cargo_ship(b: &mut LmBuilder, seed: f64) {
-    let own = (seed * 1000.0) as i32;
-    let side = [[0.035, 0.060, 0.11], [0.045, 0.13, 0.10], [0.30, 0.045, 0.04], [0.06, 0.065, 0.07]][(luck(1, own) * 4.0) as usize & 3];
-    // Hull from ribs: place, half beam at deck and at the water, height of the deck
-    let ribs = [(-35.0, 6.4, 3.4, 8.2), (-33.0, 7.6, 5.6, 8.0), (-28.0, 8.4, 7.8, 7.8), (-18.0, 8.6, 8.5, 7.7), (10.0, 8.6, 8.5, 7.7), (20.0, 8.4, 7.4, 7.9), (28.0, 7.2, 4.6, 8.6), (34.0, 5.0, 2.0, 9.6), (38.5, 2.6, 0.5, 10.6), (41.5, 0.25, 0.05, 11.2)];
+/// Hull from ribs: place, half beam at the deck and at the water, height of the deck.
+pub(crate) fn hull(b: &mut LmBuilder, ribs: &[(f64, f64, f64, f64)], side: Rgb, deck: Rgb) {
+    let bow = ribs[ribs.len() - 1].0 - 11.5;
     for w in ribs.windows(2) {
         let (p, q) = (w[0], w[1]);
         for s in [-1.0, 1.0] {
             // Bow and stern lean out over the water
-            let rake = |r: (f64, f64, f64, f64), t: f64| if r.0 > 30.0 { r.0 - (1.0 - t) * (r.0 - 30.0) * 0.36 } else if r.0 < -32.0 { r.0 + (1.0 - t) * 2.0 } else { r.0 };
+            let rake = |r: (f64, f64, f64, f64), t: f64| if r.0 > bow { r.0 - (1.0 - t) * (r.0 - bow) * 0.36 } else if r.0 < ribs[0].0 + 2.9 { r.0 + (1.0 - t) * 2.0 } else { r.0 };
             for (a, c, col) in [(-0.45, 0.13, [0.26, 0.045, 0.04]), (0.13, 0.17, [0.62, 0.61, 0.58]), (0.17, 1.0, side)] {
                 let at = |b: &LmBuilder, r: (f64, f64, f64, f64), t: f64| {
                     let u = t.max(0.0);
@@ -1075,18 +1073,23 @@ pub(crate) fn cargo_ship(b: &mut LmBuilder, seed: f64) {
                 sheet(b, k, out, col, 0.0);
             }
             // Bulwark and rail
-            let k = [b.pt(p.0, p.3, s * p.1), b.pt(q.0, q.3, s * q.1), b.pt(q.0, q.3 + if q.0 > 25.0 { 1.0 } else { 0.0 }, s * q.1), b.pt(p.0, p.3 + if p.0 > 25.0 { 1.0 } else { 0.0 }, s * p.1)];
+            let k = [b.pt(p.0, p.3, s * p.1), b.pt(q.0, q.3, s * q.1), b.pt(q.0, q.3 + if q.0 > bow - 5.0 { 1.0 } else { 0.0 }, s * q.1), b.pt(p.0, p.3 + if p.0 > bow - 5.0 { 1.0 } else { 0.0 }, s * p.1)];
             for o in [1.0, -1.0] { let out = b.fwd.scale(s * o); sheet(b, k, out, side, 0.0); }
-            if q.0 < 29.0 { rail(b, [p.0, p.3, s * (p.1 - 0.15)], [q.0, q.3, s * (q.1 - 0.15)], WHITE); }
+            if q.0 < bow - 1.0 { rail(b, [p.0, p.3, s * (p.1 - 0.15)], [q.0, q.3, s * (q.1 - 0.15)], WHITE); }
         }
         let k = [b.pt(p.0, p.3, -p.1), b.pt(p.0, p.3, p.1), b.pt(q.0, q.3, q.1), b.pt(q.0, q.3, -q.1)];
-        sheet(b, k, b.up, [0.24, 0.10, 0.075], 0.0);
+        sheet(b, k, b.up, deck, 0.0);
     }
-    let q = [b.pt(-33.0, 0.0, -3.4), b.pt(-33.0, 0.0, 3.4), b.pt(-35.0, 8.2, 6.4), b.pt(-35.0, 8.2, -6.4)];
+    let (x, half, low, high) = ribs[0];
+    let q = [b.pt(x + 2.0, 0.0, -low), b.pt(x + 2.0, 0.0, low), b.pt(x, high, half), b.pt(x, high, -half)];
     let aft = b.right.neg();
     sheet(b, q, aft, side, 0.0);
+}
+
+/// Deckhouse of a ship with bridge, funnel, masts and boats, for a hull whose stern is at -35 and whose deck lies at 7.8.
+pub(crate) fn ship_house(b: &mut LmBuilder, floors: i32, side: Rgb, own: i32) {
     // House with its decks, bridge and wings
-    for i in 0..4 {
+    for i in 0..floors {
         let (y, w) = (7.8 + 2.8 * i as f64, 7.0 - 0.25 * i as f64);
         b.add_box(-30.5 + 0.5 * i as f64, -20.0, y, y + 2.8, -w, w, WHITE, 0.0);
         b.add_box(-31.2 + 0.5 * i as f64, -19.6, y + 2.65, y + 2.85, -w - 0.9, w + 0.9, [0.60, 0.60, 0.58], 0.0);
@@ -1120,6 +1123,15 @@ pub(crate) fn cargo_ship(b: &mut LmBuilder, seed: f64) {
             for x in [-1.8, 1.8] { b.add_strut([x, -1.4, -s * 1.0], [x, 2.0, 0.0], 0.10, WHITE, 0.0); }
         });
     }
+}
+
+pub(crate) fn cargo_ship(b: &mut LmBuilder, seed: f64) {
+    let own = (seed * 1000.0) as i32;
+    let side = [[0.035, 0.060, 0.11], [0.045, 0.13, 0.10], [0.30, 0.045, 0.04], [0.06, 0.065, 0.07]][(luck(1, own) * 4.0) as usize & 3];
+    // Hull from ribs: place, half beam at deck and at the water, height of the deck
+    let ribs = [(-35.0, 6.4, 3.4, 8.2), (-33.0, 7.6, 5.6, 8.0), (-28.0, 8.4, 7.8, 7.8), (-18.0, 8.6, 8.5, 7.7), (10.0, 8.6, 8.5, 7.7), (20.0, 8.4, 7.4, 7.9), (28.0, 7.2, 4.6, 8.6), (34.0, 5.0, 2.0, 9.6), (38.5, 2.6, 0.5, 10.6), (41.5, 0.25, 0.05, 11.2)];
+    hull(b, &ribs, side, [0.24, 0.10, 0.075]);
+    ship_house(b, 4, side, own);
     // Hatches, lashing bridges and boxes
     for bay in 0..3 {
         let x = -15.0 + 13.6 * bay as f64;

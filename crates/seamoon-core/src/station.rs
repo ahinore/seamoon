@@ -49,11 +49,15 @@ pub struct StationShape {
     /// What nobody can walk through; their tops can be stood on.
     pub solids: Vec<[f64; 6]>,
     pub lamps: Vec<[f64; 3]>,
+    /// Which parts `halt` draws in its own way.
+    pub shell: Vec<bool>,
+    dressed: bool,
 }
 
 impl StationShape {
     fn see(&mut self, b: [f64; 6], col: [f32; 3], glow: f32) {
         self.parts.push(Part { b, col, glow });
+        self.shell.push(self.dressed);
     }
 
     fn solid(&mut self, b: [f64; 6], col: [f32; 3]) {
@@ -63,7 +67,7 @@ impl StationShape {
 }
 
 /// Half length of the platforms, wall towards the plaza, half length of the hall and its ceiling.
-fn size(is_central: bool) -> (f64, f64, f64, f64) {
+pub(crate) fn size(is_central: bool) -> (f64, f64, f64, f64) {
     if is_central { (24.0, -16.5, 14.0, 6.4) } else { (18.0, -13.5, 9.0, 5.4) }
 }
 
@@ -87,6 +91,7 @@ pub fn station_shape(is_central: bool) -> StationShape {
     let canopy = if is_central { [0.84, 0.88, 0.92] } else { [0.56, 0.62, 0.68] };
     let wood = [0.52, 0.36, 0.22];
 
+    s.dressed = true;
     // Platforms with canopies, open where the stairs come up
     for m in [-1.0f64, 1.0] {
         let x = |a: f64, b: f64| if m < 0.0 { (-b, -a) } else { (a, b) };
@@ -105,6 +110,7 @@ pub fn station_shape(is_central: bool) -> StationShape {
         s.see(put(4.05, 4.75, 5.0, 5.2, -half_l + 3.0, -2.6), warm, 1.0);
         s.see(put(4.05, 4.75, 5.0, 5.2, 4.0, half_l - 3.0), warm, 1.0);
         // Name board, hanging
+        s.dressed = false;
         let nz = -half_l * 0.5;
         s.see(put(4.26, 4.54, 3.7, 4.5, nz - 2.0, nz + 2.0), blue, 1.0);
         s.see(put(4.22, 4.58, 3.92, 4.26, nz - 1.5, nz + 1.5), [0.98, 0.98, 0.96], 1.0);
@@ -115,6 +121,7 @@ pub fn station_shape(is_central: bool) -> StationShape {
         for z in [nz - 1.7, nz + 1.7] {
             s.see(put(4.37, 4.43, 4.5, 5.2, z - 0.03, z + 0.03), steel, 0.0);
         }
+        s.dressed = true;
         // Benches, and drinks
         for z in [-half_l * 0.60, half_l * 0.80] {
             s.solid(put(5.55, 6.05, FLOOR_Y + 0.36, FLOOR_Y + 0.46, z - 1.1, z + 1.1), wood);
@@ -134,7 +141,9 @@ pub fn station_shape(is_central: bool) -> StationShape {
         for k in 0..BRIDGE_STEPS {
             let top = FLOOR_Y + rise * (k + 1) as f64;
             let z = 10.0 - deep * k as f64;
+            s.dressed = false;
             s.solid(put(STAIR_X, 6.40, FLOOR_Y, top, z - deep, z), if k % 2 == 0 { concrete } else { [0.58, 0.58, 0.57] });
+            s.dressed = true;
             if k % 4 == 0 {
                 s.see(put(STAIR_X - 0.02, STAIR_X + 0.04, top, top + 0.95, z - 0.05, z + 0.01), steel, 0.0);
             }
@@ -189,6 +198,7 @@ pub fn station_shape(is_central: bool) -> StationShape {
         s.see([x0 - 1.0, x0 - 0.3, 12.8, 14.4, -2.6, 2.6], [1.0, 0.94, 0.72], 1.0);
         s.labels.push(Label { x: x0 - 1.02, to: -1.0, y: 13.6, z: 0.0, size: 1.5, text: Board::Central });
     }
+    s.dressed = false;
     s.see([x0 - 0.22, x0, FLOOR_Y + 3.2, FLOOR_Y + 4.0, -1.6, 1.6], blue, 0.0);
     s.labels.push(Label { x: x0 - 0.24, to: -1.0, y: FLOOR_Y + 3.6, z: 0.0, size: 0.66, text: Board::Entrance });
     s.see([x0 + 0.3, x0 + 0.42, FLOOR_Y + 3.15, FLOOR_Y + 3.65, -0.8, 0.8], blue, 0.0);
@@ -199,6 +209,7 @@ pub fn station_shape(is_central: bool) -> StationShape {
         s.see([x0 + 1.4, x1 - 1.4, ceil - 0.1, ceil, z - 0.18, z + 0.18], warm, 1.0);
         z += 3.2;
     }
+    s.dressed = true;
     // Long walls, open in the middle and with windows to look through
     for (a, b, door) in [(x0, x0 + 0.3, 2.6), (x1 - 0.3, x1, 2.2)] {
         let top = FLOOR_Y + 3.1;
@@ -218,7 +229,9 @@ pub fn station_shape(is_central: bool) -> StationShape {
     }
     for m in [-1.0f64, 1.0] {
         let (p, q) = if m < 0.0 { (-bz, -bz + 0.3) } else { (bz - 0.3, bz) };
+        s.dressed = true;
         s.solid([x0, x1, FLOOR_Y, ceil, p, q], wall);
+        s.dressed = false;
         // Posters, ticket machines, a bench and a plant along the ends
         let f = |d0: f64, d1: f64| if m < 0.0 { (-bz + d0, -bz + d1) } else { (bz - d1, bz - d0) };
         for (k, col) in [[0.96, 0.62, 0.30], [0.34, 0.72, 0.86], [0.86, 0.36, 0.52]].into_iter().enumerate() {

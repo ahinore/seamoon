@@ -1361,14 +1361,24 @@ pub fn build_cell_rail_network(
                 fwd,
             };
             let shape = station_shape(is_central);
-            for p in &shape.parts {
+            let fine = !mobile && !crate::room_shapes::is_plain();
+            if fine {
+                let mut b = crate::landmarks::LmBuilder { verts: &mut *rb.verts, indices: &mut *rb.indices, lights: &mut *rb.lights, origin, right, up, fwd };
+                crate::halt::build(&mut b, is_central, hub.culture() as usize, crate::station::size(is_central), {
+                    let n = crate::signs::Sign::board(crate::signs::Board::Central, hub.culture() as u8).chars();
+                    n * (8.0 / n).min(1.5)
+                });
+            }
+            for (p, _) in shape.parts.iter().zip(&shape.shell).filter(|p| !fine || !p.1) {
                 let [x0, x1, y0, y1, z0, z1] = p.b;
                 rb.add_box(x0, x1, y0, y1, z0, z1, p.col, p.glow);
             }
             for l in &shape.labels {
                 let sign = crate::signs::Sign::board(l.text, hub.culture() as u8);
                 let (id, look) = sign.code(true);
-                let (w, h) = (l.size * sign.chars() * 0.5 * l.to, l.size * 0.5);
+                // The name of a main station has to fit the bay that carries it
+                let size = if fine && l.text == crate::signs::Board::Central { l.size.min(8.0 / sign.chars()) } else { l.size };
+                let (w, h) = (size * sign.chars() * 0.5 * l.to, size * 0.5);
                 let base = (rb.verts.len() / PROP_VERTEX_STRIDE) as u32;
                 let n = rb.right.scale(l.to);
                 for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {

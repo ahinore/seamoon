@@ -6,6 +6,7 @@
 //! street plan and every cell agree on it.
 
 use crate::city_plan::{dir_to_tangent, road_neighbours};
+use crate::shore;
 use crate::landmarks::{self, LmBuilder};
 use crate::noise::hash3a;
 use crate::road_net::{tangent_to_dir, SettlementTier};
@@ -279,6 +280,8 @@ struct Yard<'a, 'b> {
     solid: Vec<Block>,
     /// Fewer small things, for phones.
     rough: bool,
+    /// Built in detail by `shore`.
+    fine: bool,
 }
 
 const WHITE: [f32; 3] = [0.92, 0.93, 0.92];
@@ -312,12 +315,20 @@ impl Yard<'_, '_> {
     }
 
     fn mast(&mut self, r: f64, f: f64, h: f64) {
+        if self.fine {
+            shore::mast(self.b, r, f, h);
+            return self.b.push_light(r, h - 1.0, f, 1.0);
+        }
         self.part((r - 0.2, r + 0.2), (0.0, h), (f - 0.2, f + 0.2), STEEL, 0.0);
         self.part((r - 1.4, r + 1.4), (h, h + 0.5), (f - 0.5, f + 0.5), [1.0, 0.94, 0.80], 1.0);
         self.b.push_light(r, h - 1.0, f, 1.0);
     }
 
     fn lamp(&mut self, r: f64, f: f64) {
+        if self.fine {
+            shore::lamp(self.b, r, f);
+            return self.b.push_light(r, 4.2, f, 1.0);
+        }
         self.part((r - 0.06, r + 0.06), (0.0, 4.4), (f - 0.06, f + 0.06), [0.24, 0.27, 0.30], 0.0);
         self.part((r - 0.28, r + 0.28), (4.4, 4.75), (f - 0.28, f + 0.28), WARM, 1.0);
         self.b.push_light(r, 4.2, f, 1.0);
@@ -325,6 +336,10 @@ impl Yard<'_, '_> {
 
     /// Parked nose out to sea.
     fn car(&mut self, r: f64, f: f64, col: [f32; 3]) {
+        if self.fine {
+            shore::car(self.b, r, f, col);
+            return self.block((r - 0.9, r + 0.9), (f - 2.1, f + 2.1), 1.45);
+        }
         self.part((r - 0.88, r + 0.88), (0.28, 0.92), (f - 2.1, f + 2.1), col, 0.0);
         self.part((r - 0.76, r + 0.76), (0.92, 1.45), (f - 1.2, f + 0.8), [0.10, 0.12, 0.15], 0.0);
         self.part((r - 0.92, r + 0.92), (0.0, 0.5), (f - 1.5, f - 0.9), [0.05, 0.05, 0.05], 0.0);
@@ -334,6 +349,10 @@ impl Yard<'_, '_> {
 
     /// Box lorry, coach or tanker.
     fn lorry(&mut self, r: f64, f: f64, col: [f32; 3], tank: bool) {
+        if self.fine {
+            shore::lorry(self.b, r, f, col, tank);
+            return self.block((r - 1.25, r + 1.25), (f - 6.0, f + 5.7), 3.7);
+        }
         self.part((r - 1.2, r + 1.2), (0.5, 2.9), (f + 3.6, f + 5.6), col, 0.0);
         self.part((r - 1.1, r + 1.1), (1.7, 2.6), (f + 5.6, f + 5.68), [0.08, 0.10, 0.13], 0.0);
         self.part((r - 1.1, r + 1.1), (0.7, 1.0), (f - 6.0, f + 3.6), [0.16, 0.17, 0.19], 0.0);
@@ -350,6 +369,9 @@ impl Yard<'_, '_> {
     }
 
     fn palm(&mut self, r: f64, f: f64, y: f64, h: f64, turn: f64) {
+        if self.fine {
+            return shore::palm(self.b, r, f, y, h, turn);
+        }
         let lean = (turn.cos() * 0.7, turn.sin() * 0.7);
         self.b.add_strut([r, y - 0.4, f], [r + lean.0, y + h, f + lean.1], 0.17, [0.40, 0.31, 0.21], 0.0);
         let n = if self.rough { 5 } else { 8 };
@@ -366,6 +388,14 @@ impl Yard<'_, '_> {
     /// Building of glazed storeys; `balconies` on the side of the sea and of the land.
     fn floors(&mut self, r: (f64, f64), f: (f64, f64), n: usize, wall: [f32; 3], balconies: bool) {
         let h = 3.4;
+        if self.fine {
+            if balconies {
+                shore::hotel(self.b, r, f, n.max(3), wall, f.0 < 10.0, (r.0.abs() * 3.0) as i32 + n as i32);
+            } else {
+                shore::offices(self.b, r, f, n, wall);
+            }
+            return self.block(r, f, n as f64 * h + 0.9);
+        }
         self.part((r.0 + 0.3, r.1 - 0.3), (0.0, n as f64 * h), (f.0 + 0.3, f.1 - 0.3), GLASS, 0.0);
         for k in 0..=n {
             let y = k as f64 * h;
@@ -388,6 +418,10 @@ impl Yard<'_, '_> {
     }
 
     fn shed(&mut self, r: (f64, f64), f: (f64, f64), h: f64, wall: [f32; 3], roof: [f32; 3], doors: i32) {
+        if self.fine {
+            shore::transit_shed(self.b, r, f, h, wall, roof, doors);
+            return self.block(r, f, h);
+        }
         self.wall(r, (0.0, h), f, wall);
         let mid = (f.0 + f.1) * 0.5;
         for (k, w) in [1.0, 0.66, 0.33].iter().enumerate() {
@@ -407,7 +441,7 @@ impl Yard<'_, '_> {
 /// deck, `fwd` leads out to sea; `foot` is the lowest ground beneath, relative to the deck.
 pub(crate) fn emit(b: &mut LmBuilder<'_>, site: &SeaSite, foot: f64, rough: bool) -> Vec<Block> {
     let ((hw, depth), kind, seed) = (site.kind.size(), site.kind, site.seed);
-    let mut y = Yard { b, solid: Vec::new(), rough };
+    let mut y = Yard { b, solid: Vec::new(), rough, fine: !rough && !crate::room_shapes::is_plain() };
     let rnd = |k: i32| hash3a(k, 5, 23, (seed * 1e6) as i32);
     let level = site.kind.level();
     let pave = match kind {
@@ -448,6 +482,14 @@ pub(crate) fn emit(b: &mut LmBuilder<'_>, site: &SeaSite, foot: f64, rough: bool
 }
 
 fn gate(y: &mut Yard<'_, '_>) {
+    if y.fine {
+        shore::gate(y.b, PAINT[1]);
+        for s in [-1.0, 1.0] {
+            y.block((9.0 * s - 0.5, 9.0 * s + 0.5), (5.3, 9.3), 6.4);
+            y.block((11.8 * s - 1.5, 11.8 * s + 1.5), (5.0, 9.0), 3.0);
+        }
+        return y.b.push_light(0.0, 6.0, 7.0, 1.0);
+    }
     for s in [-1.0, 1.0] {
         let r = 9.0 * s;
         y.wall((r - 0.5, r + 0.5), (0.0, 6.4), (7.0, 8.0), WHITE);
@@ -592,6 +634,9 @@ fn petro(y: &mut Yard<'_, '_>, depth: f64, seed: f64, rnd: &dyn Fn(i32) -> f64) 
 
 /// Product tanker, 100 m, moored along `x`; water line at `y = 0`.
 fn tanker(b: &mut LmBuilder<'_>) {
+    if !crate::room_shapes::is_plain() {
+        return shore::tanker(b);
+    }
     let (red, hull, deck) = ([0.52, 0.12, 0.10], [0.10, 0.12, 0.15], [0.48, 0.20, 0.16]);
     b.add_box(-46.0, 40.0, -5.0, 1.0, -9.0, 9.0, red, 0.0);
     b.add_box(-46.0, 41.0, 1.0, 6.0, -9.3, 9.3, hull, 0.0);
@@ -643,6 +688,11 @@ fn resort(y: &mut Yard<'_, '_>, hw: f64, level: f64, depth: f64, foot: f64, rnd:
         y.floors(r(34.0, 86.0), (8.0, 21.0), n, tint, true);
         y.floors(r(46.0, 78.0), (22.4, 29.0), n / 2, tint, true);
         // Porch and roof terrace
+        if y.fine {
+            y.b.push_light(60.0 * s, 5.0, 24.0, 1.0);
+            y.b.push_light(60.0 * s, 4.0, 4.0, 1.0);
+            continue;
+        }
         y.part(r(50.0, 66.0), (3.6, 4.2), (1.5, 7.0), PAINT[1], 0.0);
         let top = n as f64 * 3.4 + 0.9;
         y.part(r(56.0, 64.0), (top, top + 3.2), (11.0, 18.0), [0.30, 0.34, 0.40], 0.0);
@@ -651,11 +701,19 @@ fn resort(y: &mut Yard<'_, '_>, hw: f64, level: f64, depth: f64, foot: f64, rnd:
     }
     // Pools
     for (r, f) in [((-22.0, 6.0), (13.0, 24.0)), ((10.0, 22.0), (15.0, 24.0))] {
+        if y.fine {
+            shore::pool(y.b, r, f);
+            continue;
+        }
         y.part((r.0 - 0.8, r.1 + 0.8), (0.0, 0.16), (f.0 - 0.8, f.1 + 0.8), WHITE, 0.0);
         y.part(r, (0.0, 0.2), f, [0.10, 0.56, 0.66], 0.12);
     }
     for i in 0..if y.rough { 5 } else { 11 } {
         let r = -24.0 + 4.6 * i as f64;
+        if y.fine {
+            shore::lounger(y.b, r, 27.2, 0.05, PAINT[(i as usize * 5 + 1) % 6].map(|c| c * 0.65));
+            continue;
+        }
         y.part((r - 0.35, r + 0.35), (0.3, 0.45), (26.0, 27.9), WHITE, 0.0);
         y.part((r - 0.35, r + 0.35), (0.45, 0.95), (25.8, 26.1), WHITE, 0.0);
     }
@@ -676,6 +734,10 @@ fn resort(y: &mut Yard<'_, '_>, hw: f64, level: f64, depth: f64, foot: f64, rnd:
                 continue;
             }
             let h = SeaKind::Resort.slope(f);
+            if y.fine {
+                shore::parasol(y.b, r, f, h, PAINT[((i + row * 2) % 6) as usize]);
+                continue;
+            }
             y.part((r - 0.05, r + 0.05), (h, h + 2.2), (f - 0.05, f + 0.05), WHITE, 0.0);
             y.b.add_frustum(r, f, h + 2.0, h + 2.6, 1.6, 0.1, 8, PAINT[((i + row * 2) % 6) as usize], 0.0, true);
             for a in [-1.0, 1.0] {
@@ -685,21 +747,33 @@ fn resort(y: &mut Yard<'_, '_>, hw: f64, level: f64, depth: f64, foot: f64, rnd:
     }
     // Pier with a restaurant and boats
     let end = depth + 58.0;
-    y.part((-2.6, 2.6), (-0.5, 0.02), (level - 1.0, end), [0.56, 0.42, 0.29], 0.0);
-    y.part((-13.0, 13.0), (-0.5, 0.02), (end, end + 22.0), [0.56, 0.42, 0.29], 0.0);
+    if y.fine {
+        shore::pier(y.b, (-2.6, 2.6), (level - 1.0, end), true);
+        shore::pier(y.b, (-13.0, 13.0), (end, end + 22.0), false);
+    } else {
+        y.part((-2.6, 2.6), (-0.5, 0.02), (level - 1.0, end), [0.56, 0.42, 0.29], 0.0);
+        y.part((-13.0, 13.0), (-0.5, 0.02), (end, end + 22.0), [0.56, 0.42, 0.29], 0.0);
+    }
     for k in 0..8 {
         let f = depth - 6.0 + 11.5 * k as f64;
         let w = if f > end { 12.0 } else { 2.2 };
-        for r in [-w, w] {
+        for r in if y.fine { &[][..] } else { &[-1.0, 1.0][..] } {
+            let r = r * w;
             y.part((r - 0.25, r + 0.25), (-16.0, 0.9), (f - 0.25, f + 0.25), [0.40, 0.31, 0.23], 0.0);
         }
         if k % 2 == 0 && f < end {
             y.lamp(2.2, f + 4.0);
         }
     }
-    y.wall((-9.0, 9.0), (0.0, 4.2), (end + 7.0, end + 19.0), [0.90, 0.88, 0.82]);
-    y.part((-9.1, 9.1), (0.8, 3.2), (end + 8.0, end + 18.0), [1.0, 0.84, 0.55], 0.6);
-    y.b.add_frustum(0.0, end + 13.0, 4.2, 8.4, 14.5, 1.0, 4, [0.72, 0.30, 0.22], 0.0, true);
+    if y.fine {
+        shore::sea_house(y.b, (0.0, end + 13.0));
+        y.block((-8.7, 8.7), (end + 7.3, end + 18.7), 4.2);
+        y.b.push_light(0.0, 3.0, end + 5.0, 1.0);
+    } else {
+        y.wall((-9.0, 9.0), (0.0, 4.2), (end + 7.0, end + 19.0), [0.90, 0.88, 0.82]);
+        y.part((-9.1, 9.1), (0.8, 3.2), (end + 8.0, end + 18.0), [1.0, 0.84, 0.55], 0.6);
+        y.b.add_frustum(0.0, end + 13.0, 4.2, 8.4, 14.5, 1.0, 4, [0.72, 0.30, 0.22], 0.0, true);
+    }
     for i in 0..if y.rough { 3 } else { 8 } {
         let s = if i % 2 == 0 { 1.0 } else { -1.0 };
         let (r, f) = (s * 8.4, depth + 8.0 + 12.0 * (i / 2) as f64);
@@ -713,6 +787,9 @@ fn resort(y: &mut Yard<'_, '_>, hw: f64, level: f64, depth: f64, foot: f64, rnd:
 
 /// Moored at right angles to the pier, its bow on side `s`.
 fn yacht(b: &mut LmBuilder<'_>, s: f64, trim: [f32; 3]) {
+    if !crate::room_shapes::is_plain() {
+        return shore::yacht(b, s, trim);
+    }
     let x = |a: f64, c: f64| if s > 0.0 { (a, c) } else { (-c, -a) };
     let (p, q, r) = (x(-4.5, 3.0), x(3.0, 5.2), x(-2.6, 1.4));
     b.add_box(p.0, p.1, -0.5, 1.0, -1.5, 1.5, WHITE, 0.0);
@@ -725,20 +802,32 @@ fn yacht(b: &mut LmBuilder<'_>, s: f64, trim: [f32; 3]) {
 
 fn park(y: &mut Yard<'_, '_>, hw: f64, depth: f64, foot: f64, rnd: &dyn Fn(i32) -> f64) {
     // Entrance
-    for s in [-1.0, 1.0] {
+    if y.fine {
+        shore::park_gate(y.b);
+        for s in [-1.0, 1.0] {
+            y.block((s * 10.0 - 1.4, s * 10.0 + 1.4), (6.6, 9.4), 11.0);
+            y.block((s * 17.0 - 5.0, s * 17.0 + 5.0), (6.0, 10.0), 3.6);
+        }
+    }
+    for s in if y.fine { &[][..] } else { &[-1.0f64, 1.0][..] } {
         y.b.add_frustum(s * 10.0, 8.0, 0.0, 11.0, 1.6, 1.2, 8, PAINT[1], 0.0, true);
         y.b.add_sphere(s * 10.0, 12.0, 8.0, 1.7, 5, 8, [1.0, 0.86, 0.40], 0.8);
         y.block((s * 10.0 - 1.4, s * 10.0 + 1.4), (6.6, 9.4), 11.0);
         y.wall((s * 17.0 - 5.0, s * 17.0 + 5.0), (0.0, 3.6), (6.0, 10.0), WHITE);
         y.part((s * 17.0 - 5.6, s * 17.0 + 5.6), (3.6, 4.1), (5.0, 11.0), PAINT[0], 0.0);
     }
-    y.part((-10.0, 10.0), (8.0, 10.4), (7.6, 8.4), PAINT[0], 0.0);
-    y.part((-8.6, 8.6), (8.5, 9.9), (7.45, 7.6), [1.0, 0.95, 0.80], 1.0);
+    if !y.fine {
+        y.part((-10.0, 10.0), (8.0, 10.4), (7.6, 8.4), PAINT[0], 0.0);
+        y.part((-8.6, 8.6), (8.5, 9.9), (7.45, 7.6), [1.0, 0.95, 0.80], 1.0);
+    }
     // Big wheel
     y.at(-58.0, -0.95, 58.0, landmarks::emit_ferris_wheel);
     y.block((-69.0, -47.0), (51.0, 65.0), 2.6);
     // Aquarium: a drum of glass under a roof like a wave
     let (ar, af, n) = (52.0, 56.0, if y.rough { 12 } else { 24 });
+    if y.fine {
+        shore::aquarium(y.b, (ar, af));
+    } else {
     y.b.add_frustum(ar, af, 0.0, 1.4, 25.0, 25.0, n, [0.80, 0.82, 0.84], 0.0, true);
     y.b.add_frustum(ar, af, 1.4, 10.0, 23.6, 23.6, n, [0.10, 0.44, 0.62], 0.25, false);
     y.b.add_frustum(ar, af, 10.0, 11.2, 26.5, 25.0, n, WHITE, 0.0, true);
@@ -748,22 +837,32 @@ fn park(y: &mut Yard<'_, '_>, hw: f64, depth: f64, foot: f64, rnd: &dyn Fn(i32) 
         let h = 18.5 + 4.5 * (1.0 - t * t);
         y.part((ar + t * 24.0 - 1.6, ar + t * 24.0 + 1.6), (h - 6.5, h - 5.7), (af - 27.0 + 3.0 * t * t, af + 27.0 - 3.0 * t * t), WHITE, 0.0);
     }
+    y.part((ar - 6.0, ar + 6.0), (3.6, 4.3), (af - 31.0, af - 23.0), PAINT[1], 0.0);
+    }
     y.block((ar - 23.0, ar + 23.0), (af - 14.0, af + 14.0), 12.0);
     y.block((ar - 14.0, ar + 14.0), (af - 23.0, af + 23.0), 12.0);
-    y.part((ar - 6.0, ar + 6.0), (3.6, 4.3), (af - 31.0, af - 23.0), PAINT[1], 0.0);
     y.b.push_light(ar, 4.0, af - 28.0, 1.0);
     // Show pool with its stand
     let (pr, pf) = (-58.0, 22.0);
-    y.b.add_frustum(pr, pf, 0.0, 1.3, 9.0, 9.0, n, WHITE, 0.0, true);
-    y.b.add_frustum(pr, pf, 1.3, 1.36, 8.3, 8.3, n, [0.08, 0.50, 0.62], 0.1, true);
+    if y.fine {
+        shore::show_pool(y.b, (pr, pf));
+        y.block((pr - 13.0, pr + 13.0), (pf - 16.5, pf - 10.4), 3.5);
+    } else {
+        y.b.add_frustum(pr, pf, 0.0, 1.3, 9.0, 9.0, n, WHITE, 0.0, true);
+        y.b.add_frustum(pr, pf, 1.3, 1.36, 8.3, 8.3, n, [0.08, 0.50, 0.62], 0.1, true);
+    }
     y.block((pr - 8.0, pr + 8.0), (pf - 8.0, pf + 8.0), 1.4);
-    for k in 0..4 {
+    for k in 0..if y.fine { 0 } else { 4 } {
         let (d, h) = (10.5 + 1.5 * k as f64, 0.8 + 0.8 * k as f64);
         y.wall((pr - 13.0, pr + 13.0), (0.0, h), (pf - d - 1.5, pf - d), PAINT[if k % 2 == 0 { 1 } else { 4 }]);
     }
     // Roundabout
     let mr = 0.0;
     let mf = 64.0;
+    if y.fine {
+        shore::carousel(y.b, (mr, mf), false);
+        y.b.push_light(mr, 4.0, mf + 8.0, 1.0);
+    } else {
     y.b.add_frustum(mr, mf, 0.0, 0.5, 7.0, 7.0, 14, [0.72, 0.56, 0.40], 0.0, true);
     y.b.add_frustum(mr, mf, 0.5, 5.0, 1.2, 1.2, 8, PAINT[2], 0.4, false);
     y.b.add_frustum(mr, mf, 5.0, 8.0, 7.6, 0.4, 14, PAINT[0], 0.0, true);
@@ -774,10 +873,16 @@ fn park(y: &mut Yard<'_, '_>, hw: f64, depth: f64, foot: f64, rnd: &dyn Fn(i32) 
         y.part((r - 0.05, r + 0.05), (0.5, 4.8), (f - 0.05, f + 0.05), WARM, 0.0);
         y.part((r - 0.6, r + 0.6), (1.3, 2.1), (f - 0.3, f + 0.3), PAINT[i % 6], 0.0);
     }
+    }
     y.block((mr - 5.4, mr + 5.4), (mf - 5.4, mf + 5.4), 5.0);
     // Stalls along the way in
     for i in 0..if y.rough { 4 } else { 8 } {
         let (r, f) = (if i % 2 == 0 { -26.0 } else { 23.0 }, 18.0 + 9.0 * (i / 2) as f64);
+        if y.fine {
+            shore::stall(y.b, (r, r + 3.4), (f, f + 5.0), -r.signum(), PAINT[(rnd(i) * 5.99) as usize]);
+            y.block((r, r + 3.4), (f, f + 5.0), 2.6);
+            continue;
+        }
         y.wall((r, r + 3.4), (0.0, 2.6), (f, f + 5.0), [0.90, 0.88, 0.82]);
         y.part((r - 0.8, r + 4.2), (2.6, 3.0), (f - 0.4, f + 5.4), PAINT[(rnd(i) * 5.99) as usize], 0.0);
         y.part((r - 0.05, r + 3.45), (1.2, 2.2), (f + 0.6, f + 4.4), WARM, 0.8);

@@ -88,8 +88,13 @@ impl VoxelActorBuilder {
 
     /// A facet of a curved sheet, with the slope at each corner; the last two corners may be the same.
     pub(crate) fn push_smooth(&mut self, p: [[f32; 3]; 4], n: [[f32; 3]; 4], col: [f32; 3], flag: f32) {
+        self.push_tinted(p, n, [col; 4], flag);
+    }
+
+    /// The same with a colour of its own at each corner.
+    pub(crate) fn push_tinted(&mut self, p: [[f32; 3]; 4], n: [[f32; 3]; 4], col: [[f32; 3]; 4], flag: f32) {
         let base = (self.verts.len() / ACTOR_VERTEX_STRIDE) as u16;
-        for (p, n) in p.iter().zip(n) {
+        for ((p, n), col) in p.iter().zip(n).zip(col) {
             self.verts.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], col[0], col[1], col[2], flag]);
         }
         for t in [[0usize, 1, 2], [0, 2, 3]] {
@@ -532,7 +537,7 @@ pub fn build_all_actor_meshes(plain: bool) -> Vec<(Vec<f32>, Vec<u16>)> {
         if plain { crate::cabin::build_bus() } else { crate::vehicle_body::bus() },
         if plain { crate::cabin::build_truck() } else { crate::vehicle_body::truck() },
         crate::cabin::build_train_car(plain),
-        build_voxel_freight_car(),
+        if plain { build_voxel_freight_car() } else { crate::herd::wagon() },
         crate::person::build_person(),
         if plain { build_voxel_player_buggy() } else { crate::player_body::rally() },
         if plain { build_voxel_player_airplane() } else { crate::player_body::jet() },
@@ -540,8 +545,8 @@ pub fn build_all_actor_meshes(plain: bool) -> Vec<(Vec<f32>, Vec<u16>)> {
         build_voxel_horse(),
         build_voxel_boid_bird(),
         if plain { build_voxel_sailboat() } else { crate::player_body::yacht() },
-        crate::rural::build_cow(),
-        crate::rural::build_fishing_boat(),
+        if plain { crate::rural::build_cow() } else { crate::herd::cow() },
+        if plain { crate::rural::build_fishing_boat() } else { crate::herd::fishing_boat() },
         crate::craft_mesh::build_ship(),
         crate::craft_mesh::build_sub(),
         crate::craft_mesh::build_spaceship(),
