@@ -180,6 +180,21 @@ impl<'a> LmBuilder<'a> {
         self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
+    /// A window with a room behind it, drawn by `prop_fs`: `a` and `c` are the lower corners, `across` tells
+    /// where they lie in the width of the room (0..1), `rise` the heights above its floor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_pane(&mut self, a: DVec3, c: DVec3, n: DVec3, across: (f64, f64), rise: (f64, f64), wide: f64, seed: f64, kind: f32) {
+        // The shader looks along `up x n`
+        let ((a, u0), (c, u1)) = if c.sub(a).dot(self.up.cross(n)) > 0.0 { ((a, across.0), (c, across.1)) } else { ((c, 1.0 - across.1), (a, 1.0 - across.0)) };
+        let h = self.up.scale(rise.1 - rise.0);
+        let base = (self.verts.len() / PROP_VERTEX_STRIDE) as u32;
+        let told = wide + 8.0 * (seed.clamp(0.0, 0.999) * 8.0).floor();
+        for (p, u, v) in [(a, u0, rise.0), (c, u1, rise.0), (c.add(h), u1, rise.1), (a.add(h), u0, rise.1)] {
+            self.verts.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32, n.x as f32, n.y as f32, n.z as f32, u as f32, v as f32, told as f32, kind]);
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
     /// Emit a tapered polygonal cylinder / frustum along local `+Y` centered at `(cx, cz)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_frustum(
@@ -1302,6 +1317,7 @@ pub fn emit_shopping_mall_at(
     base_h: f64,
     fwd_x: f64,
     fwd_z: f64,
+    (culture, neon): (u8, bool),
     out_verts: &mut Vec<f32>,
     out_indices: &mut Vec<u32>,
     out_lights: &mut Vec<[f32; 4]>,
@@ -1324,6 +1340,9 @@ pub fn emit_shopping_mall_at(
         up: d,
         fwd,
     };
+    if !crate::room_shapes::is_plain() {
+        return crate::mall::build(&mut b, culture, neon, (x * 3.1 + z * 7.7) as i32);
+    }
 
     let plinth = [0.46, 0.45, 0.44];
     let wall_cream = [0.88, 0.85, 0.79];
@@ -1384,7 +1403,7 @@ pub fn emit_shopping_mall_at(
 ///   neon signs (`ネオン看板`), rusty iron balcony cages (`鉄格子`), exterior AC compressors,
 ///   exposed pipes, rooftop tin shacks & overhead tangled electrical cables!
 #[allow(clippy::too_many_arguments)]
-pub fn emit_kowloon_yokocho_quarter(
+pub(crate) fn emit_kowloon_yokocho_quarter(
     cell_center: DVec3,
     cell_dir: DVec3,
     east: DVec3,
@@ -1395,6 +1414,8 @@ pub fn emit_kowloon_yokocho_quarter(
     fwd_x: f64,
     fwd_z: f64,
     tall_metropolis: bool,
+    (culture, neon): (u8, bool),
+    floor: &crate::alley::Floor,
     out_verts: &mut Vec<f32>,
     out_indices: &mut Vec<u32>,
     out_lights: &mut Vec<[f32; 4]>,
@@ -1417,6 +1438,11 @@ pub fn emit_kowloon_yokocho_quarter(
         up: d,
         fwd,
     };
+
+    floor.draw_steps(&mut b);
+    if !crate::room_shapes::is_plain() {
+        return crate::alley::build(&mut b, tall_metropolis, culture, neon, (x * 3.1 + z * 7.7) as i32);
+    }
 
     let stone_alley = [0.24, 0.24, 0.25];
     let conc_aged = [0.46, 0.44, 0.40];

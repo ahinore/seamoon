@@ -147,6 +147,7 @@ async function boot() {
             engine.deliver_job(e.data.job, e.data.bytes);
           }
         };
+        if (params.get('town') === 'old') w.postMessage('plain');
         w.postMessage(null);
       }
       if (params.get('cloud') !== 'old') {

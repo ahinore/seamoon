@@ -217,7 +217,7 @@ pub struct NeonMesh {
 }
 
 /// Text on a wall: centre `(x, z)`, lower edge `y`, height `h` of the letters. Vertical words need `h` as their width.
-fn letter(m: &mut LmBuilder, s: &Sign, horizontal: bool, x: f64, z: f64, y: f64, h: f64, n: DVec3) {
+pub(crate) fn letter(m: &mut LmBuilder, s: &Sign, horizontal: bool, x: f64, z: f64, y: f64, h: f64, n: DVec3) {
     let (id, look) = s.code(horizontal);
     let (hw, tall) = if horizontal { (h * s.chars() * 0.5, h) } else { (h * 0.5, h * s.chars()) };
     m.add_panel(x, z, y, y + tall, n, hw, id, look);

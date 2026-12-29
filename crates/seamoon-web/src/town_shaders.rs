@@ -8,6 +8,7 @@ static OLD: AtomicBool = AtomicBool::new(false);
 /// Leave the plain walls. Takes effect on engines made from now on.
 pub fn keep_old() {
     OLD.store(true, Ordering::Relaxed);
+    seamoon_core::room_shapes::set_plain(true);
 }
 
 pub fn real() -> bool {
@@ -113,9 +114,64 @@ vec3 roomBehind(vec2 at, vec3 size, vec3 ray, float seed, vec3 day, float night,
     }
     shade = 0.70 + 0.30 * smoothstep(0.0, 0.5, min(q.y, min(size.y - q.y, min(wide, span - wide))));
   }
+  bool inn = home > 1.5 && home < 2.5, shop = home > 2.5;
+  if (inn || shop) {
+    vec3 oak = vec3(0.23, 0.135, 0.075) * (0.75 + 0.5 * h4);
+    if (t == t3.y) c = r.y > 0.0 ? (inn ? oak * (0.8 + 0.4 * step(0.12, fract(q.x * 2.2))) : c) : inn ? oak * (0.7 + 0.5 * tHash(vec2(floor(q.x * 7.0), 3.0))) : vec3(0.42, 0.40, 0.37);
+    else if (inn) c = q.y < 1.05 ? oak * (0.8 + 0.4 * step(0.08, fract((t == t3.z ? q.x : q.z) * 6.0))) : mix(vec3(0.52, 0.40, 0.25), vec3(0.40, 0.17, 0.12), step(0.7, h1)) * (0.9 + 0.1 * h3_);
+    if (t == t3.z && q.y < 2.45 && q.y > (inn ? 1.05 : 0.15)) {
+      // Shelves along the back: bottles, or whatever the shop sells
+      float step_ = inn ? 0.36 : 0.42, s = floor(q.y / step_), y = fract(q.y / step_) * step_, w = inn ? 0.085 : 0.16 + 0.10 * tHash(vec2(s, h1)), n = floor(q.x / w), x = (fract(q.x / w) - 0.5) * w;
+      float k = tHash(vec2(n, s + h1 * 50.0)), k2 = tHash(vec2(n + 9.0, s)), top_ = inn ? 0.19 + 0.09 * k2 : 0.14 + 0.18 * k2;
+      float half_ = inn ? mix(w * 0.38, 0.012, smoothstep(top_ * 0.55, top_ * 0.75, y)) : w * 0.44;
+      vec3 thing = inn ? (k < 0.4 ? vec3(0.05, 0.10, 0.05) : k < 0.65 ? vec3(0.22, 0.09, 0.03) : k < 0.85 ? vec3(0.42, 0.40, 0.33) : vec3(0.10, 0.13, 0.22)) : 0.34 + 0.26 * cos(6.28 * (k + vec3(0.0, 0.2, 0.45)));
+      if (inn && y > top_ * 0.18 && y < top_ * 0.45) thing = mix(thing, vec3(0.62, 0.56, 0.44), 0.8);
+      float there = step(abs(x), half_) * step(y, top_) * step(0.10, k2) * step(0.028, y);
+      vec3 shelf = y < 0.028 ? oak * 1.5 : oak * 0.45;
+      if (shop) shelf = y < 0.028 ? vec3(0.62) : paint * 0.6;
+      c = mix(mix(shelf, thing, 0.35), mix(shelf, thing, there), 1.0 - smoothstep(0.03, 0.09, blur));
+    }
+    if (inn) {
+      // Whoever stands behind the counter, the counter, and those who sit at it
+      for (int k = 0; k < 3; k++) {
+        float zk = k == 0 ? 1.35 : k == 1 ? 1.95 : 2.75, tk = zk / r.z;
+        if (tk >= t) continue;
+        vec3 f = p + r * tk;
+        float cell = k == 2 ? size.x : 0.78, n = floor(f.x / cell), h = tHash(vec2(n + 3.0 * float(k), h1 * 61.0)), x = f.x - (n + (k == 2 ? 0.25 + 0.5 * h2 : 0.5)) * cell, y = f.y;
+        vec3 fc = vec3(0.0);
+        float m = 0.0;
+        if (k == 1) {
+          m = step(y, 1.06);
+          fc = y > 1.0 ? oak * 2.1 : oak * (0.9 + 0.5 * step(0.07, fract(f.x * 4.0)));
+          // Glasses and plates on it
+          float gx = fract(f.x / 0.31) - 0.5, on_ = step(abs(gx), 0.10) * step(1.06, y) * step(y, 1.19) * step(0.45, tHash(vec2(floor(f.x / 0.31), 5.0)));
+          if (on_ > 0.5) { fc = vec3(0.60, 0.52, 0.36); m = 1.0; }
+        } else if (k == 2 || h > 0.42) {
+          float up_ = k == 2 ? 1.60 : 1.34;
+          vec2 b = vec2(x - 0.04 * (h - 0.5), y - up_);
+          float head = step(length(b * vec2(1.15, 0.92)), 0.115), neck = step(abs(b.x), 0.05) * step(-0.17, b.y) * step(b.y, -0.08);
+          float body = step(abs(b.x), 0.225 - 0.30 * pow(clamp(b.y + 0.40, 0.0, 0.3), 1.3)) * step(b.y, -0.14) * step(k == 2 ? 0.0 : 0.62, y);
+          float stool = k == 0 ? max(step(abs(x), 0.17) * step(abs(y - 0.60), 0.03), step(abs(abs(x) - 0.11), 0.015) * step(y, 0.60)) : 0.0;
+          m = max(max(head, neck), max(body, stool));
+          vec3 skin = mix(vec3(0.30, 0.18, 0.12), vec3(0.62, 0.43, 0.32), fract(h * 37.0)), hair = mix(vec3(0.05, 0.04, 0.035), vec3(0.22, 0.13, 0.07), step(0.7, fract(h * 53.0)));
+          // Those at the counter turn their backs
+          fc = head > 0.5 ? (k == 2 && b.y < 0.045 ? skin : hair) : neck > 0.5 ? skin : body > 0.5 ? (k == 2 ? vec3(0.62, 0.60, 0.55) : (0.09 + 0.22 * fract(h * 71.0)) * (0.85 + 0.42 * cos(6.28 * (fract(h * 29.0) + vec3(0.0, 0.2, 0.45))))) : vec3(0.10, 0.07, 0.05);
+        }
+        if (m > 0.5) { c = fc; q = f; t = tk; shade = 1.0; break; }
+      }
+      // Lamps hang over the counter
+      float tl = 1.7 / r.z;
+      if (tl < t) {
+        vec3 f = p + r * tl;
+        vec2 b = vec2((fract(f.x / 1.1) - 0.5) * 1.1, f.y - 2.18);
+        if (length(b) < 0.10) { c = vec3(3.4, 2.5, 1.4); q = f; t = tl; shade = 1.0; }
+        else if (abs(b.x) < 0.007 && b.y > 0.0) { c = vec3(0.03); q = f; t = tl; }
+      }
+    }
+  }
   // Furniture stands half way in: a table or desk with something on it, a plant, a lamp, now and then a person
   float zf = size.z * (0.30 + 0.25 * h4), tf = zf / r.z;
-  if (tf < t) {
+  if (tf < t && !inn) {
     vec3 f = p + r * tf;
     float x = f.x - size.x * (0.2 + 0.6 * h3_), y = f.y, k = 0.0;
     vec3 fc = mix(vec3(0.30, 0.19, 0.11), vec3(0.20, 0.21, 0.23), step(home, 0.5));
@@ -139,14 +195,14 @@ vec3 roomBehind(vec2 at, vec3 size, vec3 ray, float seed, vec3 day, float night,
     }
     if (k > 0.5) { c = fc; q = f; shade = 1.0; }
   }
-  float on = step(home > 0.5 ? 0.42 : 0.30, h2);
-  vec3 warm = home > 0.5 ? mix(vec3(1.0, 0.66, 0.32), vec3(1.0, 0.80, 0.56), h4) : mix(vec3(1.0, 0.92, 0.80), vec3(0.82, 0.92, 1.0), step(0.6, h4));
+  float on = inn || shop ? 1.0 : step(home > 0.5 ? 0.42 : 0.30, h2);
+  vec3 warm = inn ? vec3(1.0, 0.70, 0.38) : shop ? vec3(1.0, 0.90, 0.76) : home > 0.5 ? mix(vec3(1.0, 0.66, 0.32), vec3(1.0, 0.80, 0.56), h4) : mix(vec3(1.0, 0.92, 0.80), vec3(0.82, 0.92, 1.0), step(0.6, h4));
   float ld = length((q - vec3(size.x * 0.5, size.y - 0.15, size.z * 0.42)) * vec3(0.8, 0.8, 0.7));
   vec3 light = day * (0.10 + 0.75 * exp(-q.z * 0.55)) * shade;
   lamp = c * warm * on * (1.5 / (0.8 + ld * ld * 0.55)) * shade * mix(0.10, 1.0, night);
   // Curtains and blinds hang right behind the glass
   vec2 s = p.xy / size.xy;
-  float drawn = home > 0.5 ? 0.10 + 0.36 * h4 : 0.0, open_ = smoothstep(drawn - 0.02, drawn + 0.02, min(s.x, 1.0 - s.x));
+  float drawn = home > 1.5 ? 0.0 : home > 0.5 ? 0.10 + 0.36 * h4 : 0.0, open_ = home > 1.5 ? 1.0 : smoothstep(drawn - 0.02, drawn + 0.02, min(s.x, 1.0 - s.x));
   vec3 cloth = mix(vec3(0.74, 0.71, 0.65), h3_ < 0.4 ? vec3(0.46, 0.40, 0.33) : h3_ < 0.7 ? vec3(0.38, 0.42, 0.40) : vec3(0.44, 0.30, 0.26), step(0.70, h4)) * (0.82 + 0.18 * sin(p.x * 46.0) * (1.0 - smoothstep(0.02, 0.07, px.x)));
   if (home < 0.5) {
     float down = h4 < 0.55 ? 0.0 : fract(h4 * 17.0) * 0.85;
@@ -535,6 +591,17 @@ vec3 offTheStreet(vec3 N, vec3 up, vec3 L, vec3 sun) {
 }
 "#;
 
+/// Goes into `prop_fs` at the top: panes that know their room carry its measures instead of a colour.
+pub const PANE_GLSL: &str = r#"
+  float paneOf = 0.0;
+  vec3 paneAt = baseCol;
+  if (emisFlag > 0.58 && emisFlag < 0.74) {
+    paneOf = floor((emisFlag - 0.58) / 0.04) + 1.0;
+    baseCol = paneOf < 2.5 ? vec3(1.0, 0.86, 0.60) : vec3(0.16, 0.24, 0.32);
+    emisFlag = paneOf < 2.5 ? 0.40 : 0.12;
+  }
+"#;
+
 /// Goes into `prop_fs` before the light: weather on whatever has only a colour, and light off the street.
 pub const PROP_GLSL: &str = r#"
   float pRough = 0.7, pShine = 0.04;
@@ -561,10 +628,21 @@ pub const PROP_GLSL: &str = r#"
       float run = camP < 200.0 ? tNoise(vec2(uv.x * 6.0, uv.y * 0.35)).x * 0.6 + mid.x * 0.4 : 0.5;
       if (side > 0.6) albedo *= 1.0 - 0.22 * smoothstep(0.55, 0.85, run);
       else if (dot(N, upP) > 0.6) albedo = mix(albedo, vec3(0.22, 0.205, 0.18), 0.16 + 0.16 * big.x);
+      vec2 pv = max(fwidth(vec2(dot(vWorld, t), dot(vWorld, b))), vec2(1e-4)), slope = vec2(0.0);
+      if (emisFlag > 0.015 && camP < 260.0) {
+        // Built of something: bricks, blocks of stone, boards
+        vec2 at = dot(b, upP) < 0.0 ? -uv : uv;
+        bool brick = emisFlag < 0.025, block = emisFlag < 0.035;
+        vec4 k = brick ? laid(at, vec2(0.225, 0.075), 0.010, 0.5, 0.006, pv, slope) : block ? laid(at, vec2(0.78, 0.36), 0.009, 0.5, 0.012, pv, slope) : laid(at, vec2(0.145, 40.0), 0.007, 0.0, 0.008, pv, slope);
+        vec3 one = albedo * (brick ? 0.74 + 0.46 * k.y : block ? 0.88 + 0.22 * k.y : 0.80 + 0.36 * k.y);
+        if (brick) one = mix(one, one * vec3(0.72, 0.68, 0.72), step(0.86, k.w));
+        albedo = mix(brick ? mix(vec3(0.30, 0.28, 0.25), albedo, 0.35) : albedo * 0.50, one, k.x);
+      }
       // Where paint has come off
       float chip = smoothstep(0.80, 0.84, mid.x * 0.6 + tiny.x * 0.25 + big.x * 0.25);
-      albedo = mix(albedo, vec3(0.20, 0.13, 0.09), chip * 0.55 * fine);
-      face = normalize(N - (t * mid.y + b * mid.z) * 0.010 - (t * tiny.y + b * tiny.z) * 0.012 * fine);
+      float tinted = smoothstep(0.10, 0.35, max(baseCol.r, max(baseCol.g, baseCol.b)) - min(baseCol.r, min(baseCol.g, baseCol.b)));
+      albedo = mix(albedo, mix(albedo * 0.80, vec3(0.20, 0.13, 0.09), 0.75 * tinted), chip * 0.55 * fine);
+      face = normalize(N - (t * mid.y + b * mid.z) * 0.010 - (t * tiny.y + b * tiny.z) * 0.012 * fine + (t * slope.x + b * slope.y) * 0.45 * fine);
       pRough = 0.48;
     }
     // Panes: blue and flat in the plain look
@@ -858,7 +936,17 @@ pub const GLASS_GLSL: &str = r#"
 
 /// Goes into `prop_fs` after the light: windows painted on whatever was built of boxes get rooms.
 pub const SHOP_GLSL: &str = r#"
-  bool warmPane = min(baseCol.r, min(baseCol.g, baseCol.b)) > 0.40 && baseCol.r > 0.95, bluePane = baseCol.b > baseCol.r * 1.4 && dot(baseCol, vec3(0.30, 0.59, 0.11)) < 0.45;
+  if (paneOf > 0.5 && camP < 260.0) {
+    vec3 t = normalize(cross(upP, N)), ray = -V, lamp, light = vAmbSky * 0.85 + vSunLit * ndl * 0.22;
+    float kind = floor(paneAt.z / 8.0), wide = paneAt.z - kind * 8.0, tallR = paneOf < 2.5 ? 3.1 : 2.75;
+    vec2 pv = max(fwidth(vec2(dot(vWorld, t), dot(vWorld, upP))), vec2(1e-4));
+    float home = paneOf < 1.5 ? 2.0 : paneOf < 2.5 ? 3.0 : paneOf < 3.5 ? 1.0 : 0.0;
+    vec3 room = roomBehind(vec2(clamp(paneAt.x, 0.001, 0.999) + kind * 7.0, clamp(paneAt.y / tallR, 0.001, 0.999) + floor(wide * 9.0)), vec3(wide, tallR, 4.4), vec3(dot(ray, t), dot(ray, upP), -dot(ray, N)), fract(kind * 0.37 + 0.11), light, night, home, pv, lamp);
+    vec3 R = reflect(-V, N);
+    float F = 0.075 + 0.9 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    col = room * vec3(0.84, 0.88, 0.86) + lamp * 1.15 + aroundTown(R, upP, sunDir, vAmbSky, vSunLit, 0.05, 2.0) * F + vSunLit * gleam(N, V, sunDir, 0.05, 0.09) * sunVis;
+  }
+  bool warmPane = paneOf < 0.5 && min(baseCol.r, min(baseCol.g, baseCol.b)) > 0.40 && baseCol.r > 0.95, bluePane = paneOf < 0.5 && baseCol.b > baseCol.r * 1.4 && dot(baseCol, vec3(0.30, 0.59, 0.11)) < 0.45;
   if (emisFlag > 0.05 && emisFlag < 0.8 && (warmPane || bluePane) && camP < 260.0 && abs(dot(N, upP)) < 0.4) {
     vec3 dp = vWorld + uOriginModMobile.xyz, t = normalize(cross(upP, N)), ray = -V;
     vec2 uv = vec2(dot(dp, t), dot(dp, upP)), pv = max(fwidth(vec2(dot(vWorld, t), dot(vWorld, upP))), vec2(1e-4)), size = vec2(3.4, 3.3);

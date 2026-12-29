@@ -444,19 +444,19 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                 }
                 LotKind::Yokocho => {
                     let Some(k) = Kerb::near(&road_net, bx, bz, 40.0) else { continue };
-                    let yh = [(0.0, 0.0), (-11.0, -9.0), (11.0, -9.0), (-11.0, 9.0), (11.0, 9.0)]
-                        .iter()
-                        .map(|o| ground(dir_of(bx + o.0, bz + o.1)))
-                        .fold(f64::MIN, f64::max);
+                    let (rx, rz) = (fwd_z, -fwd_x);
+                    let floor = crate::alley::Floor::lay(|r, f| ground(dir_of(bx + rx * r + fwd_x * f, bz + rz * r + fwd_z * f)));
+                    let yh = floor.h - 0.26;
+                    road_net.lot_pads.extend(floor.pads(bx, bz, fwd_x, fwd_z));
                     emit_kowloon_yokocho_quarter(
-                        cell_center, cd, r_east, r_north, bx, bz, yh, fwd_x, fwd_z, plan.hub.tier == SettlementTier::Metropolis,
+                        cell_center, cd, r_east, r_north, bx, bz, yh, fwd_x, fwd_z, plan.hub.tier == SettlementTier::Metropolis, (culture as u8, plan.hub.is_neon()), &floor,
                         &mut out.landmark_verts, &mut out.landmark_indices, &mut out.prop_lights,
                     );
-                    let (back_x, back_z) = (bx - fwd_x * 9.5, bz - fwd_z * 9.5);
+                    let mouth = crate::alley::HALF.1 + floor.steps[0].1 - 0.1;
+                    let (back_x, back_z) = (bx + fwd_x * mouth, bz + fwd_z * mouth);
                     let (sx, sz) = k.walk();
                     road_net.add_building_alley(&terrain_cache, cell_center, cd, back_x, back_z, sx, sz, k.h, k.tx, k.tz, k.slope);
                     // The lane between the four blocks stays open
-                    let (rx, rz) = (fwd_z, -fwd_x);
                     for (lx, lz) in [(-8.2f64, 6.4f64), (8.2, 6.4), (-8.2, -6.4), (8.2, -6.4)] {
                         extra_oboxes.push(OrientedBoxCollider {
                             x: (bx + rx * lx + fwd_x * lz) as f32,
@@ -476,7 +476,7 @@ pub fn build_tile_scatter(key: TileKey, mobile: bool) -> (DVec3, TileScatter) {
                     let Some(k) = Kerb::near(&road_net, px, pz, 40.0) else { continue };
                     let mh = ground(dir_of(mx, mz));
                     emit_shopping_mall_at(
-                        cell_center, cd, r_east, r_north, mx, mz, mh, fwd_x, fwd_z,
+                        cell_center, cd, r_east, r_north, mx, mz, mh, fwd_x, fwd_z, (culture as u8, plan.hub.is_neon()),
                         &mut out.landmark_verts, &mut out.landmark_indices, &mut out.prop_lights,
                     );
                     let (sx, sz) = k.lane();

@@ -6887,7 +6887,7 @@ void main() {
 
   vec3 baseCol = vColEmis.rgb;
   float emisFlag = vColEmis.a;
-  vec3 albedo = baseCol;
+/*PANE*/  vec3 albedo = baseCol;
   vec3 emissive = vec3(0.0);
   float specStr = 0.22;
   float specPow = 28.0;
@@ -6924,10 +6924,11 @@ void main() {
   } else if (emisFlag > 12.5) {
     // Ribbed Japanese Akachochin Paper Lantern (`赤提灯`): bamboo ribs + warm incandescent paper core!
     vec3 dpL = vWorld + uOriginModMobile.xyz;
-    float rib = smoothstep(0.12, 0.52, abs(sin(dpL.y * 38.0)));
-    float band = 0.78 + 0.28 * sin(dpL.y * 9.0);
+    float tallL = dot(dpL, uPlanetUpTime.xyz);
+    float rib = smoothstep(0.12, 0.52, abs(sin(tallL * 62.0)));
+    float band = 0.78 + 0.28 * sin(tallL * 9.0);
     // Subtle dark brush-ink kanji stripe down front center of paper lantern
-    float ink = smoothstep(0.88, 0.96, sin(dpL.x * 24.0 + dpL.z * 24.0) * sin(dpL.y * 16.0));
+    float ink = 0.0;
     vec3 paperCol = baseCol * mix(0.32, 1.08, rib) * (1.0 - 0.52 * ink);
     albedo = paperCol;
     // Calibrated rich crimson/amber glow — stays deeply saturated instead of clipping white!
@@ -7023,6 +7024,7 @@ void main() {
   fragColor = vec4(max(col, vec3(0.0)), 1.0);
 }
 "#
+        .replace("/*PANE*/", town_shaders::either(town_shaders::PANE_GLSL, ""))
         .replace("/*PROP*/", town_shaders::either(town_shaders::PROP_GLSL, ""))
         .replace("/*SHINE*/", town_shaders::either("  if (emisFlag < 0.5) { ndl = max(dot(face, sunDir), 0.0); col = albedo * (vSunLit * ndl * sunVis + vAmbSky * vec3(0.96, 0.92, 0.86) * (0.66 + 0.34 * dot(N, upP)) + offTheStreet(N, upP, sunDir, vSunLit)) + vSunLit * gleam(face, V, sunDir, pRough, pShine) * sunVis + pMirror + cityDirect + emissive; }\n/*SHOP*/", ""))
         .replace("/*SHOP*/", town_shaders::SHOP_GLSL)

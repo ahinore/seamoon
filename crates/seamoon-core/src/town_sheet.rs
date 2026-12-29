@@ -315,9 +315,14 @@ impl TownSheet {
                 let (drop, len) = compute_entry_ramp(p.dir_at(l.x, l.z).scale(R_EARTH + base_h), l.rot, spec.half_d, spec.floor_y);
                 ramp = (spec.floor_y, spec.door_half_w + 1.25, drop, len);
             }
+            let quarter = (l.kind == LotKind::Yokocho).then(|| crate::alley::Floor::lay(|r, f| ground(l.x + fwd.1 * r + fwd.0 * f, l.z - fwd.0 * r + fwd.1 * f)));
             // Ground, or the steps to the door
             let foot = |x: f64, z: f64| {
                 let g = ground(x, z);
+                if let Some(q) = &quarter {
+                    let (rx, rz) = (x - l.x, z - l.z);
+                    return q.under(rx * fwd.1 - rz * fwd.0, rx * fwd.0 + rz * fwd.1).unwrap_or(g);
+                }
                 let (rx, rz) = (x - l.x, z - l.z);
                 let (r, f) = (rz * fwd.0 - rx * fwd.1, rx * fwd.0 + rz * fwd.1 - half - 1.15);
                 if walk_in && r.abs() < ramp.1 && f < ramp.3 { g.max(base_h + ramp.0 - (f / ramp.3).max(0.0) * ramp.2) } else { g }
@@ -338,7 +343,7 @@ impl TownSheet {
             let id = t.lots.len() as u32;
             // Up and down with the ground between the pavement and the door
             let first_via = t.vias.len() as u32;
-            let door_h = if walk_in { base_h + ramp.0 } else { ground(dx, dz) + 0.06 };
+            let door_h = if walk_in { base_h + ramp.0 } else { quarter.map_or(ground(dx, dz), |q| q.h - 0.05) + 0.06 };
             let hide = {
                 let at = |r: f64, f: f64| {
                     let (x, z) = out(f);
