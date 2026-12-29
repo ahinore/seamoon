@@ -43,6 +43,9 @@ pub(crate) mod mat {
     pub const ROCK: f32 = 10.0;
     /// Loose soil, dug and tipped: no craters in it.
     pub const SPOIL: f32 = 10.3;
+    /// Foliage: the shader cuts leaves, or needles, out of the sheets.
+    pub const LEAF: f32 = 10.4375;
+    pub const NEEDLE: f32 = 10.46875;
     /// Smooth paint, wood or cloth.
     pub const PAINT: f32 = 11.0;
     /// The same as sheet metal with ridges, and as crinkled foil. Only the shader tells them apart.

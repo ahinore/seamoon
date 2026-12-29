@@ -7302,6 +7302,44 @@ void main() {
     return;
   }
 
+  vec3 albedo = vCol;
+  bool foliage = m == 10 && vMat > 10.4;
+  vec3 leafTone = vec3(1.0);
+  if (foliage) {
+    // Leaves cut out of the sheets: long grains strewn in space, the nearest one is seen
+    bool needle = vMat > 10.455;
+    vec3 q = p / (needle ? 0.15 : 0.21);
+    float px = length(fwidth(q));
+    float fine = 1.0 - smoothstep(0.45, 1.6, px);
+    float best = 9.0, id = 0.5, rib = 0.0;
+    // The leaves lie in the sheet they are cut from
+    vec3 flat0 = cross(dFdx(q), dFdy(q));
+    vec3 g = flat0 / max(length(flat0), 1e-9);
+    if (fine > 0.0) {
+      vec3 base = floor(q - 0.5);
+      for (int i = 0; i < 8; i++) {
+        vec3 c = base + vec3(float(i & 1), float((i >> 1) & 1), float((i >> 2) & 1));
+        float h = h31(c);
+        vec3 d = q - c - 0.5 - 0.42 * (vec3(h31(c + 7.0), h31(c + 13.0), h) - 0.5);
+        float turn = h31(c + 19.0) * 6.2831853;
+        d -= g * dot(d, g) * 0.6;
+        vec3 ax = vec3(cos(turn), needle ? -0.35 : -0.7 * h, sin(turn));
+        ax -= g * dot(ax, g);
+        ax /= max(length(ax), 1e-3);
+        float along = dot(d, ax);
+        // Two arcs that meet in points
+        float across = sqrt(max(dot(d, d) - along * along, 0.0));
+        float e = along * along / 0.42 + across / (needle ? 0.13 : 0.25);
+        if (e < best) { best = e; id = h; rib = across; }
+      }
+    }
+    float lump = soft3(p / 0.85).w;
+    float rim = vCol.r + 0.30 * (soft3(p / 0.31 + 5.0).w - 0.5) + 0.35 * (id - 0.5) * fine;
+    if (rim > 0.84 || mix(0.0, best, fine) + (0.5 - lump) * mix(2.6, 0.9, fine) > mix(0.42, 1.0, fine)) discard;
+    albedo = vec3(0.29 * vCol.g, vCol.gb);
+    leafTone = mix(vec3(0.92), vec3(0.72 + 0.60 * id, 0.70 + 0.56 * id, 0.72 + 0.3 * id), fine) * (0.72 + 0.5 * lump) * (1.0 - 0.22 * fine * smoothstep(0.5, 1.0, best)) * (1.0 + (needle ? 0.0 : 0.28) * fine * (1.0 - smoothstep(0.015, 0.05 + px, rib)));
+  }
+
   float ndl = max(dot(N, sunDir), 0.0);
   float seen = uStruct.z;
   if (city && ndl * seen > 0.0) seen *= sampleSunShadow(vWorld, N, sunDir);
@@ -7310,7 +7348,6 @@ void main() {
   vec3 shine = vec3(uNeon.w * (0.5 - 0.5 * n.y) + 0.004) + uAir.rgb * (0.62 + 0.38 * n.y);
   // Floodlights of the port after dark
   shine += uAir.w * night * vec3(0.30, 0.27, 0.22) * (0.70 + 0.30 * n.y) * smoothstep(210.0, 60.0, length(p.xz));
-  vec3 albedo = vCol;
   vec3 glow = vec3(0.0);
   float gloss = 0.15;
   vec2 uv = (abs(n.y) > 0.7) ? p.xz : ((abs(n.x) > abs(n.z)) ? p.zy : p.xy);
@@ -7631,6 +7668,12 @@ void main() {
     }
     vec3 H = normalize(sunDir + V);
     fragColor = vec4(glow + albedo * (sun * mix(1.44, 0.8, inside) + shine + fill) + vec3(0.06) * pow(max(dot(N, H), 0.0), 40.0) * sun, 1.0);
+    return;
+  }
+  if (foliage) {
+    float through = max(-dot(N, sunDir), 0.0) * 0.35 * uStruct.z;
+    vec3 fill = vec3(0.075, 0.082, 0.090) * (0.6 + 0.4 * n.y) + uNeon.rgb * 0.015;
+    fragColor = vec4(albedo * leafTone * (sun * 1.44 + shine + fill) + albedo * vec3(1.3, 1.1, 0.4) * through, 1.0);
     return;
   }
   if (m == 10) {

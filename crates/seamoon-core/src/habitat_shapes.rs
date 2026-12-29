@@ -85,7 +85,49 @@ fn crown(b: &mut LmBuilder, c: [f64; 3], r: [f64; 3], n: usize, size: f64, col: 
     }
 }
 
-/// Tree `h` tall with a crown of the radius `r`; of fewer but larger leaves where there are `many`.
+/// Sheet seen from both sides, `u` and `v` from its middle to its edges; `n` is the way the foliage bulges there.
+fn spray(b: &mut LmBuilder, c: [f64; 3], u: [f64; 3], v: [f64; 3], n: [f64; 3], col: Rgb, m: f32) {
+    let base = (b.verts.len() / 10) as u32;
+    let n = b.right.scale(n[0]).add(b.up.scale(n[1])).add(b.fwd.scale(n[2])).normalize();
+    // The red carries how far out it is, for the leaves to thin out towards the edge; the shader takes red from the green
+    let mut put = |s: f64, t: f64, rim: f32| {
+        let q: [f64; 3] = std::array::from_fn(|k| c[k] + u[k] * s + v[k] * t);
+        let q = b.pt(q[0], q[1], q[2]);
+        b.verts.extend_from_slice(&[q.x as f32, q.y as f32, q.z as f32, n.x as f32, n.y as f32, n.z as f32, rim, col[1], col[2], m]);
+    };
+    put(0.0, 0.0, 0.0);
+    for k in 0..6 {
+        let (s, t) = (k as f64 / 6.0 * TAU).sin_cos();
+        put(s * 1.12, t * 1.12, 1.0);
+    }
+    for k in 0..6 {
+        let (p, q) = (base + 1 + k, base + 1 + (k + 1) % 6);
+        b.indices.extend_from_slice(&[base, p, q, base, q, p]);
+    }
+}
+
+/// Crown of `n` sheets out of which the leaves are cut, over a ball of the radii `r`.
+fn sprays(b: &mut LmBuilder, c: [f64; 3], r: [f64; 3], n: usize, size: f64, col: Rgb, salt: usize) {
+    for i in 0..n {
+        let y = 1.0 - 2.0 * (i as f64 + 0.5) / n as f64;
+        let a = i as f64 * 2.399963 + luck(i, salt);
+        let (s, cs) = a.sin_cos();
+        let q = (1.0 - y * y).sqrt();
+        let o = [q * cs, y, q * s];
+        let k = 0.50 + 0.30 * luck(i, salt + 1);
+        let p: [f64; 3] = std::array::from_fn(|j| c[j] + o[j] * r[j] * k);
+        // Lies across the way out, tilted a good deal
+        let (side, rise) = ([-s, 0.0, cs], [-o[1] * cs, q, -o[1] * s]);
+        let (t, w) = (luck(i, salt + 2) * TAU, 0.9 * (luck(i, salt + 6) - 0.5) * 2.0);
+        let l = size * (0.8 + 0.4 * luck(i, salt + 3));
+        let u = [0, 1, 2].map(|j| (side[j] * t.cos() + rise[j] * t.sin()) * l);
+        let v = [0, 1, 2].map(|j| ((rise[j] * t.cos() - side[j] * t.sin()) * w.cos() + o[j] * w.sin()) * l);
+        let tone = (0.66 + 0.42 * (o[1] * 0.5 + 0.5) + 0.16 * (luck(i, salt + 4) - 0.5)) as f32;
+        spray(b, p, u, v, [o[0], o[1] + 0.25, o[2]], col.map(|c| c * tone), mat::LEAF);
+    }
+}
+
+/// Tree `h` tall with a crown of the radius `r`; its leaves are cut out by the shader where there are `many`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fir: bool, many: bool, col: Rgb, m: f32) {
     let salt = ((x * 13.7).abs() + (z * 7.3).abs() * 31.0 + h * 101.0) as usize;
@@ -94,7 +136,27 @@ pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fi
     if fir {
         b.add_frustum(x, z, y, y + h * 0.92, w, 0.02, 7, bark, m, false);
         // Whorls of boughs, each bough a row of sprays
-        let rows = if many { 6 } else { 9 };
+        if many {
+            for k in 0..9 {
+                let t = k as f64 / 9.0;
+                let (yy, rr) = (y + h * (0.15 + 0.82 * t), r * (1.0 - t).powf(0.85) * 0.92 + 0.10 * r);
+                let n = 7 - k / 3;
+                for i in 0..n {
+                    let a = (i as f64 + 0.7 * luck(i, salt + k)) / n as f64 * TAU + k as f64;
+                    let (s, c) = a.sin_cos();
+                    let l = rr * (0.86 + 0.28 * luck(i, salt + 20 + k));
+                    let tone = 0.70 + 0.35 * luck(i, salt + 40 + k) as f32;
+                    // A bough sags outwards; a second sheet hangs under it
+                    let (mid, u) = ([x + c * l * 0.5, yy - 0.16 * l, z + s * l * 0.5], [c * l * 0.5, -0.17 * l, s * l * 0.5]);
+                    let e = 0.40 * l;
+                    let v = [-s * e, 0.10 * e, c * e];
+                    spray(b, mid, u, v, [c * 0.7, 0.75, s * 0.7], col.map(|v| v * tone), mat::NEEDLE);
+                    spray(b, [mid[0], mid[1] - 0.10 * l, mid[2]], u, [-s * e * 0.3, 0.16 * l, c * e * 0.3], [c * 0.8, 0.3, s * 0.8], col.map(|v| v * tone * 0.8), mat::NEEDLE);
+                }
+            }
+            return;
+        }
+        let rows = 9;
         for k in 0..rows {
             let t = k as f64 / rows as f64;
             let (yy, rr) = (y + h * (0.16 + 0.80 * t), r * (1.0 - t).powf(0.85) + 0.12 * r);
@@ -102,12 +164,11 @@ pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fi
             for i in 0..n {
                 let a = (i as f64 + luck(i, salt + k)) / n as f64 * TAU + k as f64;
                 let (s, c) = a.sin_cos();
-                for j in if many { 1..2 } else { 0..2 } {
-                    let (j, wide) = if many { (0, 1.5) } else { (j, 1.0) };
-                    let (u, l) = (0.10 + 0.42 * j as f64, rr * if many { 0.9 } else { 0.62 });
+                for j in 0..2 {
+                    let (u, l) = (0.10 + 0.42 * j as f64, rr * 0.62);
                     let p = [x + c * rr * u, yy - 0.10 * rr * u, z + s * rr * u];
                     let tone = 0.62 + 0.5 * luck(i + j * 16, salt + 40 + k) as f32 * 0.6 + 0.16 * j as f32;
-                    leaf(b, p, [c * l, -0.30 * l, s * l], [-s * l * 0.38 * wide, 0.02, c * l * 0.38 * wide], [c * 0.6, 0.8, s * 0.6], col.map(|v| v * tone), m);
+                    leaf(b, p, [c * l, -0.30 * l, s * l], [-s * l * 0.38, 0.02, c * l * 0.38], [c * 0.6, 0.8, s * 0.6], col.map(|v| v * tone), m);
                 }
             }
         }
@@ -117,16 +178,23 @@ pub(crate) fn tree(b: &mut LmBuilder, x: f64, y: f64, z: f64, h: f64, r: f64, fi
     b.add_frustum(x, z, y, y + h * 0.05, w * 1.5, w, 8, bark, m, false);
     b.add_frustum(x, z, y + h * 0.05, fork, w, w * 0.8, 8, bark, m, false);
     let n = if many { 3 } else { 4 };
-    let (leaves, size) = if many { (13, 1.75) } else { (46, 1.0) };
     for i in 0..n {
         let a = (i as f64 + 0.5 * luck(i, salt)) / n as f64 * TAU;
         let (s, c) = a.sin_cos();
         let top = [x + c * r * 0.52, y + h * (0.60 + 0.10 * luck(i, salt + 9)), z + s * r * 0.52];
         tube(b, [x, fork - 0.1, z], top, w * 0.42, if many { 3 } else { 5 }, bark, m);
-        crown(b, top, [r * 0.60, h * 0.18, r * 0.60], leaves, r * 0.30 * size, col, m, salt + 10 * i);
+        if many {
+            sprays(b, top, [r * 0.64, h * 0.19, r * 0.64], 11, r * 0.36, col, salt + 10 * i);
+        } else {
+            crown(b, top, [r * 0.60, h * 0.18, r * 0.60], 46, r * 0.30, col, m, salt + 10 * i);
+        }
     }
     tube(b, [x, fork - 0.1, z], [x, y + h * 0.74, z], w * 0.5, 5, bark, m);
-    crown(b, [x, y + h * 0.78, z], [r * 0.66, h * 0.22, r * 0.66], leaves * 3 / 2, r * 0.32 * size, col.map(|v| v * 1.08), m, salt + 77);
+    if many {
+        sprays(b, [x, y + h * 0.77, z], [r * 0.70, h * 0.23, r * 0.70], 16, r * 0.38, col.map(|v| v * 1.08), salt + 77);
+        return;
+    }
+    crown(b, [x, y + h * 0.78, z], [r * 0.66, h * 0.22, r * 0.66], 69, r * 0.32, col.map(|v| v * 1.08), m, salt + 77);
 }
 
 /// Bed with a kerb of stone, soil and low plants between `x` and `z`, `h` high.
