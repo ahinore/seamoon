@@ -13,6 +13,8 @@ use crate::interior::Facility;
 use crate::habitat::{trade, Plot, Pose, SHELL_H};
 use crate::landmarks::LmBuilder;
 use crate::math::DVec3;
+use crate::monuments::lathe;
+use crate::moon_shapes::NONE;
 use crate::noise::fbm3;
 use crate::signs::{Place, Sign};
 use crate::structures::{mat, tower, Form, Rng, Structure, StructureGeo, StructureKind, BAY_H, BAY_HALF_W};
@@ -170,11 +172,65 @@ fn loft(b: &mut LmBuilder, s: &[[f64; 5]], n: usize, look: impl Fn(usize, usize)
     }
 }
 
+/// Buoy of the fairway, 14 m tall: float with a rubber belt, cage with its lantern, reflector, and the mark of its side
+/// on top. A cone to starboard, a can to port.
+fn buoy(b: &mut LmBuilder, x: f64, z: f64, cone: bool, paint: Rgb, light: Rgb) {
+    let c = (x, z);
+    let dark = [0.05, 0.05, 0.06];
+    lathe(b, c, &[(-6.2, 0.02), (-6.1, 0.7), (-3.6, 1.2), (-2.6, 2.6), (-1.7, 3.5), (-1.5, 3.55)], 18, NONE, SLATE, mat::PAINT);
+    lathe(b, c, &[(-1.5, 3.55), (-1.4, 3.85), (-0.7, 3.85), (-0.6, 3.55)], 18, NONE, dark, mat::PAINT);
+    lathe(b, c, &[(-0.6, 3.55), (0.2, 3.5), (0.7, 3.1), (0.8, 2.6), (0.8, 0.02)], 18, NONE, paint, mat::PAINT);
+    for k in 0..4 {
+        let (s, co) = ((k as f64 + 0.5) * TAU / 4.0).sin_cos();
+        let (sn, cn) = ((k as f64 + 1.5) * TAU / 4.0).sin_cos();
+        let at = |s: f64, c: f64, y: f64| { let q = lerp(2.3, 1.15, (y - 0.8) / 5.2); [x + s * q, y, z + c * q] };
+        b.add_strut(at(s, co, 0.8), at(s, co, 6.0), 0.13, paint, mat::PAINT);
+        for (y0, y1) in [(1.2, 3.4), (3.4, 5.8)] {
+            b.add_strut(at(s, co, y0), at(sn, cn, y1), 0.055, paint, mat::PAINT);
+            b.add_strut(at(s, co, y1), at(sn, cn, y1), 0.07, paint, mat::PAINT);
+        }
+        // Lifting eyes, and solar panels leaning on the cage
+        let (se, ce) = (k as f64 * TAU / 4.0).sin_cos();
+        b.add_strut([x + se * 2.9, 0.8, z + ce * 2.9], [x + se * 2.9, 1.3, z + ce * 2.9], 0.14, SLATE, mat::PAINT);
+        let p = |u: f64, q: f64, y: f64| [x + se * q + ce * u, y, z + ce * q - se * u];
+        face(b, [p(-0.75, 1.95, 1.7), p(0.75, 1.95, 1.7), p(0.62, 1.42, 3.2), p(-0.62, 1.42, 3.2)], [x, 2.4, z], [0.05, 0.08, 0.20], mat::SOLAR, true);
+    }
+    lathe(b, c, &[(5.95, 0.02), (5.95, 1.5), (6.15, 1.5), (6.15, 0.75)], 12, NONE, SLATE, mat::PAINT);
+    lathe(b, c, &[(6.15, 0.72), (6.45, 0.95), (7.65, 0.95), (7.95, 0.72)], 12, NONE, light, mat::GLOW);
+    for y in [6.75, 7.3] { lathe(b, c, &[(y - 0.05, 0.97), (y - 0.05, 1.05), (y + 0.05, 1.05), (y + 0.05, 0.97)], 12, NONE, SLATE, mat::PAINT); }
+    lathe(b, c, &[(7.95, 0.95), (8.1, 1.05), (8.45, 0.35), (8.5, 0.09), (9.4, 0.09)], 12, NONE, paint, mat::PAINT);
+    if cone {
+        lathe(b, c, &[(9.4, 0.02), (9.4, 0.85), (11.0, 0.03)], 12, NONE, paint, mat::PAINT);
+    } else {
+        lathe(b, c, &[(9.4, 0.02), (9.4, 0.7), (10.7, 0.7), (10.7, 0.02)], 12, NONE, paint, mat::PAINT);
+    }
+}
+
 fn lamp(b: &mut LmBuilder, p: P, r: f64, col: Rgb) {
+    if r >= 0.6 && !crate::habitat_shapes::plain() {
+        // Drum of glass between two caps
+        let (n, y) = (if r > 2.0 { 16 } else { 10 }, p[1]);
+        lathe(b, (p[0], p[2]), &[(y - r * 0.95, r * 0.55), (y - r * 0.6, r * 0.92), (y + r * 0.6, r * 0.92), (y + r * 0.95, r * 0.55)], n, NONE, col, mat::GLOW);
+        lathe(b, (p[0], p[2]), &[(y - r * 1.25, 0.02), (y - r * 1.2, r * 0.45), (y - r * 0.9, r * 0.66)], n, NONE, SLATE, mat::PAINT);
+        lathe(b, (p[0], p[2]), &[(y + r * 0.82, r * 0.80), (y + r * 0.95, r * 0.86), (y + r * 1.25, r * 0.3), (y + r * 1.45, 0.02)], n, NONE, SLATE, mat::PAINT);
+        return;
+    }
     b.add_box(p[0] - r, p[0] + r, p[1] - r, p[1] + r, p[2] - r, p[2] + r, col, mat::GLOW);
 }
 
+/// Lamp post on the quay, `h` tall.
+fn post(b: &mut LmBuilder, x: f64, z: f64, h: f64) {
+    let k = h / 5.0;
+    lathe(b, (x, z), &[(0.0, 0.26 * k), (0.12 * k, 0.25 * k), (0.2 * k, 0.15 * k), (0.8 * k, 0.11 * k), (0.86 * k, 0.07 * k), (h - 0.1, 0.05 * k), (h, 0.2 * k)], 12, NONE, SLATE, mat::PAINT);
+    lathe(b, (x, z), &[(h, 0.15 * k), (h + 0.5 * k, 0.24 * k)], 12, NONE, WARM, mat::GLOW);
+    lathe(b, (x, z), &[(h + 0.5 * k, 0.24 * k), (h + 0.52 * k, 0.31 * k), (h + 0.66 * k, 0.12 * k), (h + 0.78 * k, 0.02)], 12, NONE, SLATE, mat::PAINT);
+}
+
 fn beacon(b: &mut LmBuilder, p: P, r: f64) {
+    if !crate::habitat_shapes::plain() {
+        let y = p[1];
+        return lathe(b, (p[0], p[2]), &[(y - r, r * 0.8), (y - r * 0.2, r), (y + r * 0.5, r * 0.8), (y + r, 0.02)], 12, NONE, RED, mat::BEACON);
+    }
     b.add_box(p[0] - r, p[0] + r, p[1] - r, p[1] + r, p[2] - r, p[2] + r, RED, mat::BEACON);
 }
 
@@ -300,7 +356,8 @@ impl Structure {
             // Roof: ribs, panes and lanterns
             let bays = (2.0 * l / 20.0).round() as i32;
             let step = 2.0 * l / bays as f64;
-            const N: usize = 12;
+            let fine = if crate::habitat_shapes::plain() { 1usize } else { 2 };
+            let n = 12 * fine;
             let lantern = self.neon;
             for i in 0..=bays {
                 let z = -l + step * i as f64;
@@ -309,8 +366,9 @@ impl Structure {
                 for s in [-1.0, 1.0] {
                     b.add_box(s * (w - 0.6) - hw, s * (w - 0.6) + hw, 0.0, SPRING, z - hw, z + hw, trim, mat::PAINT);
                 }
-                for k in 0..N {
-                    let (p, q) = (arch(k as f64 / N as f64), arch((k + 1) as f64 / N as f64));
+                for k in 0..n {
+                    let (p, q) = (arch(k as f64 / n as f64), arch((k + 1) as f64 / n as f64));
+                    let k = k / fine;
                     b.add_strut([p.0, p.1, z], [q.0, q.1, z], hw, if big { trim } else { CREAM }, mat::PAINT);
                     if i < bays {
                         // Clear glass, with a few coloured panes near the walls
@@ -324,13 +382,13 @@ impl Structure {
                         let y = top - 12.0 - 3.0 * r.at(40 + i, x as i32);
                         b.add_strut([x, y, z], [x, top, z], 0.08, SLATE, mat::PAINT);
                         for (y0, y1, r0, r1, c) in [(-2.4, -1.4, 0.9, 1.7, lantern), (-1.4, 0.8, 1.7, 1.7, lantern), (0.8, 1.6, 1.7, 0.7, lantern), (1.6, 2.0, 0.8, 0.8, trim)] {
-                            b.add_frustum(x, z, y + y0, y + y1, r0, r1, 6, c, if c == trim { mat::PAINT } else { mat::GLOW }, false);
+                            b.add_frustum(x, z, y + y0, y + y1, r0, r1, if crate::habitat_shapes::plain() { 6 } else { 14 }, c, if c == trim { mat::PAINT } else { mat::GLOW }, false);
                         }
                     }
                 }
             }
             for k in [3, 6, 9] {
-                let p = arch(k as f64 / N as f64);
+                let p = arch(k as f64 / 12.0);
                 b.add_strut([p.0, p.1, -l], [p.0, p.1, l], 0.7, trim, mat::PAINT);
             }
 
@@ -403,14 +461,23 @@ impl Structure {
                 for x in [-1.0f64, 1.0] {
                     let c = if x * s < 0.0 { RED } else { GREEN };
                     let (cx, cz) = (x * (w + 7.0), z - s * 4.0);
-                    b.add_frustum(cx, cz, -7.0, 9.0, 4.2, 3.4, 8, CREAM, mat::PAINT, false);
-                    b.add_frustum(cx, cz, 9.0, 18.0, 3.4, 2.8, 8, if c == RED { VERMILION } else { COPPER }, mat::PAINT, false);
-                    b.add_frustum(cx, cz, 18.0, 27.0, 2.8, 2.4, 8, CREAM, mat::PAINT, true);
-                    b.add_frustum(cx, cz, 27.0, 31.0, 1.9, 1.9, 8, c, mat::GLOW, false);
-                    b.add_frustum(cx, cz, 31.0, 34.0, 2.9, 0.1, 8, SLATE, mat::PAINT, false);
+                    let sides = if crate::habitat_shapes::plain() { 8 } else { 24 };
+                    b.add_frustum(cx, cz, -7.0, 9.0, 4.2, 3.4, sides, CREAM, mat::PAINT, false);
+                    b.add_frustum(cx, cz, 9.0, 18.0, 3.4, 2.8, sides, if c == RED { VERMILION } else { COPPER }, mat::PAINT, false);
+                    b.add_frustum(cx, cz, 18.0, 27.0, 2.8, 2.4, sides, CREAM, mat::PAINT, true);
+                    b.add_frustum(cx, cz, 27.0, 31.0, 1.9, 1.9, sides, c, mat::GLOW, false);
+                    b.add_frustum(cx, cz, 31.0, 34.0, 2.9, 0.1, sides, SLATE, mat::PAINT, false);
                     // Buoys on the way in
                     for k in 1..=5 {
                         let zb = s * (end + 20.0 + 105.0 * k as f64);
+                        if !crate::habitat_shapes::plain() {
+                            // Not on the island itself
+                            if self.form == Form::Isle && zb.abs() < 540.0 {
+                                continue;
+                            }
+                            buoy(&mut b, x * 58.0, zb, c == RED, if c == RED { VERMILION } else { COPPER }, c);
+                            continue;
+                        }
                         b.add_frustum(x * 58.0, zb, -5.0, -1.0, 0.8, 3.6, 8, SLATE, mat::PAINT, true);
                         b.add_frustum(x * 58.0, zb, -1.0, 6.0, 2.4, 0.9, 8, if c == RED { VERMILION } else { COPPER }, mat::PAINT, true);
                         lamp(&mut b, [x * 58.0, 7.2, zb], 1.1, c);
@@ -422,11 +489,19 @@ impl Structure {
                     let z = s * (end - 4.0 - 20.0 * k as f64);
                     for x in [-w + 1.5, w - 1.5] {
                         b.add_strut([x, -20.0 - 8.0 * r.at(60 + k, x as i32), z], [x, -7.0, z], 1.1, WOOD, mat::PAINT);
-                        if !terminal {
+                        let old = crate::habitat_shapes::plain();
+                        if !terminal && !old {
+                            post(&mut b, x, z, 5.0);
+                        } else if !terminal {
                             b.add_box(x - 0.15, x + 0.15, 0.0, 5.0, z - 0.15, z + 0.15, SLATE, mat::PAINT);
                             lamp(&mut b, [x, 5.4, z], 0.5, WARM);
                         }
-                        b.add_box(x * 0.93 - 0.5, x * 0.93 + 0.5, 0.0, 1.0, z + 8.0, z + 9.0, SLATE, mat::PAINT);
+                        if old {
+                            b.add_box(x * 0.93 - 0.5, x * 0.93 + 0.5, 0.0, 1.0, z + 8.0, z + 9.0, SLATE, mat::PAINT);
+                        } else {
+                            // Bollard
+                            lathe(&mut b, (x * 0.93, z + 8.5), &[(0.0, 0.46), (0.07, 0.45), (0.1, 0.24), (0.55, 0.21), (0.68, 0.38), (0.82, 0.38), (0.9, 0.24), (0.92, 0.02)], 16, NONE, SLATE, mat::PAINT);
+                        }
                     }
                 }
                 if terminal {
@@ -438,8 +513,12 @@ impl Structure {
                         for k in 0..4 {
                             let z = lerp(z0, z1, (k as f64 + 0.1) / 3.2);
                             for x in [x * 74.0, x * 166.0] {
-                                b.add_box(x - 0.2, x + 0.2, 0.0, 9.0, z - 0.2, z + 0.2, SLATE, mat::PAINT);
-                                lamp(&mut b, [x, 9.6, z], 0.8, WARM);
+                                if crate::habitat_shapes::plain() {
+                                    b.add_box(x - 0.2, x + 0.2, 0.0, 9.0, z - 0.2, z + 0.2, SLATE, mat::PAINT);
+                                    lamp(&mut b, [x, 9.6, z], 0.8, WARM);
+                                } else {
+                                    post(&mut b, x, z, 9.0);
+                                }
                             }
                             b.add_strut([x * 164.0, -34.0, z], [x * 164.0, -7.0, z], 1.6, WOOD, mat::PAINT);
                         }
@@ -617,15 +696,56 @@ impl Structure {
     /// A round piece of land with houses and trees around `c`; `keep` says where nothing may stand.
     fn hamlet(&self, b: &mut LmBuilder, r: Rng, c: P, rad: f64, n: i32, k: f64, keep: impl Fn(f64, f64) -> bool) -> Vec<[f64; 5]> {
         let mut built = Vec::new();
-        for i in 0..n * 3 {
+        let old = crate::habitat_shapes::plain();
+        // Lanes both ways, the houses along them
+        let (pitch, lane) = (44.0 * k, 2.1 * k);
+        let near_lane = |u: f64| (u / pitch).round() * pitch;
+        if !old {
+            let m = (rad / pitch) as i32;
+            for i in -m..=m {
+                let u = i as f64 * pitch;
+                let cells = (2.0 * rad / (11.0 * k)) as i32;
+                for (along_z, y) in [(true, 0.12), (false, 0.17)] {
+                    for j in 0..cells {
+                        let (v0, v1) = (-rad + 11.0 * k * j as f64, -rad + 11.0 * k * (j + 1) as f64);
+                        let far = u.hypot(v0.abs().max(v1.abs())) > rad * 0.955;
+                        let at = |u: f64, v: f64| if along_z { (c[0] + u, c[2] + v) } else { (c[0] + v, c[2] + u) };
+                        if far || [v0, v1].iter().any(|v| { let p = at(u, *v); keep(p.0, p.1) }) {
+                            continue;
+                        }
+                        let q = [at(u - lane, v0), at(u + lane, v0), at(u + lane, v1), at(u - lane, v1)].map(|p| [p.0, c[1] + y, p.1]);
+                        face(b, q, [c[0], c[1] - 1e4, c[2]], [0.36, 0.33, 0.29], mat::PAINT, false);
+                        if along_z && j % 4 == 1 {
+                            let p = at(u + lane + 0.8 * k, v0);
+                            b.add_box(p.0 - 0.12 * k, p.0 + 0.12 * k, c[1], c[1] + 4.2 * k, p.1 - 0.12 * k, p.1 + 0.12 * k, SLATE, mat::PAINT);
+                            lamp(b, [p.0, c[1] + 4.6 * k, p.1], 0.42 * k, WARM);
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n * if old { 3 } else { 5 } {
             let q = |j: i32| r.at(900 + i, j);
             let (a, d) = (q(0) * TAU, rad * (0.10 + 0.86 * q(1).sqrt()));
             let (x, z) = (c[0] + d * a.sin(), c[2] + d * a.cos());
             let (hx, hz) = ((3.6 + 3.0 * q(2)) * k, (3.6 + 4.0 * q(3)) * k);
+            let home = if old { i % 3 == 0 } else { i % 5 < 3 };
+            let (x, z) = if old {
+                (x, z)
+            } else if home {
+                let (ux, uz) = (x - c[0], z - c[2]);
+                let row = near_lane(ux);
+                if (uz - near_lane(uz)).abs() < lane + hz + 1.0 * k { continue }
+                (c[0] + row + (lane + 1.6 * k + hx) * if ux < row { -1.0 } else { 1.0 }, z)
+            } else {
+                if [x - c[0], z - c[2]].iter().any(|u| (u - near_lane(*u)).abs() < lane + 1.8 * k) { continue }
+                (x, z)
+            };
+            if (x - c[0]).hypot(z - c[2]) + hx.max(hz) > rad { continue }
             if keep(x, z) || built.iter().any(|b: &[f64; 5]| (b[0] - x).abs() < b[2] + hx + 1.5 * k && (b[1] - z).abs() < b[3] + hz + 1.5 * k) {
                 continue;
             }
-            if i % 3 == 0 {
+            if home {
                 let h = k * (5.0 + 7.0 * q(4) + 26.0 * q(9).powi(6));
                 let tiles = [VERMILION, SLATE, COPPER, [0.44, 0.22, 0.14]][(q(5) * 4.0) as usize % 4];
                 cottage(b, x, c[1], z, hx, hz, h, q(6) < 0.5, FRONTS[(q(7) * 7.0) as usize % 7], tiles, mat::FACADE);
@@ -701,8 +821,14 @@ impl Structure {
             if (0..=11).any(|k| p(k)[0].abs() < 110.0) {
                 continue;
             }
+            let line: Vec<P> = (0..=11).map(p).collect();
+            if !crate::habitat_shapes::plain() {
+                vine(&mut b, &line, |k| 2.7 - 0.19 * k as f64, 12, |_| CREAM, mat::PAINT);
+            }
             for k in 0..11 {
-                b.add_strut(p(k), p(k + 1), 2.6 - 0.17 * k as f64, CREAM, mat::PAINT);
+                if crate::habitat_shapes::plain() {
+                    b.add_strut(p(k), p(k + 1), 2.6 - 0.17 * k as f64, CREAM, mat::PAINT);
+                }
                 if k % 2 == 1 {
                     lamp(&mut b, p(k + 1), 4.2 - 0.2 * k as f64, if k % 4 == 1 { self.neon } else { glass });
                 }
@@ -1044,22 +1170,32 @@ impl Structure {
         {
             let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
             const N: usize = 48;
+            let fine = if crate::habitat_shapes::plain() { 1usize } else { 4 };
             let seed = self.seed;
             let at = |i: usize, k: usize| {
-                let a = (i % N) as f64 * TAU / N as f64;
+                let a = (i % (N * fine)) as f64 * TAU / (N * fine) as f64;
                 let (s, c) = a.sin_cos();
                 // Beach, then the cliffs below
-                let t = k as f64 / 9.0;
-                if k == 9 {
+                let t = k as f64 / (9 * fine) as f64;
+                if k == 9 * fine {
                     return [rad * 0.05, GROUND - 400.0, rad * 0.03];
                 }
-                let n = fbm3(s * 1.7, t * 2.6, c * 1.7, seed, 4);
+                let mut n = fbm3(s * 1.7, t * 2.6, c * 1.7, seed, 4);
+                if fine > 1 && k > 0 {
+                    // Buttresses with gullies between them, and ledges where the harder beds stick out
+                    let rib = 1.0 - 2.2 * fbm3(s * 5.0, t * 1.1, c * 5.0, seed + 7, 3).abs();
+                    let beds = t * 17.0 + 1.2 * fbm3(s * 3.0, t * 3.0, c * 3.0, seed + 9, 2);
+                    let step = beds - beds.floor();
+                    n += (0.16 * rib + 0.10 * (step * (1.0 - step) * 4.0 - 0.5) + 0.12 * fbm3(s * 14.0, t * 12.0, c * 14.0, seed + 11, 3)) * (t * 12.0).min(1.0);
+                    // The land does not hang over at the top
+                    n = n.min(0.10 + 0.9 * t) * (t * 7.0).min(1.0);
+                }
                 let q = rad * if k == 0 { 1.0 } else { (1.03 - t.powf(0.72)).max(0.0) * (1.0 + 0.55 * n) };
                 [q * s, GROUND - (330.0 + 90.0 * r.at(80, 1)) * t * (1.0 + 0.3 * n), q * c]
             };
-            for i in 0..N {
-                for k in 0..9 {
-                    let tone = 0.85 + 0.3 * r.at(300 + k as i32, i as i32) as f32;
+            for i in 0..N * fine {
+                for k in 0..9 * fine {
+                    let tone = if fine > 1 { 0.86 + 0.28 * ((k as f64 * 0.9 + 2.0 * fbm3(i as f64 * 0.06, k as f64 * 0.1, 0.0, seed, 2)).sin() * 0.5 + 0.5) as f32 } else { 0.85 + 0.3 * r.at(300 + k as i32, i as i32) as f32 };
                     let col = if k == 0 { [0.34, 0.28, 0.20] } else { [0.30, 0.26, 0.23] };
                     face(&mut b, [at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1)], [0.0, GROUND - 60.0, 0.0], col.map(|c| c * tone), mat::ROCK, false);
                 }
@@ -1080,21 +1216,25 @@ impl Structure {
             }
             built.extend(self.hamlet(&mut b, r, [0.0, GROUND, 0.0], rad * 0.92, 120, 1.5, |x, z| x.abs() < 82.0 || ponds.iter().any(|p| (x - p.0).hypot(z - p.1) < p.2)));
             // The cage: open where the ships come in
-            const M: usize = 24;
+            let more = if crate::habitat_shapes::plain() { 1 } else { 2 };
+            let m = 24 * more;
             let dome = |i: usize, k: usize| {
-                let (a, e) = (i as f64 * TAU / M as f64, k as f64 / 10.0 * PI * 0.5);
+                let (a, e) = (i as f64 * TAU / m as f64, k as f64 / (10 * more) as f64 * PI * 0.5);
                 [rad * 1.02 * e.cos() * a.sin(), GROUND + 340.0 * e.sin(), rad * 1.02 * e.cos() * a.cos()]
             };
-            for i in 0..M {
-                for k in 0..10 {
+            for i in 0..m {
+                for k in 0..10 * more {
                     let q = [dome(i, k), dome(i + 1, k), dome(i + 1, k + 1), dome(i, k + 1)];
                     if q.iter().any(|&p| in_fairway(p)) || (q[0][0] * q[1][0] < 0.0 && q[0][1] < 105.0) {
                         continue;
                     }
                     face(&mut b, q, [0.0, GROUND, 0.0], [0.60, 0.82, 0.90], mat::GLASS_PLAIN, true);
-                    b.add_strut(q[0], q[3], if i % 4 == 2 { 2.6 } else { 1.2 }, if i % 4 == 2 { trim } else { CREAM }, mat::PAINT);
-                    if k % 3 == 0 {
-                        b.add_strut(q[0], q[1], 1.4, CREAM, mat::PAINT);
+                    if i % more == 0 {
+                        let big = i / more % 4 == 2;
+                        b.add_strut(q[0], q[3], if big { 2.4 } else { 0.9 }, if big { trim } else { CREAM }, mat::PAINT);
+                    }
+                    if k % (3 * more) == 0 {
+                        b.add_strut(q[0], q[1], if more > 1 { 0.9 } else { 1.4 }, CREAM, mat::PAINT);
                     }
                 }
             }
@@ -1102,7 +1242,7 @@ impl Structure {
             beacon(&mut b, [0.0, GROUND + 366.0, 0.0], 3.0);
             // Lamps hanging from the cliffs
             for i in 0..26 {
-                let p = at((r.at(330, i) * N as f64) as usize, 1 + (r.at(331, i) * 7.0) as usize);
+                let p = at((r.at(330, i) * N as f64) as usize * fine, (1 + (r.at(331, i) * 7.0) as usize) * fine);
                 let long = 14.0 + 40.0 * r.at(332, i);
                 b.add_strut([p[0], p[1] - long, p[2]], p, 0.5, SLATE, mat::PAINT);
                 lamp(&mut b, [p[0], p[1] - long - 2.0, p[2]], 3.0, if i % 3 == 0 { self.neon } else { WARM });
@@ -1168,7 +1308,8 @@ impl Structure {
             turned(&mut b, [x, 0.0, 0.0], &[(4.0, -150.0), (40.0, -96.0), (150.0, -46.0), (q, -14.0), (q + 6.0, 4.0)], 28, false, |k, _| Some(if k == 3 { (trim, mat::PAINT) } else { (hull, mat::HULL) }));
             turned(&mut b, [x, 0.0, 0.0], &[(q + 6.0, 0.0), (q * 0.9, 0.0), (0.0, 0.0)], 28, false, |k, _| Some((if k == 0 { SAND } else { [0.10, 0.27, 0.09] }, mat::ROCK)));
             self.hamlet(&mut b, Rng(self.seed + 50 + s as i32), [x, 0.0, 0.0], q * 0.9, 70, 1.6, |_, _| false);
-            let dome: Vec<_> = (0..=7).map(|i| { let a = i as f64 / 7.0 * PI * 0.5; (q * a.cos(), 170.0 * a.sin()) }).collect();
+            let bends = if crate::habitat_shapes::plain() { 7 } else { 16 };
+            let dome: Vec<_> = (0..=bends).map(|i| { let a = i as f64 / bends as f64 * PI * 0.5; (q * a.cos(), 170.0 * a.sin()) }).collect();
             turned(&mut b, [x, 0.0, 0.0], &dome, 28, true, |_, _| Some(([0.60, 0.82, 0.90], mat::GLASS_PLAIN)));
             for i in 0..14 {
                 let a = i as f64 * TAU / 14.0;

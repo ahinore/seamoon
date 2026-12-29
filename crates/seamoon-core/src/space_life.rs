@@ -466,7 +466,9 @@ impl SpaceLife {
                 let q = &v.berths[b];
                 path.push(Pt { open: v.nodes[to as usize].open, ..pt(q.at([0.0, 0.0, -RAMP.0])) });
                 path.push(pt(q.at([0.0, RAMP.2, -RAMP.1])));
-                path.push(pt(q.at([0.0, RAMP.2 + 0.1, -0.4])));
+                // Up in the lobby through one of the doors to the cabin
+                path.push(pt(q.at([0.0, RAMP.2, -0.95])));
+                path.push(pt(q.at([if k % 2 == 0 { 1.5 } else { -1.5 }, RAMP.2, -0.95])));
             }
             _ => {}
         }
@@ -825,7 +827,7 @@ impl SpaceLife {
                     let open = v.nodes[q.node as usize].open;
                     let pt = |p: P3| Pt { p, wide: false, open, jump: false };
                     let me = &mut self.people[k];
-                    let mut path = vec![pt(q.at([0.0, RAMP.2 + 0.1, -0.4])), pt(q.at([0.0, RAMP.2, -RAMP.1])), pt(q.at([0.0, 0.0, -RAMP.0]))];
+                    let mut path = vec![pt(q.at([if i % 2 == 0 { 1.5 } else { -1.5 }, RAMP.2, -0.95])), pt(q.at([0.0, RAMP.2, -0.95])), pt(q.at([0.0, RAMP.2, -RAMP.1])), pt(q.at([0.0, 0.0, -RAMP.0]))];
                     path.append(&mut me.path);
                     (me.p, me.path, me.i, me.wait, me.aside, me.staff) = (path[0].p, path, 0, 0.3 + 1.7 * i as f64, (0.0, 0.0), false);
                     me.dir = q.at([0.0, 0.0, -1.0]).iter().zip(q.p).step_by(2).map(|(a, b)| a - b).fold((0.0, 0.0), |d, x| (d.1, x));

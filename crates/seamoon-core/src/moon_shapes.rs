@@ -20,7 +20,7 @@ const LAMP: Rgb = [1.0, 0.95, 0.85];
 const RED: Rgb = [1.0, 0.08, 0.05];
 const YELLOW: Rgb = [0.78, 0.55, 0.08];
 const SOIL: Rgb = [0.27, 0.265, 0.26];
-const NONE: (f64, f64) = (0.0, 0.0);
+pub(crate) const NONE: (f64, f64) = (0.0, 0.0);
 
 fn luck(i: usize, salt: usize) -> f64 {
     crate::noise::hash3a(i as i32, salt as i32, 71, 5077)

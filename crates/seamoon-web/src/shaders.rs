@@ -7463,14 +7463,25 @@ void main() {
     float open = city ? 1.0 : smoothstep(uStruct.y - 25.0, uStruct.y + 10.0, abs(p.z));
     bool water = vCol.b > vCol.r * 6.0 && !city;
     // Planks on the quay, slabs on the runway, boards on the walls
-    vec2 slab = city ? uv / ((n.y > 0.7) ? 8.0 : 5.0) : (n.y > 0.7) ? ((abs(p.x) < 17.5) ? uv / 8.0 : vec2(uv.x / 1.1, uv.y / 7.0 + 0.37 * floor(uv.x / 1.1))) : uv / vec2(6.0, 0.6);
+    vec2 slab = city ? uv / ((n.y > 0.7) ? 8.0 : 5.0) : (n.y > 0.7) ? ((abs(p.x) < 17.5) ? uv / 8.0 : vec2(uv.x / 0.26, uv.y / 3.6 + 0.37 * floor(uv.x / 0.26))) : uv / vec2(6.0, 0.6);
+    bool boards = !city && n.y > 0.7 && abs(p.x) >= 17.5;
     if (water) {
       slab = vec2(0.5);
       float wave = sin(p.z * 1.1 + T * 0.8 + 2.0 * sin(p.x * 0.9 + T * 0.3)) + sin(p.z * 0.43 - T * 0.5 + p.x * 1.7);
       float near = 1.0 - smoothstep(0.5, 2.5, fwidth(p.z));
       albedo *= 0.85 + near * (0.18 * wave + 1.6 * smoothstep(1.55, 1.95, wave));
     }
-    float seam = max(gridLine(slab.x, 0.012), gridLine(slab.y, 0.012));
+    float seam = boards ? max(gridLine(slab.x, 0.024), gridLine(slab.y, 0.0018)) : max(gridLine(slab.x, 0.012), gridLine(slab.y, 0.012));
+    if (boards && !water) {
+      // Grain along each board, dark at its ends, two nails there; worn grey in patches
+      float px = max(fwidth(uv.x), 0.3 * fwidth(uv.y)), id = h21(floor(slab) + 3.0), v = 1.0 - smoothstep(0.004, 0.03, px), end = min(fract(slab.y), 1.0 - fract(slab.y)) * 3.6;
+      float grain = soft2(vec2(uv.x / 0.011 + 3.0 * soft2(uv * vec2(7.0, 0.9)), uv.y / 0.55 + id * 40.0));
+      albedo *= mix(1.0, 0.70 + 0.56 * grain, v) * (1.0 - 0.18 * v * smoothstep(0.10, 0.0, end));
+      vec2 nail = vec2(abs(abs(fract(slab.x) - 0.5) - 0.27) * 0.26, abs(end - 0.05));
+      albedo *= 1.0 - 0.6 * v * smoothstep(0.009, 0.005, length(nail));
+      float worn = smoothstep(0.45, 0.80, soft2(uv / 3.1) * 0.65 + soft2(uv / 0.7) * 0.35);
+      albedo = mix(albedo, vec3(dot(albedo, vec3(0.4, 0.45, 0.15))) * vec3(1.12, 1.05, 0.96) * 1.15, 0.55 * worn);
+    }
     albedo *= (0.82 + 0.30 * mix(0.5, h21(floor(slab)), 1.0 - smoothstep(0.4, 1.6, fwidth(slab.x) + fwidth(slab.y)))) * (1.0 - 0.55 * seam);
     float ceil = clamp(0.35 + 0.65 * n.y, 0.12, 1.0) * mix(1.0, 0.75, abs(p.x) / BAY_W);
     lit = vec3(0.80, 0.72, 0.60) * ceil + uNeon.rgb * 0.16 * (1.0 - 0.6 * n.y);

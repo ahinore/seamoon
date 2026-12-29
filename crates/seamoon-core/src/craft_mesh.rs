@@ -108,9 +108,14 @@ impl Shape {
 
     /// A curved skin through the cross sections: edges stay where the outline or the line of rings turns sharply.
     fn skin(&mut self, rings: &[(f32, Ring)], paint: impl Fn(usize) -> ([f32; 3], f32)) -> Net {
-        let sub = |a: P, b: P| -> P { std::array::from_fn(|i| a[i] - b[i]) };
-        let dot = |a: P, b: P| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let n = rings[0].1.len();
+        let net = Shape::weave(rings);
+        let (n, m) = (rings[0].1.len(), net[0].len());
+        self.cover(&net, |j, _| Some(paint(j * n / m)));
+        net
+    }
+
+    /// The points of such a skin.
+    fn weave(rings: &[(f32, Ring)]) -> Net {
         let sharp = corners(rings.iter().map(|r| &r.1));
         let fine: Vec<(f32, Ring)> = rings.iter().map(|(z, r)| (*z, bend(r, &sharp))).collect();
         // Between the rings along the line ahead
@@ -137,6 +142,14 @@ impl Shape {
             }
         }
         net.push(fine[last].1.iter().map(|p| [p[0], p[1], fine[last].0]).collect());
+        net
+    }
+
+    /// Faces between them; `paint(strip, z)` leaves a hole where there is none.
+    fn cover(&mut self, net: &Net, paint: impl Fn(usize, f32) -> Option<([f32; 3], f32)>) {
+        let sub = |a: P, b: P| -> P { std::array::from_fn(|i| a[i] - b[i]) };
+        let dot = |a: P, b: P| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let m = net[0].len();
         let rows = net.len() - 1;
         let mean: Vec<P> = net.iter().map(|r| [0.0, 1.0, 2.0].map(|c| r.iter().map(|p| p[c as usize]).sum::<f32>() / m as f32)).collect();
         // Facets with their outward normals, as long as they are large
@@ -161,11 +174,10 @@ impl Shape {
                     }
                     (net[r][k % m], unit(sum))
                 };
-                let (c, f) = paint(j * n / m);
+                let Some((c, f)) = paint(j, 0.5 * (net[i][0][2] + net[i + 1][0][2])) else { continue };
                 crate::herd::face(&mut self.0, [corner(i, j), corner(i, j + 1), corner(i + 1, j + 1), corner(i + 1, j)], c, f);
             }
         }
-        net
     }
 
     /// Half the width of a skin at `z` and the height `y`, and how it leans there (outward normal in the plane across).
@@ -791,6 +803,52 @@ pub fn build_sub(fine: bool) -> (Vec<f32>, Vec<u16>) {
     s.done()
 }
 
+/// Opening in the belly of the liner: from and to along it, half its width.
+const HATCH: [f32; 3] = [-5.2, -1.7, 0.97];
+
+/// The lobby above the ramp of the liner, with a way into the cabin on either side.
+fn lobby(s: &mut Shape) {
+    let ([z0, z1, w], floor, top, end) = (HATCH, -0.63f32, 1.62f32, 0.25f32);
+    let (wall, trim, soft) = ([0.80, 0.79, 0.75], [0.26, 0.29, 0.34], [0.33, 0.20, 0.13]);
+    let belly = |z: f32| if z < z1 { -0.24 - 0.38 * (z - z0) / (z1 - z0) } else { floor };
+    let (d0, d1, lintel) = (-1.50f32, -0.40f32, 1.45f32);
+    s.face([[-w, floor, z1 - 0.1], [w, floor, z1 - 0.1], [w, floor, end], [-w, floor, end]], [0.0, -9.0, 0.0], soft, 0.0);
+    s.face([[-w, top, z0], [w, top, z0], [w, top, end], [-w, top, end]], [0.0, 9.0, 0.0], wall, 0.0);
+    s.face([[-w, belly(z0), z0], [w, belly(z0), z0], [w, top, z0], [-w, top, z0]], [0.0, 0.0, -20.0], wall, 0.0);
+    s.face([[-w, floor, end], [w, floor, end], [w, top, end], [-w, top, end]], [0.0, 0.0, 20.0], wall, 0.0);
+    // Straight on, the closed door of the crew, and a map of the line beside it
+    s.block((-0.44, 0.44), (floor, 1.42), (end - 0.03, end), trim, 0.0);
+    s.block((-0.12, 0.12), (0.86, 1.16), (end - 0.04, end), [0.30, 0.72, 1.0], 1.0);
+    s.block((0.56, 0.90), (0.40, 0.92), (end - 0.02, end), [0.52, 0.80, 0.74], 1.0);
+    for m in [-1.0f32, 1.0] {
+        let x = m * w;
+        let out = [m * 20.0, 0.0, -2.0];
+        for i in 0..4 {
+            let at = |i: usize| z0 + (z1 - z0) * i as f32 / 4.0;
+            let (a, b) = (at(i), at(i + 1));
+            s.face([[x, belly(a), a], [x, belly(b), b], [x, top, b], [x, top, a]], out, wall, 0.0);
+        }
+        s.face([[x, floor, z1], [x, floor, d0], [x, top, d0], [x, top, z1]], out, wall, 0.0);
+        s.face([[x, floor, d1], [x, floor, end], [x, top, end], [x, top, d1]], out, wall, 0.0);
+        s.face([[x, lintel, d0], [x, lintel, d1], [x, top, d1], [x, top, d0]], out, wall, 0.0);
+        // The passage behind the doorway
+        let deep = m * 1.80;
+        s.face([[x, floor, d0], [x, floor, d1], [deep, floor, d1], [deep, floor, d0]], [0.0, -9.0, 0.0], soft, 0.0);
+        s.face([[x, lintel, d0], [x, lintel, d1], [deep, lintel, d1], [deep, lintel, d0]], [0.0, 9.0, 0.0], [0.80, 0.70, 0.52], 1.0);
+        s.face([[deep, floor, d0], [deep, floor, d1], [deep, lintel, d1], [deep, lintel, d0]], out, trim, 0.0);
+        for (z, far) in [(d0, -20.0f32), (d1, 20.0)] {
+            s.face([[x, floor, z], [deep, floor, z], [deep, lintel, z], [x, lintel, z]], [m * 1.4, 0.0, far], wall, 0.0);
+            s.block((x.min(x - m * 0.03), x.max(x - m * 0.03)), (floor, lintel + 0.05), (z - 0.04, z + 0.04), trim, 0.0);
+        }
+        // Lights along the ceiling, handrails, a frame around the hole
+        s.block((m * 0.62 - 0.06, m * 0.62 + 0.06), (top - 0.03, top), (z0 + 0.2, end - 0.2), [1.0, 0.90, 0.72], 1.0);
+        s.wire([x - m * 0.07, 0.42, z0 + 0.3], [x - m * 0.07, 0.32, z1], 0.022, STEEL, 0.0);
+        for z in [z0 + 0.4, 0.5 * (z0 + z1), z1 - 0.1] { s.wire([x, 0.37, z], [x - m * 0.07, 0.37, z], 0.014, STEEL, 0.0); }
+        s.tube([x, belly(z0) - 0.005, z0], [x, belly(z1) - 0.005, z1], (0.035, 0.035), 6, DARK, 0.0);
+    }
+    for (z, y) in [(z0, belly(z0)), (z1, floor)] { s.tube([-w, y - 0.005, z], [w, y - 0.005, z], (0.035, 0.035), 6, DARK, 0.0); }
+}
+
 /// Passenger ship, 28 m long, two engines on short wings. The origin is 2.37 m above the feet of its legs; ramp and legs
 /// move like those of the small spaceship.
 pub fn build_liner(fine: bool) -> (Vec<f32>, Vec<u16>) {
@@ -804,12 +862,28 @@ pub fn build_liner(fine: bool) -> (Vec<f32>, Vec<u16>) {
         (-11.6, ring(1.30, 2.70, 1.50)), (-8.4, ring(2.30, 3.35, 0.75)), (-6.3, ring(2.80, 3.55, 0.10)), (-5.2, ring(2.95, 3.62, -0.60)),
         (0.0, ring(3.05, 3.70, -0.62)), (8.0, ring(2.95, 3.50, -0.62)), (12.0, ring(2.25, 2.55, -0.50)), (14.8, ring(1.20, 1.35, -0.20)), (16.2, ring(0.35, 0.55, 0.10)),
     ];
-    let net = s.loft(&hull, |j| match j {
-        2 | 4 => (WHITE, 0.0),
+    let paint = |j: usize| match j {
         3 => (grey, 0.0),
         1 | 5 => (TINT, -1.0),
         _ => (WHITE, 0.0),
-    });
+    };
+    let net = if fine {
+        // The belly rises towards the stern as the closed ramp does, and is open above it
+        let mut l = hull.to_vec();
+        l[3].1 = ring(2.95, 3.62, -0.24);
+        l.insert(4, (HATCH[1], ring(3.02, 3.67, -0.62)));
+        let mut net = Shape::weave(&l);
+        for r in &mut net {
+            let w = (r[12][0] - r[9][0]).abs() * 0.5;
+            for (j, m) in [(10, r[9][0].signum()), (11, r[12][0].signum())] {
+                r[j][0] = m * HATCH[2].min(w * 0.6);
+            }
+        }
+        s.cover(&net, |j, z| if j == 10 && z > HATCH[0] && z < HATCH[1] { None } else { Some(paint(j / 3)) });
+        net
+    } else {
+        s.loft(&hull, paint)
+    };
     s.cap(-11.6, &hull[0].1, false, DARK, 0.0);
     s.cap(16.2, &hull[8].1, true, WHITE, 0.0);
     // Two decks of windows, the upper one with fewer
@@ -817,7 +891,7 @@ pub fn build_liner(fine: bool) -> (Vec<f32>, Vec<u16>) {
         let zs: Vec<f32> = (0..16).map(|i| -5.2 + 0.98 * i as f32).collect();
         s.panes(&net, 1.66, &zs, (0.27, 0.23), STEEL, ([0.72, 0.60, 0.42], 1.0));
         s.panes(&net, 2.62, &zs[1..12], (0.25, 0.19), STEEL, ([0.72, 0.60, 0.42], 1.0));
-        s.seams(&net, &[-8.4, -6.2, -3.4, -0.6, 2.2, 5.0, 7.8, 10.6, 13.2, 15.2], [0.22, 0.24, 0.27]);
+        s.seams(&net, &[-8.4, -6.2, -1.6, 2.2, 5.0, 7.8, 10.6, 13.2, 15.2], [0.22, 0.24, 0.27]);
         // Doors of the crew and the hold
         for m in [-1.0f32, 1.0] {
             for (z, w) in [(9.9f32, 0.45f32), (-7.3, 0.6)] {
@@ -871,7 +945,11 @@ pub fn build_liner(fine: bool) -> (Vec<f32>, Vec<u16>) {
     }
     s.pair((0.42, 0.86), (-0.02, 0.22), (14.6, 15.0), LAMP, 1.0);
     // Way in behind the ramp
-    s.face([[-0.95, -0.63, -1.80], [0.95, -0.63, -1.80], [0.95, -0.61, -5.18], [-0.95, -0.61, -5.18]], [0.0, 5.0, -3.0], [0.80, 0.70, 0.52], 1.0);
+    if fine {
+        lobby(&mut s);
+    } else {
+        s.face([[-0.95, -0.63, -1.80], [0.95, -0.63, -1.80], [0.95, -0.61, -5.18], [-0.95, -0.61, -5.18]], [0.0, 5.0, -3.0], [0.80, 0.70, 0.52], 1.0);
+    }
     s.plate([[-0.92, -1.80], [0.92, -1.80], [0.92, -5.15], [-0.92, -5.15]], [-0.72, -0.65], grey, -15.0);
     for i in 0..9 {
         let z = -2.1 - i as f32 * 0.35;

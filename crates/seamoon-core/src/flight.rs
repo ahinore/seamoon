@@ -693,7 +693,7 @@ impl FlightSim {
     }
 
     /// Off the ship at the end of the flight.
-    fn disembark(&mut self, site: usize, berth: usize) {
+    pub(crate) fn disembark(&mut self, site: usize, berth: usize) {
         let s = &all_structures()[site];
         self.structures.expect(site);
         let Some(g) = self.structures.geo(site) else { return };
@@ -1915,6 +1915,21 @@ mod tests {
     use crate::structures::StructureKind;
 
     /// Fly the plane into the terminal, stop on its deck, turn into a buggy, and take off again.
+    /// Who wants to walk beside a station stands on its quay, and stays there.
+    #[test]
+    fn walking_beside_a_station_begins_on_its_quay() {
+        for i in (0..all_structures().len()).filter(|&i| all_structures()[i].afloat()).step_by(9) {
+            let mut sim = FlightSim::new();
+            sim.goto_structure(i);
+            let air = |p: DVec3, _: f64| FlightSim::default_surface_hit(p, false, DVec3::ZERO);
+            sim.request(FlightMode::Walk, &air, &|_, _, _, _| None);
+            assert!(sim.mode == FlightMode::Walk);
+            let s = &all_structures()[i];
+            let y = s.to_local(sim.walker.pos_abs.sub(s.center_abs(sim.moon_center))).y;
+            assert!(y > -0.5 && y < 3.0, "{} at {y}", s.label());
+        }
+    }
+
     #[test]
     fn plane_lands_in_orbital_terminal_and_takes_off_again() {
         let mut sim = FlightSim::new();

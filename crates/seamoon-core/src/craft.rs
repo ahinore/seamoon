@@ -565,7 +565,18 @@ impl FlightSim {
                     self.ease = Some(Ease { rel, quat: cam.1, t: 0.0, over: 1.2 });
                 }
             }
-            (None, None) if want == FlightMode::Walk => self.enter_walk_with_surface(surface),
+            (None, None) if want == FlightMode::Walk => {
+                // Beside a space station there is nothing to stand on: onto its quay
+                let (i, _, d) = self.nearest_structure();
+                let s = &crate::structures::all_structures()[i];
+                let deck = world.surface(self.cam_abs, self.altitude_m, on_moon, mc).is_some_and(|h| self.altitude_m - h.height_m < 60.0);
+                if s.afloat() && d < s.radius + 3000.0 && !deck {
+                    self.disembark(i, 0);
+                }
+                if self.mode != FlightMode::Walk {
+                    self.enter_walk_with_surface(surface);
+                }
+            }
             (None, None) => self.set_mode(want),
         }
     }
