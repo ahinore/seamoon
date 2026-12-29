@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 1700 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2430 KB to load)
 
 ✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
@@ -42,7 +42,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~1700 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **5 files (~`1670 KB` gzipped / ~`4872.1 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2430 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2477 KB` gzipped / ~`7549 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -59,6 +59,12 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
   - **3-Tier Seamless Procedural Architecture (`voxel_city.rs` + `hero_building.rs`)**: 12 architectural archetypes across 6 regional/climate styles seamlessly IGN-crossfading into **full-height enterable 3D Hero Buildings** with grounded slope-conforming stone entrance ramps/stairs, interior lobbies, staircases, furniture, and see-through glass.
   - **Street Furniture & Real-Time Night Lighting (`furniture.rs` + `gpu_items.rs` + `CityLightUBO`)**: About 40 kinds of objects placed to suit the land use: traffic lights, streetlamps, road signs, guardrails, utility poles with wires, bus stops, vending machines, postboxes, bicycles, planters, hedges, fences, sheds, air conditioners, water tanks and solar panels on roofs, playgrounds and gazebos in parks. Each kind has one mesh and takes one instanced draw call; up to 16 nearest 3D streetlamp & neon light sources dynamically illuminate roads, sidewalks, walls, and terrain at dusk/night (zero cost in daylight).
 - **Cyberpunk Megacities (`neon_city.rs`).** Large city cores grow into dense tower districts with signs that match what each building is used for (neon tubes, light boxes, painted boards, cloth, bulb letters and more, `signs.rs`), giant screens, skybridges, sagging cables, back alleys and wet streets that mirror the neon. Each city is a compact ~2.5 km island whose skyline peaks at the centre and at three high-rise districts along the ring expressway, stacked in layers: drivable elevated expressways (`skyway.rs`: a ring plus two diameters crossing at different heights), raised pedestrian decks with footbridges, and garden terraces up the towers.
+- **People, animals and buildings modelled in detail (`skin.rs` and others).** No photographs and no model files: every shape is computed, fine from close by and lighter farther off.
+  - **People (`figure.rs`)**: Bodies built from bones and flesh, with faces, hair, clothes, hats and bags. Knees and elbows bend, and the lower foot stands on the ground.
+  - **Animals (`creature.rs` / `critter.rs`)**: 60 kinds, each from the measures of its own skeleton, with hair, feathers, scales and markings.
+  - **Towns (`town_shaders.rs` / `monuments.rs` / `works.rs` and others)**: Walls of brick, stone, plaster and tiles, windows with rooms behind them, a great building for each culture (pagoda, domed mosque, stepped pyramid, cathedral and more), stadiums, big wheels, power stations, railway stations, a lane of bars and shopping centres.
+  - **Vehicles (`vehicle_body.rs` / `craft_mesh.rs` and others)**: Cars, buses and lorries with curved bodies; a ship, submarine and spaceship with portholes, seams and engine bells.
+  - **Plants and rocks (`wild_fine.rs`)**: Close by, bushes have single leaves, cacti ribs and spines, and stone and bark a grain.
 - **A Different Wild in Every Place (`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`).** Warmth, moisture, height and landform decide between 28 environments, each with its own plants, animals, ground and weather. Mountains change with height, from woods to stunted trees, dwarf shrubs, flowering mats, bare stone and snow, and four parts of the world have plants and animals of their own (zebras and baobabs, cacti and bison, pandas and yaks, running birds).
   - **Environments**: dunes, red badlands, salt flats and oases; rainforest, savanna, meadow, steppe, woods, bamboo, cherry blossom, autumn colours and taiga; marsh, mangrove, lakes and beaches; alpine heights, volcanoes, glaciers, tundra and pack ice; coral reefs, sea grass, kelp forests, sandy floors, the abyss and hot vents.
   - **Living things**: 63 kinds of plants, rocks and corals, and 60 kinds of animals, from elephants and penguins to shoals of fish, humpback whales and the anglerfish of the deep. They walk, swim and fly in groups.
@@ -93,16 +99,17 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 ### Runtime Download Size
 
-Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **5 files**:
+Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2430 KB`** (the WebGPU version of `?gpu=1` loads two more files):
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
 | `index.html` (HTML + CSS) | `4.71 KB` | `16.68 KB` |
-| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.49 KB` | `105.48 KB` |
-| `assets/worker-*.js` (background world building) | `6.00 KB` | `19.25 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js` (UI, input & 2D map) | `36.84 KB` | `107.12 KB` |
+| `assets/worker-*.js` (background world building) | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `1614.54 KB` | `4706.94 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~1700 KB` (`1.63 MB`)** | **`~4872.1 KB` (`4.76 MB`)** |
+| `assets/gl-*.js` + `splat-*.js` (loaded by the WebGPU version only) | `49.17 KB` | `136.85 KB` |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2371.00 KB` | `7244.83 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~2477 KB` (`2.42 MB`)** | **`~7549 KB` (`7.37 MB`)** |
 
 ---
 
@@ -172,6 +179,7 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `?wx=2` | Choose the weather (`0` automatic, `1` clear, `2` rain, `3` snow, `4` sandstorm, `5` mist) |
 | `?sunElev=-16` | Set initial solar elevation angle (degrees; negative for night cities) |
 | `?sea=old` / `?river=old` / `?tree=old` / `?cloud=old` / `?stars=old` | Turn off the new waves / the simulated water of rivers, falls and beaches / the grown trees / the clouds grown by convection / the Milky Way made of Gaussians, to compare looks and cost |
+| `?people=old` / `?animals=old` / `?plants=old` / `?town=old` | Bring back the simpler people / animals / plants and rocks close by / buildings, town light and vehicles, to compare |
 | `?cloud=sum` | Light clouds with the ordinary formula instead of the neural network |
 | `?touch=1` / `?touch=0` | Force mobile touch UI on / off |
 | `?revz=0` | Force Forward-Z depth path (for testing iOS Safari fallback) |
@@ -205,7 +213,11 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/coasts.rs` / `basin.rs` | Land of rias, fjords and island bays / of the jungles of the great rivers |
 | `crates/seamoon-core/src/splat_things.rs` | Stones, driftwood, corals, sea plants and rocks of the Moon as splats (used with WebGPU) |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | Calling, boarding, leaving and changing vehicles / how ship, submarine and spaceship move |
-| `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | Shapes of ship, submarine and spaceship / the swell they ride, the same as drawn |
+| `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | Shapes of ship, submarine, spaceship, liner and Moon rover / the swell they ride, the same as drawn |
+| `crates/seamoon-core/src/skin.rs` / `figure.rs` | Surfaces from distance functions / bodies, faces, hair and clothes of people |
+| `crates/seamoon-core/src/creature.rs` / `critter.rs` | Bodies of four-legged animals / of birds, sea life, reptiles and others |
+| `crates/seamoon-web/src/figure_shaders.rs` / `creature_shaders.rs` / `critter_shaders.rs` | How people and animals move, and their skin, cloth, hair, feathers and scales |
+| `crates/seamoon-core/src/wild_fine.rs` | Fine shapes of plants, rocks and corals close by |
 | `crates/seamoon-web/src/gpu_wild.rs` / `grass_far.rs` / `nature.rs` | Drawing wildlife / distant grass / weather, aurora, rainbows, smoke and sea spray |
 | `crates/seamoon-core/src/terrain.rs` | Earth elevation, biomes, canyons, slope-aware rivers, forests & urban zones |
 | `crates/seamoon-core/src/moon.rs` & `moon_orbit.rs` | Lunar heightfield, multi-scale craters, regolith albedo & 5.14° inclined orbit |
@@ -220,6 +232,10 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `crates/seamoon-core/src/road_bed.rs` | Cuttings & embankments that keep the ground clear of roads and rails |
 | `crates/seamoon-core/src/rural.rs` | Fields, orchards, ranches & harbours with their buildings, cows & boats |
 | `crates/seamoon-core/src/seaside.rs` | Siting and building of ports, refineries, resorts & marine parks |
+| `crates/seamoon-core/src/monuments.rs` / `works.rs` / `shore.rs` / `halt.rs` / `farm.rs` / `herd.rs` | Detailed monuments / large works / quays / stations / farms and fishing harbours / cows |
+| `crates/seamoon-core/src/roofs.rs` / `alley.rs` / `mall.rs` / `room_shapes.rs` | Pitched roofs / lane of bars / shopping centre / shapes of furniture |
+| `crates/seamoon-core/src/vehicle_body.rs` / `far_shape.rs` / `player_body.rs` | Bodies of cars, buses and lorries / lighter shapes for distant ones / the player's car and plane |
+| `crates/seamoon-web/src/town_shaders.rs` | Wall materials, rooms behind windows, roads and pavements, dirt and reflections |
 | `crates/seamoon-core/src/languages.rs` | Languages, scripts and words of the cultures |
 | `crates/seamoon-core/src/sky_harbour.rs` | Quays and shapes of the space stations |
 | `crates/seamoon-core/src/person.rs` & `walker.rs` | Varied looks of residents; movement & collision on foot |
@@ -329,9 +345,12 @@ cargo test -p seamoon-core --release
 | [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR), FSR2 | No record of the parts consulted | RCAS-style sharpening; temporal anti-aliasing | `shaders.rs`, `renderer.rs` |
 | Jimenez bloom, Karis weighting, AgX | No record of the parts consulted | Bloom and tone mapping | `shaders.rs` |
 | Photographs on Wikimedia Commons ([Grimming 13](https://commons.wikimedia.org/wiki/File:Grimming_13.jpg), [Cairn on Piz Forbesch](https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg), [Screes](https://commons.wikimedia.org/wiki/Category:Screes), [Alpine tundras](https://commons.wikimedia.org/wiki/Category:Alpine_tundras)) | Looked at only; no image is included | Thin beds and joints of rock, ground of broken stone, colours of lichen, the height at which plants end | `shaders.rs`, `wild.rs` |
+| [Markosian et al. 1999](https://cs.brown.edu/~jhughes/papers/Markosian-SAC-1999/paper.pdf) | Summary in search results (paper not read) | Idea of laying a net on a smooth surface round a skeleton, for bodies of people and animals (own code) | `skin.rs` |
+| [Lengyel et al. 2001](https://www.hhoppe.com/fur.pdf) | Summary in search results (paper not read) | Idea of drawing hair as thin layers over the body | `creature_shaders.rs` |
+| [Article on van Dongen 2008](https://80.lv/articles/interior-mapping-rendering-real-rooms-without-geometry) | Summary in search results (article not read) | Idea of computing the room behind a window without building it | `town_shaders.rs` |
 | `lightweightvk_ai` (origin and license not confirmed) | Code comments name `codeGrassFS`, `codeCloudCompute` and `codeBloomCompute` | Grass shader (marked as ported), approximation of multiple scattering in clouds, bloom, wind over meadows | `shaders.rs` |
 
-The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) (Japanese).
+The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) and [docs/models-plan.md](docs/models-plan.md) (Japanese).
 
 ---
 
@@ -363,6 +382,10 @@ How much of each was read, and what it was used for, is under [References and Wh
 - **Clouds**
   - Neural Shaders, Explained With Clouds: <https://charlesgrassi.dev/blog/neural-volumetric-clouds/>
   - Stormscapes 2020: <https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/>
+- **People, animals and buildings**
+  - Markosian et al. 1999: <https://cs.brown.edu/~jhughes/papers/Markosian-SAC-1999/paper.pdf>
+  - Lengyel et al. 2001: <https://www.hhoppe.com/fur.pdf>
+  - Interior mapping: <https://80.lv/articles/interior-mapping-rendering-real-rooms-without-geometry>
 - **Rock faces and high mountains**
   - Grimming 13: <https://commons.wikimedia.org/wiki/File:Grimming_13.jpg>
   - Cairn on Piz Forbesch: <https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg>

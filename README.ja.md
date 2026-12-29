@@ -2,7 +2,7 @@
 
 **ブラウザだけで、実物大の地球を歩き、走り、潜り、そのまま月まで飛んでいけるシミュレーター。**
 
-🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 1700 KB）
+🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 2430 KB）
 
 ✨ **[高画質モードで遊ぶ → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)**（近くの葉・草・花をガウシアンスプラッティングで、幹を不透明な楕円スプラットで、石・流木・サンゴを縁が互いに溶け合うスプラットで描きます。WebGPU対応のブラウザと、性能の高いPC向け。WebGPUが使えない場合は通常の描画になります）
 
@@ -42,7 +42,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 1700 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか5ファイル（gzip 転送 約 `1670 KB`／展開後 約 `4872.1 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 2430 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか8ファイル（gzip 転送 約 `2477 KB`／展開後 約 `7549 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
 - **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップと遠くの木専用の影地図（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
@@ -59,6 +59,12 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
   - **3 段階シームレス建築 LOD＆中に入れる高精細ビル（`voxel_city.rs` / `hero_building.rs`）**：地域・緯度経度・標高に応じた 6 地域の建築様式 × 12 種類のボクセル建築アーキタイプを IGN ディザで滑らかに切り替え、近距離では**中に入れる高精細 3D ヒーロー建物**（内装・階段・家具・透過ガラス、および斜面の地形に確実に接地する石段スロープ入口付き）へ昇格します。
   - **街の小物＆夜間動的ライティング（`furniture.rs` / `gpu_items.rs` / `CityLightUBO`）**：信号機・街灯・標識・ガードレール・電柱と電線・バス停・自販機・ポスト・自転車・花壇・生垣・柵・物置・室外機・屋上の給水塔やソーラーパネル・公園の遊具や東屋など約40種類を、土地の使い方に合わせて置きます。形は1種類につき1つだけ持ち、種類ごとに1回のインスタンス描画でまとめて描きます。夕方〜夜間はカメラ近傍の街灯・ネオン光源を合わせて最大 16 灯 `CityLightUBO` へ動的転送し、道路・歩道・建物低層壁・地表をリアルタイムに照らします（昼間は負荷ゼロ）。
 - **サイバーパンクな巨大都市（`neon_city.rs`）。** 大都市の中心部には高層塔が密集し、建物の用途に合わせた看板（ネオン管・電飾箱・木の板・のれん・電球文字など。`signs.rs`）・大型ビジョン・空中回廊・垂れ下がるケーブル・裏路地・ネオンを映す濡れた路面が生成されます。都市は直径約2.5 kmの島状にまとまり、都心と、環状高架沿いの3つの副都心に高層群がそびえます。走行できる多層の高架道路（`skyway.rs`：環状線＋高さの違う2本の横断線）、歩行者デッキと歩道橋、塔の空中庭園が上下に重なります。
+- **形から作り込んだ人・動物・建物（`skin.rs` ほか）。** 写真も3Dモデルのファイルも使わず、すべて計算で形を作っています。近くは細かく、離れるほど軽い形に切り替わります。
+  - **人物（`figure.rs`）**：骨格と肉付きから作った体に、顔・髪・服・帽子・鞄が付きます。膝や肘が曲がり、低いほうの足が地面に着いて歩きます。
+  - **動物（`creature.rs` / `critter.rs`）**：60種類それぞれの骨格の寸法から体を作り、毛・羽・うろこ・模様を描きます。
+  - **街（`town_shaders.rs` / `monuments.rs` / `works.rs` ほか）**：れんが・石・漆喰・瓦の壁、奥に部屋の見える窓、文化圏ごとの大きな建物（五重塔・ドームのモスク・階段ピラミッド・大聖堂など）、競技場や観覧車、発電所、駅、酒場の横丁、商店街があります。
+  - **乗り物（`vehicle_body.rs` / `craft_mesh.rs` ほか）**：曲面の車体の車・バス・トラックと、丸窓・外板の継ぎ目・噴射口まである船・潜水艦・宇宙船です。
+  - **植物と岩（`wild_fine.rs`）**：近くの低木は葉の一枚ずつ、サボテンはひだと棘まであり、岩と樹皮には細かい凹凸が見えます。
 - **波打ち際のある海。** 沖のうねりが浅瀬で立ち上がって砕け、泡と寄せ波が砂浜を濡らします。
 - **場所ごとに違う地球の自然（`biome.rs` / `wild.rs` / `fauna.rs` / `nature.rs`）。** 気温・湿り気・標高・地形から28種類の環境が決まり、植物・動物・地面・天気が変わります。山では森・背の低い木・低木・花の草地・石だけの地面・雪と、高さで植生が移ります。世界は4つの地域に分かれ、シマウマとバオバブ、サボテンとバイソン、パンダとヤク、走る鳥など、すむ生き物が違います。
   - **環境**：砂丘・赤い荒野・塩の平原・オアシス、熱帯雨林・サバンナ・草原・ステップ・温帯林・竹林・桜・紅葉・タイガ、湿地・マングローブ・湖・海岸、高山・火山・氷河・ツンドラ・流氷、サンゴ礁・海草・ケルプの森・砂底・深海・熱水噴出孔。
@@ -93,16 +99,17 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 
 ### ブラウザ読み込みサイズ（実測値）
 
-地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **全5ファイル・約 `1700 KB`** のみです。
+地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **約 `2430 KB`** のみです（`?gpu=1` のWebGPU版では2ファイル増えます）。
 
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
 | `index.html`（HTML + CSS） | `4.71 KB` | `16.68 KB` |
-| `assets/index-*.js` + `seamoon_web-*.js`（UI・入力・2Dマップ） | `36.49 KB` | `105.48 KB` |
-| `assets/worker-*.js`（バックグラウンド生成） | `6.00 KB` | `19.25 KB` |
+| `assets/index-*.js` + `seamoon_web-*.js`（UI・入力・2Dマップ） | `36.84 KB` | `107.12 KB` |
+| `assets/worker-*.js`（バックグラウンド生成） | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `1614.54 KB` | `4706.94 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `1700 KB`（`1.63 MB`）** | **約 `4872.1 KB`（`4.76 MB`）** |
+| `assets/gl-*.js` + `splat-*.js`（WebGPU版だけが読み込む） | `49.17 KB` | `136.85 KB` |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `2371.00 KB` | `7244.83 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `2477 KB`（`2.42 MB`）** | **約 `7549 KB`（`7.37 MB`）** |
 
 ---
 
@@ -172,6 +179,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `?sunElev=-16` | 初期の太陽高度（度）を指定（負値で夜間都市を確認可能） |
 | `?wx=2` | 天気を指定（`0` おまかせ、`1` 晴れ、`2` 雨、`3` 雪、`4` 砂嵐、`5` 霧） |
 | `?sea=old` / `?river=old` / `?tree=old` / `?cloud=old` / `?stars=old` | 新しい波／川・滝・岸の水の計算／育つ木／対流で育つ雲／ガウシアンの天の川を切り、以前の表示や負荷と比べる |
+| `?people=old` / `?animals=old` / `?plants=old` / `?town=old` | 人物／動物／近くの植物と岩／建物・街の光・乗り物を、作り込む前の形に戻して比べる |
 | `?cloud=sum` | 雲の光をニューラルネットではなく従来の式で計算する |
 | `?touch=1` / `?touch=0` | スマホ用タッチ UI の強制 ON / OFF |
 | `?revz=0` | Forward-Z パスを強制（iOS Safari フォールバック検証用） |
@@ -206,7 +214,11 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/coasts.rs` / `basin.rs` | リアス海岸・フィヨルド・多島海／大河の密林の地形 |
 | `crates/seamoon-core/src/splat_things.rs` | 石・流木・サンゴ・海藻・月の岩などを粒（スプラット）で作る（WebGPU版で使用） |
 | `crates/seamoon-core/src/craft.rs` / `hull.rs` | 乗り物の呼び出し・乗り降り・変形／船・潜水艦・宇宙船の動き |
-| `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | 船・潜水艦・宇宙船の形／船を揺らす波（描画と同じ波） |
+| `crates/seamoon-core/src/craft_mesh.rs` / `waves.rs` | 船・潜水艦・宇宙船・旅客船・月面探査車の形／船を揺らす波（描画と同じ波） |
+| `crates/seamoon-core/src/skin.rs` / `figure.rs` | 距離関数から表面を作る道具／人物の体・顔・髪・服 |
+| `crates/seamoon-core/src/creature.rs` / `critter.rs` | 四つ足の動物／鳥・海の生き物・は虫類などの体 |
+| `crates/seamoon-web/src/figure_shaders.rs` / `creature_shaders.rs` / `critter_shaders.rs` | 人物と動物の動きと、肌・布・毛・羽・うろこの描画 |
+| `crates/seamoon-core/src/wild_fine.rs` | 近くで見る植物・岩・サンゴの細かい形 |
 | `crates/seamoon-web/src/gpu_wild.rs` / `grass_far.rs` / `nature.rs` | 野生の動植物の描画／遠くの草／天気・オーロラ・虹・噴煙・波しぶき |
 | `crates/seamoon-core/src/moon.rs` / `moon_orbit.rs` | 月面標高・多スケールクレーター・レゴリス色・軌道傾斜角 5.14° 公転 |
 | `crates/seamoon-core/src/tiles.rs` / `lod.rs` | キューブスフィア四分木 LOD（`L0..L16`）・CDLOD モーフ・垂直スカート・先読み＆キャッシュ保護 |
@@ -220,6 +232,10 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `crates/seamoon-core/src/road_bed.rs` | 道路・線路に沿った切土と盛土（地面が路面を覆わないようにする） |
 | `crates/seamoon-core/src/rural.rs` | 田畑・果樹園・牧場・漁港の区画、建物、牛、漁船 |
 | `crates/seamoon-core/src/seaside.rs` | 港・石油コンビナート・リゾート・海浜公園の場所選びと建物 |
+| `crates/seamoon-core/src/monuments.rs` / `works.rs` / `shore.rs` / `halt.rs` / `farm.rs` / `herd.rs` | 作り込んだ記念建築／大型施設／岸壁の施設／駅／農場と漁港／牛 |
+| `crates/seamoon-core/src/roofs.rs` / `alley.rs` / `mall.rs` / `room_shapes.rs` | 傾いた屋根／酒場の横丁／商店街／家具の形 |
+| `crates/seamoon-core/src/vehicle_body.rs` / `far_shape.rs` / `player_body.rs` | 車・バス・トラックの車体／遠くの乗り物の軽い形／自分の車と飛行機 |
+| `crates/seamoon-web/src/town_shaders.rs` | 壁の素材、窓の奥の部屋、道路と歩道、小物の汚れと映り込み |
 | `crates/seamoon-core/src/languages.rs` | 文化圏ごとの言語・文字・単語 |
 | `crates/seamoon-core/src/sky_harbour.rs` | 宇宙ステーションの桟橋と形 |
 | `crates/seamoon-core/src/person.rs` / `walker.rs` | 住民の見た目のバリエーション／徒歩モードの動きと当たり判定 |
@@ -328,9 +344,12 @@ cargo test -p seamoon-core --release
 | [AMD FidelityFX FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR)、FSR2 | 参照した箇所の記録なし | RCAS方式の鮮鋭化、過去のコマを使うアンチエイリアス | `shaders.rs`、`renderer.rs` |
 | Jimenez のブルーム、Karis の重み付け、AgX | 参照した箇所の記録なし | 光のにじみと色調の変換 | `shaders.rs` |
 | Wikimedia Commonsの写真（[Grimming 13](https://commons.wikimedia.org/wiki/File:Grimming_13.jpg)、[Cairn on Piz Forbesch](https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg)、[Screes](https://commons.wikimedia.org/wiki/Category:Screes)、[Alpine tundras](https://commons.wikimedia.org/wiki/Category:Alpine_tundras)） | 画面で見ただけ（画像は取り込んでいない） | 岩の薄い層と割れ目、砕けた石の地面、地衣類の色、植物が消える高さ | `shaders.rs`、`wild.rs` |
+| [Markosian ら 1999](https://cs.brown.edu/~jhughes/papers/Markosian-SAC-1999/paper.pdf) | 検索結果の要約（本文は未読） | 骨組みのまわりの滑らかな面に網を沿わせて、人や動物の体を作る考え方（コードは自作） | `skin.rs` |
+| [Lengyel ら 2001](https://www.hhoppe.com/fur.pdf) | 検索結果の要約（本文は未読） | 体の表面に薄い層を重ねて毛を描く考え方 | `creature_shaders.rs` |
+| [van Dongen 2008 の解説記事](https://80.lv/articles/interior-mapping-rendering-real-rooms-without-geometry) | 検索結果の要約（本文は未読） | 部屋の形を置かずに、窓の奥の部屋を計算で描く考え方 | `town_shaders.rs` |
 | `lightweightvk_ai`（入手先とライセンスは未確認） | コード中のコメントに `codeGrassFS`、`codeCloudCompute`、`codeBloomCompute` の名前あり | 草のシェーダー（移植と記載）、雲の多重散乱の近似、ブルーム、草原の風 | `shaders.rs` |
 
-詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) にあります。
+詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) と [docs/models-plan.md](docs/models-plan.md) にあります。
 
 ---
 
@@ -362,6 +381,10 @@ cargo test -p seamoon-core --release
 - **雲**
   - Neural Shaders, Explained With Clouds: <https://charlesgrassi.dev/blog/neural-volumetric-clouds/>
   - Stormscapes 2020: <https://research.google/pubs/stormscapes-simulating-cloud-dynamics-in-the-now/>
+- **人物・動物・建物**
+  - Markosian et al. 1999: <https://cs.brown.edu/~jhughes/papers/Markosian-SAC-1999/paper.pdf>
+  - Lengyel et al. 2001: <https://www.hhoppe.com/fur.pdf>
+  - Interior mapping: <https://80.lv/articles/interior-mapping-rendering-real-rooms-without-geometry>
 - **岩肌と高山の見た目**
   - Grimming 13: <https://commons.wikimedia.org/wiki/File:Grimming_13.jpg>
   - Cairn on Piz Forbesch: <https://commons.wikimedia.org/wiki/File:Cairn_on_Piz_Forbesch.jpg>
