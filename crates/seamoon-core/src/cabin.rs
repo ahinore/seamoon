@@ -299,8 +299,13 @@ pub(crate) fn build_train_car(plain: bool) -> Mesh {
     let bogie = [0.18, 0.20, 0.23];
     let r = TRAIN_ROOM;
 
-    b.add_box(-1.18, 1.18, 0.18, 0.86, -5.1, 5.1, bogie, 0.0);
-    b.add_box(-1.38, 1.38, 0.86, 1.03, -5.35, 5.35, bogie, 0.0);
+    if plain {
+        b.add_box(-1.18, 1.18, 0.18, 0.86, -5.1, 5.1, bogie, 0.0);
+        b.add_box(-1.38, 1.38, 0.86, 1.03, -5.35, 5.35, bogie, 0.0);
+    } else {
+        crate::vehicle_body::train_gear(&mut b, r);
+        crate::vehicle_body::train_ends(&mut b, r, body);
+    }
     b.add_box(-1.38, 1.38, 1.03, TRAIN_FLOOR, -r, r, [0.62, 0.63, 0.65], 0.0);
     b.add_box(-0.42, 0.42, TRAIN_FLOOR, TRAIN_FLOOR + 0.008, -r, r, [0.50, 0.53, 0.58], 0.0);
     for z in [-TRAIN_DOOR, TRAIN_DOOR] {
@@ -311,10 +316,12 @@ pub(crate) fn build_train_car(plain: bool) -> Mesh {
     // Driver's cabs at both ends
     for m in [-1.0f32, 1.0] {
         let z = |a: f32, b: f32| if m < 0.0 { (-b, -a) } else { (a, b) };
-        let (p, q) = z(r, 5.35);
-        b.add_box(-1.38, 1.38, 1.03, 3.42, p, q, body, 0.0);
-        let (p, q) = z(r, 5.36);
-        b.add_box(-1.41, 1.41, 1.25, 1.72, p, q, PAINT, -1.0);
+        if plain {
+            let (p, q) = z(r, 5.35);
+            b.add_box(-1.38, 1.38, 1.03, 3.42, p, q, body, 0.0);
+            let (p, q) = z(r, 5.36);
+            b.add_box(-1.41, 1.41, 1.25, 1.72, p, q, PAINT, -1.0);
+        }
         // Towards the passengers: a door, a dark window, a map of the line and an extinguisher
         let (p, q) = z(r - 0.03, r);
         b.add_box(-1.22, 1.22, TRAIN_FLOOR, 3.16, p, q, lining, 0.0);
@@ -349,10 +356,8 @@ pub(crate) fn build_train_car(plain: bool) -> Mesh {
     }
     if plain {
         b.add_box(-1.26, 1.26, 3.42, 3.68, -5.25, 5.25, [0.64, 0.68, 0.72], 0.0);
-    } else {
-        crate::vehicle_body::train_roof(&mut b, 1.40, 3.42, 3.74, 5.35);
+        b.add_box(-0.78, 0.78, 3.68, 3.92, -2.4, 2.4, [0.76, 0.78, 0.80], 0.0);
     }
-    b.add_box(-0.78, 0.78, 3.68, 3.92, -2.4, 2.4, [0.76, 0.78, 0.80], 0.0);
 
     for m in [-1.0f32, 1.0] {
         let x = |a: f32, b: f32| if m < 0.0 { (-b, -a) } else { (a, b) };
@@ -438,6 +443,9 @@ pub(crate) fn build_train_car(plain: bool) -> Mesh {
         b.add_box(-0.02, 0.02, TRAIN_FLOOR, 3.10, z - 0.02, z + 0.02, STEEL, 0.0);
     }
 
+    if !plain {
+        return b.finish();
+    }
     // Faces of the cabs
     b.add_box(-1.05, 1.05, 1.92, 2.95, 5.32, 5.42, [0.16, 0.26, 0.36], 0.0);
     for x in [-1.05, 0.68] {

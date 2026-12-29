@@ -872,6 +872,14 @@ pub fn train_cars(cells: &[TrainCell<'_>], near: DVec3, reach: f64, sim_time: f6
 const TRAIN_CARS: usize = 3;
 const CAR_PITCH_M: f64 = 11.4;
 
+/// Code of a car for `carPart` in the shaders: -8, less 1 if another car is ahead of it, 2 if one follows, 4 if it
+/// carries the pantograph.
+fn coupled(car: usize, dir: f64, freight: bool) -> f32 {
+    let (before, after) = (car > 0, car + 1 < TRAIN_CARS);
+    let (ahead, behind) = if dir > 0.0 { (before, after) } else { (after, before) };
+    -8.0 - ahead as u32 as f32 - 2.0 * behind as u32 as f32 - 4.0 * (freight || before && after) as u32 as f32
+}
+
 /// Emit one 3-car train per route, gliding station to station in step with the commuters of `town_life`.
 ///
 /// Every cell along a route holds the whole route, but only draws the rails (and knows the overpasses) inside
@@ -895,7 +903,7 @@ pub fn populate_trains(
             [0.18, 0.72, 0.34]
         };
         push_actor_instance_full(
-            &mut out_buckets[c.kind as usize], c.pos.sub(origin), 1.0, c.fwd.scale(dir), stopped as u32 as f32, c.up, 0.0, tint, c.open as f32,
+            &mut out_buckets[c.kind as usize], c.pos.sub(origin), 1.0, c.fwd.scale(dir), stopped as u32 as f32, c.up, coupled(car, dir, freight), tint, c.open as f32,
         );
         // Passengers on the seats
         if !freight && c.pos.dist(cam_abs) < if mobile { 45.0 } else { 90.0 } {

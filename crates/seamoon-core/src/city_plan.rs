@@ -2190,6 +2190,12 @@ impl CityPlan {
     }
 
     /// Deck of an access road.
+    /// The turning circle at the end of a side road that leads to a station.
+    pub(crate) fn turn(&self, l: &[RoadPt]) -> Option<crate::road_net::Turn> {
+        let e = l.last()?;
+        self.stations.iter().any(|s| { let f = s.forecourt(); (f.0 - e.x).hypot(f.1 - e.z) < 1.0 }).then(|| crate::road_net::Turn::of(l)).flatten()
+    }
+
     pub fn spur_deck(&self, s: &Spur) -> Vec<RoadPt> {
         if !s.to_quay {
             return self.deck(s.pts.iter().copied(), s.kind);

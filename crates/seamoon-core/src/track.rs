@@ -208,5 +208,5 @@ pub(crate) fn sleepers(out: &mut Vec<Placed>, p: DVec3, q: DVec3, bridge: bool, 
 
 /// Wires from one mast to the next, lower under the bridge of a station.
 pub(crate) fn wires(out: &mut Vec<Placed>, p: DVec3, q: DVec3, low: bool) {
-    out.push(placed(Item::Catenary, p, if low { 0.89 } else { 1.0 }, q.sub(p), [0.1; 3]));
+    out.push(placed(if low { Item::CatenaryLow } else { Item::Catenary }, p, 1.0, q.sub(p), [0.1; 3]));
 }

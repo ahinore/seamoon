@@ -2540,9 +2540,12 @@ fn emit_ribbon(
     let north = net.north;
     let up = net.up;
 
+    // The road ends where its turning circle begins
+    let stop = open.iter().filter(|o| o.1 + 0.1 > samples[n - 1].s_along).map(|o| o.0).fold(f64::MAX, f64::min);
     // ~55 m stretches of kerb for street furniture
     if kind != RoadKind::Highway {
         let mut start = 0;
+        let n = samples.iter().take_while(|s| s.s_along <= stop + 0.25).count();
         for i in 1..n {
             let dist = samples[i].s_along - samples[start].s_along;
             if dist >= 50.0 || (i + 1 == n && dist >= 20.0) {
@@ -2558,7 +2561,7 @@ fn emit_ribbon(
             }
         }
     }
-    for i in (0..n - 1).filter(|&i| own[i]) {
+    for i in (0..n - 1).filter(|&i| own[i] && samples[i].s_along < stop) {
         net.segments.push(RoadSegment {
             x0: samples[i].x,
             z0: samples[i].z,
@@ -2748,6 +2751,8 @@ pub(crate) struct Laid<'a> {
     pub line: std::borrow::Cow<'a, [RoadPt]>,
     pub open: Vec<(f64, f64)>,
     pub spur: bool,
+    /// The circle at the end of the approach to a station.
+    pub turn: Option<Turn>,
 }
 
 /// Where a side road leaves another road: the point on that road, and of each arm its kind, its end and the next point
@@ -2755,6 +2760,86 @@ pub(crate) struct Laid<'a> {
 pub(crate) struct Mouth {
     pub at: RoadPt,
     pub arms: [(RoadKind, RoadPt, RoadPt); 3],
+}
+
+/// Where the approach road of a station ends: a circle to turn in, on the slope of the road.
+pub(crate) struct Turn {
+    pub at: RoadPt,
+    /// Direction of the road in the plan, and how much it climbs.
+    pub way: (f64, f64),
+    pub grade: f64,
+}
+
+impl Turn {
+    const ISLAND: f64 = 2.3;
+    const ROADWAY: f64 = 8.2;
+    pub const WALK: f64 = 10.0;
+    /// From its middle to the end of the road.
+    const BACK: f64 = 7.0;
+
+    pub fn of(l: &[RoadPt]) -> Option<Turn> {
+        let end = l.last()?.s_along;
+        if end < 45.0 {
+            return None;
+        }
+        let (at, from) = (along(l, end - Self::BACK), along(l, end - Self::BACK - Self::ROADWAY));
+        let (dx, dz) = (at.x - from.x, at.z - from.z);
+        let run = dx.hypot(dz);
+        let turn = Turn { at, way: (dx / run, dz / run), grade: (at.deck_h - from.deck_h) / run };
+        (!at.is_bridge && !from.is_bridge && turn.grade.abs() < 0.16).then_some(turn)
+    }
+
+    /// Two points through the circle, for the ground under it.
+    pub fn bed(&self, plan: &CityPlan) -> [RoadPt; 2] {
+        [-0.7, 0.7].map(|k| {
+            let s = k * Self::WALK;
+            let (x, z) = (self.at.x + self.way.0 * s, self.at.z + self.way.1 * s);
+            RoadPt { x, z, d: plan.dir_at(x, z), deck_h: self.at.deck_h + self.grade * s, s_along: s, ..self.at }
+        })
+    }
+}
+
+/// Draws a turning circle; `way` is its direction in the plane of the cell.
+fn emit_turn(net: &mut CellRoadNetwork, cell_center: DVec3, cell_dir: DVec3, (jx, jz): (f64, f64), way: (f64, f64), t: &Turn) {
+    const KERB: f64 = 0.12;
+    const N: usize = 48;
+    let (east, north, up) = (net.east, net.north, net.up);
+    let height = |x: f64, z: f64| t.at.deck_h + 0.012 + t.grade * (x * way.0 + z * way.1);
+    let point = |x: f64, z: f64, lift: f64| tangent_to_dir(cell_dir, east, north, jx + x, jz + z).scale(R_EARTH + height(x, z) + lift).sub(cell_center);
+    let nrm = up.sub(east.scale(way.0 * t.grade)).sub(north.scale(way.1 * t.grade)).normalize();
+    let round = |i: usize, r: f64| { let (s, c) = (i as f64 / N as f64 * std::f64::consts::TAU).sin_cos(); (c * r, s * r) };
+    let on = |i: usize, r: f64, lift: f64| { let (x, z) = round(i, r); point(x, z, lift) };
+    net.junction_pads.push([jx, jz, Turn::WALK, t.at.deck_h]);
+    net.islands.push(Island {
+        x: jx, z: jz, r: Turn::ISLAND, h: t.at.deck_h + KERB, plan: 1,
+        ring: std::array::from_fn(|i| { let (x, z) = round(i * N / 8, Turn::ISLAND); height(x, z) + KERB }),
+    });
+    let told = (Turn::ISLAND + 100.0) as f32;
+    let quad = |net: &mut CellRoadNetwork, p: [DVec3; 4], n: DVec3, uv: [[f32; 2]; 4], kind: f32| {
+        let b = [0, 1, 2, 3].map(|k| push_road_vert(&mut net.verts, p[k], n, uv[k][0], uv[k][1], kind));
+        net.indices.extend_from_slice(&[b[0], b[1], b[2], b[0], b[2], b[3]]);
+    };
+    let mid = push_road_vert(&mut net.verts, point(0.0, 0.0, KERB), nrm, 0.0, told, 7.0);
+    let half = RoadKind::Local.half_width();
+    for i in 0..N {
+        let (a, b) = (i, i + 1);
+        let (p, q) = (on(a, Turn::ISLAND, KERB), on(b, Turn::ISLAND, KERB));
+        let (u, v) = (push_road_vert(&mut net.verts, p, nrm, 1.0, told, 7.0), push_road_vert(&mut net.verts, q, nrm, 1.0, told, 7.0));
+        net.indices.extend_from_slice(&[mid, u, v]);
+        let m = { let (s, c) = ((i as f64 + 0.5) / N as f64 * std::f64::consts::TAU).sin_cos(); (c, s) };
+        let out = east.scale(m.0).add(north.scale(m.1));
+        quad(net, [on(a, Turn::ISLAND, -0.05), on(b, Turn::ISLAND, -0.05), q, p], out, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 3.0);
+        // The roadway
+        quad(net, [on(a, Turn::ISLAND, 0.0), on(a, Turn::ROADWAY, 0.0), on(b, Turn::ROADWAY, 0.0), on(b, Turn::ISLAND, 0.0)], nrm, [[0.5, 0.5]; 4], 4.0);
+        // Pavement round it, but for the mouth of the road
+        let aside = (m.0 * way.1 - m.1 * way.0).abs() * Turn::WALK;
+        if m.0 * way.0 + m.1 * way.1 < 0.0 && aside < half {
+            continue;
+        }
+        let (v0, v1) = (i as f32 * 1.1, (i + 1) as f32 * 1.1);
+        quad(net, [on(a, Turn::ROADWAY, 0.0), on(a, Turn::WALK, 0.0), on(b, Turn::WALK, 0.0), on(b, Turn::ROADWAY, 0.0)], nrm, [[0.0, v0], [1.0, v0], [1.0, v1], [0.0, v1]], 3.0);
+        push_curb_skirt(&mut net.verts, &mut net.indices, on(a, Turn::WALK, 0.0), on(b, Turn::WALK, 0.0), up);
+    }
 }
 
 /// The point `s` along a road.
@@ -2788,11 +2873,11 @@ pub(crate) fn branches(plan: &CityPlan) -> (Vec<Laid<'_>>, Vec<Mouth>) {
         .iter()
         .enumerate()
         .filter(|e| e.1.kind != RoadKind::Highway)
-        .map(|(i, e)| Laid { kind: e.kind, line: std::borrow::Cow::Borrowed(plan.profile(i)), open: vec![], spur: false })
+        .map(|(i, e)| Laid { kind: e.kind, line: std::borrow::Cow::Borrowed(plan.profile(i)), open: vec![], spur: false, turn: None })
         .filter(|r| r.line.len() > 1)
         .collect();
     let streets = roads.len();
-    roads.extend(plan.spurs.iter().map(|s| Laid { kind: s.kind, line: std::borrow::Cow::Owned(plan.spur_deck(s)), open: vec![], spur: true }).filter(|r| r.line.len() > 1));
+    roads.extend(plan.spurs.iter().map(|s| Laid { kind: s.kind, line: std::borrow::Cow::Owned(plan.spur_deck(s)), open: vec![], spur: true, turn: None }).filter(|r| r.line.len() > 1));
     let mut mouths = Vec::new();
     for me in streets..roads.len() {
         let foot = roads[me].line[0];
@@ -2857,6 +2942,16 @@ pub(crate) fn branches(plan: &CityPlan) -> (Vec<Laid<'_>>, Vec<Mouth>) {
         let (from, to, out) = (h[a].s_along, h[b].s_along, l[c].s_along);
         roads[i].open.push((from, to));
         roads[me].open.push((0.0, out));
+    }
+    for r in &mut roads[streets..] {
+        let end = r.line[r.line.len() - 1];
+        let Some(turn) = plan.turn(&r.line) else { continue };
+        let from = end.s_along - Turn::BACK - Turn::ROADWAY + 0.35;
+        if r.open.iter().all(|o| o.1 < from - 4.0) {
+            split(r.line.to_mut(), from);
+            r.open.push((from - 0.2, end.s_along));
+            r.turn = Some(turn);
+        }
     }
     (roads, mouths)
 }
@@ -2934,6 +3029,12 @@ pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3
             let l = &r.line;
             if if r.spur { l.iter().any(near) } else { near(&l[0]) || near(&l[l.len() / 2]) || near(&l[l.len() - 1]) } {
                 emit_ribbon(&mut net, cell_center, l, r.kind, &r.open, &here, &mine);
+            }
+            if let Some(t) = r.turn.as_ref().filter(|t| mine(t.at.d)) {
+                let at = here(t.at.d);
+                let on = here(cache.plans[0].dir_at(t.at.x + t.way.0 * 10.0, t.at.z + t.way.1 * 10.0));
+                let l = (on.0 - at.0).hypot(on.1 - at.1);
+                emit_turn(&mut net, cell_center, cell_dir, at, ((on.0 - at.0) / l, (on.1 - at.1) / l), t);
             }
         }
         cache.plans.swap(0, pi);

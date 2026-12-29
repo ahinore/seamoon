@@ -578,15 +578,253 @@ pub(crate) fn truck() -> Mesh {
     b.finish()
 }
 
-/// The roof of a train car, over the sides at `half`, from `y0` up.
-pub(crate) fn train_roof(b: &mut VoxelActorBuilder, half: f32, y0: f32, y1: f32, z: f32) {
+/// Fractions of the flags of a train car: parts of an end that is free, of one with another car behind it, and the
+/// pantograph (`carPart` in the shaders).
+const FREE: f32 = 0.1;
+const JOINED: f32 = -0.1;
+const PANTOGRAPH: f32 = -0.2;
+
+/// Drum with its axis along `axis` (0 to the side, 2 ahead).
+fn drum(b: &mut VoxelActorBuilder, c: V3, axis: usize, r: f32, half: f32, n: usize, col: V3, flag: f32) {
+    let at = |i: usize, r: f32, d: f32| {
+        let (s, k) = (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+        let dir = if axis == 0 { [0.0, s, k] } else { [k, s, 0.0] };
+        let mut p = [0, 1, 2].map(|j| c[j] + dir[j] * r);
+        p[axis] += d;
+        (p, dir)
+    };
+    let mut out = [0.0; 3];
+    out[axis] = 1.0;
+    for i in 0..n {
+        let q = [at(i, r, -half), at(i + 1, r, -half), at(i + 1, r, half), at(i, r, half)];
+        b.push_smooth(q.map(|q| q.0), q.map(|q| q.1), col, flag);
+    }
+    for s in [-1.0f32, 1.0] {
+        let rim: Vec<V3> = (0..n).map(|i| at(i, r, s * half).0).collect();
+        plate(b, &rim, out.map(|v| v * s), col, flag);
+    }
+}
+
+/// Square bar between two points.
+fn strut(b: &mut VoxelActorBuilder, p: V3, q: V3, r: f32, col: V3, flag: f32) {
+    let d = unit(sub(q, p));
+    let u = unit(cross(d, if d[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
+    let w = cross(d, u);
+    for (a, c) in [(u, w), (w, u)] {
+        for s in [-1.0f32, 1.0] {
+            let at = |p: V3, t: f32| [0, 1, 2].map(|k| p[k] + (a[k] * s + c[k] * t) * r);
+            b.push_smooth([at(p, -1.0), at(q, -1.0), at(q, 1.0), at(p, 1.0)], [a.map(|v| v * s); 4], col, flag);
+        }
+    }
+}
+
+/// The ends of a train car from `r` on: a rounded cab where the train ends, a flat wall with a bellows where the next
+/// car follows.
+pub(crate) fn train_ends(b: &mut VoxelActorBuilder, r: f32, body: V3) {
+    use std::f32::consts::FRAC_PI_2;
+    const HALF: f32 = 1.39;
+    const EAVES: f32 = 3.42;
+    let reach = |y: f32| -> f32 {
+        let line = [(0.42, 1.02), (1.0, 1.16), (1.75, 1.20), (2.95, 0.97), (EAVES, 0.80)];
+        let k = (1..line.len() - 1).find(|&k| y < line[k].0).unwrap_or(line.len() - 1);
+        let ((y0, a), (y1, c)) = (line[k - 1], line[k]);
+        a + (c - a) * ramp(y0, y1, y)
+    };
+    // `v` is the height up to the eaves, from there on the angle over the roof
+    let nose = |u: f32, v: f32| -> V3 {
+        let (half, y, deep) = if v <= EAVES { (HALF, v, reach(v)) } else {
+            let t = v - EAVES;
+            (HALF * t.cos().max(0.0).powf(0.55), EAVES + 0.32 * t.sin().powf(0.75), 0.80 * t.cos().max(0.0).powf(0.5))
+        };
+        [half * u.sin().signum() * u.sin().abs().powf(0.45), y, r + deep * u.cos().max(0.0).powf(0.55)]
+    };
+    let mut us: Vec<f32> = [3.0f32, 8.0, 16.0, 28.0, 42.0, 52.0, 66.0, 80.0, 90.0].iter().map(|d| d.to_radians()).collect();
+    us = us.iter().rev().map(|u| -u).chain([0.0]).chain(us.iter().copied()).collect();
+    us[0] = -FRAC_PI_2;
+    let vs = [0.42, 0.72, 1.03, 1.25, 1.72, 1.92, 2.30, 2.62, 2.88, 3.14, EAVES, EAVES + 0.25, EAVES + 0.6, EAVES + 1.0, EAVES + 1.35, EAVES + 1.55];
+    let (skirt, mask, roof): (V3, V3, V3) = ([0.12, 0.125, 0.135], [0.020, 0.024, 0.032], [0.52, 0.54, 0.56]);
+    let part = |u: f32, v: f32| -> usize {
+        let u = u.abs().to_degrees();
+        if v < 1.03 { 0 } else if (1.25..1.72).contains(&v) { 1 } else if (1.92..3.14).contains(&v) && u < 42.0 { 2 }
+        else if (1.92..2.88).contains(&v) && (52.0..80.0).contains(&u) { 3 } else if v > EAVES + 0.25 { 4 } else { 5 }
+    };
+    for m in [-1.0f32, 1.0] {
+        let f = |u: f32, v: f32| { let p = nose(u, v); [p[0], p[1], p[2] * m] };
+        for (k, col, flag) in [(0, skirt, FREE), (1, [1.0; 3], -1.0 + FREE), (2, mask, FREE), (3, GLASS, FREE), (4, roof, FREE), (5, body, FREE)] {
+            sheet(b, &f, &us, &vs, [0.0, 0.3, m], (col, flag, 0.0), &|u, v| part(u, v) != k);
+        }
+        // Place on the front at `x`, `y`
+        let face = |x: f32, y: f32| { let s = (x.abs() / HALF).powf(1.0 / 0.45); m * (r + reach(y) * (1.0 - s * s).sqrt().powf(0.55)) };
+        for s in [-1.0f32, 1.0] {
+            // Lamps in a dark frame: white ahead, red behind, and the other pair unlit beside them
+            let z = face(0.95, 1.49);
+            b.add_box(s * 0.84 - 0.24, s * 0.84 + 0.24, 1.37, 1.61, z.min(z - m * 0.10), z.max(z - m * 0.10) + 0.012, mask, FREE);
+            let (lit, flag) = if m > 0.0 { ([1.0, 0.96, 0.82], 1.0) } else { ([1.0, 0.14, 0.10], 2.0) };
+            drum(b, [s * 0.95, 1.49, z + m * 0.012], 2, 0.088, 0.02, 14, lit, flag + FREE);
+            drum(b, [s * 0.72, 1.49, z + m * 0.012], 2, 0.070, 0.02, 14, if m > 0.0 { [0.30, 0.03, 0.03] } else { [0.45, 0.46, 0.48] }, FREE);
+            // Wiper, handrail beside the door, mirror
+            strut(b, [s * 0.16, 1.95, face(0.16, 1.95) + m * 0.02], [s * 0.62, 2.55, face(0.62, 2.55) + m * 0.02], 0.012, BLACK, FREE);
+            strut(b, [s * 1.415, 1.15, m * (r + 0.13)], [s * 1.415, 2.5, m * (r + 0.13)], 0.014, [0.62, 0.64, 0.66], FREE);
+            b.add_box(s * 1.36 - 0.012, s * 1.36 + 0.012, 0.52, 1.02, (m * (r + 0.05)).min(m * (r + 0.45)), (m * (r + 0.05)).max(m * (r + 0.45)), [0.05; 3], FREE);
+        }
+        // Where the train goes, and its number
+        let z = face(0.0, 3.02) + m * 0.004;
+        plate(b, &[[-0.46, 2.94, z + m * 0.02], [0.46, 2.94, z + m * 0.02], [0.46, 3.08, z], [-0.46, 3.08, z]], [0.0, 0.0, m], [1.0, 0.56, 0.12], 1.0 + FREE);
+        // Coupler under a flap
+        let z = |a: f32, c: f32| ((m * a).min(m * c), (m * a).max(m * c));
+        let (p, q) = z(r + 0.9, r + 1.30);
+        b.add_box(-0.10, 0.10, 0.70, 0.90, p, q, [0.17, 0.17, 0.18], FREE);
+        let (p, q) = z(r + 1.22, r + 1.36);
+        b.add_box(-0.17, 0.17, 0.64, 0.96, p, q, [0.24, 0.24, 0.25], FREE);
+
+        // The joined end
+        let (e0, e1) = z(r, 5.34);
+        b.add_box(-1.38, 1.38, 1.03, EAVES, e0, e1, body, JOINED);
+        b.add_box(-1.41, 1.41, 1.25, 1.72, e0, e1, [1.0; 3], -1.0 + JOINED);
+        b.add_box(-1.38, 1.38, 0.86, 1.03, e0, e1, [0.18, 0.20, 0.23], JOINED);
+        for s in [-1.0f32, 1.0] {
+            let (p, q) = z(4.52, 5.12);
+            b.add_pane([s, 0.0, 0.0], [s * 1.386, s * 1.386, 1.92, 2.74, p, q], GLASS, JOINED);
+            for (a, c) in [(4.48, 4.52), (5.12, 5.16)] {
+                let (p, q) = z(a, c);
+                b.add_box(s * 1.38 - 0.012, s * 1.38 + 0.012, 1.88, 2.78, p, q, BLACK, JOINED);
+            }
+            // Ladder and hoses
+            strut(b, [s * 0.92, 0.95, m * 5.40], [s * 0.92, 3.3, m * 5.40], 0.014, [0.5, 0.5, 0.52], JOINED);
+            strut(b, [s * 1.20, 0.95, m * 5.40], [s * 1.20, 3.3, m * 5.40], 0.014, [0.5, 0.5, 0.52], JOINED);
+            for k in 0..8 {
+                let y = 1.1 + 0.28 * k as f32;
+                strut(b, [s * 0.92, y, m * 5.40], [s * 1.20, y, m * 5.40], 0.011, [0.5, 0.5, 0.52], JOINED);
+            }
+            strut(b, [s * 0.55, 0.92, m * 5.33], [s * 0.45, 0.68, m * 5.70], 0.025, BLACK, JOINED);
+        }
+        // Folds, up to the middle between the cars
+        for k in 0..5 {
+            let (w, h) = if k % 2 == 0 { (0.60, 3.10) } else { (0.54, 3.03) };
+            let (p, q) = z(5.34 + 0.072 * k as f32, 5.34 + 0.072 * (k + 1) as f32);
+            b.add_box(-w, w, 1.03, h, p, q, if k % 2 == 0 { [0.075, 0.077, 0.082] } else { [0.03; 3] }, JOINED);
+        }
+        let (p, q) = z(4.9, 5.70);
+        b.add_box(-0.11, 0.11, 0.68, 0.90, p, q, [0.17, 0.17, 0.18], JOINED);
+        train_top(b, 1.40, EAVES, 3.74, (r * m, 5.36 * m), JOINED);
+    }
+    train_top(b, 1.40, EAVES, 3.74, (-r, r), 0.0);
+}
+
+/// Bent roof between two places along the car.
+fn train_top(b: &mut VoxelActorBuilder, half: f32, y0: f32, y1: f32, (z0, z1): (f32, f32), flag: f32) {
     let col = [0.52, 0.54, 0.56];
     let f = move |t: f32, z: f32| [half * t.cos().signum() * t.cos().abs().powf(0.55), y0 + (y1 - y0) * t.sin().max(0.0).powf(0.75), z];
     let ts = steps(0.0, std::f32::consts::PI, 14);
-    sheet(b, &f, &ts, &[-z, 0.0, z], [0.0, 1.0, 0.0], (col, 0.0, 0.0), &all);
-    for m in [-1.0f32, 1.0] {
+    sheet(b, &f, &ts, &[z0, 0.5 * (z0 + z1), z1], [0.0, 1.0, 0.0], (col, flag, 0.0), &all);
+    if flag != 0.0 {
         for t in ts.windows(2) {
-            plate(b, &[[0.0, y0, m * z], f(t[0], m * z), f(t[1], m * z)], [0.0, 0.0, m], col, 0.0);
+            plate(b, &[[0.0, y0, z1], f(t[0], z1), f(t[1], z1)], [0.0, 0.0, z1.signum()], col, flag);
         }
     }
+}
+
+/// What hangs under a train car and stands on it: bogies on the rails, chests, coolers, pantograph.
+pub(crate) fn train_gear(b: &mut VoxelActorBuilder, r: f32) {
+    let (iron, frame, tread, chest): (V3, V3, V3, V3) = ([0.075, 0.076, 0.082], [0.16, 0.165, 0.175], [0.40, 0.39, 0.38], [0.20, 0.21, 0.225]);
+    b.add_box(-1.30, 1.30, 0.86, 1.03, -r, r, frame, 0.0);
+    for bz in [-3.45f32, 3.45] {
+        for z in [bz - 0.95, bz + 0.95] {
+            for m in [-1.0f32, 1.0] {
+                // The rails lie a little above the foot of the car
+                drum(b, [m * 0.75, 0.55, z], 0, 0.39, 0.055, 18, tread, 0.0);
+                drum(b, [m * 0.815, 0.55, z], 0, 0.27, 0.012, 14, iron, 0.0);
+                drum(b, [m * 1.02, 0.55, z], 0, 0.13, 0.09, 10, frame, 0.0);
+                // Coil springs beside the axle box
+                for k in [-0.21f32, 0.21] {
+                    b.add_box(m * 1.0 - 0.06, m * 1.0 + 0.06, 0.52, 0.74, z + k - 0.05, z + k + 0.05, iron, 0.0);
+                }
+            }
+            drum(b, [0.0, 0.55, z], 0, 0.07, 0.72, 8, iron, 0.0);
+        }
+        for m in [-1.0f32, 1.0] {
+            // Side frame that is bent down between the wheels, air spring, brake
+            let line = [(-1.28f32, 0.74f32, 0.09f32), (-0.62, 0.74, 0.09), (-0.34, 0.60, 0.11), (0.34, 0.60, 0.11), (0.62, 0.74, 0.09), (1.28, 0.74, 0.09)];
+            for w in line.windows(2) {
+                let at = |(z, y, h): (f32, f32, f32), s: f32, x: f32| [m * x, y + s * h, bz + z];
+                for (x, n) in [(1.10f32, m), (0.94, -m)] {
+                    b.push_smooth([at(w[0], -1.0, x), at(w[1], -1.0, x), at(w[1], 1.0, x), at(w[0], 1.0, x)], [[n, 0.0, 0.0]; 4], frame, 0.0);
+                }
+                for s in [-1.0f32, 1.0] {
+                    b.push_smooth([at(w[0], s, 0.94), at(w[1], s, 0.94), at(w[1], s, 1.10), at(w[0], s, 1.10)], [[0.0, s, 0.0]; 4], frame, 0.0);
+                }
+            }
+            b.add_box(m * 1.02 - 0.17, m * 1.02 + 0.17, 0.70, 0.88, bz - 0.20, bz + 0.20, iron, 0.0);
+            strut(b, [m * 1.13, 0.62, bz - 0.45], [m * 1.13, 0.88, bz - 0.15], 0.022, [0.52, 0.42, 0.08], 0.0);
+        }
+        b.add_box(-0.94, 0.94, 0.52, 0.80, bz - 0.24, bz + 0.24, frame, 0.0);
+        b.add_box(-0.55, 0.55, 0.40, 0.74, bz - 0.68, bz - 0.36, iron, 0.0);
+    }
+    for m in [-1.0f32, 1.0] {
+        for (z0, z1, y0) in [(-2.02f32, -1.22f32, 0.40f32), (-1.10, 0.18, 0.34), (0.30, 0.86, 0.44), (0.98, 2.02, 0.38)] {
+            // Seen from outside both sides differ
+            let (z0, z1) = if m > 0.0 { (z0, z1) } else { (-z1, -z0) };
+            let (p, q) = if m > 0.0 { (0.50, 1.24) } else { (-1.24, -0.50) };
+            b.add_box(p, q, y0, 0.86, z0, z1, chest, 0.0);
+            let n = ((z1 - z0) / 0.42).round().max(1.0) as usize;
+            for k in 0..n {
+                let (a, c) = (z0 + (z1 - z0) * k as f32 / n as f32 + 0.03, z0 + (z1 - z0) * (k + 1) as f32 / n as f32 - 0.03);
+                b.add_box(m * 1.245 - 0.008, m * 1.245 + 0.008, y0 + 0.04, 0.82, a, c, chest.map(|v| v * 1.25), 0.0);
+                if k % 2 == 0 {
+                    for j in 0..4 {
+                        let y = y0 + 0.10 + 0.075 * j as f32;
+                        b.add_box(m * 1.255 - 0.006, m * 1.255 + 0.006, y, y + 0.03, a + 0.05, c - 0.05, iron, 0.0);
+                    }
+                }
+            }
+        }
+        // Rain gutters and seams of the skin
+        for z in [-3.15f32, -1.65, 1.65, 3.15] {
+            b.add_box(m * 1.384 - 0.006, m * 1.384 + 0.006, 1.04, 3.40, z - 0.008, z + 0.008, [0.30, 0.31, 0.32], 0.0);
+        }
+        b.add_box(m * 1.395 - 0.015, m * 1.395 + 0.015, 3.38, 3.42, -r, r, [0.42, 0.43, 0.45], 0.0);
+        drum(b, [m * 0.30, 0.58, 0.0], 2, 0.15, 0.75, 12, iron, 0.0);
+    }
+    // Coolers with grilles and fans, ribs of the roof
+    for z in [-1.25f32, 1.35] {
+        let (w, top) = (0.80, 3.98);
+        b.add_box(-w, w, 3.62, top - 0.05, z - 0.95, z + 0.95, [0.60, 0.62, 0.63], 0.0);
+        b.add_box(-w + 0.07, w - 0.07, top - 0.05, top, z - 0.88, z + 0.88, [0.64, 0.66, 0.67], 0.0);
+        for f in [-0.45f32, 0.45] {
+            let rim: Vec<V3> = (0..16).map(|k| { let (s, c) = (k as f32 / 16.0 * std::f32::consts::TAU).sin_cos(); [0.33 * c, top + 0.006, z + f + 0.33 * s] }).collect();
+            plate(b, &rim, [0.0, 1.0, 0.0], [0.05, 0.05, 0.055], 0.0);
+            for k in 0..3 {
+                let (s, c) = (k as f32 * std::f32::consts::PI / 3.0).sin_cos();
+                strut(b, [-0.33 * c, top + 0.012, z + f - 0.33 * s], [0.33 * c, top + 0.012, z + f + 0.33 * s], 0.012, [0.46, 0.47, 0.48], 0.0);
+            }
+        }
+        for m in [-1.0f32, 1.0] {
+            for k in 0..9 {
+                let u = z - 0.82 + 0.19 * k as f32;
+                b.add_box(m * w - 0.008, m * w + 0.008, 3.72, 3.90, u, u + 0.11, [0.10, 0.10, 0.11], 0.0);
+            }
+        }
+    }
+    // Pantograph: four insulators, frame, lower and upper arm, head with two strips under the wire at 4.74
+    let (flag, bar, z): (f32, V3, f32) = (PANTOGRAPH, [0.33, 0.34, 0.36], -3.35);
+    for (x, w) in [(-0.52f32, -0.62f32), (0.52, -0.62), (-0.52, 0.62), (0.52, 0.62)] {
+        for k in 0..3 {
+            drum(b, [x, 3.70 + 0.07 * k as f32, z + w], 0, 0.045, 0.045, 8, [0.24, 0.10, 0.06], flag);
+        }
+    }
+    let y = 3.93;
+    for x in [-0.52f32, 0.52] { strut(b, [x, y, z - 0.72], [x, y, z + 0.72], 0.028, bar, flag); }
+    for w in [-0.62f32, 0.10, 0.62] { strut(b, [-0.52, y, z + w], [0.52, y, z + w], 0.026, bar, flag); }
+    let (foot, knee, head): (V3, V3, V3) = ([0.0, y + 0.04, z + 0.50], [0.0, 4.34, z - 0.62], [0.0, 4.66, z + 0.10]);
+    strut(b, foot, knee, 0.040, bar, flag);
+    strut(b, [0.10, y + 0.04, z + 0.30], [0.05, 4.29, z - 0.60], 0.014, bar, flag);
+    for s in [-1.0f32, 1.0] { strut(b, [s * 0.06, knee[1], knee[2]], [s * 0.34, head[1], head[2]], 0.018, bar, flag); }
+    strut(b, [-0.38, head[1], head[2]], [0.38, head[1], head[2]], 0.018, bar, flag);
+    for w in [-0.16f32, 0.16] {
+        let line = [[-0.92, 4.52, head[2] + w], [-0.72, 4.70, head[2] + w], [-0.5, 4.728, head[2] + w], [0.5, 4.728, head[2] + w], [0.72, 4.70, head[2] + w], [0.92, 4.52, head[2] + w]];
+        for (k, q) in line.windows(2).enumerate() {
+            strut(b, q[0], q[1], if k == 2 { 0.022 } else { 0.012 }, if k == 2 { [0.07; 3] } else { bar }, flag);
+        }
+    }
+    for s in [-1.0f32, 1.0] { strut(b, [s * 0.38, head[1], head[2] - 0.16], [s * 0.38, head[1] + 0.04, head[2] + 0.16], 0.014, bar, flag); }
 }

@@ -290,7 +290,7 @@ pub(crate) fn wagon() -> Mesh {
         for z in [bz - 0.9, bz + 0.9] {
             for m in [-1.0f32, 1.0] {
                 let x = m * 0.72;
-                disc(&mut b, [x, 0.46, z], 0.46, 0.065, tread, iron);
+                disc(&mut b, [x * 1.04, 0.56, z], 0.40, 0.06, tread, iron);
                 b.add_box(m * 0.98 - 0.11, m * 0.98 + 0.11, 0.34, 0.60, z - 0.16, z + 0.16, iron, 0.0);
                 for k in 0..3 { b.add_box(m * 0.98 - 0.07, m * 0.98 + 0.07, 0.62 + 0.07 * k as f32, 0.66 + 0.07 * k as f32, z - 0.13, z + 0.13, frame, 0.0); }
             }

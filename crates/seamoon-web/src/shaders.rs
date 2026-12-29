@@ -5410,9 +5410,16 @@ void craftPart(inout vec3 p, inout vec3 n, float flag, float pack) {
 }
 
 // Saloons and estate cars share a mesh: which parts this one has follows from its paint
-bool carPart(float flag, vec3 paint) {
+// Cars of a train have a code: which of their ends are joined to another, and whether they bear the pantograph
+bool carPart(float flag, vec3 paint, float pack, float z) {
   if (flag < -1.5 || flag > 2.5) return true;
   float k = flag - floor(flag + 0.5);
+  if (pack < -7.5) {
+    float code = floor(0.5 - pack) - 8.0;
+    if (abs(k + 0.2) < 0.02) return code > 3.5;
+    bool joined = mod(floor(code / (z > 0.0 ? 1.0 : 2.0)), 2.0) > 0.5;
+    return abs(k - 0.1) < 0.02 ? !joined : abs(k + 0.1) < 0.02 ? joined : true;
+  }
   bool estate = fract(sin(dot(paint, vec3(127.1, 311.7, 74.7))) * 4375.85) > 0.56;
   return abs(k - 0.2) < 0.02 ? !estate : abs(k - 0.4) < 0.02 ? estate : true;
 }
@@ -5470,7 +5477,7 @@ void main() {
   vec3 ln = aNormal;
   float flag = aColFlag.a;
   bool person = flag < -19.5;
-  if (person && !personPart(aColFlag.g, iUpPad.w) || !carPart(flag, iTintPad.rgb)) {
+  if (person && !personPart(aColFlag.g, iUpPad.w) || !carPart(flag, iTintPad.rgb, iUpPad.w, aPos.z)) {
     gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     return;
   }
@@ -8471,7 +8478,7 @@ pub fn shadow_actor_vs() -> String {
          uniform mat4 uLightVP;\n{PERSON_GLSL}\n{CRAFT_GLSL}\n{}",
         r#"
 void main() {
-  if (aColFlag.a < -19.5 && !personPart(aColFlag.g, iUpPad.w) || !carPart(aColFlag.a, iTintPad.rgb)) {
+  if (aColFlag.a < -19.5 && !personPart(aColFlag.g, iUpPad.w) || !carPart(aColFlag.a, iTintPad.rgb, iUpPad.w, aPos.z)) {
     gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     return;
   }

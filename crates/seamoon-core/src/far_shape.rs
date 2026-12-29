@@ -56,7 +56,7 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
     let make = |i: u16| {
         let flag = v[i as usize * STRIDE + 9];
         let f = flag - (flag + 0.5).floor();
-        if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.05 { 1 } else if (f - 0.4).abs() < 0.05 { 2 } else { 0 }
+        if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.05 { 1 } else if (f - 0.4).abs() < 0.05 { 2 } else if (f - 0.1).abs() < 0.05 { 3 } else if (f + 0.1).abs() < 0.05 { 4 } else { 0 }
     };
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for &i in idx {
@@ -71,8 +71,13 @@ pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
     let scale = side as f32 * 0.5 / reach.max(1e-6);
     let tris = idx.len() / 3;
     let mut seen = vec![false; tris];
-    let makes: &[u8] = if idx.iter().any(|&i| make(i) > 0) { &[1, 2] } else { &[0] };
-    for &which in makes {
+    let mut makes: Vec<u8> = idx.iter().map(|&i| make(i)).collect();
+    makes.sort_unstable();
+    makes.dedup();
+    if makes.len() > 1 {
+        makes.remove(0);
+    }
+    for which in makes {
         for turn in 0..9 {
             for lift in [0.06f32, 0.45, 1.0] {
                 let (s, c) = (turn as f32 * std::f32::consts::TAU / 9.0 + lift).sin_cos();
@@ -153,7 +158,8 @@ mod tests {
             let far = super::from_afar(m, side);
             println!("FAR {k}: {} -> {} in {:?}", m.1.len() / 3, far.1.len() / 3, t.elapsed());
             assert!(far.1.len() <= m.1.len() && far.1.len() > 60);
-            let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
+            // The thin arms of the pantograph may go
+            let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).filter(|c| (c[9] + 0.2).abs() > 0.01).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
             assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.03 + reach(m).into_iter().fold(0.0, f32::max) / side as f32), "vehicle {k} changed its size");
         }
     }

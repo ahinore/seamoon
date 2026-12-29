@@ -96,7 +96,11 @@ impl RoadBed {
             }
             for s in &plan.spurs {
                 if s.pts.iter().any(|p| close(p.0, p.1)) {
-                    road(&mut bed, &plan.spur_deck(s), s.kind.half_width());
+                    let deck = plan.spur_deck(s);
+                    road(&mut bed, &deck, s.kind.half_width());
+                    if let Some(t) = plan.turn(&deck) {
+                        road(&mut bed, &t.bed(&plan), crate::road_net::Turn::WALK);
+                    }
                 }
             }
             for s in plan.sites.iter().filter(|s| s.dist(cx, cz) < far * 1.42) {

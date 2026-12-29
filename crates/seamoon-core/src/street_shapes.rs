@@ -1276,8 +1276,8 @@ impl Shape {
                     }
                 }
             }
-            Item::Catenary => {
-                let y = |t: f32| 6.03 - 0.72 * 4.0 * t * (1.0 - t);
+            Item::Catenary | Item::CatenaryLow => {
+                let y = |t: f32| if it == Item::CatenaryLow { 5.08 } else { 6.03 - 0.72 * 4.0 * t * (1.0 - t) };
                 let wire = [0.085, 0.065, 0.055];
                 let line: Vec<V> = (0..=16).map(|i| [0.0, y(i as f32 / 16.0), i as f32 / 16.0]).collect();
                 self.tube(&line, 0.010, 1.0, 5, wire, 0.0);
