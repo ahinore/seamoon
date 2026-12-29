@@ -543,7 +543,7 @@ pub fn build_all_actor_meshes(plain: bool) -> Vec<(Vec<f32>, Vec<u16>)> {
         if plain { build_voxel_player_airplane() } else { crate::player_body::jet() },
         build_voxel_deer(),
         build_voxel_horse(),
-        build_voxel_boid_bird(),
+        if plain { build_voxel_boid_bird() } else { crate::herd::bird() },
         if plain { build_voxel_sailboat() } else { crate::player_body::yacht() },
         if plain { crate::rural::build_cow() } else { crate::herd::cow() },
         if plain { crate::rural::build_fishing_boat() } else { crate::herd::fishing_boat() },

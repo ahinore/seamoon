@@ -733,6 +733,8 @@ pub struct GpuScatterSystem {
     bldg_lod: (f32, f32),
     /// 12 instanced living-city, wildlife, Boids & 3rd-person player voxel actor meshes!
     pub actors: Vec<BatchedActorMesh>,
+    /// `Wild` draws the deer and horses by the roads, as it does those of the wilds.
+    pub boned: bool,
     /// Draws the people in place of the actor made of boxes.
     pub people: Option<crate::gpu_people::People>,
     pub items: crate::gpu_items::ItemLayer,
@@ -813,6 +815,7 @@ impl GpuScatterSystem {
             city: [0.0; 2],
             bldg_lod: Self::near_bldg_lod_dist(mobile, 1),
             actors,
+            boned: false,
             people: Some(crate::gpu_people::People::new(gl, mobile)?),
             items: crate::gpu_items::ItemLayer::new(gl, mobile)?,
             actor_scratch: std::array::from_fn(|_| Vec::with_capacity(384 * ACTOR_INSTANCE_STRIDE)),
@@ -1110,6 +1113,11 @@ impl GpuScatterSystem {
         hit
     }
 
+    /// Instances of deer or horses that go about by the roads.
+    pub fn herd(&self, kind: ActorKind) -> &[f32] {
+        &self.actor_scratch[kind as usize]
+    }
+
     /// Update live moving voxel traffic (cars, buses, cargo trucks, articulated 4-car trains, walking pedestrians)
     /// AND the 3rd-person Voxel Player Buggy / Voxel Player Airplane every frame (<0.25 ms CPU)!
     pub fn prepare_actors(&mut self, gl: &GL, sim: &FlightSim, earth_alt_km: f32, lives: &mut seamoon_core::town_life::TownLives, crafts: &[Shown], space: &seamoon_core::space_life::SpaceLife) {
@@ -1186,7 +1194,8 @@ impl GpuScatterSystem {
                         cell.data.collider.north,
                         &cell.data.collider,
                         sim.cam_abs,
-                        craft_abs,
+                        // A mere view frightens nobody
+                        if matches!(sim.mode, FlightMode::Free | FlightMode::Voyage | FlightMode::Hop) { DVec3::ZERO } else { craft_abs },
                         sim.origin,
                         sim.sim_time,
                         self.mobile,
@@ -1314,6 +1323,10 @@ impl GpuScatterSystem {
         }
         for i in 0..NUM_ACTOR_KINDS {
             self.actors[i].scratch.clear();
+            if self.boned && (i == ActorKind::Deer as usize || i == ActorKind::Horse as usize) {
+                self.actors[i].upload(gl);
+                continue;
+            }
             if i < FAR_VEHICLES {
                 let (near, far) = self.actors.split_at_mut(NUM_ACTOR_KINDS);
                 for tier in 0..FAR_VEHICLE_M.len() {

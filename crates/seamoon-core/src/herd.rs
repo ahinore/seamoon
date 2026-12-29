@@ -8,7 +8,9 @@ type Mesh = (Vec<f32>, Vec<u16>);
 const TAU: f32 = std::f32::consts::TAU;
 
 /// A round limb along a path of `(centre, half width, half height)`; colour by place and direction of the skin.
-fn limb(b: &mut VoxelActorBuilder, path: &[(V3, f32, f32)], segs: usize, col: &dyn Fn(V3, V3) -> V3) {
+fn limb(b: &mut VoxelActorBuilder, path: &[(V3, f32, f32)], segs: usize, col: &dyn Fn(V3, V3) -> V3) { limb_as(b, path, segs, col, 0.0) }
+
+fn limb_as(b: &mut VoxelActorBuilder, path: &[(V3, f32, f32)], segs: usize, col: &dyn Fn(V3, V3) -> V3, flag: f32) {
     let n = path.len();
     let ring = |i: usize, k: usize| -> (V3, V3) {
         let (p, w, h) = path[i];
@@ -32,7 +34,7 @@ fn limb(b: &mut VoxelActorBuilder, path: &[(V3, f32, f32)], segs: usize, col: &d
     for i in 0..n - 1 {
         for k in 0..segs {
             let q = [round(i, k), round(i, k + 1), round(i + 1, k + 1), round(i + 1, k)];
-            tinted(b, q, q.map(|q| col(q.0, q.1)), 0.0);
+            tinted(b, q, q.map(|q| col(q.0, q.1)), flag);
         }
     }
 }
@@ -62,6 +64,83 @@ fn tinted(b: &mut VoxelActorBuilder, q: [(V3, V3); 4], col: [V3; 4], flag: f32) 
         let n = t.map(|k| if dot(q[k].1, x) < 0.08 { x } else { q[k].1 });
         b.push_tinted([q[t[0]].0, q[t[1]].0, q[t[2]].0, q[t[2]].0], [n[0], n[1], n[2], n[2]], [col[t[0]], col[t[1]], col[t[2]], col[t[2]]], flag);
     }
+}
+
+/// Bird of passage, 2.6 m across: the body and the inner wings take the colour of its kind, the flight feathers are dark.
+/// The wings beat about `(±0.16, 0.10, 0.05)`.
+pub(crate) fn bird() -> Mesh {
+    let mut b = VoxelActorBuilder::new();
+    let shade = |lo: f32| move |_: V3, n: V3| { let v = lo + (1.0 - lo) * (0.5 - 0.5 * n[1]); [v, v, v] };
+    // Breast, neck and head; paler below
+    let body = [(-0.62, 0.085, 0.030, 0.026), (-0.50, 0.080, 0.085, 0.070), (-0.30, 0.060, 0.135, 0.115), (-0.05, 0.045, 0.165, 0.145), (0.18, 0.045, 0.160, 0.145), (0.38, 0.065, 0.115, 0.110), (0.54, 0.090, 0.070, 0.070), (0.70, 0.105, 0.052, 0.054), (0.80, 0.118, 0.058, 0.060), (0.90, 0.120, 0.060, 0.060), (0.985, 0.112, 0.040, 0.040), (1.02, 0.106, 0.012, 0.012)].map(|(z, y, w, h): (f32, f32, f32, f32)| ([0.0, y, z], w, h));
+    limb_as(&mut b, &body, 14, &shade(0.72), -1.0);
+    limb(&mut b, &[([0.0, 0.106, 0.99], 0.024, 0.020), ([0.0, 0.098, 1.08], 0.015, 0.012), ([0.0, 0.088, 1.15], 0.002, 0.002)], 8, &|_, _| [0.86, 0.52, 0.10]);
+    for e in [-1.0f32, 1.0] {
+        limb(&mut b, &[([e * 0.050, 0.135, 0.925], 0.001, 0.001), ([e * 0.052, 0.135, 0.935], 0.010, 0.010), ([e * 0.050, 0.135, 0.945], 0.001, 0.001)], 6, &|_, _| [0.012, 0.010, 0.010]);
+        // Feet laid back under the tail
+        limb(&mut b, &[([e * 0.050, -0.055, -0.22], 0.012, 0.012), ([e * 0.045, -0.015, -0.60], 0.008, 0.008), ([e * 0.045, 0.000, -0.70], 0.022, 0.004)], 5, &|_, _| [0.60, 0.34, 0.10]);
+    }
+    // A feather or strip of wing seen from both sides
+    let mut vane = |q: [V3; 4], c: [V3; 4], flag: f32| {
+        let n = unit(cross(sub(q[1], q[0]), sub(q[3], q[0])));
+        let n = if n[1] < 0.0 { n.map(|v| -v) } else { n };
+        tinted(&mut b, q.map(|p| (p, n)), c, flag);
+        let under = q.map(|p| [p[0] - n[0] * 0.004, p[1] - n[1] * 0.004, p[2] - n[2] * 0.004]);
+        tinted(&mut b, under.map(|p| (p, n.map(|v| -v))), c.map(|c| c.map(|v| v * 0.86)), flag);
+    };
+    for k in 0..9 {
+        let a = (k as f32 - 4.0) * 0.105;
+        let (s, c) = a.sin_cos();
+        let l = 0.43 - 0.012 * (k as f32 - 4.0).powi(2);
+        let at = |d: f32, w: f32| [s * d + c * w, 0.082 - 0.004 * (k as f32 - 4.0).abs(), -0.52 - c * d + s * w];
+        let (base, tip) = ([0.86; 3], if k % 8 == 0 { [0.95; 3] } else { [0.52; 3] });
+        vane([at(0.0, -0.016), at(0.0, 0.016), at(l, 0.036), at(l, -0.036)], [base, base, tip, tip], -1.0);
+    }
+    for e in [-1.0f32, 1.0] {
+        let flag = if e < 0.0 { -8.0 } else { -9.0 };
+        // Arm: leading edge, trailing edge and camber at stations outwards
+        let st = [(0.10f32, 0.27f32, -0.20f32, 0.030f32), (0.30, 0.33, -0.25, 0.040), (0.50, 0.37, -0.25, 0.036), (0.70, 0.36, -0.23, 0.028), (0.84, 0.31, -0.19, 0.020)];
+        let y = |x: f32| 0.105 + 0.06 * (x * 2.0).sin() * x.min(0.6);
+        for w in st.windows(2) {
+            let row = |s: (f32, f32, f32, f32), t: f32, up: f32| [e * s.0, y(s.0) + up * s.3 * (t * 3.1416).sin().max(0.0).powf(0.6) + 0.004 * up, s.1 + (s.2 - s.1) * t];
+            for j in 0..6 {
+                let (t0, t1) = (j as f32 / 6.0, (j + 1) as f32 / 6.0);
+                for up in [1.0f32, -0.25] {
+                    let q = [row(w[0], t0, up), row(w[1], t0, up), row(w[1], t1, up), row(w[0], t1, up)];
+                    let n = unit(cross(sub(q[1], q[0]), sub(q[3], q[0])));
+                    let n = if n[1] * up < 0.0 { n.map(|v| -v) } else { n };
+                    let c = if up > 0.0 { [0.98, 0.90, 0.96, 0.84, 0.92, 0.74][j] } else { 0.95 };
+                    face(&mut b, q.map(|p| (p, n)), [c; 3], flag);
+                }
+            }
+        }
+        let mut vane = |q: [V3; 4], c: [V3; 4]| {
+            let n = [0.0, 1.0, 0.0];
+            tinted(&mut b, q.map(|p| (p, n)), c, flag);
+            tinted(&mut b, q.map(|p| ([p[0], p[1] - 0.005, p[2]], [0.0, -1.0, 0.0])), c.map(|c| c.map(|v| v * 0.86)), flag);
+        };
+        // Secondaries along the trailing edge
+        for k in 0..11 {
+            let x = 0.13 + 0.066 * k as f32;
+            let (z, l) = (-0.19 - 0.05 * (x * 3.0).sin(), 0.13);
+            let at = |dx: f32, d: f32| [e * (x + dx + d * 0.18), y(x) - 0.004 - 0.002 * (k % 2) as f32 - 0.05 * d, z + 0.05 - d];
+            vane([at(-0.036, 0.0), at(0.036, 0.0), at(0.030, l), at(-0.030, l)], [[0.70; 3], [0.70; 3], [0.46; 3], [0.46; 3]]);
+        }
+        // Primaries fan out at the hand, apart at their tips
+        for k in 0..9 {
+            let t = k as f32 / 8.0;
+            let a = 0.12 + 1.36 * t;
+            let (s, c) = a.sin_cos();
+            let root = [0.83 - 0.01 * t, 0.05 + 0.20 * t];
+            let l = 0.36 + 0.24 * (t * 2.6).sin();
+            // From straight back to nearly straight out
+            let at = |d: f32, w: f32| [e * (root[0] + s * d + c * w), y(0.84) + 0.002 * k as f32 + 0.05 * d * d + 0.03 * t * d, root[1] - c * d + s * w];
+            let (dark, mid) = ([0.040, 0.042, 0.050], [0.16, 0.165, 0.18]);
+            vane([at(0.0, -0.030), at(0.0, 0.030), at(l * 0.62, 0.034), at(l * 0.62, -0.034)], [mid, mid, dark, dark]);
+            vane([at(l * 0.62, -0.034), at(l * 0.62, 0.034), at(l, 0.010), at(l, -0.014)], [dark; 4]);
+        }
+    }
+    b.finish()
 }
 
 /// Black and white cow, 1.45 m at the shoulder.

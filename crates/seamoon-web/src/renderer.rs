@@ -1086,6 +1086,7 @@ impl WebGlRenderer {
         let crafts = sim.crafts_shown(&|p, alt| {
             if sim.on_moon { FlightSim::default_surface_hit(p, true, sim.moon_center) } else { self.scatter.query_earth_surface(p, alt) }
         });
+        self.scatter.boned = self.wild.creatures.is_some();
         self.scatter.prepare_actors(gl, sim, earth_alt_km, &mut self.towns.lives, &crafts, &self.structures.life);
 
         self.dust.update(gl, sim);

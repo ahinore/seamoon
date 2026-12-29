@@ -299,6 +299,21 @@ impl Wild {
                 self.fauna.count += 1;
             }
         }
+        if scatter.boned {
+            use seamoon_core::living_city::{ActorKind, ACTOR_INSTANCE_STRIDE};
+            use seamoon_core::wild_mesh::Beast;
+            // They walk in rounds at these paces (m/s)
+            static BEATS: std::sync::OnceLock<[f64; 2]> = std::sync::OnceLock::new();
+            let paces = [(ActorKind::Deer, Beast::Deer, 1.56f64), (ActorKind::Horse, Beast::Horse, 2.9)];
+            let beats = BEATS.get_or_init(|| paces.map(|(_, k, v)| std::f64::consts::TAU * v / seamoon_core::creature::stride(v, seamoon_core::creature::facts(k).hip as f64)));
+            for ((from, kind, v), beat) in paces.into_iter().zip(beats) {
+                for (n, i) in scatter.herd(from).chunks_exact(ACTOR_INSTANCE_STRIDE).enumerate() {
+                    let hue = [1.0 + 0.10 * ((n * 7) % 5) as f64 - 0.2, 1.0 + 0.08 * ((n * 7) % 5) as f64 - 0.16, 1.0 + 0.06 * ((n * 7) % 5) as f64 - 0.12];
+                    self.fauna.lists[kind as usize].extend_from_slice(&[i[0], i[1], i[2], i[3], i[4], i[5], i[6], tint(hue) + 32768.0 * (v as f32 * 16.0).round(), i[8], i[9], i[10], ((sim.sim_time * beat + n as f64 * 1.7) % std::f64::consts::TAU) as f32]);
+                    self.fauna.count += 1;
+                }
+            }
+        }
         if self.fauna.count > 0 || self.beasts.count > 0 {
             let cam = sim.cam_abs.sub(sim.origin).to_f32();
             for (list, [near, far]) in self.fauna.lists.iter().zip(&mut self.split) {
