@@ -13,6 +13,7 @@ pub mod moon;
 pub mod moon_city;
 pub mod moon_orbit;
 mod moon_shapes;
+pub mod satellites;
 pub mod tiles;
 pub mod lod;
 pub mod flight;

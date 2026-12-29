@@ -78,8 +78,43 @@ fn face(b: &mut LmBuilder, q: [P; 4], from: P, col: Rgb, m: f32, both: bool) {
     }
 }
 
+/// Limb through all of `p` without a gap at its bends; `look` paints the pieces.
+fn vine(b: &mut LmBuilder, p: &[P], rad: impl Fn(usize) -> f64, n: usize, look: impl Fn(usize) -> Rgb, m: f32) {
+    if crate::habitat_shapes::plain() {
+        for i in 0..p.len() - 1 {
+            limb(b, p[i], p[i + 1], rad(i), rad(i + 1), n, look(i), m);
+        }
+        return;
+    }
+    let n = n.max(12);
+    let v: Vec<DVec3> = p.iter().map(|a| DVec3::new(a[0], a[1], a[2])).collect();
+    let last = v.len() - 1;
+    let way = |i: usize| v[(i + 1).min(last)].sub(v[i.saturating_sub(1)]).normalize();
+    let mut u = if way(0).y.abs() < 0.9 { DVec3::Y } else { DVec3::X }.cross(way(0)).normalize();
+    let mut before: Option<Vec<P>> = None;
+    for i in 0..=last {
+        // The frame is carried along, so nothing twists
+        let d = way(i);
+        u = u.sub(d.scale(u.dot(d))).normalize();
+        let w = d.cross(u);
+        let ring: Vec<P> = (0..n).map(|k| {
+            let a = k as f64 * TAU / n as f64;
+            let o = v[i].add(u.scale(rad(i) * a.cos())).add(w.scale(rad(i) * a.sin()));
+            [o.x, o.y, o.z]
+        }).collect();
+        if let Some(old) = &before {
+            let mid = v[i].add(v[i - 1]).scale(0.5);
+            for k in 0..n {
+                face(b, [old[k], old[(k + 1) % n], ring[(k + 1) % n], ring[k]], [mid.x, mid.y, mid.z], look(i - 1), m, false);
+            }
+        }
+        before = Some(ring);
+    }
+}
+
 /// Round limb from `p` to `q` with `n` sides.
 fn limb(b: &mut LmBuilder, p: P, q: P, r0: f64, r1: f64, n: usize, col: Rgb, m: f32) {
+    let n = if crate::habitat_shapes::plain() || r0 < 1.2 { n } else { n.max(10) };
     let v = |a: P| DVec3::new(a[0], a[1], a[2]);
     let d = v(q).sub(v(p)).normalize();
     let u = if d.y.abs() < 0.9 { DVec3::Y } else { DVec3::X }.cross(d).normalize();
@@ -98,18 +133,21 @@ fn limb(b: &mut LmBuilder, p: P, q: P, r0: f64, r1: f64, n: usize, col: Rgb, m: 
 /// Body of revolution about the upright axis through `c`: `(radius, y)` with the outside on the right hand, so walls run
 /// upwards and floors inwards.
 fn turned(b: &mut LmBuilder, c: P, line: &[(f64, f64)], n: usize, both: bool, look: impl Fn(usize, usize) -> Option<(Rgb, f32)>) {
+    // Each side in several, so that round things look it
+    let fine = if crate::habitat_shapes::plain() { 1 } else { (72 / n).clamp(1, 4) };
+    let sides = n * fine;
     let at = |i: usize, (r, y): (f64, f64)| {
-        let a = i as f64 * TAU / n as f64;
+        let a = i as f64 * TAU / sides as f64;
         [c[0] + r * a.sin(), c[1] + y, c[2] + r * a.cos()]
     };
     for (k, w) in line.windows(2).enumerate() {
         let (dr, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
         let len = dr.hypot(dy).max(1e-9);
         let (nr, ny) = (dy / len, -dr / len);
-        for i in 0..n {
-            let Some((col, m)) = look(k, i) else { continue };
+        for i in 0..sides {
+            let Some((col, m)) = look(k, i / fine) else { continue };
             let q = [at(i, w[0]), at(i + 1, w[0]), at(i + 1, w[1]), at(i, w[1])];
-            let a = (i as f64 + 0.5) * TAU / n as f64;
+            let a = (i as f64 + 0.5) * TAU / sides as f64;
             let from: P = std::array::from_fn(|j| (q[0][j] + q[1][j] + q[2][j] + q[3][j]) * 0.25 - [nr * a.sin(), ny, nr * a.cos()][j]);
             face(b, q, from, col, m, both);
         }
@@ -118,14 +156,15 @@ fn turned(b: &mut LmBuilder, c: P, line: &[(f64, f64)], n: usize, both: bool, lo
 
 /// Hull with elliptic sections `(z, x, y, rx, ry)`.
 fn loft(b: &mut LmBuilder, s: &[[f64; 5]], n: usize, look: impl Fn(usize, usize) -> (Rgb, f32)) {
+    let fine = if crate::habitat_shapes::plain() { 1 } else { (36 / n).clamp(1, 3) };
     let at = |s: &[f64; 5], i: usize| {
-        let a = (i as f64 + 0.5) * TAU / n as f64;
+        let a = (i as f64 / fine as f64 + 0.5) * TAU / n as f64;
         [s[1] + s[3] * a.sin(), s[2] - s[4] * a.cos(), s[0]]
     };
     for (k, w) in s.windows(2).enumerate() {
         let c = [(w[0][1] + w[1][1]) * 0.5, (w[0][2] + w[1][2]) * 0.5, (w[0][0] + w[1][0]) * 0.5];
-        for i in 0..n {
-            let (col, m) = look(k, i);
+        for i in 0..n * fine {
+            let (col, m) = look(k, i / fine);
             face(b, [at(&w[0], i), at(&w[0], i + 1), at(&w[1], i + 1), at(&w[1], i)], c, col, m, false);
         }
     }
@@ -639,13 +678,14 @@ impl Structure {
                 limb(&mut b, p(k), p(k + 1), 7.0, 7.0, 5, glass.map(|c| 0.3 + 0.7 * c), mat::GLOW);
             }
             // Arms down to the quay
-            for s in 0..8 {
+            {
                 let p = |s: usize| {
-                    let t = s as f64 / 8.0;
+                    let t = s as f64 / 24.0;
                     let sway = 14.0 * (t * 9.0 + i as f64).sin() * (t * PI).sin();
                     [lerp(48.0, dish * 0.4, t) * a.sin().signum() + sway, lerp(42.0, floor - 44.0, t), lerp(self.bay_half_len * 0.45, dish * 0.4, t) * a.cos().signum() - sway]
                 };
-                limb(&mut b, p(s), p(s + 1), 9.0 + 5.0 * (s as f64 * 0.8).sin().abs(), 9.0 + 5.0 * ((s + 1) as f64 * 0.8).sin().abs(), 6, CREAM, mat::PAINT);
+                let line: Vec<P> = (0..=24).map(p).collect();
+                vine(&mut b, &line, |s| 9.5 + 4.0 * (s as f64 * 0.27).sin().abs(), 6, |_| CREAM, mat::PAINT);
             }
         }
         // Tentacles
@@ -681,20 +721,22 @@ impl Structure {
         const N: usize = 14;
         let steps = TURN * 7 / 4 + (r.at(80, 3) * 16.0) as usize;
         // Whorls touch: each turn is 1.86 times as wide
-        let ring = |k: usize| {
-            let th = k as f64 / TURN as f64;
+        let ring = |k: f64| {
+            let th = k / TURN as f64;
             let q = 152.0 * 1.86f64.powf(th);
             let a = from + hand * th * TAU;
             (q, q * 0.30, a)
         };
-        let at = |k: usize, i: usize, grow: f64| {
+        let spot = |k: f64, i: f64, grow: f64| {
             let (q, t, a) = ring(k);
-            let v = i as f64 * TAU / N as f64;
+            let v = i * TAU / N as f64;
             let d = q + t * grow * v.cos();
             [d * a.sin(), YC + d * a.cos(), 0.86 * t * grow * v.sin()]
         };
+        let at = |k: usize, i: usize, grow: f64| spot(k as f64, i as f64, grow);
+        let fine = if crate::habitat_shapes::plain() { 1 } else { 2 };
         let mid = |k: usize| {
-            let (q, _, a) = ring(k);
+            let (q, _, a) = ring(k as f64);
             [q * a.sin(), YC + q * a.cos(), 0.0]
         };
         for k in 0..steps {
@@ -707,7 +749,10 @@ impl Structure {
                 // Portholes along the keel of the shell and on its shoulders
                 let m = if col == CREAM && matches!(i, 0 | 13 | 4 | 9) { mat::HULL } else { mat::PAINT };
                 let col = col.map(|c| c * (0.9 + 0.15 * r.at(301 + k as i32, i as i32) as f32));
-                face(&mut b, [at(k, i, 1.0), at(k, i + 1, 1.0), at(k + 1, i + 1, 1.0), at(k + 1, i, 1.0)], mid(k), col, m, false);
+                for (x, y) in (0..fine).flat_map(|x| (0..fine).map(move |y| (x, y))) {
+                    let p = |x: i32, y: i32| spot(k as f64 + x as f64 / fine as f64, i as f64 + y as f64 / fine as f64, 1.0);
+                    face(&mut b, [p(x, y), p(x, y + 1), p(x + 1, y + 1), p(x + 1, y)], mid(k), col, m, false);
+                }
                 if k % 6 == 0 && k > 0 {
                     let lit = k % 12 == 0;
                     b.add_strut(at(k, i, 1.02), at(k, i + 1, 1.02), 0.9 + 0.012 * k as f64, if lit { self.neon } else { trim }, if lit { mat::GLOW } else { mat::PAINT });
@@ -715,7 +760,7 @@ impl Structure {
             }
         }
         // The mouth: lit galleries behind a bulging window
-        let (q, t, a) = ring(steps);
+        let (q, t, a) = ring(steps as f64);
         let along = [hand * a.cos(), -hand * a.sin(), 0.0];
         let c = mid(steps);
         let out = |i: usize, k: f64, d: f64| {
@@ -738,9 +783,8 @@ impl Structure {
                     let s = s as f64 / 6.0;
                     out(i, 0.95 + 0.5 * s + 0.16 * (s * 7.0 + i as f64).sin() * s, t * 1.7 * s)
                 };
-                for s in 0..6 {
-                    limb(&mut b, f(s), f(s + 1), 5.0 - 0.7 * s as f64, 4.3 - 0.7 * s as f64, 5, CREAM, mat::PAINT);
-                }
+                let line: Vec<P> = (0..=6).map(f).collect();
+                vine(&mut b, &line, |s| 5.0 - 0.7 * s as f64, 5, |_| CREAM, mat::PAINT);
                 lamp(&mut b, f(6), 4.0, self.neon);
             }
         }
@@ -815,18 +859,16 @@ impl Structure {
                 let (u, v) = (13.0 * a.sin(), 25.0 * a.cos());
                 if i % 2 == 0 { [u, y - 20.0 + v, 0.0] } else { [0.0, y - 20.0 + v, u] }
             };
-            for k in 0..10 {
-                limb(&mut b, p(k), p(k + 1), 4.2, 4.2, 5, SLATE, mat::PAINT);
-            }
+            let line: Vec<P> = (0..=10).map(p).collect();
+            vine(&mut b, &line, |_| 4.2, 5, |_| SLATE, mat::PAINT);
             y -= 38.0;
         }
         limb(&mut b, [0.0, y, 0.0], [0.0, y - 210.0, 0.0], 9.0, 13.0, 8, SLATE, mat::PAINT);
         limb(&mut b, [0.0, y - 34.0, -78.0], [0.0, y - 34.0, 78.0], 6.0, 6.0, 8, WOOD, mat::PAINT);
         for s in [-1.0f64, 1.0] {
             let p = |k: usize| { let a = k as f64 / 7.0 * 1.25; [s * 125.0 * a.sin(), y - 85.0 - 125.0 * a.cos(), 0.0] };
-            for k in 0..7 {
-                limb(&mut b, p(k), p(k + 1), 13.0 - k as f64, 12.0 - k as f64, 8, SLATE, mat::PAINT);
-            }
+            let line: Vec<P> = (0..=7).map(p).collect();
+            vine(&mut b, &line, |k| 13.0 - k as f64, 8, |_| SLATE, mat::PAINT);
             let e = p(7);
             for z in [-1.0, 1.0] {
                 face(&mut b, [[e[0] + s * 6.0, e[1] + 46.0, 0.0], [e[0] - s * 40.0, e[1] + 14.0, z * 26.0], [e[0], e[1] - 14.0, 0.0], [e[0] + s * 22.0, e[1] + 6.0, z * 14.0]], [e[0], e[1], -z * 40.0], band, mat::PAINT, true);
@@ -857,9 +899,8 @@ impl Structure {
             for z in [-0.6, 0.0, 0.6] {
                 // Arched beams to the quay
                 let p = |t: f64| [s * lerp(62.0, far - 20.0, t), 16.0 + 46.0 * (t * PI).sin() * 0.7, z * l];
-                for i in 0..6 {
-                    limb(&mut b, p(i as f64 / 6.0), p((i + 1) as f64 / 6.0), 8.0, 8.0, 6, if i % 2 == 0 { trim } else { CREAM }, mat::PAINT);
-                }
+                let line: Vec<P> = (0..=18).map(|i| p(i as f64 / 18.0)).collect();
+                vine(&mut b, &line, |_| 8.0, 6, |i| if i / 3 % 2 == 0 { trim } else { CREAM }, mat::PAINT);
             }
         }
         // Masts: `(x, z, foot, height)`
@@ -954,6 +995,7 @@ impl Structure {
             let q = |j: i32| r.at(1000 + n, j);
             let col: Rgb = std::array::from_fn(|c| lerp(stem[c] as f64, tip[c] as f64, k.depth as f64 / 5.0) as f32);
             let (mut p, mut d, mut rad) = (k.p, k.d, k.rad);
+            let mut line = vec![p];
             // Two bent pieces to a branch
             for j in 0..2 {
                 d = d.add(DVec3::new(q(j) - 0.5, q(j + 2) - 0.4, q(j + 4) - 0.5).scale(0.5)).normalize();
@@ -962,8 +1004,16 @@ impl Structure {
                     d = DVec3::new(d.x, d.y, -d.z);
                 }
                 let e = [p[0] + d.x * k.long * 0.5, p[1] + d.y * k.long * 0.5, p[2] + d.z * k.long * 0.5];
-                limb(&mut b, p, e, rad, rad * 0.86, [8, 7, 5, 4, 3][k.depth as usize], col, mat::PAINT);
                 (p, rad) = (e, rad * 0.86);
+                line.push(p);
+            }
+            if crate::habitat_shapes::plain() {
+                vine(&mut b, &line, |i| k.rad * 0.86f64.powi(i as i32), [8, 7, 5, 4, 3][k.depth as usize], |_| col, mat::PAINT);
+            } else {
+                // Bent smoothly, a knot where the branches part
+                let bow = |t: f64| -> P { std::array::from_fn(|c| (1.0 - t) * (1.0 - t) * line[0][c] + 2.0 * t * (1.0 - t) * (2.0 * line[1][c] - 0.5 * (line[0][c] + line[2][c])) + t * t * line[2][c]) };
+                let curve: Vec<P> = (0..=6).map(|i| bow(i as f64 / 6.0)).collect();
+                vine(&mut b, &curve, |i| { let t = i as f64 / 6.0; k.rad * lerp(1.0, 0.74, t) * (1.0 + 0.16 * (2.0 * t - 1.0).powi(4)) }, 10, |_| col, mat::PAINT);
             }
             if in_fairway(p) && p[2].abs() > l {
                 continue;
@@ -1073,21 +1123,26 @@ impl Structure {
         let (rad, cy) = (380.0, 452.0);
         const N: usize = 56;
         // Between two circles that meet at the horns
-        let at = |k: usize, i: usize| {
-            let t = k as f64 / N as f64;
+        let spot = |k: f64, i: f64| {
+            let t = k / N as f64;
             let a = PI + (t - 0.5) * TAU * 0.86;
             let fat = 78.0 * (t * PI).sin().max(0.0).powf(0.8) + 1.5;
             let q = rad - fat;
-            let v = i as f64 * TAU / 10.0;
+            let v = i * TAU / 10.0;
             let d = q + fat * v.cos();
             [d * a.sin(), cy + d * a.cos(), 0.62 * fat * v.sin()]
         };
+        let at = |k: usize, i: usize| spot(k as f64, i as f64);
+        let fine = if crate::habitat_shapes::plain() { 1 } else { 3 };
         for k in 0..N {
             let (p, q) = (at(k, 0), at(k, 5));
             let c = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5, 0.0];
             for i in 0..10 {
                 let edge = i == 0 || i == 9;
-                face(&mut b, [at(k, i), at(k, i + 1), at(k + 1, i + 1), at(k + 1, i)], c, if edge { trim } else { hull }, if edge { mat::PAINT } else { mat::HULL }, false);
+                for (x, y) in (0..fine).flat_map(|x| (0..fine).map(move |y| (x, y))) {
+                    let p = |x: i32, y: i32| spot(k as f64 + x as f64 / fine as f64, i as f64 + y as f64 / fine as f64);
+                    face(&mut b, [p(x, y), p(x, y + 1), p(x + 1, y + 1), p(x + 1, y)], c, if edge { trim } else { hull }, if edge { mat::PAINT } else { mat::HULL }, false);
+                }
             }
             b.add_strut(at(k, 5), at(k + 1, 5), 2.0, WARM, mat::GLOW);
         }

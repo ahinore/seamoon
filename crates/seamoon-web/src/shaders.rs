@@ -7169,6 +7169,49 @@ float bevel(float x, float w) {
   float d = fract(x - 0.5) - 0.5;
   return (abs(d) < w) ? sign(d) * (1.0 - abs(d) / w) : 0.0;
 }
+// v1, v2: how much of the clumps and of the single blades can be told apart
+vec3 lawn(vec2 q, float v1, float v2) {
+  // Lawn: clumps, worn patches, clover, single blades close by
+  float broad = soft2(q / 11.0) * 0.6 + soft2(q / 3.1) * 0.4;
+  float clump = soft2(q / 0.55) * 0.6 + soft2(q / 0.19) * 0.4;
+  float lean = soft2(q / 1.7) * 6.2831853;
+  vec2 bd = vec2(cos(lean), sin(lean));
+  float blade = soft2(vec2(dot(q, bd) / 0.012, dot(q, vec2(-bd.y, bd.x)) / 0.09));
+  vec3 lush = vec3(0.045, 0.125, 0.030), dry = vec3(0.165, 0.175, 0.060);
+  vec3 albedo = mix(lush, dry, smoothstep(0.35, 0.85, broad * 0.75 + 0.25 * mix(0.5, clump, v1)));
+  albedo *= mix(1.0, 0.55 + 0.9 * clump, v1) * mix(1.0, 0.55 + 0.9 * blade, v2);
+  float bare = smoothstep(0.80, 0.90, soft2(q / 4.3 + 70.0) + 0.15 * clump);
+  albedo = mix(albedo, vec3(0.15, 0.115, 0.08) * (0.7 + 0.6 * clump), bare * 0.8);
+  float daisy = step(0.90, h21(floor(q / 0.24) + 3.0)) * smoothstep(0.55, 0.75, soft2(q / 2.6 + 12.0));
+  vec2 fc = fract(q / 0.24) - 0.5;
+  albedo = mix(albedo, vec3(0.72, 0.70, 0.60), daisy * smoothstep(0.16, 0.10, length(fc)) * v2);
+  return albedo;
+}
+float h31(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1173, 0.1259));
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+// Smooth noise in space (w) and its slope
+vec4 soft3(vec3 x) {
+  vec3 i = floor(x), f = fract(x);
+  vec3 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+  float a = h31(i), b = h31(i + vec3(1.0, 0.0, 0.0)), c = h31(i + vec3(0.0, 1.0, 0.0)), d = h31(i + vec3(1.0, 1.0, 0.0));
+  float e = h31(i + vec3(0.0, 0.0, 1.0)), f1 = h31(i + vec3(1.0, 0.0, 1.0)), g = h31(i + vec3(0.0, 1.0, 1.0)), h = h31(i + vec3(1.0, 1.0, 1.0));
+  float k1 = b - a, k2 = c - a, k3 = e - a, k4 = a - b - c + d, k5 = a - c - e + g, k6 = a - b - e + f1, k7 = -a + b + c - d + e - f1 - g + h;
+  return vec4(du * vec3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z, k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x, k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y),
+              a + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z);
+}
+// Bowl struck into the rock: slope (xyz) and shade (w); one at most in each cell of space
+vec4 bowl(vec3 q) {
+  vec3 i = floor(q);
+  float r = 0.12 + 0.20 * h31(i + 3.0);
+  vec3 o = fract(q) - (0.5 + 0.34 * (vec3(h31(i + 7.0), h31(i + 13.0), h31(i + 19.0)) - 0.5));
+  float d = length(o) / r;
+  if (d > 1.35 || h31(i + 29.0) < 0.35) return vec4(0.0);
+  float s = d < 1.0 ? d * (1.0 - smoothstep(0.80, 1.0, d) * 1.6) : -0.6 * (1.0 - smoothstep(1.0, 1.35, d));
+  return vec4(o / max(length(o), 1e-4) * s, d < 1.0 ? 1.0 - d : 0.0);
+}
 const float BAY_W = 62.0;
 const float BAY_H = 52.0;
 
@@ -7313,20 +7356,7 @@ void main() {
     float px = max(length(fwidth(p.xz)), 0.001);
     float v1 = 1.0 - smoothstep(0.10, 0.9, px), v2 = 1.0 - smoothstep(0.012, 0.09, px);
     if (vCol.g > vCol.r * 1.6) {
-      // Lawn: clumps, worn patches, clover, single blades close by
-      float broad = soft2(p.xz / 11.0) * 0.6 + soft2(p.xz / 3.1) * 0.4;
-      float clump = soft2(p.xz / 0.55) * 0.6 + soft2(p.xz / 0.19) * 0.4;
-      float lean = soft2(p.xz / 1.7) * 6.2831853;
-      vec2 bd = vec2(cos(lean), sin(lean));
-      float blade = soft2(vec2(dot(p.xz, bd) / 0.012, dot(p.xz, vec2(-bd.y, bd.x)) / 0.09));
-      vec3 lush = vec3(0.045, 0.125, 0.030), dry = vec3(0.165, 0.175, 0.060);
-      albedo = mix(lush, dry, smoothstep(0.35, 0.85, broad * 0.75 + 0.25 * mix(0.5, clump, v1)));
-      albedo *= mix(1.0, 0.55 + 0.9 * clump, v1) * mix(1.0, 0.55 + 0.9 * blade, v2);
-      float bare = smoothstep(0.80, 0.90, soft2(p.xz / 4.3 + 70.0) + 0.15 * clump);
-      albedo = mix(albedo, vec3(0.15, 0.115, 0.08) * (0.7 + 0.6 * clump), bare * 0.8);
-      float daisy = step(0.90, h21(floor(p.xz / 0.24) + 3.0)) * smoothstep(0.55, 0.75, soft2(p.xz / 2.6 + 12.0));
-      vec2 fc = fract(p.xz / 0.24) - 0.5;
-      albedo = mix(albedo, vec3(0.72, 0.70, 0.60), daisy * smoothstep(0.16, 0.10, length(fc)) * v2);
+      albedo = lawn(p.xz, v1, v2);
     } else {
       // Stones laid in courses, sand between them
       vec2 q = p.xz / vec2(0.62, 0.31);
@@ -7534,14 +7564,20 @@ void main() {
         albedo *= 1.0 - 0.22 * v * smoothstep(0.2, -0.9, cos(w * 6.2831853));
         float rust = smoothstep(0.55, 0.85, soft2(vec2(q.x / 0.35, p.y / 2.6)) * 0.6 + soft2(q.xy / 1.7) * 0.4);
         albedo = mix(albedo, vec3(0.20, 0.15, 0.12), rust * 0.35);
+      } else if (vMat > 11.55) {
+        // Polished: the globe below, the sky, the sun
+        vec3 R = reflect(-V, N);
+        float down = -(R * uAxes).y;
+        glow = albedo * (vec3(0.05, 0.055, 0.07) + shine * 1.6 * smoothstep(-0.1, 0.5, down) + 6.0 * pow(max(dot(R, sunDir), 0.0), 900.0) * seen + 0.35 * pow(max(dot(R, sunDir), 0.0), 8.0) * seen);
+        albedo *= 0.30;
       } else {
         // Crinkled foil
         float v = 1.0 - smoothstep(0.03, 0.20, length(fwidth(q.xy)));
-        vec2 a = q.xy / 0.17, c = q.xy / 0.07 + 9.0;
+        vec2 a = q.xy / vec2(0.21, 0.13) + 0.35 * sin(q.yx / 0.19), c = q.xy / vec2(0.045, 0.075) + 9.0;
         vec2 g = vec2(soft2(a) + 0.6 * soft2(c), soft2(a + 31.0) + 0.6 * soft2(c + 17.0)) - 0.8;
-        N = normalize(N + uAxes * (t * g.x + k * g.y) * 1.5 * v);
+        N = normalize(N + uAxes * (t * g.x + k * g.y) * 0.55 * v);
         vec3 R = reflect(-V, N);
-        glow = albedo * (0.10 + 0.55 * pow(max(dot(R, sunDir), 0.0), 5.0) * seen);
+        glow = albedo * (0.06 + shine * 0.8 * smoothstep(0.2, -0.8, (R * uAxes).y) + 0.55 * pow(max(dot(R, sunDir), 0.0), 5.0) * seen);
         albedo *= 0.75;
       }
       ndl = max(dot(N, sunDir), 0.0);
@@ -7552,12 +7588,39 @@ void main() {
     return;
   }
   if (m == 10) {
-    // Bare rock and soil
-    vec3 q = p / 5.0;
-    float far = 1.0 - smoothstep(0.2, 1.4, fwidth(q.x) + fwidth(q.y) + fwidth(q.z));
-    vec3 c1 = floor(p / 23.0), c2 = floor(q);
-    float g = h21(c1.xz + c1.y * 7.3) * 0.5 + mix(0.5, h21(c2.xz + c2.y * 3.7), far) * 0.5;
-    albedo *= 0.72 + 0.56 * g;
+    // Rock, soil and what grows on it
+    float px = max(max(length(fwidth(p)), 0.0005), 0.001);
+    float v1 = 1.0 - smoothstep(0.10, 0.9, px), v2 = 1.0 - smoothstep(0.012, 0.09, px);
+    if (vCol.g > vCol.r * 1.25 && vCol.g > vCol.b * 1.25) {
+      vec3 far = vCol * (0.75 + 0.5 * soft2(uv / 23.0)) * (0.85 + 0.3 * soft2(uv / 6.0));
+      albedo = mix(far, lawn(uv, v1, v2) * (0.6 + 2.2 * vCol.g), 0.75);
+    } else {
+      bool sand = vCol.r > vCol.b * 1.55;
+      vec3 slope = vec3(0.0);
+      float tone = 0.0, amp = 0.5;
+      vec3 q = p / 27.0;
+      for (int i = 0; i < 6; i++) {
+        float size = 27.0 / exp2(float(i) * 1.72);
+        float v = 1.0 - smoothstep(0.12, 0.6, px / size);
+        if (v <= 0.0) break;
+        vec4 s = soft3(q + float(i) * 11.0);
+        slope += s.xyz * v * (sand ? 0.12 : 0.30);
+        tone += (s.w - 0.5) * amp * v;
+        amp *= 0.82;
+        q *= 3.294;
+      }
+      if (!sand && !city) {
+        vec4 b1 = bowl(p / 74.0), b2 = bowl(p / 21.0 + 5.0), b3 = bowl(p / 6.3 + 11.0);
+        float w3 = 1.0 - smoothstep(0.3, 1.2, px);
+        slope -= (b1.xyz + b2.xyz + b3.xyz * w3) * 0.85;
+        tone -= (b1.w + b2.w + b3.w * w3) * 0.16;
+      }
+      N = normalize(N - uAxes * (slope - n * dot(slope, n)));
+      ndl = max(dot(N, sunDir), 0.0);
+      sun = ndl * seen;
+      albedo *= 0.92 + 1.05 * tone;
+      albedo = mix(albedo, albedo * vec3(1.12, 0.98, 0.84), smoothstep(0.45, 0.7, soft2(uv / 13.0)));
+    }
     vec3 fill = city ? vec3(0.03, 0.033, 0.045) * (0.5 + night) : (vec3(0.030, 0.034, 0.045) + uNeon.rgb * 0.02);
     fragColor = vec4(albedo * (sun * 1.44 + shine + fill), 1.0);
     return;

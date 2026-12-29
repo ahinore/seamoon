@@ -46,6 +46,8 @@ pub(crate) mod mat {
     /// The same as sheet metal with ridges, and as crinkled foil. Only the shader tells them apart.
     pub const CORRUGATED: f32 = 11.25;
     pub const FOIL: f32 = 11.4375;
+    /// Polished metal.
+    pub const MIRROR: f32 = 11.625;
     /// Walls and furniture of a lit room, shelves full of things, and floors.
     pub const ROOM: f32 = 12.0;
     pub const GOODS: f32 = 13.0;
@@ -516,6 +518,9 @@ impl Structure {
             StructureKind::Spaceport => self.build_spaceport(&mut g),
             _ => self.build_station(&mut g),
         }
+        if !crate::habitat_shapes::plain() {
+            soften(&mut g.verts, self.kind == StructureKind::MoonCity);
+        }
         let air = g.air.clone();
         g.settle_venue(&|p| self.kind == StructureKind::MoonCity && !air.iter().any(|a| (p[0] - a[0]).hypot(p[2] - a[1]) < a[2]));
         if self.kind == StructureKind::MoonCity {
@@ -675,10 +680,11 @@ impl Structure {
             let mut b = self.at(g, &mut lights, DVec3::ZERO, 0.0);
             const N: usize = 36;
             let turn = r.at(80, 2 + s as i32);
-            let p = |i: usize, q: f64, z: f64| {
-                let a = (i as f64 + turn) * TAU / N as f64;
+            let p_at = |i: f64, q: f64, z: f64| {
+                let a = (i + turn) * TAU / N as f64;
                 [s * far + q * a.sin(), yc - q * a.cos(), z]
             };
+            let p = |i: usize, q: f64, z: f64| p_at(i as f64, q, z);
             // `(z, radius)` from end to end
             let ends = [(-half - rad * 0.55, rad * 0.12), (-half - rad * 0.42, rad * 0.6), (-half, rad), (half, rad), (half + rad * 0.42, rad * 0.6), (half + rad * 0.55, rad * 0.12)];
             let cuts = 12;
@@ -699,8 +705,31 @@ impl Structure {
                         let u = r.at(110 + k as i32, i as i32);
                         let land = if window { [0.30, 0.44, 0.55] } else if u < 0.35 { [0.10, 0.24, 0.08] } else if u < 0.7 { [0.24, 0.28, 0.12] } else { [0.36, 0.34, 0.32] };
                         let q = [p(i, w[0].1 - 6.0, w[0].0), p(i + 1, w[0].1 - 6.0, w[0].0), p(i + 1, w[1].1 - 6.0, w[1].0), p(i, w[1].1 - 6.0, w[1].0)].map(|v| b.pt(v[0], v[1], v[2]));
-                        if !window {
+                        if !window && crate::habitat_shapes::plain() {
                             b.push_quad(q[0], q[1], q[2], q[3], out.neg(), land, mat::ROCK);
+                        } else if !window {
+                            // Fields, woods, a river along the valley, villages
+                            const D: usize = 5;
+                            for (x, y) in (0..D).flat_map(|x| (0..D).map(move |y| (x, y))) {
+                                let f = |i0: f64, z0: f64| { let v = p_at(i as f64 + i0 / D as f64, w[0].1 - 6.0, w[0].0 + (w[1].0 - w[0].0) * z0 / D as f64); b.pt(v[0], v[1], v[2]) };
+                                let (x0, y0) = (x as f64, y as f64);
+                                let q = [f(x0, y0), f(x0 + 1.0, y0), f(x0 + 1.0, y0 + 1.0), f(x0, y0 + 1.0)];
+                                let (cx, cz) = ((i % 6) as f64 + (x0 + 0.5) / D as f64, k as f64 + (y0 + 0.5) / D as f64);
+                                let side = (i / 6) as f64 * 17.0;
+                                let wood = crate::noise::fbm3(cx * 0.55 + side, cz * 0.8, s * 3.0, self.seed, 3);
+                                let river = (cx - 3.0 - 1.1 * (cz * 0.9 + side).sin()).abs();
+                                let tone = 0.85 + 0.3 * r.at(500 + (k * D + y) as i32, (i * D + x) as i32) as f32;
+                                let town = r.at(110 + k as i32, i as i32 / 2) > 0.72;
+                                let (col, m): ([f32; 3], f32) = if river < 0.10 { ([0.05, 0.16, 0.22], mat::PAINT) } else if river < 0.16 { ([0.42, 0.36, 0.26], mat::ROCK) } else if wood > 0.56 { ([0.045, 0.13, 0.05], mat::ROCK) }
+                                    else if town { ([0.27, 0.27, 0.26], mat::PAINT) } else { ([[0.20, 0.27, 0.08], [0.10, 0.25, 0.07], [0.34, 0.29, 0.12], [0.14, 0.21, 0.08]][(r.at(700 + (k * 3 + y / 2) as i32, (i * 3 + x / 2) as i32) * 4.0) as usize % 4], mat::ROCK) };
+                                b.push_quad(q[0], q[1], q[2], q[3], out.neg(), col.map(|c| c * tone), m);
+                                if town && river > 0.25 && wood <= 0.56 && r.at(900 + (k * D + y) as i32, (i * D + x) as i32) < 0.55 {
+                                    let g = |h: f64| p_at(i as f64 + (x0 + 0.5) / D as f64, w[0].1 - 6.0 - h, w[0].0 + (w[1].0 - w[0].0) * (y0 + 0.5) / D as f64);
+                                    let h = 7.0 + 26.0 * r.at(901 + (k * D + y) as i32, (i * D + x) as i32).powi(3);
+                                    b.add_strut(g(0.0), g(h), 3.0 + 1.6 * tone as f64, [0.62, 0.58, 0.52], mat::FACADE);
+                                    b.add_strut(g(h), g(h + 0.9), 4.9, [[0.44, 0.16, 0.10], [0.22, 0.26, 0.32]][(k + x) % 2], mat::PAINT);
+                                }
+                            }
                         }
                         if window && i % 6 == 3 {
                             b.add_strut(p(i, rad + 1.0, w[0].0), p(i, rad + 1.0, w[1].0), 1.6, dim, mat::HULL);
@@ -827,16 +856,17 @@ impl Structure {
                 }
                 // The ship: plated from the stern on, bare ribs towards the bow
                 let done = 0.25 + 0.6 * r.at(84 + d, s as i32);
+                let sides = if crate::habitat_shapes::plain() { 8 } else { 32 };
                 let ribs = 26;
                 let size = |t: f64| 46.0 * (1.0 - (t * 2.0 - 1.0).abs().powf(3.0)).max(0.05).sqrt();
                 let col = HULLS[(r.at(86 + d, s as i32) * 6.0) as usize % 6];
                 for i in 0..ribs {
                     let (t0, t1) = (i as f64 / ribs as f64, (i + 1) as f64 / ribs as f64);
                     let p = |k: i32, t: f64| {
-                        let a = (k as f64 + 0.5) * TAU / 8.0;
+                        let a = (k as f64 + 0.5) * TAU / sides as f64;
                         [x + size(t) * a.sin(), yc - 8.0 - size(t) * 0.8 * a.cos(), (t * 2.0 - 1.0) * l * 0.88]
                     };
-                    for k in 0..8 {
+                    for k in 0..sides {
                         if t0 < done {
                             let q = [p(k, t0), p(k + 1, t0), p(k + 1, t1), p(k, t1)].map(|v| b.pt(v[0], v[1], v[2]));
                             let mid = q[0].add(q[2]).scale(0.5).sub(b.pt(x, yc - 8.0, (t0 * 2.0 - 1.0) * l * 0.88));
@@ -847,14 +877,14 @@ impl Structure {
                             b.push_quad(q[0], q[1], q[2], q[3], nr, col, mat::HULL);
                         } else {
                             b.add_strut(p(k, t0), p(k + 1, t0), 1.4, STEEL, mat::HULL);
-                            if k % 2 == 0 {
+                            if k % (sides / 4) == 0 {
                                 b.add_strut(p(k, t0), p(k, t1), 1.0, STEEL, mat::HULL);
                             }
                         }
                     }
                     if (t0 - done).abs() < 0.03 {
                         for k in 0..4 {
-                            let v = p(k * 2, t0);
+                            let v = p(k * sides / 4, t0);
                             b.add_box(v[0] - 1.6, v[0] + 1.6, v[1] - 1.6, v[1] + 1.6, v[2] - 1.6, v[2] + 1.6, [0.7, 0.85, 1.0], mat::BEACON);
                         }
                     }
@@ -862,6 +892,13 @@ impl Structure {
                 for k in 0..3 {
                     let a = k as f64 * TAU / 3.0;
                     let (ex, ey) = (x + 14.0 * a.sin(), yc - 8.0 - 14.0 * a.cos());
+                    if sides > 8 {
+                        crate::works::turned(&mut b, [ex, ey, -l * 0.80], 0.0, -0.25 * TAU, |b| {
+                            crate::monuments::lathe(b, (0.0, 0.0), &[(0.0, 9.0), (6.0, 8.0), (9.0, 4.2), (12.0, 4.0), (18.0, 7.6), (28.0, 11.0), (28.4, 10.6), (18.0, 7.0), (12.0, 3.4), (11.9, 0.05)], 32, (0.0, 0.0), [0.20, 0.20, 0.22], mat::PAINT);
+                            for h in [15.0, 20.0, 25.0] { let q = if h < 16.0 { 5.9 } else if h < 21.0 { 8.3 } else { 10.1 }; crate::monuments::lathe(b, (0.0, 0.0), &[(h - 0.4, q), (h - 0.3, q + 0.7), (h + 0.3, q + 0.9), (h + 0.5, q + 0.2)], 32, (0.0, 0.0), [0.46, 0.44, 0.42], mat::PAINT); }
+                        });
+                        continue;
+                    }
                     b.add_box(ex - 6.0, ex + 6.0, ey - 6.0, ey + 6.0, -l * 0.94, -l * 0.86, dim, mat::HULL);
                     b.add_box(ex - 4.0, ex + 4.0, ey - 4.0, ey + 4.0, -l * 0.945, -l * 0.94, self.neon, mat::GLOW);
                 }
@@ -904,16 +941,28 @@ impl Structure {
                     let w = v * long * TAU / n as f64 * 0.42 * (u * (1.25 - u) * 3.2 + 0.06).max(0.0).sqrt() * (1.0 - u * u * 0.5);
                     [q * o.0 + w * t.0, yc + q * o.1 + w * t.1, z - sweep * long * u * u]
                 };
-                const M: usize = 6;
-                for k in 0..M {
-                    let (u0, u1) = (k as f64 / M as f64, (k + 1) as f64 / M as f64);
-                    for (v0, v1) in [(-1.0, 0.0), (0.0, 1.0)] {
+                let fine = !crate::habitat_shapes::plain();
+                let m = if fine { 20 } else { 6 };
+                // Pointed like a real one, hollow along the middle
+                let p = |u: f64, v: f64| {
+                    if !fine { return p(u, v) }
+                    let q = inr + 20.0 + long * u;
+                    let w = v * long * TAU / n as f64 * 0.50 * (0.10 + 0.95 * u.powf(0.85) * (1.0 - u.powi(5)).max(0.0).sqrt());
+                    let cup = 0.055 * long * v * v * (u * 0.5 * TAU).sin() + 3.0 * (v * 4.5 * TAU).cos() * (u * 0.5 * TAU).sin();
+                    [q * o.0 + w * t.0, yc + q * o.1 + w * t.1, z - sweep * long * u * u + cup]
+                };
+                let across: Vec<f64> = if fine { (0..=12).map(|k| k as f64 / 6.0 - 1.0).collect() } else { vec![-1.0, 0.0, 1.0] };
+                for k in 0..m {
+                    let (u0, u1) = (k as f64 / m as f64, (k + 1) as f64 / m as f64);
+                    for v in across.windows(2) {
+                        let (v0, v1) = (v[0], v[1]);
                         let q = [p(u0, v0), p(u0, v1), p(u1, v1), p(u1, v0)].map(|v| b.pt(v[0], v[1], v[2]));
                         let nr = q[2].sub(q[0]).cross(q[3].sub(q[1])).normalize();
                         let nr = if nr.dot(b.fwd) < 0.0 { nr.neg() } else { nr };
                         b.push_quad(q[0], q[1], q[2], q[3], nr, gold, mat::SOLAR);
                         // Petals blush towards their tips
-                        let blush = [0.80 - 0.10 * u0 as f32, 0.74 - 0.52 * u0 as f32, 0.70 - 0.32 * u0 as f32];
+                        let h = if fine { (u0 + 0.10 * r.at(85, (v0 * 6.0) as i32 + 7) - 0.05).clamp(0.0, 1.0) as f32 } else { u0 as f32 };
+                        let blush = [0.80 - 0.10 * h, 0.74 - 0.52 * h, 0.70 - 0.32 * h];
                         b.push_quad(q[0], q[1], q[2], q[3], nr.neg(), blush, mat::PAINT);
                     }
                     b.add_strut(p(u0, 0.0), p(u1, 0.0), 3.4 - 2.2 * u0, hull, mat::HULL);
@@ -972,6 +1021,52 @@ pub(crate) fn tower(b: &mut LmBuilder<'_>, hx: f64, hz: f64, y0: f64, y1: f64, c
     let v = c.map(|(x, z)| b.pt(x, y1, z));
     let up = b.up;
     b.push_quad(v[0], v[1], v[2], v[3], up, col, m);
+}
+
+/// Smooth shading for all that is round: at each corner the facets that lean by less than 40 degrees against each other
+/// share one normal. In a town only the bare rock is worth it.
+fn soften(verts: &mut [f32], rock_only: bool) {
+    let soft = |m: f32| (m - mat::ROCK).abs() < 0.1 || !rock_only && (m == mat::HULL || m == mat::PAINT);
+    // Corners at the same place form a chain
+    let n = verts.len() / 10;
+    let mut head: Vec<u32> = vec![u32::MAX; (n * 2).next_power_of_two()];
+    let mut next = vec![u32::MAX; n];
+    let key = |v: &[f32]| [0, 1, 2].map(|k| (v[k] * 50.0).round() as i32);
+    let slot = |k: [i32; 3], size: usize| {
+        let h = (k[0] as u32).wrapping_mul(0x9E37_79B1) ^ (k[1] as u32).wrapping_mul(0x85EB_CA6B) ^ (k[2] as u32).wrapping_mul(0xC2B2_AE35);
+        ((h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 7) as usize & (size - 1)
+    };
+    for i in 0..n {
+        let v = &verts[i * 10..i * 10 + 10];
+        if soft(v[9]) {
+            let s = slot(key(v), head.len());
+            next[i] = std::mem::replace(&mut head[s], i as u32);
+        }
+    }
+    let mut out = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        let v = &verts[i * 10..i * 10 + 10];
+        let mut sum = [v[3], v[4], v[5]];
+        if soft(v[9]) {
+            sum = [0.0; 3];
+            let mut j = head[slot(key(v), head.len())];
+            while j != u32::MAX {
+                let w = &verts[j as usize * 10..j as usize * 10 + 10];
+                if key(w) == key(v) && v[3] * w[3] + v[4] * w[4] + v[5] * w[5] > 0.766 {
+                    for k in 0..3 {
+                        sum[k] += w[3 + k];
+                    }
+                }
+                j = next[j as usize];
+            }
+            let l = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt().max(1e-6);
+            sum = sum.map(|x| x / l);
+        }
+        out.extend(sum);
+    }
+    for (v, n) in verts.chunks_exact_mut(10).zip(out.chunks_exact(3)) {
+        v[3..6].copy_from_slice(n);
+    }
 }
 
 /// Small spacecraft standing on its skids, nose along local `+fwd`.
@@ -1045,7 +1140,7 @@ impl StructureWorld {
     /// Keep colliders loaded around `pos`. Returns metres to the nearest structure's bounding sphere.
     pub fn update(&self, pos: DVec3, moon_center: DVec3) -> f64 {
         // Nothing of the kind this side of the orbit of the Moon
-        let mut best = if pos.len_sq() > 1.6e17 { crate::bodies::room(pos) } else { f64::INFINITY };
+        let mut best = if pos.len_sq() > 1.6e17 { crate::bodies::room(pos) } else { f64::INFINITY }.min(crate::satellites::room(pos, moon_center));
         let mut l = self.loaded.borrow_mut();
         for (i, s) in all_structures().iter().enumerate() {
             let d = pos.dist(s.center_abs(moon_center)) - s.radius;
@@ -1136,7 +1231,7 @@ impl StructureWorld {
                 return Some((s.up.scale(y + r - l.y), s.up));
             }
             g.push_out(l, r, with_floors).map(|(d, n)| (s.to_world(d), s.to_world(n)))
-        })).or_else(|| if p.len_sq() > 1.6e17 { crate::bodies::push_out(p, r) } else { None })
+        })).or_else(|| if p.len_sq() > 1.6e17 { crate::bodies::push_out(p, r) } else { None }).or_else(|| crate::satellites::push_out(p, r, moon_center))
     }
 }
 

@@ -319,6 +319,9 @@ pub fn plumes(eye: DVec3, up: DVec3, sun: DVec3, low: bool, t: f64, out: &mut Ve
     if low {
         shooting_stars(eye, up, t, out);
     }
+    let mut lights = Vec::new();
+    crate::satellites::passing(eye, sun, t, &mut lights);
+    out.extend(lights.into_iter().map(|(p, k)| ball(p, p.dist(eye) * 0.0042, 2.2, [6.0 * k, 5.8 * k, 5.2 * k])));
 }
 
 /// Every few seconds one, and now and then a whole shower out of one corner of the sky.

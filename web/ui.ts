@@ -11,7 +11,7 @@ type World = 'earth' | 'nature' | 'ruins' | 'moon' | 'space';
 const RUINS_KEY = 'seamoon.ruins';
 const FOUND = '発見済み';
 /** Around the Earth, on the way to the Moon, around the Moon. */
-const REGIONS: Record<number, string> = { 1: '地球の軌道', 2: '月への途中', 3: '月の軌道', 4: '地球の宇宙港', 5: '小惑星帯', 6: '彗星' };
+const REGIONS: Record<number, string> = { 1: '地球の軌道', 2: '月への途中', 3: '月の軌道', 4: '地球の宇宙港', 5: '小惑星帯', 6: '彗星', 7: '人工衛星' };
 
 interface Row { about: HTMLElement; title: HTMLElement; row: HTMLButtonElement; far: HTMLElement; name: string; group: string; pop: number; km: number }
 /** Numbers per town in `atlas_towns`. */

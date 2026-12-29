@@ -3,6 +3,7 @@
 //! every moment, and straight lines out of and into the bay of a station.
 
 use crate::bodies::bodies;
+use crate::satellites::satellites;
 use crate::math::{smoothstep, DQuat, DVec3};
 use crate::ruins::{self, RuinId};
 use crate::moon::{moon_height, R_MOON};
@@ -18,7 +19,7 @@ pub enum Goal {
     Site(usize),
     /// Number in [`SIGHTS`].
     Sight(usize),
-    /// Number in [`bodies`].
+    /// Number in [`bodies`], after them those of the [`satellites`] that have a name.
     Body(usize),
     /// Has to be one that exists, see [`ruins::get`].
     Ruin(RuinId),
@@ -30,7 +31,7 @@ impl Goal {
             Goal::Town(h) => h.name(),
             Goal::Site(i) => all_structures()[*i].label(),
             Goal::Sight(i) => SIGHTS[*i].name.into(),
-            Goal::Body(i) => bodies()[*i].name.into(),
+            Goal::Body(i) => bodies().get(*i).map_or_else(|| satellites()[*i - bodies().len()].name, |b| b.name).into(),
             Goal::Ruin(id) => ruins::get(*id).map_or(String::new(), |r| r.name()),
         }
     }
@@ -315,7 +316,7 @@ fn arrival(goal: &Goal, from: DVec3) -> (DVec3, DVec3, DVec3) {
             let place = d.scale(R_EARTH + raw.max(0.0) + if raw < 0.0 { 5.0 } else { s.high });
             (place, place.add(s.view().scale(200.0)), d)
         }
-        Goal::Body(i) => bodies()[*i].approach(),
+        Goal::Body(i) => bodies().get(*i).map_or_else(|| satellites()[*i - bodies().len()].approach(), |b| b.approach()),
         Goal::Ruin(id) => {
             let r = ruins::get(*id).expect("a ruin that exists");
             let (p, look) = r.approach();
@@ -376,8 +377,8 @@ impl Hop {
                 Some(Line { centre: q.center, up: q.up, moon: q.on_moon, near: place.sub(q.center), dir: place.sub(aim).normalize(), far: run(q.center, to_moon), inbound: true })
             }
             Goal::Body(i) => {
-                let c = bodies()[i].pos;
-                Some(Line { centre: c, up, moon: false, near: place.sub(c), dir: place.sub(aim).normalize(), far: 4.0e6, inbound: true })
+                let c = aim;
+                Some(Line { centre: c, up, moon: false, near: place.sub(c), dir: place.sub(aim).normalize(), far: if i < bodies().len() { 4.0e6 } else { run(c, false).min(4.0e6) }, inbound: true })
             }
             _ => None,
         };
@@ -703,6 +704,14 @@ mod tests {
             let d = sim.cam_abs.dist(bodies()[i].pos) / bodies()[i].radius;
             println!("BODY {}: {took:.1} s, {d:.1} radii away", bodies()[i].name);
             assert!((3.0..8.0).contains(&d));
+        }
+        for i in 0..crate::satellites::num_named() {
+            let s = &satellites()[i];
+            sim.travel(Goal::Body(bodies().len() + i));
+            let took = ride(&mut sim, s.name);
+            let d = sim.cam_abs.dist(s.center) / s.radius;
+            println!("SATELLITE {}: {took:.1} s, {d:.1} radii away", s.name);
+            assert!((1.0..3.0).contains(&d));
         }
         let city = all_structures().iter().position(|s| s.on_moon).unwrap();
         sim.travel(Goal::Site(city));

@@ -38,6 +38,7 @@ mod towns;
 mod tree_impostors;
 
 use seamoon_core::bodies::bodies;
+use seamoon_core::satellites::{num_named, satellites};
 use seamoon_core::cabin::{Carrier, Ride};
 use seamoon_core::living_city::ActorKind;
 use seamoon_core::flight::{FlightMode, FlightSim, InputState};
@@ -413,7 +414,7 @@ impl SeamoonEngine {
     pub fn fly_to_place(&mut self, i: usize) -> bool {
         let n = all_structures().len();
         if i >= n {
-            let body = i - n < bodies().len();
+            let body = i - n < bodies().len() + num_named();
             if body {
                 self.sim.travel(Goal::Body(i - n));
             }
@@ -425,11 +426,13 @@ impl SeamoonEngine {
     }
 
     /// Cities on the Moon, stations, and after them the asteroids and comets: `[number, region, population, distance_km]*`,
-    /// region 0 being the Moon itself, 5 the belt and 6 the comets.
+    /// region 0 being the Moon itself, 5 the belt, 6 the comets and 7 the satellites.
     pub fn places(&self) -> Vec<f64> {
         let list = all_structures().iter().enumerate();
         let small = bodies().iter().enumerate().map(|(i, b)| [(all_structures().len() + i) as f64, 5.0 + b.is_comet() as u8 as f64, 0.0, b.pos.dist(self.sim.cam_abs) * 1e-3]);
-        list.flat_map(|(i, s)| [i as f64, s.region() as f64, s.population() as f64, s.center_abs(self.sim.moon_center).dist(self.sim.cam_abs) * 1e-3]).chain(small.flatten()).collect()
+        let after = all_structures().len() + bodies().len();
+        let made = satellites()[..num_named()].iter().enumerate().map(|(i, s)| [(after + i) as f64, 7.0, 0.0, s.center.dist(self.sim.cam_abs) * 1e-3]);
+        list.flat_map(|(i, s)| [i as f64, s.region() as f64, s.population() as f64, s.center_abs(self.sim.moon_center).dist(self.sim.cam_abs) * 1e-3]).chain(small.flatten()).chain(made.flatten()).collect()
     }
 
     /// Natural wonders: `[number, realm, distance_km]*`.
@@ -534,7 +537,9 @@ impl SeamoonEngine {
 
     /// `name|type` of a place.
     pub fn place_name(&self, i: usize) -> String {
-        let small = || i.checked_sub(all_structures().len()).and_then(|k| bodies().get(k)).map_or(String::new(), |b| format!("{}|{}", b.name, b.what));
+        let small = || i.checked_sub(all_structures().len()).map_or(String::new(), |k| {
+            bodies().get(k).map(|b| format!("{}|{}", b.name, b.what)).or_else(|| satellites()[..num_named()].get(k - bodies().len()).map(|s| format!("{}|{}", s.name, s.kind.label()))).unwrap_or_default()
+        });
         all_structures().get(i).map_or_else(small, |s| format!("{}|{}", s.label(), s.form.label()))
     }
 

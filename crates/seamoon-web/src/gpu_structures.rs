@@ -8,6 +8,7 @@ use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
 use seamoon_core::ruins::{self, Ruin, RuinId};
+use seamoon_core::satellites::{self, satellites};
 use seamoon_core::space_life::SpaceLife;
 use seamoon_core::street_props::PROP_VERTEX_STRIDE;
 use seamoon_core::structures::{all_structures, Structure, StructureKind};
@@ -25,6 +26,8 @@ const PORT_DIST: f64 = 14_000.0;
 /// Ruins are known this far around the player.
 const RUIN_DIST: f64 = 14_000.0;
 const MAX_RUINS: usize = 5;
+/// How many times its size away a satellite is still seen.
+const SATELLITE_RADII: f64 = 420.0;
 
 struct RuinMesh {
     ruin: Rc<Ruin>,
@@ -123,6 +126,8 @@ pub struct GpuStructures {
     /// Furniture of the houses close by.
     rooms: Vec<(usize, Option<StaticMesh>)>,
     furnished: (Option<usize>, u32),
+    /// Satellites close by, with the attitude they were built in.
+    satellites: Vec<(usize, u32, StaticMesh)>,
     ruins: Vec<RuinMesh>,
     /// Ruins around the player, the nearest first.
     pub near: Vec<(Rc<Ruin>, f64)>,
@@ -146,7 +151,7 @@ impl GpuStructures {
         seamoon_core::habitat_shapes::set_lean(mobile);
         let u = |n: &str| gl.get_uniform_location(&prog, n);
         let (u_offset, u_axes, u_struct, u_neon, u_air) = (u("uCellOffset"), u("uAxes"), u("uStruct"), u("uNeon"), u("uAir"));
-        Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0), ruins: Vec::new(), near: Vec::new(), found: HashSet::new() }
+        Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0), satellites: Vec::new(), ruins: Vec::new(), near: Vec::new(), found: HashSet::new() }
     }
 
     /// Let the people around the player go about their business, and furnish the houses nearby.
@@ -175,6 +180,55 @@ impl GpuStructures {
             }
         }
         self.furnished = now;
+    }
+
+    /// Build at most one satellite, nearest first, and turn those there with the sun.
+    fn update_satellites(&mut self, gl: &GL, sim: &FlightSim) {
+        satellites::set_sun(sim.sun_dir());
+        let all = satellites();
+        let dist = |i: usize| all[i].center_abs(sim.moon_center).dist(sim.cam_abs);
+        let seen = |i: usize| all[i].radius * SATELLITE_RADII;
+        self.satellites.retain(|(i, _, m)| {
+            let keep = dist(*i) < seen(*i) * 1.2;
+            if !keep {
+                m.dispose(gl);
+            }
+            keep
+        });
+        let now = satellites::attitude();
+        let old = |i: usize| self.satellites.iter().position(|s| s.0 == i);
+        let next = (0..all.len()).map(|i| (i, dist(i))).filter(|&(i, d)| d < seen(i) && old(i).is_none_or(|k| self.satellites[k].1 != now)).min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, _)) = next else { return };
+        let m = all[i].build();
+        let Some(mesh) = StaticMesh::upload(gl, &pack_mesh(m.verts, m.indices, PROP_VERTEX_STRIDE), MeshLayout::Prop) else { return };
+        if let Some(k) = old(i) {
+            self.satellites.swap_remove(k).2.dispose(gl);
+        }
+        self.satellites.push((i, now, mesh));
+    }
+
+    fn draw_satellites(&self, gl: &GL, sim: &FlightSim, view: &ViewCull) -> usize {
+        let sun = sim.sun_dir();
+        let mut n = 0;
+        for (i, _, m) in &self.satellites {
+            let s = &satellites()[*i];
+            let c = s.center_abs(sim.moon_center);
+            let o = c.sub(sim.origin).to_f32();
+            let body = if s.on_moon { sim.moon_center } else { DVec3::ZERO };
+            let up = c.sub(body).normalize();
+            let lit = sun_visibility(c, sun, DVec3::ZERO, R_EARTH) * sun_visibility(c, sun, sim.moon_center, R_MOON);
+            let ratio = (if s.on_moon { R_MOON } else { R_EARTH }) / c.dist(body);
+            let shine = 0.42 * ratio * ratio * up.dot(sun).max(0.0);
+            let right = if up.y.abs() < 0.9 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
+            gl.uniform4f(self.u_air.as_ref(), 0.0, 0.0, 0.0, 0.0);
+            gl.uniform3f(self.u_offset.as_ref(), o[0], o[1], o[2]);
+            gl.uniform_matrix3fv_with_f32_array(self.u_axes.as_ref(), false, &[right.to_f32(), up.to_f32(), right.cross(up).to_f32()].concat());
+            // No quay in it for lanterns to light
+            gl.uniform4f(self.u_struct.as_ref(), 0.0, -1000.0, lit as f32, (1.0 - lit) as f32);
+            gl.uniform4f(self.u_neon.as_ref(), 0.0, 0.0, 0.0, shine as f32);
+            n += m.draw_visible(gl, o, view, f32::MAX.sqrt());
+        }
+        n
     }
 
     /// Look for ruins, and build at most one of them.
@@ -272,6 +326,7 @@ impl GpuStructures {
     /// Build at most one newly approached mesh and drop those left behind.
     pub fn update(&mut self, gl: &GL, sim: &FlightSim) {
         self.update_ruins(gl, sim);
+        self.update_satellites(gl, sim);
         let list = all_structures();
         let dist = |i: usize| list[i].center_abs(sim.moon_center).dist(sim.cam_abs);
         self.loaded.retain(|(i, m)| {
@@ -314,11 +369,11 @@ impl GpuStructures {
     }
 
     pub fn draw(&self, gl: &GL, sim: &FlightSim, view: &ViewCull) -> usize {
-        if self.loaded.is_empty() && self.ruins.is_empty() {
+        if self.loaded.is_empty() && self.ruins.is_empty() && self.satellites.is_empty() {
             return 0;
         }
         gl.use_program(Some(&self.prog));
-        let mut calls = self.draw_ruins(gl, sim);
+        let mut calls = self.draw_ruins(gl, sim) + self.draw_satellites(gl, sim, view);
         for (i, m) in &self.loaded {
             let s = &all_structures()[*i];
             let c = s.center_abs(sim.moon_center);
