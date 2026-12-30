@@ -1,6 +1,7 @@
 //! Animals made by `seamoon_core::critter`: wings, fins, creeping legs and arms, and feathers, scales and shells.
 
 use crate::creature_shaders::NOISE3_GLSL;
+use crate::materials::MATERIAL_GLSL;
 use crate::shaders::{ATMO_COMMON_GLSL, CITY_LIGHT_COMMON_GLSL, DEEP_GLSL, FRAME_UBO_GLSL, NATURE_COMMON_GLSL, PERIODIC_NOISE_GLSL, SHADOW_COMMON_GLSL};
 
 /// `uF` is `critter::Traits::rows`. Speeds of 16 m/s and more mean that it swims or flies.
@@ -254,7 +255,7 @@ pub fn critter_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{DEEP_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vRest;\nin vec3 vRestN;\nin vec4 vCoat;\nin vec2 vTile;\nin vec2 vLook;\nflat in vec2 vWhat;\nflat in vec3 vSunLit;\nflat in vec3 vAmbSky;\nflat in vec4 vHue;\n\
-         uniform vec4 uF[20];\nout vec4 fragColor;\n{NOISE3_GLSL}\n{}",
+         uniform vec4 uF[20];\nout vec4 fragColor;\n{NOISE3_GLSL}\n{MATERIAL_GLSL}\n{}",
         r#"
 // Feathers or scales that lie one over the other: shade at their edges, place in one, a number for each
 vec4 lapped(vec2 uv) {
@@ -280,7 +281,7 @@ void main() {
   vec3 N = normalize(vNormal), V = normalize(uCamPosAlt.xyz - vWorld), L = uSunDirInt.xyz, up = uPlanetUpTime.xyz;
   if (dot(N, V) < 0.0) N = -N;
   vec3 c = vCoat.rgb, tint = vHue.rgb;
-  float w = vCoat.a, gloss = 0.06, sharp = 20.0, wrap = 0.12, thin = 0.0, shine = 0.0, glow = 0.0, open = 1.0;
+  float w = vCoat.a, gloss = 0.06, wrap = 0.12, thin = 0.0, shine = 0.0, glow = 0.0, open = 1.0;
   vec2 uv = vTile;
   float fine = 1.0 - smoothstep(0.25, 0.8, max(length(dFdx(uv)), length(dFdy(uv))));
   vec3 T = normalize(cross(N, up) + 1e-3);
@@ -323,7 +324,7 @@ void main() {
       N = normalize(N + (vec3(nz(p * 90.0), nz(p * 90.0 + 7.0), nz(p * 90.0 + 13.0)) - 0.5) * 0.35 * (1.0 - smoothstep(0.003, 0.012, px)));
     }
     c *= tint;
-    gloss = 0.42; sharp = 42.0;
+    gloss = 0.42;
   } else if (mat == 2) {
     float k = w > 0.5 ? 2.0 : 1.0;
     vec2 q = uv * k, g = abs(fract(q + vec2(0.5 * mod(floor(q.y), 2.0), 0.0)) - 0.5);
@@ -343,14 +344,14 @@ void main() {
     } else if (pat == 16) c = mix(c, vec3(0.05, 0.06, 0.03), 0.45 * smoothstep(0.45, 0.75, nz(p * 5.0)) * smoothstep(-0.5, 0.1, rn.y));
     c *= mix(0.85 + 0.3 * nz(p * 12.0), 1.0, 0.3) * tint;
     N = normalize(N + T * (g.x - 0.25) * 0.5 * f * (1.0 - groove));
-    gloss = 0.13; sharp = 18.0;
+    gloss = 0.13;
   } else if (mat == 3) {
     vec4 k = lapped(uv);
     float f = fine * (1.0 - w * step(1.5, 3.0 - w) * 1.0);
     f = fine * (1.0 - clamp(w, 0.0, 1.0));
     c *= mix(1.0, k.x * (0.84 + 0.32 * k.w), f);
     N = normalize(N + T * (k.y * 0.35 + (k.w - 0.5) * 0.18) * f);
-    shine = 0.55; gloss = 0.35; sharp = 30.0;
+    shine = 0.55; gloss = 0.35;
     if (pat == 1) {
       // Sardine: a row of dark dots along the flank
       float s = p.z * 19.0;
@@ -370,11 +371,11 @@ void main() {
     }
   } else if (mat == 5) {
     float m1 = nz(p * 14.0), m2 = nz(p * 55.0);
-    gloss = under ? 0.10 : 0.55; sharp = 60.0;
+    gloss = under ? 0.10 : 0.55;
     c *= 0.90 + 0.20 * m1;
     if (w > 0.0) {
       N = normalize(N + (vec3(m2, nz(p * 55.0 + 9.0), nz(p * 55.0 + 17.0)) - 0.5) * 0.35 * w * (1.0 - smoothstep(0.004, 0.02, px)));
-      if (pat == 0) { c *= 0.75 + 0.5 * m2; gloss = 0.10; sharp = 14.0; }
+      if (pat == 0) { c *= 0.75 + 0.5 * m2; gloss = 0.10; }
     } else if (w < 0.0) {
       // Pleats of the throat
       float g = abs(fract(uv.x * 0.80) - 0.5) * 2.0, f = 1.0 - smoothstep(0.3, 0.9, fwidth(uv.x));
@@ -394,7 +395,7 @@ void main() {
       c *= 0.85 + 0.3 * nz(p * 20.0);
       c *= 0.7 + 0.3 * smoothstep(0.0, 0.010, min(abs(p.x), abs(fract(p.z * 6.0) - 0.5) / 6.0));
     }
-    gloss = 0.30; sharp = 26.0;
+    gloss = 0.30;
   } else if (mat == 7) {
     // Rays of a fin, veins of a wing
     float n_ = limb == 2 ? 9.0 : 22.0, a = abs(fract(vLook.x * n_) - 0.5) * 2.0, s = 1.0 - smoothstep(0.25, 0.9, fwidth(vLook.x * n_) * 2.0);
@@ -412,7 +413,7 @@ void main() {
       float a = nz(p * vec3(17.0, 17.0, 13.0)), b = nz(p * 31.0 + 5.0);
       c = mix(c, vec3(0.040, 0.034, 0.030), smoothstep(0.62, 0.70, a) * 0.85);
       c = mix(c, c * 1.7 + 0.03, smoothstep(0.66, 0.74, b) * 0.5);
-      gloss = 0.30; sharp = 40.0;
+      gloss = 0.30;
     } else wrap = 0.25;
     c *= tint;
   } else if (mat == 10) {
@@ -423,7 +424,7 @@ void main() {
       float s = 1.0 - smoothstep(0.02, 0.10, px);
       a = max(a * 0.7, max(smoothstep(0.86, 0.94, g.x), smoothstep(0.90, 0.96, g.y)) * 0.85 * s);
       c = mix(c, vec3(0.05), step(0.6, a) * 0.8);
-      gloss = 0.8; sharp = 90.0;
+      gloss = 0.8;
     } else c *= tint;
     if (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) >= a) discard;
     thin = 0.8;
@@ -495,7 +496,7 @@ void main() {
     float r = acos(clamp(vLook.x, -1.0, 1.0));
     c = mix(vec3(0.004), c * (0.65 + 0.7 * r), edge(r - 0.52));
     c = mix(c, vec3(0.012), edge(r - 0.95));
-    gloss = 2.0; sharp = 380.0; wrap = 0.0;
+    gloss = 2.0; wrap = 0.0;
   }
   if (pat != 4 && pat != 19 && pat != 21 && (mat == 3 || mat == 5 || mat == 7) && uF[0].x != 9.0) c *= mix(vec3(1.0), tint, 1.0);
   if (uF[0].x == 9.0 && mat == 7) c *= mix(vec3(1.0), tint, smoothstep(0.05, 0.20, max(c.r, max(c.g, c.b))));
@@ -513,9 +514,25 @@ void main() {
   vec3 R = reflect(-V, N);
   vec3 sky = vAmbSky * (0.75 + 0.75 * smoothstep(-0.3, 0.9, dot(R, up)));
   vec3 col = c * (vSunLit * lit * sun + amb * shut) * (1.0 - 0.5 * shine);
+  // Scales are thin plates: the colour of what they mirror turns with the angle
+  if (shine > 0.0) sky *= 1.0 + 0.22 * cos(6.2832 * (vec3(0.0, 0.33, 0.67) + ndv * 1.3 + p.y * 2.0));
   col += c * shine * (sky * 1.5 + vSunLit * sun * (0.35 * pow(max(dot(R, L), 0.0), 6.0) + 0.12));
-  float f = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-  col += vSunLit * sun * pow(max(dot(N, H), 0.0), sharp) * gloss * max(ndl, 0.0) + sky * f * min(gloss, 1.0) * (under ? 0.2 : 0.8);
+  // Horn, shell, scales, skin and feathers each by their own roughness; `gloss` only says how much there is of it
+  float rough = 0.55;
+  if (mat == 0) rough = 0.50;
+  else if (mat == 1) rough = 0.42;
+  else if (mat == 2) rough = 0.48;
+  else if (mat == 3) rough = 0.28;
+  else if (mat == 4) rough = 0.10;
+  else if (mat == 5) rough = w > 0.0 && pat == 0 ? 0.62 : pat == 19 ? 0.20 : 0.24;
+  else if (mat == 6) rough = 0.36 + 0.16 * nz(p * 40.0);
+  else if (mat == 7) rough = 0.40;
+  else if (mat == 9) rough = pat == 6 ? 0.34 : 0.62;
+  else if (mat == 10) rough = 0.16;
+  float ndh = max(dot(N, H), 0.0), pos_ = max(ndl, 0.0), have = clamp(gloss * 2.4, 0.0, 1.0) * (under ? 0.22 : 1.0);
+  col += (vSunLit * sun * min(glossOf(pos_, max(ndv, 0.02), ndh, max(dot(L, H), 0.0), rough, 0.04), 12.0) + sky * skyGloss(ndv, rough, 0.04) * (mat == 4 ? 0.5 : 1.0)) * have;
+  // The barbs of feathers catch the light at the edge
+  if (mat == 0 && !under) col += (c * 0.8 + 0.02) * (vSunLit * sun * fuzzOf(pos_, max(ndv, 0.02), ndh, 0.55) * 0.55 + vAmbSky * 0.5 * pow(1.0 - ndv, 3.0));
   if (mat == 10 || (mat == 7 && under)) col += c * (vAmbSky * 0.6 + vSunLit * 0.25 * sun) * pow(1.0 - ndv, 2.0);
   if (under) {
     col += c * vSunLit * caustics(vWorld + uOriginModMobile.xyz, uPlanetUpTime.w) * max(dot(N, up), 0.0) * exp(-uFlags.z / 16.0) * 1.1;

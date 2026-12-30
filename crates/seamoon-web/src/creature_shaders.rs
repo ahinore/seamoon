@@ -1,6 +1,7 @@
 //! Animals made by `seamoon_core::creature`: how they walk, trot, gallop and graze, and what their coats look like.
 
 use crate::shaders::{ATMO_COMMON_GLSL, CITY_LIGHT_COMMON_GLSL, DEEP_GLSL, FRAME_UBO_GLSL, NATURE_COMMON_GLSL, PERIODIC_NOISE_GLSL, SHADOW_COMMON_GLSL};
+use crate::materials::MATERIAL_GLSL;
 
 /// Numbers, soft noise and cells in space.
 pub const NOISE3_GLSL: &str = r#"
@@ -211,8 +212,14 @@ pub fn creature_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{DEEP_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vRest;\nin vec3 vRestN;\nin vec4 vCoat;\nin vec2 vLight;\nflat in vec2 vWhat;\nflat in vec3 vSunLit;\nflat in vec3 vAmbSky;\nflat in vec3 vHue;\n\
-         uniform vec4 uF[16];\nuniform float uShell;\nuniform float uHairy;\nout vec4 fragColor;\n{NOISE3_GLSL}\n{}",
+         uniform vec4 uF[16];\nuniform float uShell;\nuniform float uHairy;\nout vec4 fragColor;\n{NOISE3_GLSL}\n{MATERIAL_GLSL}\n{}",
         r#"
+// Where a direction along the animal at rest points now
+vec3 posed(vec3 rest) {
+  vec3 rx = dFdx(vRest), ry = dFdy(vRest);
+  float a = dot(rx, rx), b = dot(rx, ry), d = dot(ry, ry), e = dot(rest, rx), f = dot(rest, ry);
+  return (dFdx(vWorld) * (d * e - b * f) + dFdy(vWorld) * (a * f - b * e)) / max(a * d - b * b, 1e-20);
+}
 float stripe(float f, float less) {
   float w = clamp(length(vec2(dFdx(f), dFdy(f))), 0.02, 1.0);
   return smoothstep(0.50 - w, 0.50 + w, abs(fract(f * 0.5) - 0.5) * 2.0 + 0.05 - less);
@@ -253,7 +260,8 @@ void main() {
   if (dot(N, V) < 0.0 && mat != 0) N = -N;
   float along = vCoat.x, head = clamp((along - (uF[10].w + uF[15].x)) / max(uF[11].w - uF[10].w, 1e-3), 0.0, 1.0);
   vec3 c = uF[8].rgb;
-  float soft = 1.0, gloss = 0.05, sharp = 18.0;
+  // How rough it is, and how much of its gloss is left by what lies on it
+  float soft = 1.0, rough = 0.6, clean = 1.0, lift_ = 0.0, tuft_ = 0.0;
   float mott = n3(p * 7.0 / tall), fine = 1.0 - smoothstep(0.004, 0.012, px);
   if (mat == 0 || mat == 6 || mat == 7) {
     float edge = (n3(p * 26.0 / tall) - 0.5) * 0.30;
@@ -303,7 +311,7 @@ void main() {
       float lips = smoothstep(0.80, 0.93, head + edge * 0.06) * (limb == 5 ? 1.0 : 0.0);
       if (pattern >= 5.0) lips = smoothstep(pattern == 7.0 ? 0.925 : 0.90, pattern == 7.0 ? 0.95 : 0.93, head) * (limb == 5 ? 1.0 : 0.0) * smoothstep(-0.025, 0.005, (p.y - uF[13].y) / tall - abs(p.x) / tall * 1.1 + 0.018);
       c = mix(c, uF[11].rgb, lips);
-      gloss = mix(gloss, 0.30, lips);
+      rough = mix(rough, 0.36, lips);
       soft = 1.0 - lips * 0.8;
     }
     if (mat != 7) c = mix(c, uF[12].rgb, clamp(vCoat.z, 0.0, 1.0) * (mat == 6 ? 1.0 : limb == 5 && vLight.y > 1.9 ? 0.0 : 1.0));
@@ -317,6 +325,7 @@ void main() {
     float g = clamp(hair * 0.09, 0.0010, 0.0035);
     float w1 = 1.0 - smoothstep(0.35, 1.0, px / (g * 3.0)), w2 = 1.0 - smoothstep(0.35, 1.0, px / (g * 11.0));
     float tuft = (n3(s / (g * 3.0)) - 0.5) * w1 * 0.75 + (n3(s / (g * 11.0) + 9.0) - 0.5) * w2 * 0.60;
+    tuft_ = tuft;
     tuft *= mix(0.30, 1.0, smoothstep(0.007, 0.022, hair));
     if (pattern == 3.0) {
       // Bare hide: a net of wrinkles, dust in it
@@ -325,14 +334,13 @@ void main() {
       float crack = smoothstep(0.0, 0.10, k.x) * mix(1.0, 0.55 + 0.45 * smoothstep(0.0, 0.20, k2.x), 1.0 - smoothstep(0.004, 0.012, px));
       c *= (0.68 + 0.32 * crack) * (0.86 + 0.28 * mott);
       c = mix(c, vec3(0.34, 0.27, 0.20), 0.22 * smoothstep(0.45, 0.75, n3(p * 3.1 / tall + 5.0)));
-      vec3 d = vec3(dFdx(crack), dFdy(crack), 0.0);
-      N = normalize(N - (normalize(dFdx(vWorld)) * d.x + normalize(dFdy(vWorld)) * d.y) * 0.45);
-      soft = 0.0; gloss = 0.10; sharp = 14.0;
+      lift_ = crack * 0.0032 * seen(0.055, px) + (n3(p * 90.0) - 0.5) * 0.0016 * seen(0.011, px);
+      soft = 0.0; rough = 0.78 - 0.08 * crack; clean = 0.10 + 0.32 * crack;
     } else {
       c *= 1.0 + tuft * soft;
       c *= 0.90 + 0.20 * mott;
       N = normalize(N + mat3(1.0) * (vNormal * 0.0 + normalize(cross(N, up) + 1e-3) * tuft * 0.55 * soft));
-      gloss = hair < 0.012 && mat == 0 ? 0.10 : 0.05;
+      clean = hair < 0.012 && mat == 0 ? 0.35 : 0.15;
     }
     c *= vHue * 0.62;
   } else if (mat == 1) {
@@ -341,20 +349,21 @@ void main() {
     if (vCoat.z > 0.5) c = mix(vec3(0.045, 0.036, 0.030), vec3(0.13, 0.10, 0.076), n3(p * 40.0));
     if (vCoat.z > 0.5 && vCoat.z < 1.5) c *= 0.90 + 0.40 * sin(vCoat.x * 100.0) * fine * smoothstep(0.95, 0.7, vCoat.x / max(tall, 0.1));
     else c *= 0.62 + 0.5 * n3(vec3(p.x * 90.0, p.y * 14.0, p.z * 90.0) / tall);
-    soft = 0.0; gloss = 0.35; sharp = 34.0;
+    soft = 0.0; rough = 0.40 + 0.18 * n3(p * 70.0);
   } else if (mat == 2) {
     c = pattern == 3.0 ? vec3(0.30, 0.26, 0.22) : vec3(0.050, 0.042, 0.037);
     c *= 0.75 + 0.5 * n3(vec3(p.x * 160.0, p.y * 40.0, p.z * 160.0));
-    soft = 0.0; gloss = 0.32; sharp = 40.0;
+    soft = 0.0; rough = 0.42 + 0.22 * n3(vec3(p.x * 160.0, p.y * 40.0, p.z * 160.0));
   } else if (mat == 3) {
     float ring = smoothstep(0.0, 0.25, abs(fract(vCoat.x / tall * 1.0 * 60.0 + n3(p * 9.0) * 1.2) - 0.5)) * 0.35 + 0.65;
     vec2 k = cells(p * 15.0);
     c = 0.62 * uF[8].rgb * (0.72 + 0.28 * (limb == 7 ? mix(1.0, ring, fine) : smoothstep(0.0, 0.12, k.x))) * (0.84 + 0.32 * mott);
     if (limb == 5) c = mix(c, vec3(0.27, 0.205, 0.18), 0.14 * vCoat.z * smoothstep(0.3, 0.8, n3(p * 6.0)));
-    soft = 0.0; gloss = 0.10; sharp = 14.0;
+    lift_ = (limb == 7 ? ring * fine : smoothstep(0.0, 0.12, k.x)) * 0.0010 * seen(0.03, px);
+    soft = 0.0; rough = 0.55;
   } else if (mat == 5) {
     c = vec3(0.80, 0.75, 0.63) * (0.85 + 0.2 * n3(p * 30.0));
-    soft = 0.0; gloss = 0.5; sharp = 60.0;
+    soft = 0.0; rough = 0.24 + 0.12 * n3(p * 50.0);
   }
   if (mat == 4) {
     // The lids are painted on the eyeball
@@ -370,7 +379,14 @@ void main() {
     c = mix(vec3(0.004), iris * (0.7 + 0.6 * r), smoothstep(0.26, 0.32, pattern >= 5.0 ? r : length(q * vec2(0.55, 1.4))));
     c = mix(c, vec3(0.012), smoothstep(0.66, 0.76, r));
     c = mix(c, mix(uF[8].rgb * vHue * 0.45, vec3(0.022, 0.018, 0.016), smoothstep(0.34, 0.10, abs(abs(q.y - 0.02) - open)) * 0.95), lid);
-    soft = 0.0; gloss = mix(2.2, 0.12, lid); sharp = mix(420.0, 20.0, lid);
+    soft = 0.0; rough = mix(0.10, 0.50, lid); clean = 1.0;
+  }
+  if (lift_ != 0.0) N = relief(N, vWorld, lift_);
+  // Dust and mud on the feet
+  if (limb < 5 && mat != 4 && mat != 5) {
+    float mud = smoothstep(0.17, 0.02, y + (mott - 0.5) * 0.16) * (leg ? 0.42 : 0.0);
+    c = mix(c, vec3(0.20, 0.155, 0.105), mud);
+    rough = mix(rough, 0.85, mud); clean *= 1.0 - mud; soft *= 1.0 - 0.7 * mud;
   }
 
   bool furry = mat == 0 && pattern != 3.0 || mat == 6;
@@ -385,18 +401,25 @@ void main() {
   vec3 bounce = vSunLit * vec3(0.100, 0.092, 0.070) * (0.60 - 0.40 * dot(N, up));
   vec3 amb = vAmbSky * (0.64 + 0.36 * dot(N, up)) + bounce;
   vec3 col = c * deep * (vSunLit * lit * sun * mix(1.0, shut, 0.30) + amb * shut);
+  vec3 R = reflect(-V, N), sky = vAmbSky * (0.42 + 0.90 * smoothstep(-0.35, 0.75, dot(R, up)));
   if (furry) {
-    // Light runs along the hair
-    vec3 fwd = normalize(cross(up, cross(N, up)) + 1e-3), T = normalize(-up * 0.7 - N * dot(-up * 0.7, N) + fwd * 0.0 + 1e-3);
-    float th = dot(T, H), s1 = pow(sqrt(max(1.0 - th * th, 0.0)), hair < 0.012 ? 38.0 : 16.0);
-    col += (vSunLit * sun * smoothstep(-0.05, 0.35, ndl) + vAmbSky * 0.20) * (c * 0.30 + 0.005) * s1 * soft * shut * (hair < 0.012 ? 1.0 : 0.6);
+    // Hair is a glass thread: some light glances off it towards the tip, colourless; some goes through it and comes back towards
+    // the root in its own colour. Both run in bands across the lie of the coat
+    vec3 T = posed(way);
+    T = normalize(T - N * dot(T, N) * 0.85 + 1e-4);
+    vec3 T1 = normalize(T + N * (0.10 + tuft_ * 0.25)), T2 = normalize(T - N * (0.18 - tuft_ * 0.25));
+    float h1 = dot(T1, H), h2 = dot(T2, H), sleek = hair < 0.012 ? 1.0 : 0.45;
+    float s1 = pow(max(1.0 - h1 * h1, 0.0), mix(14.0, 46.0, sleek)), s2 = pow(max(1.0 - h2 * h2, 0.0), mix(5.0, 11.0, sleek));
+    vec3 lightHair = (vSunLit * sun * smoothstep(-0.10, 0.35, ndl) + sky * 0.16) * soft * shut * sleek;
+    col += lightHair * (0.030 * s1 + sqrt(max(c, vec3(0.0))) * c * 0.42 * s2);
     // A rim of light through the tips
-    col += c * (vAmbSky * 1.2 + vSunLit * sun * 0.35 * max(dot(-V, L), 0.0)) * pow(1.0 - ndv, 3.0) * shut * smoothstep(0.006, 0.03, hair);
-    gloss *= 1.0 - soft * 0.6;
+    col += c * (vAmbSky * 1.2 + vSunLit * sun * 0.45 * max(dot(-V, L), 0.0)) * pow(1.0 - ndv, 3.0) * shut * smoothstep(0.004, 0.03, hair);
   }
-  float f = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-  col += vSunLit * sun * pow(max(dot(N, H), 0.0), sharp) * gloss * max(ndl, 0.0) + vAmbSky * f * gloss * shut * (furry ? 0.6 : mat == 4 ? 0.35 : 1.4);
-  if (mat == 4) col += vAmbSky * 0.03 * smoothstep(0.2, 0.9, reflect(-V, N).y) * step(1.0, gloss);
+  // The sun shines red through thin ears
+  if (mat == 7 && pattern != 3.0) col += vec3(0.50, 0.19, 0.10) * vSunLit * sun * max(dot(-V, L), 0.0) * smoothstep(0.1, -0.5, ndl * sign(dot(N, V))) * 0.10;
+  float f0 = 0.04;
+  col += (vSunLit * sun * min(glossOf(max(ndl, 0.0), max(ndv, 0.02), max(dot(N, H), 0.0), max(dot(L, H), 0.0), rough, f0), 12.0)
+        + sky * skyGloss(ndv, rough, f0) * shut * (mat == 4 ? 0.55 : 1.0)) * clean * (furry ? 1.0 - soft * 0.75 : 1.0);
   if (uFlags.z > 0.01) {
     col += c * vSunLit * caustics(vWorld + uOriginModMobile.xyz, uPlanetUpTime.w) * max(dot(N, up), 0.0) * exp(-uFlags.z / 16.0) * 1.1;
     col += c * diverLamp(vWorld, N);
