@@ -38,6 +38,8 @@ export class NavMapOverlay {
   private lastSampleMs = 0;
   private grid = 44;
   private wasMoon = false;
+  /** The map being painted, a few rows per frame, and where. */
+  private painting: { lat: number; lon: number; radius: number } | null = null;
 
   constructor(canvas: HTMLCanvasElement, isMobile = false) {
     this.canvas = canvas;
@@ -71,6 +73,21 @@ export class NavMapOverlay {
     this.offscreen.height = this.grid;
     this.imgData = this.offCtx.createImageData(this.grid, this.grid);
     this.lastSampleMs = 0;
+    this.painting = null;
+  }
+
+  /** Called every frame. */
+  paint(engine: SeamoonEngine) {
+    const p = this.painting;
+    if (!p) return;
+    const bytes = engine.sample_surface_map(p.radius, this.grid);
+    if (!bytes.length) return;
+    this.painting = null;
+    this.imgData.data.set(bytes);
+    this.offCtx.putImageData(this.imgData, 0, 0);
+    this.lastSampleLat = p.lat;
+    this.lastSampleLon = p.lon;
+    this.lastSampleRadiusM = p.radius;
   }
 
   /** Altitude-adaptive radius: the streets around the player in a town, ~10 km in the country, ~1,800 km at 150+ km. */
@@ -137,6 +154,7 @@ export class NavMapOverlay {
       if (onMoon !== this.wasMoon) {
         this.wasMoon = onMoon;
         this.lastSampleMs = 0;
+        this.painting = null;
       }
       const targetRadiusM = this.computeTargetRadiusM(altM);
       if (this.lastSampleMs === 0) {
@@ -150,13 +168,8 @@ export class NavMapOverlay {
       const moved = Math.hypot(lat - this.lastSampleLat, lon - this.lastSampleLon) > moveDegThresh;
       const zoomed = Math.abs(this.curRadiusM - this.lastSampleRadiusM) / Math.max(1, this.lastSampleRadiusM) > 0.14;
       const elapsed = nowMs - this.lastSampleMs;
-      if (this.lastSampleMs === 0 || (zoomed && elapsed > 180) || (moved && elapsed > 550)) {
-        const bytes = engine.sample_surface_map(this.curRadiusM, this.grid);
-        this.imgData.data.set(bytes);
-        this.offCtx.putImageData(this.imgData, 0, 0);
-        this.lastSampleLat = lat;
-        this.lastSampleLon = lon;
-        this.lastSampleRadiusM = this.curRadiusM;
+      if (!this.painting && (this.lastSampleMs === 0 || (zoomed && elapsed > 180) || (moved && elapsed > 550))) {
+        this.painting = { lat, lon, radius: this.curRadiusM };
         this.lastSampleMs = nowMs;
       }
 

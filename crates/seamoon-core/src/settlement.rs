@@ -590,13 +590,19 @@ thread_local! {
 }
 
 /// [`settlement`] that answers `None` for unexplored tiles once `budget` new ones have been worked out.
+thread_local! {
+    /// How many tiles not seen before may still be looked at, whether anybody lives there or not.
+    static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
 fn settlement_budgeted(id: TileId, budget: &mut u32) -> Option<Option<CityHubInfo>> {
     if let Some(hit) = KNOWN.with(|c| c.borrow().get(&id).copied()) {
         return Some(hit);
     }
-    if *budget == 0 {
+    if *budget == 0 || LOOKS.get() == 0 {
         return None;
     }
+    LOOKS.set(LOOKS.get() - 1);
     // Open sea and wilderness cost almost nothing
     if site(id).is_some() {
         *budget -= 1;
@@ -676,12 +682,23 @@ fn regional_centre(level: u8, id: TileId, budget: &mut u32) -> Option<CityHubInf
 /// World-fixed settlements around the player for the radar: cities by distance, then towns and villages by
 /// distance. An unexplored area fills in over a few calls, nearest first, so that no single frame stalls.
 pub fn discover_radar_towns(cam_abs: DVec3, radius_m: f64, max: usize) -> Vec<RadarTown> {
+    discover_radar_towns_within(cam_abs, radius_m, max, 6, u32::MAX)
+}
+
+/// The same with at most `budget` settlements worked out and `looks` tiles looked at for the first time.
+pub fn discover_radar_towns_within(cam_abs: DVec3, radius_m: f64, max: usize, budget: u32, looks: u32) -> Vec<RadarTown> {
+    LOOKS.set(looks);
+    let out = radar_towns(cam_abs, radius_m, max, budget);
+    LOOKS.set(u32::MAX);
+    out
+}
+
+fn radar_towns(cam_abs: DVec3, radius_m: f64, max: usize, mut budget: u32) -> Vec<RadarTown> {
     let up = cam_abs.normalize();
     let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
     let north = up.cross(east).normalize();
     let mut seen: HashSet<TileId> = HashSet::default();
     let mut hubs: Vec<CityHubInfo> = Vec::new();
-    let mut budget = 6u32;
     let mut scan = |level: u8, span: i32| {
         let k0 = sphere_dir_to_tile_key(up, level);
         let n = 1i32 << level;

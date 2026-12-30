@@ -445,6 +445,8 @@ async function boot() {
     dc: number;
     alt: number;
     mode: number;
+    /** What the parts above leave out: results taken in, ruins, and what the page itself does. */
+    more: Record<string, number>;
   }
   const profBuf: ProfSample[] = [];
   let lastFlushMs = performance.now();
@@ -456,7 +458,7 @@ async function boot() {
     const p50 = dts[Math.floor(dts.length * 0.5)] ?? 0;
     const p95 = dts[Math.floor(dts.length * 0.95)] ?? 0;
     const maxDt = dts[dts.length - 1] ?? 0;
-    // Pick top 6 worst-frame spikes in this window so server sees exact culprit breakdown!
+    // The slowest frames, with what they spent their time on
     const spikes = [...profBuf]
       .sort((a, b) => b.jsMs - a.jsMs)
       .slice(0, 3)
@@ -475,6 +477,8 @@ async function boot() {
         dc: x.dc,
         alt: Math.round(x.alt),
         mode: x.mode,
+        sim: Math.round(x.sim),
+        ...x.more,
       }));
     const payload = JSON.stringify({
       sid: sessionId,
@@ -617,18 +621,24 @@ async function boot() {
       return;
     }
 
+    const tDone = performance.now();
     postJobs();
     updateMarker();
+    const tUi = performance.now();
     ui.update(now);
+    const tSound = performance.now();
     sound.update(now);
+    const tEnd = performance.now();
 
-    let navMs = 0;
+    const tMap = performance.now();
+    navMap.paint(engine);
+    let navMs = performance.now() - tMap;
     hudTick++;
     if (hudTick % 6 === 0) {
       hudEl.textContent = showDetails ? engine.hud_details() : engine.hud_summary();
       const tNav0 = performance.now();
       navMap.update(engine, now);
-      navMs = performance.now() - tNav0;
+      navMs += performance.now() - tNav0;
       ui.sync();
       reticleEl.classList.toggle('show', mode === MODE.plane && !engine.third_person());
     }
@@ -656,6 +666,16 @@ async function boot() {
         dc: pf[13],
         alt: pf[14],
         mode: pf[15],
+        more: {
+          step: Math.round(tDone - tFrame0),
+          acc: Math.round(pf[16]),
+          rest: Math.round(pf[17]),
+          post: Math.round(tUi - tDone),
+          ui: Math.round(tSound - tUi),
+          snd: Math.round(tEnd - tSound),
+          lat: +pf[18].toFixed(3),
+          lon: +pf[19].toFixed(3),
+        },
       });
       if (now - lastFlushMs >= 1800) {
         flushProfile(now);

@@ -995,14 +995,19 @@ impl GpuScatterSystem {
 
     /// Ensure the canonical L13 scatter/road cell under `pos_abs` (plus any adjacent cell within 140m)
     /// is built in cache so Buggy viaduct/road collision works immediately even on frame 0 after teleport!
-    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3, must_have_ground: bool, jobs: &mut JobQueue) {
+    /// `way`: how far it will have gone in a few seconds. A town cell takes a phone seconds to build, so with
+    /// workers it is never built here: until it is there one moves on the bare ground.
+    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3, way: DVec3, must_have_ground: bool, jobs: &mut JobQueue) {
         let dir = pos_abs.normalize();
         let ck = sphere_dir_to_tile_key(dir, SCATTER_LEVEL);
         let f = self.frame;
         let max_i = (1u32 << SCATTER_LEVEL) - 1;
-        // Build center cell immediately if missing, plus up to 1 nearby neighbor crossing the border
-        let mut keys = Vec::with_capacity(5);
+        let mut keys = Vec::with_capacity(6);
         keys.push(ck);
+        let next = sphere_dir_to_tile_key(pos_abs.add(way).normalize(), SCATTER_LEVEL);
+        if next != ck {
+            keys.push(next);
+        }
         let ref_a = if dir.y.abs() < 0.92 { DVec3::Y } else { DVec3::X };
         let east = ref_a.cross(dir).normalize();
         let north = dir.cross(east).normalize();
@@ -1016,9 +1021,12 @@ impl GpuScatterSystem {
         }
         for k in keys {
             if !self.cache.contains_key(&k) {
-                // Only wheels need the ground under them right now; everything else can wait for the worker
-                if jobs.is_async() && !(must_have_ground && k == ck) {
-                    jobs.request(JobKind::Cell, k, 0);
+                if jobs.is_async() {
+                    if must_have_ground && (k == ck || k == next) {
+                        jobs.request_first(k);
+                    } else {
+                        jobs.request(JobKind::Cell, k, 0);
+                    }
                     continue;
                 }
                 self.changes += 1;
@@ -1043,6 +1051,10 @@ impl GpuScatterSystem {
             c.bed.grade(x, z, raw, FINE_M).0
         });
         (height, c.bed.kerb(x, z))
+    }
+
+    pub fn cell_known(&self, dir: DVec3) -> bool {
+        self.cache.contains_key(&sphere_dir_to_tile_key(dir, SCATTER_LEVEL))
     }
 
     /// Which of the cells around a point can be asked for their ground.

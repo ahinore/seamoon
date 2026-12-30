@@ -46,8 +46,8 @@ use seamoon_core::flight::{FlightMode, FlightSim, InputState};
 use seamoon_core::math::DVec3;
 use seamoon_core::moon::R_MOON;
 use seamoon_core::road_net::SurfaceHit;
-use seamoon_core::settlement::{discover_radar_towns, nearest_city, settlement_by_number, Atlas, CityHubInfo};
-use seamoon_core::scatter::{sample_moon_map_rgba, sample_surface_map_rgba};
+use seamoon_core::settlement::{discover_radar_towns_within, nearest_city, settlement_by_number, Atlas, CityHubInfo};
+use seamoon_core::scatter::{sample_moon_map_rgba, SurfaceMap};
 use seamoon_core::hop::Goal;
 use seamoon_core::sights::{REALMS, SIGHTS};
 use seamoon_core::structures::{all_structures, StructureKind};
@@ -66,9 +66,12 @@ pub struct SeamoonEngine {
     input: InputState,
     last_stats: RenderStats,
     last_sim_ms: f32,
+    last_rest_ms: f32,
     fps_ema: f32,
     /// Settlements on the radar, in the order of the last `radar_towns`.
     radar: Vec<CityHubInfo>,
+    /// The small map being painted.
+    map: Option<SurfaceMap>,
     last_structure: usize,
     /// City centres already toured with `goto_next_city`, oldest first.
     visited_cities: Vec<DVec3>,
@@ -136,6 +139,7 @@ impl SeamoonEngine {
             r11f_hdr: renderer.caps.r11f_renderable,
             build_ms: 0.0,
             atmo_ms: 0.0,
+            accept_ms: 0.0,
             earth_lod_ms: 0.0,
             sea_lod_ms: 0.0,
             moon_lod_ms: 0.0,
@@ -153,8 +157,10 @@ impl SeamoonEngine {
             input: InputState::default(),
             last_stats,
             last_sim_ms: 0.0,
+            last_rest_ms: 0.0,
             fps_ema: 60.0,
             radar: Vec::new(),
+            map: None,
             last_structure: all_structures().len() - 1,
             visited_cities: Vec::new(),
             atlas: None,
@@ -254,7 +260,7 @@ impl SeamoonEngine {
         if self.sim.on_moon {
             return f(&mut self.sim, None);
         }
-        self.renderer.ensure_local_collider_cells(self.sim.player_pos(), self.sim.agl_m < NEAR_GROUND_M);
+        self.renderer.ensure_local_collider_cells(self.sim.player_pos(), DVec3::ZERO, self.sim.agl_m < NEAR_GROUND_M);
         f(&mut self.sim, Some(&self.renderer));
     }
 
@@ -694,12 +700,15 @@ impl SeamoonEngine {
             let probe_pos = self.sim.player_pos();
             let on_foot = self.sim.mode == FlightMode::Walk;
             let need = if self.sim.mode == FlightMode::Buggy { true } else { self.sim.mode != FlightMode::Cruise && self.sim.agl_m < NEAR_GROUND_M };
-            self.renderer.ensure_local_collider_cells(probe_pos, need);
+            // Where the car will be in six seconds
+            let way = self.sim.motion().filter(|_| self.sim.mode == FlightMode::Buggy).map_or(DVec3::ZERO, |m| m.1.scale(6.0));
+            self.renderer.ensure_local_collider_cells(probe_pos, way, need);
+            let on_bridge = self.sim.mode == FlightMode::Buggy && self.sim.vehicle.on_bridge;
             let renderer = &self.renderer;
             self.sim.step_with_surface(
                 dt_sec,
                 &self.input,
-                &|p, alt| if on_foot { renderer.query_earth_foothold(p, alt) } else { renderer.query_earth_surface(p, alt) },
+                &|p, alt| if on_foot { renderer.query_earth_foothold(p, alt) } else { renderer.query_earth_drive(p, alt, on_bridge) },
                 &|p, alt, rad, on_br| renderer.resolve_earth_obstacles(p, alt, rad, on_br).or_else(|| renderer.wild.push_out(p, rad)),
             );
         } else if matches!(self.sim.mode, FlightMode::Walk | FlightMode::Buggy) {
@@ -721,8 +730,10 @@ impl SeamoonEngine {
         self.last_sim_ms = (js_sys::Date::now() - t_sim) as f32;
 
         self.last_stats = self.renderer.render(&self.sim).map_err(|e| JsValue::from_str(&e))?;
+        let t_rest = js_sys::Date::now();
         self.sim.set_hop_ready(self.last_stats.goal_ready);
         self.finds.watch(&self.sim, &mut self.renderer.structures);
+        self.last_rest_ms = (js_sys::Date::now() - t_rest) as f32;
         Ok(())
     }
 
@@ -897,7 +908,7 @@ impl SeamoonEngine {
     /// Compact per-frame profile numbers for local-only profiler:
     /// [simMs, atmoMs, earthLodMs, seaLodMs, moonLodMs, scatterMs, drawMs,
     ///  earthBuilt, seaBuilt, moonBuilt, scatterBuilt,
-    ///  earthTiles, seaTiles, drawCalls, altM, modeId]
+    ///  earthTiles, seaTiles, drawCalls, altM, modeId, acceptMs, finds and riding ms, latDeg, lonDeg]
     pub fn profile_frame(&self) -> Vec<f32> {
         let s = &self.last_stats;
         vec![
@@ -917,15 +928,32 @@ impl SeamoonEngine {
             s.draw_calls as f32,
             self.sim.altitude_m as f32,
             (self.sim.mode as u8) as f32,
+            s.accept_ms,
+            self.last_rest_ms,
+            self.sim.cam_over().normalize().y.clamp(-1.0, 1.0).asin().to_degrees() as f32,
+            self.sim.cam_over().z.atan2(self.sim.cam_over().x).to_degrees() as f32,
         ]
     }
 
-    /// Sample a `grid x grid` RGBA surface topographic map in Rust WASM (<2 ms!).
+    /// A `grid x grid` RGBA map of the surface, or nothing while it is not done: ask for the same again next frame.
     pub fn sample_surface_map(&mut self, radius_m: f64, grid: usize) -> Vec<u8> {
         if self.sim.on_moon {
             return sample_moon_map_rgba(self.sim.cam_over(), radius_m, grid);
         }
-        sample_surface_map_rgba(self.sim.cam_abs, radius_m, grid, &self.radar)
+        if self.map.as_ref().is_none_or(|m| m.radius_m != radius_m || m.grid != grid) {
+            self.map = Some(SurfaceMap::new(self.sim.cam_abs, radius_m, grid, &self.radar));
+        }
+        let room = if self.renderer.mobile { 3.0 } else { 6.0 };
+        let (t0, map) = (js_sys::Date::now(), self.map.as_mut().unwrap());
+        loop {
+            if let Some(px) = map.step() {
+                self.map = None;
+                return px;
+            }
+            if js_sys::Date::now() - t0 >= room {
+                return Vec::new();
+            }
+        }
     }
 
     /// Up to 14 settlements around the player, cities first, each by distance:
@@ -935,7 +963,10 @@ impl SeamoonEngine {
             self.radar.clear();
             return Vec::new();
         }
-        let towns = discover_radar_towns(self.sim.cam_abs, radius_m, 14);
+        let towns = {
+            let (budget, looks) = if self.renderer.mobile { (1, 16) } else { (6, u32::MAX) };
+            discover_radar_towns_within(self.sim.cam_abs, radius_m, 14, budget, looks)
+        };
         self.radar = towns.iter().map(|t| t.hub).collect();
         towns
             .iter()

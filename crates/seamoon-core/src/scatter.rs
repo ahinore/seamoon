@@ -1154,23 +1154,41 @@ pub fn sample_moon_map_rgba(rel: DVec3, radius_m: f64, grid: usize) -> Vec<u8> {
     out
 }
 
-pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize, towns: &[CityHubInfo]) -> Vec<u8> {
-    let prior = crate::math::smoothstep(38_000.0, 160_000.0, radius_m);
+/// A map of the country around a point, painted row by row so that no frame has to wait for all of it.
+pub struct SurfaceMap {
+    pub radius_m: f64,
+    pub grid: usize,
+    up: DVec3,
+    towns: Vec<CityHubInfo>,
+    dirs: Vec<DVec3>,
+    heights: Vec<f64>,
+    rgba: Vec<u8>,
+}
 
-    let up = cam_abs.normalize();
-    let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
-    let east = ref_a.cross(up).normalize();
-    let north = up.cross(east).normalize();
-    // Up close the plans of the towns are drawn on top
-    let outline = crate::math::smoothstep(150.0, 450.0, radius_m * 2.0 / grid.max(1) as f64);
+impl SurfaceMap {
+    pub fn new(cam_abs: DVec3, radius_m: f64, grid: usize, towns: &[CityHubInfo]) -> Self {
+        let n = grid * grid;
+        let (dirs, heights, rgba) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n * 4));
+        SurfaceMap { radius_m, grid, up: cam_abs.normalize(), towns: towns.to_vec(), dirs, heights, rgba }
+    }
 
-    let mut rgba = vec![0u8; grid * grid * 4];
-    let map_spacing = (radius_m * 2.0) / (grid.max(1) as f64);
+    /// One more row, first of the heights and then of the picture; the picture once it is done.
+    pub fn step(&mut self) -> Option<Vec<u8>> {
+        let n = self.grid * self.grid;
+        if self.heights.len() < n {
+            self.survey_row(self.heights.len() / self.grid);
+        } else if self.rgba.len() < n * 4 {
+            self.paint_row(self.rgba.len() / (self.grid * 4));
+        }
+        (self.rgba.len() == n * 4).then(|| std::mem::take(&mut self.rgba))
+    }
 
-    // Precompute `grid x grid` heights ONCE using exact spherical projection (accurate even at 1,800 km radius!)
-    let mut heights = vec![0.0f64; grid * grid];
-    let mut dirs = vec![DVec3::ZERO; grid * grid];
-    for py in 0..grid {
+    fn survey_row(&mut self, py: usize) {
+        let (radius_m, grid, up) = (self.radius_m, self.grid, self.up);
+        let ref_a = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X };
+        let east = ref_a.cross(up).normalize();
+        let north = up.cross(east).normalize();
+        let map_spacing = (radius_m * 2.0) / (grid.max(1) as f64);
         let ny = 1.0 - 2.0 * (py as f64 + 0.5) / (grid as f64);
         let dz_m = ny * radius_m;
         for px in 0..grid {
@@ -1185,16 +1203,20 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize, towns
                 let rad_dir = east.scale(dx_m / r_m).add(north.scale(dz_m / r_m));
                 up.scale(ct).add(rad_dir.scale(st)).normalize()
             };
-            let idx = py * grid + px;
-            dirs[idx] = d;
-            heights[idx] = terrain_height(d.x, d.y, d.z, map_spacing);
+            self.dirs.push(d);
+            self.heights.push(terrain_height(d.x, d.y, d.z, map_spacing));
         }
     }
 
-    for py in 0..grid {
+    fn paint_row(&mut self, py: usize) {
+        let (radius_m, grid, heights, towns) = (self.radius_m, self.grid, &self.heights, &self.towns);
+        let prior = crate::math::smoothstep(38_000.0, 160_000.0, radius_m);
+        // Up close the plans of the towns are drawn on top
+        let outline = crate::math::smoothstep(150.0, 450.0, radius_m * 2.0 / grid.max(1) as f64);
+        let map_spacing = (radius_m * 2.0) / (grid.max(1) as f64);
         for px in 0..grid {
             let idx = py * grid + px;
-            let d = dirs[idx];
+            let d = self.dirs[idx];
             let h = heights[idx];
 
             let (r, g, b): (f32, f32, f32) = if h <= 0.0 {
@@ -1232,15 +1254,10 @@ pub fn sample_surface_map_rgba(cam_abs: DVec3, radius_m: f64, grid: usize, towns
                 }
             };
 
-            let off = (py * grid + px) * 4;
-            rgba[off] = (r.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[off + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[off + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[off + 3] = 255;
+            self.rgba.extend([r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8));
+            self.rgba.push(255);
         }
     }
-
-    rgba
 }
 
 #[cfg(test)]

@@ -81,6 +81,11 @@ impl JobQueue {
         }
     }
 
+    /// Ask for the cell somebody stands in, however long the queue is.
+    pub fn request_first(&mut self, key: TileKey) {
+        self.push(JobKind::Cell, key, 0, false);
+    }
+
     /// Ask for something needed only later, next to what is needed now.
     pub fn request_ahead(&mut self, kind: JobKind, key: TileKey, res: usize) {
         if kind.slow() {

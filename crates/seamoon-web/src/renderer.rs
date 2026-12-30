@@ -147,6 +147,7 @@ pub struct RenderStats {
     pub build_ms: f32,
     // Fine-grained per-stage timings (ms) & counts for local-only profiling
     pub atmo_ms: f32,
+    pub accept_ms: f32,
     pub earth_lod_ms: f32,
     pub sea_lod_ms: f32,
     pub moon_lod_ms: f32,
@@ -951,6 +952,7 @@ impl WebGlRenderer {
         let near_moon = sim.on_moon || cam_moon.len() < 18.0e6;
 
         self.accept_results(sim.cam_abs)?;
+        let accept_ms = (js_sys::Date::now() - t0) as f32;
         let gl = &self.gl;
         let t_m0 = js_sys::Date::now();
         use seamoon_core::lod::ground_base;
@@ -1861,6 +1863,7 @@ impl WebGlRenderer {
             r11f_hdr: self.scene_rt.uses_r11f,
             build_ms,
             atmo_ms,
+            accept_ms,
             earth_lod_ms,
             sea_lod_ms,
             moon_lod_ms,
@@ -1873,8 +1876,17 @@ impl WebGlRenderer {
         })
     }
 
-    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3, must_have_ground: bool) {
-        self.scatter.ensure_local_collider_cells(pos_abs, must_have_ground, &mut self.jobs);
+    pub fn ensure_local_collider_cells(&mut self, pos_abs: DVec3, way: DVec3, must_have_ground: bool) {
+        self.scatter.ensure_local_collider_cells(pos_abs, way, must_have_ground, &mut self.jobs);
+    }
+
+    /// The ground for a car. One on a viaduct whose next part is not there yet keeps its height.
+    pub fn query_earth_drive(&self, pos_abs: DVec3, alt: f64, on_bridge: bool) -> SurfaceHit {
+        let mut hit = self.query_earth_surface(pos_abs, alt);
+        if on_bridge && !hit.is_bridge && alt > hit.height_m + 1.5 && !self.scatter.cell_known(pos_abs.normalize()) {
+            (hit.height_m, hit.is_road, hit.is_bridge, hit.grip_mu) = (alt, true, true, 1.18);
+        }
+        hit
     }
 
     pub fn query_earth_surface(&self, pos_abs: DVec3, ref_alt_m: f64) -> SurfaceHit {
