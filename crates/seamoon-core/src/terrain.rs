@@ -201,6 +201,10 @@ pub(crate) fn base_height(x: f64, y: f64, z: f64, spacing: f64) -> f64 {
         return draped;
     }
     let d = DVec3::new(x, y, z);
+    // Asked first: to look for a river takes ten times as long
+    if crate::rivers::left_to_a_town(d) {
+        return draped;
+    }
     if draped == dry && !crate::rivers::near(d).iter().any(|s| s.is_some()) {
         return draped;
     }

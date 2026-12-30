@@ -405,6 +405,10 @@ pub struct TownLife {
     /// People on each zebra crossing.
     zebra: Vec<u8>,
     bay_of: Vec<u32>,
+    /// The bays by squares of `BAY_REACH`.
+    bays_at: HashMap<(i32, i32), Vec<u32>>,
+    /// Those who are still to move in.
+    coming: Option<Box<MovingIn>>,
     /// Arm of each lane's end (`NONE` where a road leaves the map) and start.
     lane_end: Vec<u32>,
     lane_start: Vec<u32>,
@@ -455,9 +459,32 @@ fn brake_to(d: f64) -> f64 {
     (2.0 * 3.4 * d.max(0.0)).sqrt()
 }
 
+/// Whoever lives or works somewhere leaves the car no farther from the door than this (m).
+const BAY_REACH: f64 = 380.0;
+
+fn bay_square(x: f64, z: f64) -> (i32, i32) {
+    ((x / BAY_REACH).floor() as i32, (z / BAY_REACH).floor() as i32)
+}
+
+/// What is needed to go on finding homes for people.
+struct MovingIn {
+    /// Lots with homes, each with the number of those up to it.
+    homes: Vec<(u32, u32)>,
+    jobs: u32,
+    cars: usize,
+    left: usize,
+}
+
 impl TownLife {
     /// `hour` is the time of day the town starts at.
     pub fn new(hub: CityHubInfo, sheet: TownSheet, sim_time: f64, hour: f64, mobile: bool) -> Self {
+        let mut t = Self::empty(hub, sheet, sim_time, hour, mobile);
+        t.move_in(usize::MAX);
+        t
+    }
+
+    /// Without its people: they move in by and by as it is stepped, since thousands at once would be felt.
+    pub fn empty(hub: CityHubInfo, sheet: TownSheet, sim_time: f64, hour: f64, mobile: bool) -> Self {
         let n_lanes = sheet.links.len() * 2;
         let mut lane_end = vec![NONE; n_lanes];
         let mut lane_start = vec![NONE; n_lanes];
@@ -495,6 +522,8 @@ impl TownLife {
             inside: vec![Vec::new(); sheet.nodes.len()],
             zebra: vec![0; sheet.arms.len()],
             bay_of: vec![NONE; sheet.bays.len()],
+            bays_at: Default::default(),
+            coming: None,
             lane_end,
             lane_start,
             ways: HashMap::new(),
@@ -514,7 +543,10 @@ impl TownLife {
             rng: (hub.seed() as u32) | 1,
             sheet,
         };
-        t.populate(mobile);
+        for (b, p) in t.sheet.bays.iter().enumerate() {
+            t.bays_at.entry(bay_square(p.x, p.z)).or_default().push(b as u32);
+        }
+        t.open_up(mobile);
         t
     }
 
@@ -535,7 +567,7 @@ impl TownLife {
 
     // ------------------------------------------------------------------------------------------- Population
 
-    fn populate(&mut self, mobile: bool) {
+    fn open_up(&mut self, mobile: bool) {
         // Homes and jobs are drawn in proportion to what each building holds
         let mut homes: Vec<(u32, u32)> = Vec::new();
         let (mut nh, mut nj) = (0, 0);
@@ -564,17 +596,26 @@ impl TownLife {
         if self.shops.is_empty() {
             self.shops = homes.iter().map(|h| h.1).collect();
         }
-        let mut cars = 0;
-        let n = resident_cap(self.hub.tier, mobile).min(self.hub.population as usize).min(nh as usize * 3);
-        for _ in 0..n {
+        let left = resident_cap(self.hub.tier, mobile).min(self.hub.population as usize).min(nh as usize * 3);
+        self.coming = Some(Box::new(MovingIn { homes, jobs: nj, cars: 0, left }));
+    }
+
+    /// The next `n` residents get a home, a job and a car.
+    fn move_in(&mut self, n: usize) {
+        let Some(mut coming) = self.coming.take() else { return };
+        let MovingIn { homes, jobs: nj, cars, left } = &mut *coming;
+        let nj = *nj;
+        let now = n.min(*left);
+        *left -= now;
+        for _ in 0..now {
             let draw = |v: &[(u32, u32)], r: f64| {
                 let k = (r * v.last().unwrap().0 as f64) as u32;
                 v[v.partition_point(|e| e.0 <= k).min(v.len() - 1)].1
             };
             let r = self.rnd();
-            let home = draw(&homes, r);
+            let home = draw(homes, r);
             // Nobody keeps a car without a place for it, and some places must stay free
-            let bay = if self.rnd() < 0.62 && cars * 100 < self.sheet.bays.len() * 62 { self.free_bay(home, 380.0) } else { None };
+            let bay = if self.rnd() < 0.62 && *cars * 100 < self.sheet.bays.len() * 62 { self.free_bay(home, BAY_REACH) } else { None };
             let has_car = bay.is_some();
             let (r, q) = (self.rnd(), self.rnd());
             let mut work = Place::Lot(home);
@@ -617,7 +658,7 @@ impl TownLife {
             }
             if let Some(b) = bay {
                 self.bay_of[b as usize] = self.people.len() as u32;
-                cars += 1;
+                *cars += 1;
             }
             let has_car = bay.is_some();
             let half = match role {
@@ -642,7 +683,11 @@ impl TownLife {
             });
             self.new_car(half);
         }
-        self.hire_hands();
+        if *left > 0 {
+            self.coming = Some(coming);
+        } else {
+            self.hire_hands();
+        }
     }
 
     /// A small crew for every field, farm, ranch and harbour, from the homes close by.
@@ -711,7 +756,7 @@ impl TownLife {
                     if let CarAt::Bay(b) = self.people[id as usize].car {
                         let far = |t: &Self, w: u32| (t.sheet.lots[w as usize].x - t.sheet.lots[home as usize].x).hypot(t.sheet.lots[w as usize].z - t.sheet.lots[home as usize].z);
                         match work {
-                            Place::Lot(w) if far(self, w) > WALK_MAX_M => if let Some(n) = self.free_bay(w, 380.0) {
+                            Place::Lot(w) if far(self, w) > WALK_MAX_M => if let Some(n) = self.free_bay(w, BAY_REACH) {
                                 self.bay_of[b as usize] = NONE;
                                 self.bay_of[n as usize] = id;
                                 self.people[id as usize].car = CarAt::Bay(n);
@@ -919,13 +964,20 @@ impl TownLife {
         Place::Lot(self.works[k].1)
     }
 
+    /// The nearest one within `reach`.
     fn free_bay(&self, lot: u32, reach: f64) -> Option<u32> {
         let l = &self.sheet.lots[lot as usize];
-        (0..self.sheet.bays.len() as u32)
+        let (i, j) = bay_square(l.x, l.z);
+        let (squares, all) = if reach <= BAY_REACH { (9, 0) } else { (0, self.sheet.bays.len() as u32) };
+        (0..squares)
+            .filter_map(|k| self.bays_at.get(&(i + k % 3 - 1, j + k / 3 - 1)))
+            .flatten()
+            .copied()
+            .chain(0..all)
             .filter(|&b| self.bay_of[b as usize] == NONE)
             .map(|b| (b, (self.sheet.bays[b as usize].x - l.x).hypot(self.sheet.bays[b as usize].z - l.z)))
             .filter(|b| b.1 < reach)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
             .map(|b| b.0)
     }
 
@@ -1794,6 +1846,10 @@ impl TownLife {
         let night = !(5.0..23.0).contains(&self.day_hour());
         self.hour += dt / HOUR_S * if night { 2.5 } else { 1.0 };
 
+        if self.coming.is_some() {
+            self.move_in(120);
+            return;
+        }
         self.settle(120);
         for _ in 0..40 {
             if self.queue.peek().is_none_or(|w| w.0 > self.hour) {
@@ -1914,7 +1970,7 @@ impl TownLife {
             (k > 0).then_some((i as u32, k))
         });
         self.rooms.retain(|r| if r.storey == 0 { far(&self.sheet.lots[r.lot as usize]) < ROOM_M + 14.0 } else { up == Some((r.lot, r.storey)) });
-        if (self.settled as usize) < self.people.len() {
+        if self.coming.is_some() || (self.settled as usize) < self.people.len() {
             return;
         }
         let most = if mobile { 12 } else { 24 };
@@ -2961,7 +3017,7 @@ impl TownLife {
             None => self.road_out.iter().copied().find(|&l| self.sheet.links[l as usize].to == Some(c.from)).map(Place::ByRoad),
         };
         let Some(away) = away else { return false };
-        if self.shops.is_empty() {
+        if self.shops.is_empty() || self.coming.is_some() {
             return false;
         }
         let gate = match away {
@@ -3409,7 +3465,7 @@ impl TownLives {
     pub fn add(&mut self, hub: CityHubInfo, sheet: TownSheet, sim_time: f64, sun: f64, mobile: bool) {
         let by_sun = if sun < -0.05 { 18.6 } else if sun < 0.42 { 7.7 } else { 11.9 };
         let hour = self.towns.first().map_or(by_sun, |t| t.day_hour());
-        self.towns.push(TownLife::new(hub, sheet, sim_time, hour, mobile));
+        self.towns.push(TownLife::empty(hub, sheet, sim_time, hour, mobile));
     }
 
     /// The town the player is in, or the nearest one.

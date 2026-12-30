@@ -241,7 +241,26 @@ pub fn settlement(id: TileId) -> Option<CityHubInfo> {
     if !in_grid(11, id) {
         return None;
     }
-    cached!(16384, TileId, id, Option<CityHubInfo>, found(id))
+    if let Some(hit) = FOUND.with_borrow(|m| m.get(&id).copied()) {
+        return hit;
+    }
+    let made = found(id);
+    FOUND.with_borrow_mut(|m| {
+        if m.len() > 16384 {
+            m.clear();
+        }
+        m.insert(id, made);
+    });
+    made
+}
+
+thread_local! {
+    static FOUND: RefCell<HashMap<TileId, Option<CityHubInfo>>> = RefCell::new(HashMap::new());
+}
+
+/// Has [`settlement`] been asked for this tile already? To work it out takes long.
+pub(crate) fn explored(id: TileId) -> bool {
+    !in_grid(11, id) || FOUND.with_borrow(|m| m.contains_key(&id))
 }
 
 /// Radius (m), residents per km2 and place on the urban scale.

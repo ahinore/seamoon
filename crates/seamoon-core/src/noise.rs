@@ -100,17 +100,61 @@ pub fn ridged3(x: f64, y: f64, z: f64, seed: i32, octaves: i32) -> f64 {
     sum / norm
 }
 
-const GRAD3: [[f64; 3]; 12] = [
+/// The last four are never asked for: with them four bits cannot leave the table.
+const GRAD3: [[f64; 3]; 16] = [
     [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, -1.0, 0.0],
     [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0],
     [0.0, 1.0, 1.0], [0.0, -1.0, 1.0], [0.0, 1.0, -1.0], [0.0, -1.0, -1.0],
+    [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3],
 ];
 
+/// Which of `GRAD3` stand at the corners of a cell, four bits each: `(12.0 * hash3a(..)) as usize` of the eight corners,
+/// `x` first. What the hashes have in common is worked out once.
 #[inline(always)]
-fn grad_dot(ix: i32, iy: i32, iz: i32, seed: i32, dx: f64, dy: f64, dz: f64) -> f64 {
-    let gi = ((hash3a(ix, iy, iz, seed) * 12.0) as usize).min(11);
-    let g = GRAD3[gi];
-    g[0] * dx + g[1] * dy + g[2] * dz
+fn corners(xi: i32, yi: i32, zi: i32, seed: i32) -> u32 {
+    let start = FNV_OFFSET ^ (seed as u32);
+    let mut out = 0u32;
+    for i in 0..2 {
+        let mut hx = (start ^ (xi.wrapping_add(i) as u32)).wrapping_mul(0x85eb_ca6b);
+        hx ^= hx >> 13;
+        for j in 0..2 {
+            let mut hy = (hx ^ (yi.wrapping_add(j) as u32)).wrapping_mul(0xc2b2_ae35);
+            hy ^= hy >> 16;
+            for k in 0..2 {
+                let mut h = (hy ^ (zi.wrapping_add(k) as u32)).wrapping_mul(0x27d4_eb2f);
+                h ^= h >> 15;
+                h = h.wrapping_mul(0x9e37_79b1);
+                h ^= h >> 13;
+                out |= (((h as u64 * 12) >> 32) as u32) << (4 * (i + 2 * j + 4 * k));
+            }
+        }
+    }
+    out
+}
+
+/// Cells kept by [`corners_kept`]; one in `KEPT` places each.
+const KEPT: usize = 1024;
+
+/// [`corners`], remembered: neighbouring points are asked for one after the other, and share nearly all their cells.
+#[inline(always)]
+fn corners_kept(xi: i32, yi: i32, zi: i32, seed: i32) -> u32 {
+    type Place = std::cell::Cell<([i32; 4], u32)>;
+    thread_local! {
+        // No seed is this low
+        static CELLS: [Place; KEPT] = const { [const { std::cell::Cell::new(([i32::MIN; 4], 0)) }; KEPT] };
+    }
+    let key = [xi, yi, zi, seed];
+    let at = (xi as u32).wrapping_mul(0x9e37_79b1) ^ (yi as u32).wrapping_mul(0x85eb_ca6b) ^ (zi as u32).wrapping_mul(0xc2b2_ae35) ^ (seed as u32).wrapping_mul(0x27d4_eb2f);
+    CELLS.with(|c| {
+        let place = &c[(at >> 22) as usize & (KEPT - 1)];
+        let (k, v) = place.get();
+        if k == key {
+            return v;
+        }
+        let v = corners(xi, yi, zi, seed);
+        place.set((key, v));
+        v
+    })
 }
 
 #[inline(always)]
@@ -118,21 +162,21 @@ pub fn grad_noise3(x: f64, y: f64, z: f64, seed: i32) -> f64 {
     let xi = x.floor() as i32;
     let yi = y.floor() as i32;
     let zi = z.floor() as i32;
-    let xf = x - xi as f64;
-    let yf = y - yi as f64;
-    let zf = z - zi as f64;
-    let u = fade5(xf);
-    let v = fade5(yf);
-    let w = fade5(zf);
+    let (x0, y0, z0) = (x - xi as f64, y - yi as f64, z - zi as f64);
+    let (x1, y1, z1) = (x0 - 1.0, y0 - 1.0, z0 - 1.0);
+    let u = fade5(x0);
+    let v = fade5(y0);
+    let w = fade5(z0);
 
-    let n000 = grad_dot(xi, yi, zi, seed, xf, yf, zf);
-    let n100 = grad_dot(xi + 1, yi, zi, seed, xf - 1.0, yf, zf);
-    let n010 = grad_dot(xi, yi + 1, zi, seed, xf, yf - 1.0, zf);
-    let n110 = grad_dot(xi + 1, yi + 1, zi, seed, xf - 1.0, yf - 1.0, zf);
-    let n001 = grad_dot(xi, yi, zi + 1, seed, xf, yf, zf - 1.0);
-    let n101 = grad_dot(xi + 1, yi, zi + 1, seed, xf - 1.0, yf, zf - 1.0);
-    let n011 = grad_dot(xi, yi + 1, zi + 1, seed, xf, yf - 1.0, zf - 1.0);
-    let n111 = grad_dot(xi + 1, yi + 1, zi + 1, seed, xf - 1.0, yf - 1.0, zf - 1.0);
+    let all = corners_kept(xi, yi, zi, seed);
+    let dot = |k: u32, dx: f64, dy: f64, dz: f64| {
+        let g = &GRAD3[((all >> (4 * k)) & 15) as usize];
+        g[0] * dx + g[1] * dy + g[2] * dz
+    };
+    let (n000, n100) = (dot(0, x0, y0, z0), dot(1, x1, y0, z0));
+    let (n010, n110) = (dot(2, x0, y1, z0), dot(3, x1, y1, z0));
+    let (n001, n101) = (dot(4, x0, y0, z1), dot(5, x1, y0, z1));
+    let (n011, n111) = (dot(6, x0, y1, z1), dot(7, x1, y1, z1));
 
     let x00 = n000 + (n100 - n000) * u;
     let x10 = n010 + (n110 - n010) * u;
@@ -203,4 +247,43 @@ pub fn grad_ridged3(
         freq *= 2.0;
     }
     sum / norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As it was before the hashes were shared and kept.
+    fn plain(x: f64, y: f64, z: f64, seed: i32) -> f64 {
+        let (xi, yi, zi) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+        let (xf, yf, zf) = (x - xi as f64, y - yi as f64, z - zi as f64);
+        let (u, v, w) = (fade5(xf), fade5(yf), fade5(zf));
+        let n = |i: i32, j: i32, k: i32| {
+            let g = GRAD3[((hash3a(xi + i, yi + j, zi + k, seed) * 12.0) as usize).min(11)];
+            g[0] * (xf - i as f64) + g[1] * (yf - j as f64) + g[2] * (zf - k as f64)
+        };
+        let x = |j, k| n(0, j, k) + (n(1, j, k) - n(0, j, k)) * u;
+        let y = |k| x(0, k) + (x(1, k) - x(0, k)) * v;
+        (y(0) + (y(1) - y(0)) * w) * 1.15
+    }
+
+    #[test]
+    fn remembered_noise_is_the_same_to_the_last_bit() {
+        let mut s = 1u32;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s as f64 / u32::MAX as f64 * 2.0 - 1.0
+        };
+        for k in 0..60_000 {
+            let f = 1.4 * 2.0f64.powi(k % 22);
+            let (x, y, z, seed) = (r() * f, r() * f, r() * f, 1337 + (k % 7) * 1013);
+            // A walk of a few steps through the neighbourhood
+            for i in 0..6 {
+                let q = i as f64 * 0.21;
+                assert_eq!(grad_noise3(x + q, y - q, z + q, seed).to_bits(), plain(x + q, y - q, z + q, seed).to_bits());
+            }
+        }
+    }
 }

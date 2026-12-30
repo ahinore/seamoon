@@ -297,8 +297,12 @@ pub fn near(d: DVec3) -> [Option<Stream>; 2] {
     if let Some(hit) = KNOWN.with_borrow(|k| k.get(slot).filter(|k| k.0 == d).map(|k| k.1)) {
         return hit;
     }
+    let plain = crate::basin::near(d).is_some();
+    if !plain && riverless(d) {
+        return [None; 2];
+    }
     let v = courses(d);
-    let out = if v[0].abs() > FAR[0] && v[1].abs() > FAR[1] && crate::basin::near(d).is_none() { [None; 2] } else { seek(d, v) };
+    let out = if v[0].abs() > FAR[0] && v[1].abs() > FAR[1] && !plain { [None; 2] } else { seek(d, v) };
     KNOWN.with_borrow_mut(|k| {
         if k.is_empty() {
             k.resize(SLOTS, (DVec3::ZERO, [None; 2]));
@@ -306,6 +310,22 @@ pub fn near(d: DVec3) -> [Option<Stream>; 2] {
         k[slot] = (d, out);
     });
     out
+}
+
+/// Side of the squares that [`riverless`] knows about: 1 / 2^15 of a face, some 300 m.
+const SQUARE: u8 = 15;
+
+/// Is this square so far from any course that none of its points can have a river? What it says no to may have none either.
+fn riverless(d: DVec3) -> bool {
+    // The values of `lines` change by no more than this from the middle of a square to its corners; see the test
+    const CHANGE: [f64; 2] = [0.020, 0.045];
+    let k = crate::tiles::sphere_dir_to_tile_key(d, SQUARE);
+    cached!(20_000, (u8, u32, u32), (k.face, k.ix, k.iy), bool, {
+        let n = (1u32 << SQUARE) as f64;
+        let v = lines(cube_to_sphere_dir(k.face, (k.ix as f64 + 0.5) / n * 2.0 - 1.0, (k.iy as f64 + 0.5) / n * 2.0 - 1.0));
+        // As in `courses`
+        v[0].abs() > FAR[0] * 1.5 + CHANGE[0] && v[1].abs() > FAR[1] * 1.9 + CHANGE[1]
+    })
 }
 
 /// Beyond these values nothing of a river can reach us.
@@ -380,6 +400,13 @@ fn towns(id: TileId) -> std::rc::Rc<Vec<(DVec3, f64)>> {
     })
 }
 
+/// Do the rivers leave this place alone because of a town? `false` also where nobody knows yet whether there is one:
+/// to find that out for the whole country around takes far longer than to look for a river.
+pub fn left_to_a_town(d: DVec3) -> bool {
+    let k = crate::tiles::sphere_dir_to_tile_key(d, 11);
+    (0..9).all(|i| crate::settlement::explored((k.face, k.ix as i32 + i % 3 - 1, k.iy as i32 + i / 3 - 1))) && share(d) <= 0.0
+}
+
 /// How far the rivers of this module take the place of the simple ones, 0..1.
 pub fn share(d: DVec3) -> f64 {
     if SITING.get() {
@@ -389,6 +416,9 @@ pub fn share(d: DVec3) -> f64 {
     let mut out = 1.0 - crate::coasts::hold(d);
     for (p, r) in towns((k.face, k.ix as i32, k.iy as i32)).iter() {
         out = out.min(smoothstep(*r, r + 700.0, p.dist(d) * R_EARTH));
+        if out <= 0.0 {
+            return 0.0;
+        }
     }
     for p in sights() {
         out = out.min(smoothstep(1500.0, 2500.0, p.dist(d) * R_EARTH));
@@ -570,6 +600,28 @@ mod tests {
 
     fn ground(d: DVec3) -> f64 {
         terrain_height(d.x, d.y, d.z, 5.45)
+    }
+
+    /// Within a square that is said to have no river nothing is left out.
+    #[test]
+    fn squares_without_rivers_have_none() {
+        let mut s = 7u32;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s as f64 / u32::MAX as f64
+        };
+        let mut free = 0;
+        for _ in 0..20_000 {
+            let d = DVec3::new(r() - 0.5, r() - 0.5, r() - 0.5).normalize();
+            if crate::basin::near(d).is_none() && riverless(d) {
+                let v = courses(d);
+                assert!(v[0].abs() > FAR[0] && v[1].abs() > FAR[1], "{v:?}");
+                free += 1;
+            }
+        }
+        assert!(free > 6000, "{free}");
     }
 
     /// Water runs on from the river into the sea: no dry bar between them.

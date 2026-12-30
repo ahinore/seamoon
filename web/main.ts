@@ -124,10 +124,14 @@ async function boot() {
   if (params.get('grass') === 'near') engine.near_grass();
   if (params.get('cloud') === 'sum') engine.plain_clouds();
   if (params.get('cloud') === 'old' || params.get('workers') === '0') engine.simple_clouds();
-  // One worker for terrain tiles, one for the much slower city cells and town plans, and where there are cores to spare
-  // another one for cells. If either fails, build in place as before.
+  // The first `ground` workers take terrain tiles, the next one the much slower town plans and city cells, and where there
+  // are cores to spare others help with cells. If any fails, build in place as before.
   const workers: Worker[] = [];
-  const busy = [0, 0, 0];
+  const busy = [0, 0, 0, 0, 0];
+  // A town plan takes as long as many cells: those are better off with somebody else
+  const weight = (kind: number) => (kind === 4 ? 8 : 1);
+  const cores = isPhone ? 0 : navigator.hardwareConcurrency;
+  const ground = cores >= 10 ? 2 : 1;
   // The air that clouds are made of is kept moving by a worker of its own
   let sky: Worker | undefined;
   const stopWorkers = (why: unknown) => {
@@ -141,7 +145,7 @@ async function boot() {
   if (params.get('workers') !== '0') {
     try {
       let up = 0;
-      const count = !isPhone && navigator.hardwareConcurrency >= 6 ? 3 : 2;
+      const count = cores >= 10 ? 5 : cores >= 6 ? 3 : 2;
       for (let i = 0; i < count; i++) {
         const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
         workers.push(w);
@@ -149,11 +153,11 @@ async function boot() {
         w.onmessage = (e: MessageEvent<{ job: Uint32Array; bytes: Uint8Array; error?: string } | null>) => {
           if (!workers.includes(w)) return;
           if (!e.data) {
-            if (++up === count) engine.set_async_builds(true, count - 1);
+            if (++up === count) engine.set_async_builds(true, count - ground);
           } else if (e.data.error) {
             stopWorkers(e.data.error);
           } else {
-            busy[workers.indexOf(w)]--;
+            busy[workers.indexOf(w)] -= weight(e.data.job[0]);
             engine.deliver_job(e.data.job, e.data.bytes);
           }
         };
@@ -180,8 +184,10 @@ async function boot() {
         continue;
       }
       // Town plans always go to the same one
-      const n = jobs[i] < 3 ? 0 : jobs[i] === 3 && workers.length > 2 && busy[2] < busy[1] ? 2 : 1;
-      busy[n]++;
+      let n = jobs[i] < 3 ? 0 : ground;
+      const end = jobs[i] < 3 ? ground : jobs[i] === 3 ? workers.length : n + 1;
+      for (let k = n + 1; k < end; k++) if (busy[k] < busy[n]) n = k;
+      busy[n] += weight(jobs[i]);
       workers[n].postMessage({ job: jobs.slice(i, i + 6), mobile: isPhone });
     }
   }
