@@ -459,7 +459,7 @@ async function boot() {
     // Pick top 6 worst-frame spikes in this window so server sees exact culprit breakdown!
     const spikes = [...profBuf]
       .sort((a, b) => b.jsMs - a.jsMs)
-      .slice(0, 6)
+      .slice(0, 3)
       .map((x) => ({
         dt: +x.dt.toFixed(1),
         js: +x.jsMs.toFixed(1),

@@ -9,7 +9,7 @@ use crate::towns::Towns;
 use seamoon_core::biome::{site, Biome};
 use seamoon_core::math::{smoothstep, DVec3};
 use seamoon_core::terrain::{terrain_moisture, R_EARTH};
-use std::collections::HashMap;
+use seamoon_core::quick::HashMap;
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
 
 /// Side of a square, and between two points where the country is looked at (m).
@@ -53,7 +53,7 @@ impl FarGrass {
         gl.bind_vertex_array(None);
         upload_f32_buffer(gl, GL::ARRAY_BUFFER, &vbo, &verts, GL::STATIC_DRAW);
         upload_u16_buffer(gl, GL::ELEMENT_ARRAY_BUFFER, &ibo, &indices, GL::STATIC_DRAW);
-        Ok(Self { mesh: (vbo, ibo, indices.len() as i32), at: None, squares: HashMap::new(), want: Vec::new(), here: (i32::MAX, 0), max_m: 0.0, grown: 0, frame: 0 })
+        Ok(Self { mesh: (vbo, ibo, indices.len() as i32), at: None, squares: HashMap::default(), want: Vec::new(), here: (i32::MAX, 0), max_m: 0.0, grown: 0, frame: 0 })
     }
 
     fn drop(gl: &GL, s: Option<Square>) {

@@ -473,7 +473,7 @@ fn beds(out: &mut Patch, land: &dyn Land, east: DVec3, north: DVec3) {
     let salt = SEED + 5_407 + key.face as i32 * 23;
     let across = |a: DVec3, b: DVec3| a.dist(b) * R_EARTH;
     let n = (across(sample(key, 0.0, 0.5, 1.0), sample(key, 1.0, 0.5, 1.0)) / 1.75).round().max(2.0) as usize;
-    let mut known: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+    let mut known: crate::quick::HashMap<(usize, usize), f64> = crate::quick::HashMap::default();
     for j in 0..n {
         for i in 0..n {
             let r = |s: i32| hash3a((key.ix * 64) as i32 + i as i32, (key.iy * 64) as i32 + j as i32, s, salt);

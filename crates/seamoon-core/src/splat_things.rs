@@ -106,8 +106,8 @@ fn across(n: V3) -> V3 {
 fn skin(out: &mut Vec<Splat>, rng: &mut Rng, gap: f32, seeds: usize, lowest: f32, f: &dyn Fn(V3) -> f32, start: &dyn Fn(&mut Rng) -> V3, colour: &dyn Fn(V3, V3) -> Paint) {
     const MOST: usize = 120_000;
     let cell = |p: V3| p.map(|v| (v / gap).floor() as i32);
-    let mut taken: std::collections::HashMap<[i32; 3], Vec<V3>> = std::collections::HashMap::new();
-    let room = |taken: &std::collections::HashMap<[i32; 3], Vec<V3>>, p: V3, far: f32| {
+    let mut taken: crate::quick::HashMap<[i32; 3], Vec<V3>> = crate::quick::HashMap::default();
+    let room = |taken: &crate::quick::HashMap<[i32; 3], Vec<V3>>, p: V3, far: f32| {
         let c = cell(p);
         !(-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [c[0] + x, c[1] + y, c[2] + z]))).filter_map(|k| taken.get(&k)).flatten().any(|q| len(sub(*q, p)) < far)
     };

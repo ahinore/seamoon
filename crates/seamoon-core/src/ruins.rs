@@ -1,8 +1,8 @@
 //! What an unknown people left behind on the Earth and on the Moon: pyramids, faces, gates and machines, one to a cell
 //! of the country here and there. Each is worked out from its cell alone, so that every thread finds the same ones.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use crate::quick::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 
@@ -161,7 +161,7 @@ pub fn cell_at(moon: bool, d: DVec3) -> RuinId {
 }
 
 thread_local! {
-    static KNOWN: RefCell<HashMap<RuinId, Option<Rc<Ruin>>>> = RefCell::new(HashMap::new());
+    static KNOWN: RefCell<HashMap<RuinId, Option<Rc<Ruin>>>> = RefCell::new(HashMap::default());
 }
 
 fn known(id: RuinId) -> Option<Option<Rc<Ruin>>> {
@@ -259,11 +259,29 @@ pub fn around(moon: bool, rel: DVec3, reach: f64, budget: &mut u32) -> Vec<(Rc<R
     out
 }
 
+thread_local! {
+    static STEPS: Cell<u32> = const { Cell::new(u32::MAX) };
+}
+
+/// How many steps [`find`] may take until the next call, whoever asks: once per frame.
+pub fn allow_steps(n: u32) {
+    STEPS.set(n);
+}
+
+/// Are there any left?
+pub fn may_look() -> bool {
+    STEPS.get() > 0
+}
+
 /// [`get`] in small steps, `None` until it is done: the towns around have to be known first.
 pub fn find(id: RuinId, mut effort: u32) -> Option<Option<Rc<Ruin>>> {
     if let Some(r) = known(id) {
         return Some(r);
     }
+    if !may_look() {
+        return None;
+    }
+    STEPS.set(STEPS.get() - 1);
     if !id.moon && crosses(id) {
         let mid = DVec3::new(id.c[0] as f64 + 0.5, id.c[1] as f64 + 0.5, id.c[2] as f64 + 0.5).normalize();
         if !crate::settlement::surveyed(mid, 6, &mut effort) {
@@ -1485,7 +1503,7 @@ impl Work<'_> {
         let tall = k * (0.36 + 0.10 * self.r.at(3, 0));
         let (nx, nz) = (6, 10);
         let rad = (k * 0.032).max(0.9);
-        let mut whole = HashMap::new();
+        let mut whole = HashMap::default();
         for i in 0..nx {
             for j in 0..nz {
                 if i > 0 && i < nx - 1 && j > 0 && j < nz - 1 {
@@ -1595,7 +1613,7 @@ mod tests {
     /// Many of every kind, on the ground, clear of what stands there already; and quick to find and to build.
     #[test]
     fn ruins_are_many_varied_and_stand_well() {
-        let mut kinds: HashMap<(bool, Relic), usize> = HashMap::new();
+        let mut kinds: HashMap<(bool, Relic), usize> = HashMap::default();
         for (moon, lat, lon, reach) in [(true, 10.0f64, 150.0f64, 70_000.0), (true, -40.0, 20.0, 60_000.0), (false, 44.36, -120.58, 170_000.0), (false, 20.0, 10.0, 170_000.0), (false, -20.0, 30.0, 150_000.0), (false, 32.5, 137.7, 150_000.0)] {
             let (la, lo) = (lat.to_radians(), lon.to_radians());
             let d = DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin());

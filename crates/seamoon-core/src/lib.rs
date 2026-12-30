@@ -1,5 +1,6 @@
 pub mod crest;
 pub mod math;
+pub mod quick;
 pub mod neon_city;
 pub mod languages;
 pub mod signs;

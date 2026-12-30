@@ -1,7 +1,7 @@
 //! High-speed CubeSphere QuadTree LOD selector with frustum/horizon culling,
 //! ZERO-THRASH ancestor+sibling protection, split hysteresis, and Early-Z sort.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use crate::math::DVec3;
 use crate::tiles::{cube_to_sphere_dir, TileKey};
 
@@ -100,8 +100,8 @@ pub fn ground_base(moon: bool, rel: DVec3) -> f64 {
 impl QuadTreeLod {
     pub fn new(cfg: LodConfig) -> Self {
         Self {
-            resident: HashMap::with_capacity(cfg.cache_limit + 128),
-            morph_t: HashMap::with_capacity(cfg.cache_limit + 128),
+            resident: HashMap::with_capacity_and_hasher(cfg.cache_limit + 128, Default::default()),
+            morph_t: HashMap::with_capacity_and_hasher(cfg.cache_limit + 128, Default::default()),
             cfg,
             base: 0.0,
             frame: 0,

@@ -1,6 +1,7 @@
 //! What the player knows of the ruins: those on record, those come upon, and what lies behind a gate.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+use seamoon_core::quick::HashSet;
 use std::rc::Rc;
 
 use seamoon_core::flight::{FlightMode, FlightSim};
@@ -114,7 +115,7 @@ impl Finds {
             self.enqueue(!sim.on_moon, base);
         }
         let t0 = js_sys::Date::now();
-        while js_sys::Date::now() - t0 < SLICE_MS {
+        while ruins::may_look() && js_sys::Date::now() - t0 < SLICE_MS {
             let Some(&id) = self.queue.front() else { return };
             let Some(r) = ruins::find(id, 1) else { continue };
             self.queue.pop_front();

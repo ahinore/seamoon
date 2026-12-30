@@ -1,7 +1,7 @@
 //! GPU meshes for space stations and lunar cities (`seamoon_core::structures`), one draw call each, and for the
 //! ruins (`seamoon_core::ruins`).
 
-use std::collections::HashSet;
+use seamoon_core::quick::HashSet;
 use std::rc::Rc;
 
 use seamoon_core::flight::{FlightMode, FlightSim};
@@ -151,7 +151,7 @@ impl GpuStructures {
         seamoon_core::habitat_shapes::set_lean(mobile);
         let u = |n: &str| gl.get_uniform_location(&prog, n);
         let (u_offset, u_axes, u_struct, u_neon, u_air) = (u("uCellOffset"), u("uAxes"), u("uStruct"), u("uNeon"), u("uAir"));
-        Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0), satellites: Vec::new(), ruins: Vec::new(), near: Vec::new(), found: HashSet::new() }
+        Self { prog, u_offset, u_axes, u_struct, u_neon, u_air, loaded: Vec::new(), life: SpaceLife::new(mobile), rooms: Vec::new(), furnished: (None, 0), satellites: Vec::new(), ruins: Vec::new(), near: Vec::new(), found: HashSet::default() }
     }
 
     /// Let the people around the player go about their business, and furnish the houses nearby.

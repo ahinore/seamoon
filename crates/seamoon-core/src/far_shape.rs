@@ -9,7 +9,7 @@ const STRIDE: usize = 10;
 /// Corners closer together than `cell` metres become one, each with its own light and colour, and what shrinks to a line goes.
 fn melt(mesh: Mesh, cell: f32) -> Mesh {
     let (mut v, idx) = mesh;
-    let mut heaps: std::collections::HashMap<([i32; 3], i32), ([f32; 3], f32)> = std::collections::HashMap::new();
+    let mut heaps: crate::quick::HashMap<([i32; 3], i32), ([f32; 3], f32)> = crate::quick::HashMap::default();
     // Parts that move or belong to one make only stay by themselves
     let key = |c: &[f32]| ([0, 1, 2].map(|k| (c[k] / cell).round() as i32), if (-1.6..=2.6).contains(&c[9]) { ((c[9] - (c[9] + 0.5).floor()) * 10.0).round() as i32 } else { (c[9] * 10.0).round() as i32 });
     for c in v.chunks_exact(STRIDE) {
@@ -23,7 +23,7 @@ fn melt(mesh: Mesh, cell: f32) -> Mesh {
         (0..3).for_each(|i| c[i] = h.0[i] / h.1);
     }
     let mut out = Vec::with_capacity(idx.len());
-    let mut had = std::collections::HashSet::new();
+    let mut had = crate::quick::HashSet::default();
     for t in idx.chunks_exact(3) {
         let k = [t[0], t[1], t[2]].map(|i| keys[i as usize]);
         if k[0] == k[1] || k[1] == k[2] || k[0] == k[2] {

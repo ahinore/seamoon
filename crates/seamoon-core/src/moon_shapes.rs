@@ -31,7 +31,7 @@ fn stand(b: &mut LmBuilder, mesh: &(Vec<f32>, Vec<u16>), k: f64, col: Rgb) {
     // Doors, wheels and legs as they are drawn, the lowest of them on the ground
     let foot = mesh.0.chunks_exact(10).map(|v| v[1]).fold(f32::MAX, f32::min) as f64;
     // Corners that are the same are kept once
-    let mut known = std::collections::HashMap::new();
+    let mut known = crate::quick::HashMap::default();
     let mut own = Vec::with_capacity(mesh.0.len() / 10);
     for v in mesh.0.chunks_exact(10) {
         let key: [i32; 10] = std::array::from_fn(|i| (v[i] * if i < 3 { 2000.0 } else { 60.0 }).round() as i32);

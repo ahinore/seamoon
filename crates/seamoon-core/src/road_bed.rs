@@ -13,7 +13,7 @@ use crate::seaside::SeaSite;
 use crate::settlement::{collect_nearby_city_hubs, hub_frame};
 use crate::terrain::terrain_height;
 use crate::tiles::sphere_dir_to_tile_key;
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 /// Vertex spacing of the finest terrain.
 pub const FINE_M: f64 = 5.45;

@@ -10,7 +10,7 @@ use crate::math::DVec3;
 use crate::terrain::{terrain_height, R_EARTH};
 use crate::voxel_city::{FIRST_TOWER, VOXEL_VERTEX_STRIDE};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use std::rc::Rc;
 
 /// World-space Hero Building vertex stride (17 floats = 68 bytes):
@@ -439,7 +439,7 @@ impl MeshBuilder {
             }
             (out, rest)
         }
-        thread_local!(static SHAPES: RefCell<HashMap<u8, Rc<(Vec<f32>, Vec<u16>)>>> = RefCell::new(HashMap::new()));
+        thread_local!(static SHAPES: RefCell<HashMap<u8, Rc<(Vec<f32>, Vec<u16>)>>> = RefCell::new(HashMap::default()));
         let shape = SHAPES.with_borrow_mut(|m| m.entry(arch).or_insert_with(|| Rc::new(crate::voxel_city::build_voxel_archetype(arch as usize))).clone());
         let (v, idx) = (&shape.0, &shape.1);
         let vert = |i: u16| -> (V, f32) {

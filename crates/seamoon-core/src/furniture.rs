@@ -9,7 +9,7 @@ use crate::neon_city::NeonLot;
 use crate::noise::hash3a;
 use crate::road_net::{tangent_to_dir, CellRoadNetwork, CylinderCollider, RoadKind, RoadSegment};
 use crate::terrain::R_EARTH;
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 macro_rules! items {
     ($($name:ident $reach:literal $radius:literal $height:literal),* $(,)?) => {
@@ -863,7 +863,7 @@ pub fn furnish(
 ) -> Furnishing {
     let mut w = Furnisher {
         out: Furnishing::default(), raw: Vec::new(), dir, center, east: net.east, north: net.north, ground,
-        segs: net.segments.iter().chain(&net.beyond).copied().collect(), seg_grid: HashMap::new(), pads: &net.junction_pads, taken: HashMap::new(), off_rails,
+        segs: net.segments.iter().chain(&net.beyond).copied().collect(), seg_grid: HashMap::default(), pads: &net.junction_pads, taken: HashMap::default(), off_rails,
     };
     for (i, s) in net.segments.iter().chain(&net.beyond).enumerate() {
         let r = s.half_w + 3.0;
@@ -1447,7 +1447,7 @@ mod tests {
             let (la, lo) = (lat.to_radians(), lon.to_radians());
             let key = sphere_dir_to_tile_key(DVec3::new(la.cos() * lo.cos(), la.sin(), la.cos() * lo.sin()), crate::scatter::SCATTER_LEVEL);
             let s = crate::scatter::build_tile_scatter(key, false).1;
-            let mut tiles = HashMap::new();
+            let mut tiles = HashMap::default();
             for p in s.items.chunks(ITEM_STRIDE) {
                 let code = (p[7] / TINTS) as u8;
                 let Some(it) = [Item::Shrub, Item::Flowers].into_iter().find(|i| *i as u8 == code) else { continue };
@@ -1496,7 +1496,7 @@ mod tests {
                     things.push((x, z, q.base_h as f64, q.top_h as f64, q.radius));
                 }
             }
-            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::default();
             for (i, s) in lanes.iter().enumerate() {
                 let r = s.half_w;
                 let ((i0, j0), (i1, j1)) = (square(s.x0.min(s.x1) - r, s.z0.min(s.z1) - r), square(s.x0.max(s.x1) + r, s.z0.max(s.z1) + r));

@@ -703,7 +703,7 @@ fn ball(fine: usize) -> (Vec<f32>, Vec<u16>) {
         [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
     ];
     for _ in 1..fine {
-        let mut mids = std::collections::HashMap::new();
+        let mut mids = seamoon_core::quick::HashMap::default();
         let mut next = Vec::new();
         for [a, b, c] in f {
             let mut mid = |p: usize, q: usize| *mids.entry((p.min(q), p.max(q))).or_insert_with(|| { v.push(v[p].add(v[q]).normalize()); v.len() - 1 });

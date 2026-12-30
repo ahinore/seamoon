@@ -140,7 +140,7 @@ pub struct LotGrid {
     pub posts: Vec<[f64; 3]>,
     /// Culture of the city, which has its favourite colours.
     pub culture: u8,
-    buckets: std::collections::HashMap<(i32, i32), Vec<u32>>,
+    buckets: crate::quick::HashMap<(i32, i32), Vec<u32>>,
 }
 
 impl LotGrid {

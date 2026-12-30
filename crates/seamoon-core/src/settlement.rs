@@ -6,7 +6,7 @@
 //! the best sites of a neighbourhood grow into large and medium cities, the rest stay towns and villages.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 
 use crate::math::DVec3;
 use crate::noise::hash3a;
@@ -120,7 +120,7 @@ type TileId = (u8, i32, i32);
 macro_rules! cached {
     ($cap:expr, $kt:ty, $key:expr, $ty:ty, $make:expr) => {{
         thread_local! {
-            static CACHE: std::cell::RefCell<std::collections::HashMap<$kt, $ty>> = Default::default();
+            static CACHE: std::cell::RefCell<crate::quick::HashMap<$kt, $ty>> = Default::default();
         }
         let key: $kt = $key;
         if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
@@ -255,7 +255,7 @@ pub fn settlement(id: TileId) -> Option<CityHubInfo> {
 }
 
 thread_local! {
-    static FOUND: RefCell<HashMap<TileId, Option<CityHubInfo>>> = RefCell::new(HashMap::new());
+    static FOUND: RefCell<HashMap<TileId, Option<CityHubInfo>>> = RefCell::new(HashMap::default());
 }
 
 /// Has [`settlement`] been asked for this tile already? To work it out takes long.
@@ -586,7 +586,7 @@ pub struct RadarTown {
 }
 
 thread_local! {
-    static KNOWN: RefCell<HashMap<TileId, Option<CityHubInfo>>> = RefCell::new(HashMap::new());
+    static KNOWN: RefCell<HashMap<TileId, Option<CityHubInfo>>> = RefCell::new(HashMap::default());
 }
 
 /// [`settlement`] that answers `None` for unexplored tiles once `budget` new ones have been worked out.
@@ -623,10 +623,17 @@ pub fn known_settlements(d: DVec3, rings: i32, mut budget: u32) -> Vec<CityHubIn
 /// Are the tiles up to `rings` away all worked out? Works on at most `budget` more of them.
 pub fn surveyed(d: DVec3, rings: i32, budget: &mut u32) -> bool {
     let k = sphere_dir_to_tile_key(d, 11);
-    let mut done = true;
+    // Even the sea takes a moment to be sure of
+    let (mut done, mut new) = (true, 0);
     for y in -rings..=rings {
         for x in -rings..=rings {
-            done &= settlement_budgeted((k.face, k.ix as i32 + x, k.iy as i32 + y), budget).is_some();
+            let id = (k.face, k.ix as i32 + x, k.iy as i32 + y);
+            new += u32::from(!KNOWN.with(|c| c.borrow().contains_key(&id)));
+            done &= new <= 4 && settlement_budgeted(id, budget).is_some();
+            // The rest can only be looked at next time
+            if !done {
+                return false;
+            }
         }
     }
     done
@@ -635,7 +642,7 @@ pub fn surveyed(d: DVec3, rings: i32, budget: &mut u32) -> bool {
 /// Largest settlement in the L11 tiles around the best spot of an L9 or L7 tile.
 fn regional_centre(level: u8, id: TileId, budget: &mut u32) -> Option<CityHubInfo> {
     thread_local! {
-        static BEST: RefCell<HashMap<(u8, TileId), Option<TileId>>> = RefCell::new(HashMap::new());
+        static BEST: RefCell<HashMap<(u8, TileId), Option<TileId>>> = RefCell::new(HashMap::default());
     }
     if !in_grid(level, id) {
         return None;
@@ -672,7 +679,7 @@ pub fn discover_radar_towns(cam_abs: DVec3, radius_m: f64, max: usize) -> Vec<Ra
     let up = cam_abs.normalize();
     let east = if up.y.abs() < 0.96 { DVec3::Y } else { DVec3::X }.cross(up).normalize();
     let north = up.cross(east).normalize();
-    let mut seen: HashSet<TileId> = HashSet::new();
+    let mut seen: HashSet<TileId> = HashSet::default();
     let mut hubs: Vec<CityHubInfo> = Vec::new();
     let mut budget = 6u32;
     let mut scan = |level: u8, span: i32| {

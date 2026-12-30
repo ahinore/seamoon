@@ -3,7 +3,8 @@
 //! - Far (740m .. 19 km): camera-facing quads textured with photographs of the same 3D trees (1 drawcall)
 //! - Anchored to canonical `SCATTER_LEVEL = 13` cells with 1-cell/frame build budget & dirty-checked VBO uploads!
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use seamoon_core::quick::{HashMap, HashSet};
 use seamoon_core::craft::{Craft, Shown};
 use seamoon_core::flight::{FlightMode, FlightSim};
 use seamoon_core::hero_building::{build_hero_building_mesh, build_storey_mesh, local_in_building, EnterableSpec, Tower, HERO_VERTEX_STRIDE};
@@ -875,7 +876,7 @@ impl GpuScatterSystem {
             actors_origin: DVec3::ZERO,
             has_actors_origin: false,
             parade: None,
-            cache: HashMap::with_capacity(320),
+            cache: HashMap::with_capacity_and_hasher(320, Default::default()),
             mobile,
             frame: 0,
             last_pack_cam: DVec3::ZERO,
@@ -1757,7 +1758,7 @@ impl GpuScatterSystem {
         let (crown_reach, max_far_shapes) = if self.mobile { ([3200.0, 2600.0, 1800.0][ease], [700usize, 550, 350][ease]) } else { (6500.0, 3000usize) };
         let max_far_bldgs = if self.mobile { 2600 } else if quality == 0 { 7000 } else { 14_000 };
 
-        let mut seen: HashSet<TileKey> = HashSet::with_capacity(128);
+        let mut seen: HashSet<TileKey> = HashSet::with_capacity_and_hasher(128, Default::default());
         let mut cells: Vec<(TileKey, f64)> = Vec::with_capacity(128);
         let cell_reach = max_dist + 1400.0;
         let n_cells_l13 = (1u32 << SCATTER_LEVEL) as f64;
@@ -1932,7 +1933,7 @@ impl GpuScatterSystem {
             }
             hero_cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             hero_cands.truncate(max_heroes);
-            let mut promoted_heroes: HashSet<(TileKey, u8, u32)> = HashSet::with_capacity(hero_cands.len());
+            let mut promoted_heroes: HashSet<(TileKey, u8, u32)> = HashSet::with_capacity_and_hasher(hero_cands.len(), Default::default());
             // Missing meshes are queued nearest first and built one per frame; their voxel tier stands in meanwhile
             let mut build_now = if self.has_packed { 0 } else { 10 };
             for &(_, _, ck, a, i, rpos, abs, width, height, rot_y, seed, style_zone) in &hero_cands {

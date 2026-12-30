@@ -6,7 +6,7 @@
 //! `Structure` is a cheap description; [`Structure::build`] generates mesh and colliders on approach.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -248,8 +248,8 @@ impl StructureGeo {
     }
 
     /// Ways with room for two next to each other.
-    pub fn wide_ways(&self) -> std::collections::HashSet<(u32, u32)> {
-        let mut out = std::collections::HashSet::new();
+    pub fn wide_ways(&self) -> crate::quick::HashSet<(u32, u32)> {
+        let mut out = crate::quick::HashSet::default();
         for (a, n) in self.venue.nodes.iter().enumerate() {
             for &b in n.to.iter().filter(|&&b| b as usize > a) {
                 let q = self.venue.nodes[b as usize].p;

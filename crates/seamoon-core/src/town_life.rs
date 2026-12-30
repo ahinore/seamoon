@@ -10,7 +10,8 @@
 //!
 //! A town of 100 000 is represented by a sample of its residents (`resident_cap`).
 
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
+use crate::quick::HashMap;
 use std::f64::consts::TAU;
 
 use crate::cabin::{Carrier, RideId, SITTING};
@@ -526,7 +527,7 @@ impl TownLife {
             coming: None,
             lane_end,
             lane_start,
-            ways: HashMap::new(),
+            ways: HashMap::default(),
             shops: Vec::new(),
             works: Vec::new(),
             road_out: (0..sheet.links.len() as u32).filter(|&l| sheet.links[l as usize].b == NONE).collect(),
@@ -536,7 +537,7 @@ impl TownLife {
             outbox: Vec::new(),
             traffic: 0,
             settled: 0,
-            posts: HashMap::new(),
+            posts: HashMap::default(),
             room: (sheet.links.iter().map(|l| if l.b == NONE { 0.0 } else { l.len }).sum::<f64>() / 112.0) as usize + 6,
             rooms: Vec::new(),
             mobile,
@@ -1847,11 +1848,16 @@ impl TownLife {
         self.hour += dt / HOUR_S * if night { 2.5 } else { 1.0 };
 
         if self.coming.is_some() {
-            self.move_in(120);
+            self.move_in(if self.mobile { 40 } else { 120 });
             return;
         }
-        self.settle(120);
+        self.settle(if self.mobile { 30 } else { 120 });
+        // Planning a way takes a while: on a phone the others leave a few frames later
+        let mut leaving = if self.mobile { 2 } else { 12 };
         for _ in 0..40 {
+            if leaving == 0 {
+                break;
+            }
             if self.queue.peek().is_none_or(|w| w.0 > self.hour) {
                 break;
             }
@@ -1874,6 +1880,7 @@ impl TownLife {
                 self.wake(id, self.hour + later);
                 continue;
             }
+            leaving -= 1;
             if !self.set_out(id, next) {
                 // No way there, or already there: think again
                 self.people[id as usize].next = Place::Lot(self.people[id as usize].home);
@@ -3750,7 +3757,7 @@ mod tests {
                 for hub in crate::settlement::settlements_around(k, 3).into_iter().take(12) {
                     let t = TownLife::new(hub, TownSheet::draw(&hub), 1000.0, 7.7, false);
                     // Triangles of the pavement, in the plane of the town, by squares of 8 m
-                    let mut grid: HashMap<(i32, i32), Vec<[[f64; 3]; 3]>> = HashMap::new();
+                    let mut grid: HashMap<(i32, i32), Vec<[[f64; 3]; 3]>> = HashMap::default();
                     let mut keys = std::collections::HashSet::new();
                     let near: Vec<_> = t.sheet.nodes.iter().filter(|n| n.x.span(n.z) < 260.0 && n.count >= 2).collect();
                     for n in &near {
@@ -3840,14 +3847,14 @@ mod tests {
         let (mut seen, mut most, mut jump) = (std::collections::HashSet::new(), 0, 0.0f64);
         let (mut popped, mut in_out) = (Vec::new(), 0);
         let (mut open, mut rooms) = (false, Vec::new());
-        let mut was: HashMap<u32, [f64; 3]> = HashMap::new();
+        let mut was: HashMap<u32, [f64; 3]> = HashMap::default();
         for k in 0..6000 {
             t.step(1000.0 + k as f64 * 0.05, (l.front[0], l.front[1]), None);
             t.look_inside((l.front[0], l.front[1]), l.base_h + 2.0, 0.05, None);
             most = most.max(t.rooms.len());
             let Some(r) = t.rooms.iter().find(|r| r.lot == shop && r.storey == 0) else { continue };
             r.check();
-            let mut now = HashMap::new();
+            let mut now = HashMap::default();
             seen.extend(r.folk.iter().map(|f| f.id));
             for r in t.rooms.iter().filter(|r| r.storey == 0) {
                 now.extend(r.folk.iter().map(|f| (f.id, t.sheet.lots[r.lot as usize].from_inside(f.p))));
@@ -4018,7 +4025,7 @@ mod tests {
         let mut t = town(35.0, 139.0);
         let eye = { let n = &t.sheet.nodes[0]; (n.x, n.z) };
         let (mut touching, mut seen, mut jumps, mut turning) = (0, 0, 0, 0);
-        let mut last: HashMap<u32, [f64; 3]> = HashMap::new();
+        let mut last: HashMap<u32, [f64; 3]> = HashMap::default();
         for k in 0..2400 {
             t.step(1000.0 + k as f64 / 30.0, eye, None);
             for q in &t.lanes {
@@ -4056,9 +4063,9 @@ mod tests {
             let eye = (n.x, n.z);
             let owners = t.people.iter().filter(|p| matches!(p.car, CarAt::Bay(_))).count();
             println!("CARS bays={} parked={owners} links={} people={}", t.sheet.bays.len(), t.sheet.links.len(), t.people.len());
-            let mut hits: HashMap<(u32, u32), (usize, String)> = HashMap::new();
+            let mut hits: HashMap<(u32, u32), (usize, String)> = HashMap::default();
             let (mut seen, mut moving, mut lost, mut stood) = (0usize, 0.0, 0, 0.0f64);
-            let mut last: HashMap<u32, P2> = HashMap::new();
+            let mut last: HashMap<u32, P2> = HashMap::default();
             for k in 0..5400 {
                 t.step(1000.0 + k as f64 / 30.0, eye, None);
                 if k % 3 != 0 {
@@ -4105,7 +4112,7 @@ mod tests {
                     }
                 }
             }
-            let mut by: HashMap<&str, (usize, usize)> = HashMap::new();
+            let mut by: HashMap<&str, (usize, usize)> = HashMap::default();
             for (n, w) in hits.values() {
                 let e = by.entry(w).or_default();
                 *e = (e.0 + 1, e.1 + n);
@@ -4124,11 +4131,11 @@ mod tests {
     fn people_work_the_land() {
         let mut t = town(30.7, -109.9);
         let yards = t.sheet.yards.len();
-        let mut last: HashMap<u32, [f64; 3]> = HashMap::new();
+        let mut last: HashMap<u32, [f64; 3]> = HashMap::default();
         let (mut busy, mut jumps) = (0, 0);
         for k in 0..6000 {
             t.step(1000.0 + k as f64 / 15.0, (0.0, 0.0), None);
-            let mut now = HashMap::new();
+            let mut now = HashMap::default();
             for &(lot, id) in &t.hands {
                 let p = &t.people[id as usize];
                 let pos = match &p.trip {
@@ -4157,7 +4164,7 @@ mod tests {
             let park = t.sheet.lots.iter().find(|l| l.kind == LotKind::Park).unwrap();
             let (eye, h) = ((park.x, park.z), park.door[2] + 1.0);
             // Way made since they began to walk, and for how long
-            let mut legs: HashMap<(u8, u32), ([f64; 2], f64, f64)> = HashMap::new();
+            let mut legs: HashMap<(u8, u32), ([f64; 2], f64, f64)> = HashMap::default();
             let (mut walks, mut stuck) = ([0; 3], Vec::new());
             const DT: f64 = 1.0 / 20.0;
             for k in 0..4000 {
@@ -4187,7 +4194,7 @@ mod tests {
                         now.push(((2, f.id), [q[0], q[1]]));
                     }
                 }
-                let mut next = HashMap::new();
+                let mut next = HashMap::default();
                 for (id, p) in now {
                     let (from, way, s) = legs.get(&id).copied().unwrap_or((p, 0.0, 0.0));
                     let (mut way, mut s) = (way + (p[0] - from[0]).span(p[1] - from[1]), s + DT);
@@ -4215,7 +4222,7 @@ mod tests {
         let n = t.sheet.nodes.iter().min_by(|a, b| a.x.span(a.z).total_cmp(&b.x.span(b.z))).unwrap();
         let eye = (n.x, n.z);
         let (mut close, mut pairs, mut jumps, mut posts_hit, mut met) = (0, 0, 0, 0, 0);
-        let mut last: HashMap<u32, P2> = HashMap::new();
+        let mut last: HashMap<u32, P2> = HashMap::default();
         // Lamp posts at the outer edge of the pavements
         let mut posts = Vec::new();
         for (l, link) in t.sheet.links.iter().enumerate() {

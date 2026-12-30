@@ -1,7 +1,7 @@
 //! Zero-copy WASM -> WebGL2 Tile GPU Cache.
 //! Each tile owns 1 single interleaved VBO + 1 VAO sharing 1 static u16 IBO!
 
-use std::collections::HashMap;
+use seamoon_core::quick::HashMap;
 use seamoon_core::jobs::build_tile;
 use seamoon_core::math::DVec3;
 use seamoon_core::tiles::{
@@ -38,7 +38,7 @@ impl GpuTileLayer {
             res,
             ibo,
             index_count: indices.len() as i32,
-            tiles: HashMap::with_capacity(256),
+            tiles: HashMap::with_capacity_and_hasher(256, Default::default()),
         })
     }
 

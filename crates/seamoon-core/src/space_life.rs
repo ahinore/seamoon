@@ -191,7 +191,7 @@ pub struct SpaceLife {
     /// Berths where the ramp is down.
     open: Vec<bool>,
     down: u32,
-    wide: std::collections::HashSet<(u32, u32)>,
+    wide: crate::quick::HashSet<(u32, u32)>,
     t: f64,
     rooms_due: f64,
     hour: f64,
@@ -376,7 +376,7 @@ impl SpaceLife {
         if from == NONE || to == NONE {
             return None;
         }
-        let mut best: std::collections::HashMap<u32, (f64, u32, bool)> = std::collections::HashMap::new();
+        let mut best: crate::quick::HashMap<u32, (f64, u32, bool)> = crate::quick::HashMap::default();
         let mut heap = BinaryHeap::new();
         let end = v.nodes[to as usize].p;
         let key = |d: f64| Reverse((d * 16.0) as u64);

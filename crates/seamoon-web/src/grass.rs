@@ -180,7 +180,7 @@ pub struct GpuGrassField {
     /// turn, then seed, moisture, 1 for flowers, 1 for the floor of a forest.
     pub patches: Option<Vec<[f32; 12]>>,
     /// Spots of patches that running water covers, asked once.
-    wet: std::collections::HashMap<(i32, i32), bool>,
+    wet: seamoon_core::quick::HashMap<(i32, i32), bool>,
     /// Grows with every new choice.
     pub builds: u32,
 }

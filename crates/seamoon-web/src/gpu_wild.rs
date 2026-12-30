@@ -1,6 +1,6 @@
 //! Wild plants, rocks and animals on the GPU: one mesh for all kinds, one instanced draw call per kind.
 
-use std::collections::HashMap;
+use seamoon_core::quick::HashMap;
 
 use seamoon_core::fauna::Fauna;
 use seamoon_core::flight::{FlightMode, FlightSim};
@@ -203,7 +203,7 @@ impl Wild {
         let creatures = Some(crate::gpu_creatures::Creatures::new(gl, mobile)?);
         let (f, b) = (WildLayer::new(gl, flora())?, WildLayer::new(gl, beasts())?);
         let empty = |n: usize| (0..n).map(|_| [Vec::new(), Vec::new()]).collect::<Vec<_>>();
-        Ok(Self { patches: HashMap::new(), lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
+        Ok(Self { patches: HashMap::default(), lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
     }
 
     pub fn set_detail(&mut self, on: bool) {

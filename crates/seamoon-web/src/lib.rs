@@ -681,6 +681,14 @@ impl SeamoonEngine {
         let inst_fps = if dt_sec > 1e-4 { (1.0 / dt_sec).min(240.0) as f32 } else { 60.0 };
         self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
+        // Looking for ruins means getting to know the towns around: little by little, a phone every fifth frame
+        {
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static FRAMES: AtomicU32 = AtomicU32::new(0);
+            let n = FRAMES.fetch_add(1, Relaxed);
+            seamoon_core::ruins::allow_steps(if !self.renderer.mobile { 6 } else { u32::from(n % 5 == 0) });
+        }
+
         let t_sim = js_sys::Date::now();
         if self.sim.mode.followed() && !self.sim.on_moon {
             let probe_pos = self.sim.player_pos();

@@ -1,7 +1,8 @@
 //! Queue between the renderer and the Web Workers that build terrain tiles and city cells.
 //! JavaScript only ferries messages; without workers the renderer builds everything itself.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use seamoon_core::quick::HashMap;
 
 use seamoon_core::jobs::{build_cell, build_tile, build_town, encode_cell, encode_tile, encode_town};
 use seamoon_core::tiles::{BodyKind, TileKey};

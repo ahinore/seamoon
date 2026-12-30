@@ -1,6 +1,6 @@
 //! Wild animals. Every patch of country has its own herds and shoals; those near the player live.
 
-use std::collections::HashMap;
+use crate::quick::HashMap;
 
 use crate::biome::{realm, warmth, Biome, Realm, Site};
 use crate::creature::{facts, made, stride};
@@ -798,7 +798,7 @@ mod tests {
     /// Every climate, height and part of the world gets animals that belong there.
     #[test]
     fn animals_live_where_they_belong() {
-        let (mut bands, mut empty) = (HashMap::<(Realm, Biome), std::collections::HashSet<Beast>>::new(), 0);
+        let (mut bands, mut empty) = (HashMap::<(Realm, Biome), std::collections::HashSet<Beast>>::default(), 0);
         for k in 0..9000 {
             let (y, a) = (1.0 - 2.0 * (k as f64 * 0.7548776662466927).fract(), (k as f64 * 0.5698402909980532).fract() * std::f64::consts::TAU);
             let c = (1.0 - y * y).sqrt();

@@ -9,7 +9,7 @@
 //! - Hillaire 2020 Atmosphere LUTs + Single-Pass Direct AgX Tonemap
 
 use seamoon_core::cabin::{Carrier, RideId};
-use std::collections::HashMap;
+use seamoon_core::quick::HashMap;
 use seamoon_core::flight::FlightSim;
 use seamoon_core::lod::{LodConfig, QuadTreeLod};
 use seamoon_core::math::{DVec3, Mat4};
@@ -776,7 +776,7 @@ impl WebGlRenderer {
             earth_gpu,
             sea_gpu,
             moon_gpu,
-            earth_centers: HashMap::with_capacity(256),
+            earth_centers: HashMap::with_capacity_and_hasher(256, Default::default()),
             scatter,
             jobs: JobQueue::default(),
             grass,

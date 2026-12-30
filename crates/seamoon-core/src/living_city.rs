@@ -833,7 +833,7 @@ pub struct TrainPiece {
 /// Every car of the trains around `near` that stands or runs in a loaded cell.
 pub fn train_cars(cells: &[TrainCell<'_>], near: DVec3, reach: f64, sim_time: f64) -> Vec<TrainPiece> {
     let at = |c: &TrainCell, t: &RailTrackPath, s: f64| sample_rail_path(t, s, c.center.normalize(), c.east, c.north);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::quick::HashSet::default();
     let mut out = Vec::new();
     for (cell, track) in cells.iter().flat_map(|c| c.tracks.iter().map(move |t| (c, t))) {
         if track.total_len < 65.0 || track.pts.len() < 2 || !seen.insert(track.route_id) {

@@ -163,7 +163,7 @@ pub fn drawn_height(d: DVec3) -> f64 {
 /// Height of a corner before roads and rails shape it.
 fn natural_corner(c: u64) -> f64 {
     thread_local! {
-        static KNOWN: std::cell::RefCell<std::collections::HashMap<u64, f64>> = Default::default();
+        static KNOWN: std::cell::RefCell<crate::quick::HashMap<u64, f64>> = Default::default();
     }
     KNOWN.with_borrow_mut(|known| {
         if known.len() > 30_000 {
@@ -207,7 +207,7 @@ fn corners_around(d: DVec3) -> [(u64, f64); 3] {
 /// The ground as it is drawn where roads and rails shape it: they move the corners of the mesh, and it is flat between
 /// them. Remembers the corners, so one of these belongs to one `RoadBed`.
 #[derive(Default)]
-pub struct ShapedGround(std::cell::RefCell<std::collections::HashMap<u64, f32>>);
+pub struct ShapedGround(std::cell::RefCell<crate::quick::HashMap<u64, f32>>);
 
 impl ShapedGround {
     /// `grade` tells how high the roads want a point to be, from its natural height.

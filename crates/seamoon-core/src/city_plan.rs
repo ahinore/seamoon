@@ -11,7 +11,8 @@
 //! the same one. Coordinates are metres in the hub's `(east, north)` tangent frame.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
+use crate::quick::HashMap;
 use std::rc::Rc;
 
 use crate::hero_building::{compute_entry_ramp, EnterableSpec, PORCH_M};
@@ -1802,7 +1803,7 @@ impl CityPlan {
     /// Pick a junction on the rim for every road out of town.
     fn open_gates(&mut self) {
         let lines: Vec<((f64, f64), (f64, f64), u32, u32)> = {
-            let mut ends: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut ends: HashMap<u32, Vec<u32>> = HashMap::default();
             for (i, n) in self.nodes.iter().enumerate() {
                 for a in &n.arms {
                     if let ArmTo::Edge(e) = a.to {
@@ -2112,7 +2113,7 @@ impl CityPlan {
             (clear && (height_at(self, q.0, q.1) - height_at(self, p.0, p.1)).abs() < 0.15 * d).then_some(q)
         };
         let far = self.extent * 2.2 / STEP;
-        let mut cost: HashMap<(i32, i32), (f64, (i32, i32))> = HashMap::from([((0, 0), (0.0, (0, 0)))]);
+        let mut cost: HashMap<(i32, i32), (f64, (i32, i32))> = HashMap::from_iter([((0, 0), (0.0, (0, 0)))]);
         let mut open = BinaryHeap::from([(std::cmp::Reverse(0u64), (0i32, 0i32))]);
         let mut end = None;
         while let Some((_, k)) = open.pop() {
@@ -2985,7 +2986,7 @@ mod tests {
     /// Where the land allows, people farm, keep cattle and fish; fields keep off streets and houses.
     #[test]
     fn the_land_is_worked() {
-        let mut n: HashMap<String, usize> = HashMap::new();
+        let mut n: HashMap<String, usize> = HashMap::default();
         let mut hubs = sample();
         // Two stretches of coast as well
         for (lat, lon) in [(-28.276, -72.889), (43.771, -109.586)] {
@@ -3083,7 +3084,7 @@ mod tests {
     fn clashes(a: &Line, b: &Line) -> Vec<(DVec3, f64, f64)> {
         const CELL: f64 = 25.0;
         let key = |d: DVec3| [d.x, d.y, d.z].map(|v| (v * R_EARTH / CELL).floor() as i64);
-        let mut grid: HashMap<[i64; 3], Vec<(DVec3, f64)>> = HashMap::new();
+        let mut grid: HashMap<[i64; 3], Vec<(DVec3, f64)>> = HashMap::default();
         for p in &b.1 {
             grid.entry(key(p.0)).or_default().push(*p);
         }
