@@ -183,7 +183,8 @@ fn cabinet(m: &mut Maker) {
             m.add(p, skin);
         }
         // Moulding along the edge that shows
-        for w in o[1..11].windows(2) {
+        for (i, w) in o[..11].windows(2).enumerate() {
+            let edge = if i == 0 { skin } else { edge };
             let (a, b) = (w[0], w[1]);
             m.face(if s > 0.0 { [[inn, a.1, a.0], [inn, b.1, b.0], [out, b.1, b.0], [out, a.1, a.0]] } else { [[out, a.1, a.0], [out, b.1, b.0], [inn, b.1, b.0], [inn, a.1, a.0]] }, edge);
         }
@@ -385,6 +386,20 @@ fn from_afar(m: &mut Maker, t: Thing, w: f64) {
         }
         Thing::Television => {}
     }
+}
+
+/// Glass of a crane: `(across x, from, to, where)`, between its base and its head.
+pub fn panes(q: &Brick) -> Option<([(bool, f64, f64, f64); 3], [f64; 2])> {
+    if (q.mat - FIRST + 0.02) as i32 != Thing::Crane as i32 {
+        return None;
+    }
+    let turn = ((q.mat - FIRST + 0.02).fract() * 10.0) as u8;
+    let (x, z) = ((q.a[0] + q.b[0]) * 0.5, (q.a[2] + q.b[2]) * 0.5);
+    let s = if turn < 2 { 1.0 } else { -1.0 };
+    let (front, side) = if turn % 2 == 0 { (z, x) } else { (x, z) };
+    let (p, r) = (front - 0.41 * s, front + 0.36 * s);
+    let along = turn % 2 == 0;
+    Some(([(along, side - 0.41, side + 0.41, r), (!along, p.min(r), p.max(r), side - 0.42), (!along, p.min(r), p.max(r), side + 0.42)], [q.a[1] + 0.81, q.a[1] + 1.70]))
 }
 
 /// The thing a brick stands for, if it does.

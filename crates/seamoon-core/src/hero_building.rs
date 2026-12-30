@@ -627,6 +627,11 @@ impl MeshBuilder {
         let from = self.opaque_indices.len();
         self.add_brick(q, y);
         let whole = q.mat >= crate::room_things::FIRST;
+        if let Some((panes, y)) = crate::room_things::panes(q) {
+            for (across, a, b, at) in panes {
+                if across { self.add_glass_z(a, y[0], b, y[1], at) } else { self.add_glass_x(a, y[0], b, y[1], at) }
+            }
+        }
         self.kept[if whole { 2 } else { 1 }].extend(self.opaque_indices.drain(from..));
         if whole {
             self.add_parts(q, crate::room_things::far_parts(q).unwrap_or_default());
