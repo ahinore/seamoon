@@ -27,6 +27,7 @@ pub mod voxel_city;
 pub mod habitat;
 pub mod habitat_shapes;
 pub mod room_shapes;
+pub mod room_things;
 pub mod hero_building;
 pub mod indoors;
 pub mod interior;

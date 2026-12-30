@@ -313,6 +313,9 @@ pub struct HeroBuildingMesh {
     pub glass_indices: Vec<u32>,
     /// Where the two leaves of the door begin in the opaque and the glass indices. They come last.
     pub leaves: [[u32; 2]; 2],
+    /// The opaque indices from `[0]` to the leaves are the furniture: up to `[1]` stand-ins for what is far off, from
+    /// `[2]` what they stand for, between them what is always drawn.
+    pub furniture: [u32; 3],
     /// Middle of the threshold, and how far the right leaf slides to open; the left one goes the other way.
     pub door: [f32; 3],
     pub slide: [f32; 3],
@@ -339,6 +342,9 @@ struct MeshBuilder {
     glass_verts: Vec<f32>,
     glass_indices: Vec<u32>,
     leaves: [[u32; 2]; 2],
+    /// Indices of the furniture, as in `HeroBuildingMesh::furniture`, until `lay` puts them after the shell.
+    kept: [Vec<u32>; 3],
+    furniture: Option<[u32; 3]>,
     door: [f32; 3],
     slide: [f32; 3],
 }
@@ -365,13 +371,16 @@ impl MeshBuilder {
             glass_verts: Vec::with_capacity(180 * HERO_VERTEX_STRIDE),
             glass_indices: Vec::with_capacity(270),
             leaves: [[u32::MAX; 2]; 2],
+            kept: Default::default(),
+            furniture: None,
             door: [0.0; 3],
             slide: [0.0; 3],
         }
     }
 
-    fn done(self) -> HeroBuildingMesh {
-        HeroBuildingMesh { opaque_verts: self.opaque_verts, opaque_indices: self.opaque_indices, glass_verts: self.glass_verts, glass_indices: self.glass_indices, leaves: self.leaves, door: self.door, slide: self.slide }
+    fn done(mut self) -> HeroBuildingMesh {
+        self.lay();
+        HeroBuildingMesh { furniture: self.furniture.unwrap(), opaque_verts: self.opaque_verts, opaque_indices: self.opaque_indices, glass_verts: self.glass_verts, glass_indices: self.glass_indices, leaves: self.leaves, door: self.door, slide: self.slide }
     }
 
     /// Sliding doors, shut. They run along the inside of the front wall, and must be added last.
@@ -380,6 +389,7 @@ impl MeshBuilder {
         let slide = (dw - 0.08).min(spec.half_w - spec.wall_t - dw - 0.05).max(0.6);
         let z = spec.half_d - spec.wall_t - 0.18;
         for (k, (x0, x1)) in [(-dw - 0.02, -0.006), (0.006, dw + 0.02)].into_iter().enumerate() {
+            self.lay();
             self.leaves[0][k] = self.opaque_indices.len() as u32;
             self.leaves[1][k] = self.glass_indices.len() as u32;
             self.add_leaf(&Leaf { x0, x1, y0: spec.floor_y + 0.015, y1: spec.floor_y + spec.door_h + 0.03, z, facility });
@@ -601,8 +611,45 @@ impl MeshBuilder {
         }
     }
 
+    fn lay(&mut self) {
+        if self.furniture.is_none() {
+            let a = self.opaque_indices.len();
+            let b = a + self.kept[0].len();
+            self.furniture = Some([a as u32, b as u32, (b + self.kept[1].len()) as u32]);
+            for k in &mut self.kept {
+                self.opaque_indices.append(k);
+            }
+        }
+    }
+
+    /// Furniture of the ground floor, which people see from the street too.
+    fn furnish(&mut self, q: &crate::interior::Brick, y: f64) {
+        let from = self.opaque_indices.len();
+        self.add_brick(q, y);
+        let whole = q.mat >= crate::room_things::FIRST;
+        self.kept[if whole { 2 } else { 1 }].extend(self.opaque_indices.drain(from..));
+        if whole {
+            self.add_parts(q, crate::room_things::far_parts(q).unwrap_or_default());
+            self.kept[0].extend(self.opaque_indices.drain(from..));
+        }
+    }
+
+    fn add_parts(&mut self, q: &crate::interior::Brick, parts: Vec<crate::room_things::Part>) {
+        for p in parts {
+            let from = self.opaque_verts.len();
+            self.add_solid(&p.solid, p.mat, q.a[1], q.b[1] - q.a[1]);
+            // Where on the picture: across in place of the shade, upwards in the fraction of the material
+            for (v, at) in self.opaque_verts[from..].chunks_exact_mut(HERO_VERTEX_STRIDE).zip(p.uv.iter().flatten()) {
+                (v[6], v[7]) = (p.mat + 0.02 + 0.40 * at[1], at[0]);
+            }
+        }
+    }
+
     /// A piece of furniture. Undersides are hardly ever seen, except above `y`.
     fn add_brick(&mut self, q: &crate::interior::Brick, y: f64) {
+        if let Some(parts) = crate::room_things::parts(q) {
+            return self.add_parts(q, parts);
+        }
         let Some(s) = crate::room_shapes::solid(q) else {
             let from = self.opaque_verts.len();
             let m = q.mat;
@@ -1404,7 +1451,7 @@ pub fn build_hero_building_mesh(
     // 4. ZONE-THEMED 3D INTERIOR FURNITURE & ARCHITECTURE DETAILS!
     // =========================================================================
     for q in &plan.bricks {
-        b.add_brick(q, spec.floor_y + 1.2);
+        b.furnish(q, spec.floor_y + 1.2);
     }
     if zone == 3 {
         // Overhead steel truss beams

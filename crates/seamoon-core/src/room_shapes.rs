@@ -72,18 +72,18 @@ fn form(q: &Brick) -> Form {
 }
 
 impl Solid {
-    fn vert(&mut self, p: [f64; 3], n: [f64; 3]) -> u32 {
+    pub(crate) fn vert(&mut self, p: [f64; 3], n: [f64; 3]) -> u32 {
         self.verts.push((p, n));
         self.verts.len() as u32 - 1
     }
 
     /// Two triangles over four corners in a row round them, turned so as to face the way of their normals.
-    fn quad(&mut self, q: [u32; 4]) {
+    pub(crate) fn quad(&mut self, q: [u32; 4]) {
         self.tri([q[0], q[1], q[2]]);
         self.tri([q[0], q[2], q[3]]);
     }
 
-    fn tri(&mut self, t: [u32; 3]) {
+    pub(crate) fn tri(&mut self, t: [u32; 3]) {
         let [a, b, c] = t.map(|i| self.verts[i as usize]);
         let (u, v): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| b.0[k] - a.0[k]), std::array::from_fn(|k| c.0[k] - a.0[k]));
         let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];

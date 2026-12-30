@@ -4,6 +4,7 @@
 //! Building coordinates: `x` along the front, `z` towards the street, `y` up from the base. A lane along `x = 0`
 //! from the door to the back stays free; every place is reached from it across a gap between two rows.
 
+use crate::room_things::{code, Thing};
 use crate::hero_building::{EnterableSpec, Tower};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -159,6 +160,12 @@ pub fn paint(m: f32, n: usize) -> ([f32; 3], f32) {
         25 => (pick(&[[0.70, 0.30, 0.18], [0.16, 0.36, 0.62], [0.80, 0.64, 0.24], [0.18, 0.46, 0.40]]), mat::ROOM),
         27 => ([0.60, 0.68, 0.72], mat::ROOM),
         28 | 31 => ([1.0, 0.82, 0.58], mat::GLOW),
+        32..=34 => {
+            const C: [[f32; 3]; 12] = crate::room_things::COLOURS;
+            const F: [[f32; 3]; 8] = crate::room_things::SKINS;
+            let k = ((m.fract() - 0.01) / 0.035 + 0.5) as usize;
+            (if m as i32 == 34 { F[k % 8] } else { C[k % 12] }, mat::ROOM)
+        }
         _ => ([0.50, 0.52, 0.55], mat::ROOM),
     }
 }
@@ -607,7 +614,7 @@ impl Planner {
         if self.claim(&f, (-0.85, 0.85), (-0.22, 0.22), 1.5) {
             self.brick(&f, (-0.85, 0.85), (0.0, 0.45), (-0.22, 0.20), OAK);
             self.brick(&f, (-0.66, 0.66), (0.58, 1.36), (-0.08, -0.03), BLACK);
-            self.brick(&f, (-0.63, 0.63), (0.61, 1.33), (-0.03, -0.02), SCREEN);
+            self.brick(&f, (-0.63, 0.63), (0.61, 1.33), (-0.03, -0.02), if crate::room_shapes::is_plain() { SCREEN } else { code(Thing::Television, f.q) });
             self.brick(&f, (-0.1, 0.1), (0.45, 0.58), (-0.08, -0.03), BLACK);
         }
     }
@@ -646,10 +653,14 @@ impl Planner {
 
     fn stand(&mut self, f: Frame) {
         if self.claim(&f, (-0.95, 0.95), (-0.45, 0.45), 1.0) {
-            self.brick(&f, (-0.95, 0.95), (0.0, 0.62), (-0.45, 0.45), OAK);
-            self.brick(&f, (-0.90, 0.90), (0.62, 0.74), (0.02, 0.42), FRUIT);
-            self.brick(&f, (-0.95, 0.95), (0.62, 0.82), (-0.45, 0.0), OAK);
-            self.brick(&f, (-0.90, 0.90), (0.82, 0.94), (-0.42, -0.03), FRUIT);
+            if crate::room_shapes::is_plain() {
+                self.brick(&f, (-0.95, 0.95), (0.0, 0.62), (-0.45, 0.45), OAK);
+                self.brick(&f, (-0.90, 0.90), (0.62, 0.74), (0.02, 0.42), FRUIT);
+                self.brick(&f, (-0.95, 0.95), (0.62, 0.82), (-0.45, 0.0), OAK);
+                self.brick(&f, (-0.90, 0.90), (0.82, 0.94), (-0.42, -0.03), FRUIT);
+            } else {
+                self.brick(&f, (-0.95, 0.95), (0.0, 1.05), (-0.45, 0.45), code(Thing::Fruit, f.q));
+            }
             self.patrons(&f, 0.95, 0.86, Act::Browse, false);
         }
     }
@@ -781,11 +792,15 @@ impl Planner {
         if !self.claim(&f, (-0.38, 0.38), (-0.36, 0.36), 1.8) {
             return false;
         }
-        self.brick(&f, (-0.38, 0.38), (0.0, 1.78), (-0.36, -0.05), BLACK);
-        self.brick(&f, (-0.38, 0.38), (0.0, 0.86), (-0.05, 0.30), BLACK);
-        self.brick(&f, (-0.32, 0.32), (0.95, 1.45), (-0.05, -0.04), GAME);
-        self.brick(&f, (-0.38, 0.38), (1.50, 1.74), (-0.05, -0.02), GLOW);
-        self.brick(&f, (-0.12, -0.08), (0.86, 0.98), (0.10, 0.14), HAZARD);
+        if crate::room_shapes::is_plain() {
+            self.brick(&f, (-0.38, 0.38), (0.0, 1.78), (-0.36, -0.05), BLACK);
+            self.brick(&f, (-0.38, 0.38), (0.0, 0.86), (-0.05, 0.30), BLACK);
+            self.brick(&f, (-0.32, 0.32), (0.95, 1.45), (-0.05, -0.04), GAME);
+            self.brick(&f, (-0.38, 0.38), (1.50, 1.74), (-0.05, -0.02), GLOW);
+            self.brick(&f, (-0.12, -0.08), (0.86, 0.98), (0.10, 0.14), HAZARD);
+        } else {
+            self.brick(&f, (-0.38, 0.38), (0.0, 1.80), (-0.36, 0.36), code(Thing::Cabinet, f.q));
+        }
         self.stool(&f, 0.0, 0.66);
         self.spot(&f, 0.0, 0.62, (0.0, -1.0), (0.0, 1.05), Act::Type, false);
         true
@@ -794,6 +809,11 @@ impl Planner {
     /// A glass case with prizes.
     fn claw(&mut self, f: Frame) {
         if self.claim(&f, (-0.45, 0.45), (-0.45, 0.45), 1.95) {
+            if !crate::room_shapes::is_plain() {
+                self.brick(&f, (-0.45, 0.45), (0.0, 1.95), (-0.45, 0.45), code(Thing::Crane, f.q));
+                self.spot(&f, 0.0, 0.85, (0.0, -1.0), (0.0, 0.95), Act::Operate, false);
+                return;
+            }
             self.brick(&f, (-0.45, 0.45), (0.0, 0.80), (-0.45, 0.45), GLOW);
             self.brick(&f, (-0.40, 0.40), (0.80, 1.15), (-0.40, 0.40), CLOTHES);
             for (u, v) in [(-0.45, -0.45), (0.41, -0.45), (-0.45, 0.41), (0.41, 0.41)] {

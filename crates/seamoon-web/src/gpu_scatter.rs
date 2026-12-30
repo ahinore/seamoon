@@ -441,12 +441,18 @@ struct HeroJob {
 
 /// How far from the threshold a door notices somebody.
 const DOOR_SENSES_M: f32 = 2.5;
+/// How far outside the walls toys and fruit are still drawn one by one, and furniture still throws shadows.
+const FURNITURE_SEEN_M: f64 = 14.0;
+const FURNITURE_SHADES_M: f64 = 4.0;
 
 struct GpuHero {
     /// Opaque shell and glass panes: `(vao, vertex buffer, index buffer, index count)`.
     parts: [Option<GpuPart>; 2],
     /// First index of the door leaves in each part.
     leaves: [[u32; 2]; 2],
+    furniture: [i32; 3],
+    /// How far the camera is outside its walls.
+    away: f64,
     /// Threshold, and the way the right leaf slides; both relative to the base.
     door: [f32; 3],
     slide: [f32; 3],
@@ -509,7 +515,7 @@ impl HeroBuildings {
             Self::upload_part(gl, &m.opaque_verts, &m.opaque_indices),
             Self::upload_part(gl, &m.glass_verts, &m.glass_indices),
         ];
-        self.meshes.insert(j.key, GpuHero { parts, leaves: m.leaves, door: m.door, slide: m.slide, open: 0.0, radius, last_used: frame, job: j.clone() });
+        self.meshes.insert(j.key, GpuHero { parts, leaves: m.leaves, furniture: m.furniture.map(|i| i as i32), away: f64::MAX, door: m.door, slide: m.slide, open: 0.0, radius, last_used: frame, job: j.clone() });
     }
 
     /// Doors slide open for whoever is about to pass, and shut behind them. `people`: actor instances.
@@ -517,6 +523,8 @@ impl HeroBuildings {
         const SEEN_M: f64 = 90.0;
         for (key, _) in &self.active {
             let Some(h) = self.meshes.get_mut(key) else { continue };
+            let q = local_in_building(h.job.abs, h.job.rot_y, cam);
+            h.away = (q[0].abs().max(q[2].abs()) - h.job.width * 0.5).max(q[1] - 6.0);
             if h.job.abs.dist(cam) > SEEN_M {
                 h.open = 0.0;
                 continue;
@@ -657,8 +665,20 @@ impl HeroBuildings {
             let first = h.leaves[part as usize].map(|i| i.min(*n as u32) as i32);
             // Shut doors go along with the rest
             let whole = if h.open > 0.0 { first[0] } else { *n };
-            gl.draw_elements_with_i32(GL::TRIANGLES, whole, GL::UNSIGNED_INT, 0);
-            calls += 1;
+            let [a, b, c] = h.furniture;
+            let shut = first[0].min(whole);
+            // Small things only for who is near enough to tell, and their shadows only for who is all but inside
+            let ranges = if part == HeroPart::Glass {
+                [(0, whole), (0, 0)]
+            } else if h.away < if u_offset.is_some() { FURNITURE_SHADES_M } else { FURNITURE_SEEN_M } {
+                [(0, a), (b, whole)]
+            } else {
+                [(0, if u_offset.is_some() { a } else { c }), (shut, whole)]
+            };
+            for (from, to) in ranges.into_iter().filter(|r| r.1 > r.0) {
+                gl.draw_elements_with_i32(GL::TRIANGLES, to - from, GL::UNSIGNED_INT, from * 4);
+                calls += 1;
+            }
             if whole < *n {
                 let k = h.open * h.open * (3.0 - 2.0 * h.open);
                 for (from, to, k) in [(first[0], first[1], -k), (first[1], *n, k)] {
@@ -819,6 +839,7 @@ impl GpuScatterSystem {
             far_shapes.push(BatchedInstMesh::new(gl, &v, &i, false, 256)?);
         }
         seamoon_core::room_shapes::set_plain(!crate::town_shaders::real());
+        seamoon_core::room_things::set_light(mobile);
         let actor_meshes = build_all_actor_meshes(!crate::town_shaders::real());
         let mut actors = Vec::with_capacity(NUM_ACTOR_KINDS);
         for (av, ai) in &actor_meshes {

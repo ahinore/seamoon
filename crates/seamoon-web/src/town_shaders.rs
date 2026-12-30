@@ -528,6 +528,14 @@ pub const INDOORS_GLSL: &str = r#"
       hI = 0.00025 * tNoise(vec2(surfUv.x * 6.0, surfUv.y * 700.0)).x * seen(0.004, pxI);
       rI = 0.30 + 0.24 * tNoise(surfUv * vec2(1.7, 9.0)).x;
       if (matId != 18) { fI = 0.45; seenBy = vec3(0.92, 0.96, 1.0); albedo *= 0.55; }
+    } else if (matId == 32) {
+      rI = 0.24 + 0.16 * tNoise(surfUv * 5.0).x; fI = 0.045;
+    } else if (matId == 33) {
+      hI = 0.0012 * tNoise(vLocal.xz * 260.0 + vLocal.y * vec2(97.0, 171.0)).x * seen(0.010, pxI);
+      rI = 0.95; fuzzI = 0.40;
+    } else if (matId == 34) {
+      rI = glossMask > 0.2 ? 0.34 : 0.75; fI = 0.045;
+      hI = 0.0006 * tNoise((vLocal.xz + vLocal.yy) * 220.0).x * seen(0.006, pxI);
     } else if (matId == 28) {
       // Coloured plastic, lit from within only a little
       emissive *= 0.26;
@@ -1107,6 +1115,121 @@ pub const GOODS_GLSL: &str = r#"
       albedo = mix(ground * 1.15, mix(ground * 2.1 + 0.04, ground, lozenge * eye), seen);
       albedo = mix(albedo, ground * 2.4 + 0.06, edge);
       albedo *= 0.86 + 0.28 * tNoise(c * 210.0).x * (1.0 - smoothstep(0.001, 0.004, pxC)) + 0.10 * tNoise(c * 1.7).x;
+    } else if (matId == 32 || matId == 33) {
+      // Coloured plastic, plush
+      const vec3 C[12] = vec3[12](vec3(0.018, 0.018, 0.022), vec3(0.72, 0.70, 0.66), vec3(0.52, 0.030, 0.028), vec3(0.72, 0.20, 0.025), vec3(0.76, 0.50, 0.04), vec3(0.08, 0.34, 0.09),
+                                  vec3(0.03, 0.34, 0.36), vec3(0.03, 0.14, 0.48), vec3(0.025, 0.045, 0.16), vec3(0.20, 0.06, 0.38), vec3(0.70, 0.18, 0.34), vec3(0.34, 0.19, 0.09));
+      albedo = C[clamp(int((toldM - 0.01) / 0.035 + 0.5), 0, 11)];
+      if (matId == 33) albedo = mix(albedo, vec3(dot(albedo, vec3(0.33))), 0.25) * (0.70 + 0.30 * tNoise(vLocal.xz * 95.0 + vLocal.y * vec2(31.0, 57.0)).x + 0.30 * tNoise(vLocal.yx * 110.0 + vLocal.z * vec2(43.0, 29.0)).x) + 0.02;
+    } else if (matId == 34) {
+      // Fruit: no two of a kind are quite alike
+      const vec3 F[8] = vec3[8](vec3(0.42, 0.035, 0.025), vec3(0.78, 0.27, 0.02), vec3(0.27, 0.42, 0.06), vec3(0.80, 0.58, 0.05), vec3(0.10, 0.025, 0.10), vec3(0.60, 0.05, 0.02), vec3(0.36, 0.24, 0.12), vec3(0.16, 0.34, 0.07));
+      int k = clamp(int((toldM - 0.01) / 0.035 + 0.5), 0, 7);
+      vec3 wide = tNoise(vLocal.xz * 9.0 + vLocal.y * 7.0), fine = tNoise((vLocal.xz + vLocal.yy) * 160.0);
+      albedo = F[k] * (0.72 + 0.56 * wide.x);
+      if (k == 0) albedo = mix(albedo, vec3(0.50, 0.34, 0.06), 0.6 * smoothstep(0.52, 0.75, tNoise(vLocal.xz * 21.0 + 3.0).x));
+      if (k == 6 || k == 7) albedo *= 0.55 + 0.9 * tNoise(vLocal.xz * 47.0 + vLocal.y * 60.0).x;
+      albedo *= 0.88 + 0.24 * fine.x;
+      glossMask = k == 6 || k == 7 ? 0.05 : 0.35;
+    } else if (matId == 30 && toldM > 0.01) {
+      // A game, or its name above it. Across: `g.x`, up: `g.y`
+      float id = floor(vMatAo.y), tm = uPlanetUpTime.w;
+      vec2 g = vec2(fract(vMatAo.y), clamp((toldM - 0.02) / 0.40, 0.0, 1.0));
+      bool sign_ = id > 15.5;
+      id = mod(id, 16.0);
+      vec3 hue = 0.5 + 0.5 * cos(6.2832 * (id * 0.137 + vec3(0.0, 0.33, 0.67)));
+      vec3 other = 0.5 + 0.5 * cos(6.2832 * (id * 0.137 + 0.45 + vec3(0.0, 0.33, 0.67)));
+      albedo = vec3(0.02);
+      if (sign_) {
+        // Fat letters with an outline, over rays
+        float n = 4.0 + floor(3.0 * tHash(vec2(id, 1.0))), a = atan(g.y - 0.5, (g.x - 0.5) * 3.5);
+        vec3 back = mix(hue * 0.22, hue * 0.60, step(0.5, fract(a * 2.5)));
+        vec2 l = vec2((g.x - 0.10) / 0.80 * n, (g.y - 0.18) / 0.64), c = fract(l);
+        float h = tHash(vec2(floor(l.x), id + 3.0)), h2 = tHash(vec2(floor(l.x) + 9.0, id));
+        float stem = step(abs(c.x - 0.24), 0.13), bar = step(abs(l.y - (h < 0.5 ? 0.90 : 0.50)), 0.12) * step(c.x, 0.86), foot = step(abs(l.y - 0.10), 0.12) * step(c.x, 0.86) * step(0.35, h2);
+        float right = step(abs(c.x - 0.74), 0.12) * step(h2 < 0.5 ? 0.0 : 0.48, l.y);
+        float ink = clamp(stem + bar + foot + right, 0.0, 1.0) * step(0.0, l.x) * step(l.x, n) * step(0.0, l.y) * step(l.y, 1.0);
+        emissive = mix(back, vec3(1.0, 0.95, 0.80), ink) * 0.85;
+      } else {
+        float kind = mod(id, 3.0);
+        vec3 e = vec3(0.0);
+        if (kind < 0.5) {
+          // Rows of invaders come down through the stars, a ship shoots back
+          vec2 star = floor(vec2(g.x * 60.0, g.y * 46.0 + tm * 5.0));
+          e += vec3(0.55) * step(0.988, tHash(star));
+          vec2 f = vec2((g.x + 0.05 * sin(tm * 0.9)) * 9.0, (g.y - 0.42) * 12.0), c = floor(f), p = abs(fract(f) - 0.5);
+          float body = step(p.x, 0.34) * step(p.y, 0.24) + step(abs(p.x - 0.24), 0.07) * step(p.y, 0.40);
+          e += mix(hue, other, step(2.5, c.y)) * clamp(body, 0.0, 1.0) * step(0.0, c.y) * step(c.y, 4.5) * step(0.5, c.x) * step(c.x, 7.5) * step(0.22, tHash(c + floor(tm * 0.05)));
+          float sx = 0.5 + 0.30 * sin(tm * 1.1);
+          e += vec3(0.7, 0.95, 1.0) * step(abs(g.x - sx), 0.045 * smoothstep(0.17, 0.07, g.y)) * step(0.06, g.y);
+          e += vec3(1.0, 0.9, 0.3) * step(abs(g.x - sx), 0.006) * step(0.16, g.y) * step(abs(fract(g.y * 2.2 - tm * 1.4) - 0.5), 0.10);
+        } else if (kind < 1.5) {
+          // A road to the horizon, hills and an evening sky
+          float hz = 0.56, d = max(hz - g.y, 0.002);
+          vec3 sky = mix(vec3(1.0, 0.42, 0.18), vec3(0.10, 0.10, 0.42), smoothstep(hz, 1.0, g.y));
+          sky = mix(sky, vec3(1.0, 0.85, 0.40), step(length((g - vec2(0.62, hz + 0.10)) * vec2(1.35, 1.0)), 0.10));
+          sky = mix(sky, hue * 0.22, step(g.y, hz + 0.05 + 0.05 * sin(g.x * 9.0 + id) + 0.025 * sin(g.x * 23.0)));
+          float bend = 0.10 * sin(tm * 0.35 + id) * (1.0 - d / hz), x = (g.x - 0.5 - bend) / (0.06 + d * 1.5), far = 0.10 / d + tm * 1.6;
+          vec3 land = mix(vec3(0.07, 0.30, 0.09), vec3(0.10, 0.40, 0.12), step(0.5, fract(far * 2.0)));
+          land = mix(land, mix(vec3(0.8), vec3(0.75, 0.08, 0.06), step(0.5, fract(far * 4.0))), step(abs(x), 0.56));
+          land = mix(land, vec3(0.16, 0.16, 0.18), step(abs(x), 0.50));
+          land = mix(land, vec3(0.85), step(abs(x), 0.018) * step(0.5, fract(far * 2.0)));
+          vec2 car = (g - vec2(0.5 + 0.12 * sin(tm * 0.8), 0.13)) / vec2(0.10, 0.065);
+          land = mix(land, mix(other, vec3(0.05), step(0.2, car.y)), step(max(abs(car.x) + 0.25 * max(car.y, 0.0), abs(car.y)), 1.0));
+          e = g.y > hz ? sky : land;
+        } else {
+          // Blocks fall into a well
+          vec2 f = vec2((g.x - 0.18) / 0.40 * 8.0, g.y * 14.0), c = floor(f), p = fract(f);
+          float in_ = step(0.0, f.x) * step(f.x, 8.0), h = tHash(c + floor(id) * 3.0), pile = 3.0 + floor(3.0 * tHash(vec2(c.x, id + floor(tm * 0.10))));
+          float drop = 13.0 - floor(mod(tm * 2.0, 10.0)), at = 2.0 + floor(3.0 * tHash(vec2(floor(tm * 0.2), id)));
+          float on = max(step(c.y, pile - 0.5) * step(0.12, h), step(abs(c.y - drop), 0.6) * step(abs(c.x - at - 1.0), 1.1) * (abs(c.y - drop) < 0.1 ? 1.0 : step(abs(c.x - at - 1.0), 0.1)));
+          vec3 b = 0.5 + 0.5 * cos(6.2832 * (floor(h * 5.0) / 5.0 + vec3(0.0, 0.33, 0.67)));
+          float bevel = 0.70 + 0.45 * step(p.x + 1.0 - p.y, 0.45) - 0.35 * step(0.85, max(p.x, 1.0 - p.y));
+          e = mix(mix(hue, other, g.y) * 0.16, mix(vec3(0.015), b * bevel, on), in_);
+          e += vec3(0.8) * step(0.66, g.x) * step(g.x, 0.90) * step(abs(fract(g.y * 7.0) - 0.5), 0.16) * step(0.45, tHash(floor(vec2(g.x * 34.0, g.y * 7.0)) + floor(tm * 0.5)));
+        }
+        // Glass bulging a little, darker at the edges
+        vec2 r = abs(g - 0.5) * 2.0;
+        emissive = e * (1.0 - 0.45 * pow(max(r.x, r.y), 6.0)) * 0.95;
+      }
+      glossMask = 0.4;
+    } else if (matId == 13 && toldM > 0.01) {
+      // What is on television: a landscape, somebody reading the news, a match
+      float id = floor(vMatAo.y), tm = uPlanetUpTime.w, show = mod(id + floor(tm / 9.0), 3.0);
+      vec2 g = vec2(fract(vMatAo.y), clamp((toldM - 0.02) / 0.40, 0.0, 1.0));
+      vec3 e = vec3(0.0);
+      if (show < 0.5) {
+        float x = g.x * 1.8 + tm * 0.015 + id, ridge = 0.52 + 0.20 * tNoise(vec2(x * 1.6, id)).x + 0.05 * tNoise(vec2(x * 8.0, 3.0)).x, near_ = 0.28 + 0.16 * tNoise(vec2(x * 2.6 + tm * 0.02, 8.0)).x;
+        e = mix(vec3(0.86, 0.80, 0.70), vec3(0.24, 0.46, 0.80), smoothstep(0.45, 1.0, g.y));
+        e = mix(e, vec3(0.92), 0.7 * smoothstep(0.50, 0.75, tNoise(vec2(x * 2.0, g.y * 5.0)).x) * step(0.6, g.y));
+        e = mix(e, mix(vec3(0.24, 0.30, 0.38), vec3(0.80), smoothstep(0.70, 0.76, g.y)), step(g.y, ridge + 0.06));
+        e = mix(e, vec3(0.10, 0.26, 0.08) * (0.7 + 0.7 * tNoise(vec2(x * 30.0, g.y * 40.0)).x), step(g.y, near_));
+        e = mix(e, vec3(0.16, 0.34, 0.46) * (0.8 + 0.5 * tNoise(vec2(x * 6.0, g.y * 60.0 + tm)).x), step(g.y, 0.17));
+      } else if (show < 1.5) {
+        e = mix(vec3(0.03, 0.10, 0.28), vec3(0.10, 0.30, 0.55), g.y) + vec3(0.10, 0.14, 0.20) * step(0.5, fract(g.x * 5.0 + g.y * 2.0));
+        vec2 h = (g - vec2(0.36, 0.60 + 0.004 * sin(tm * 3.0))) * vec2(1.75, 1.0);
+        e = mix(e, vec3(0.10, 0.11, 0.15), step(length((g - vec2(0.36, 0.20)) * vec2(1.0, 0.75)), 0.19));
+        e = mix(e, vec3(0.75), step(abs(g.x - 0.36), 0.035 * smoothstep(0.24, 0.45, g.y)) * step(g.y, 0.46));
+        e = mix(e, vec3(0.10, 0.06, 0.04), step(length(h * vec2(1.0, 0.85) - vec2(0.0, 0.02)), 0.135));
+        e = mix(e, vec3(0.62, 0.40, 0.28), step(length(h * vec2(1.1, 0.85) + vec2(0.0, 0.025)), 0.110));
+        e = mix(e, vec3(0.75, 0.80, 0.85), step(0.60, g.x) * step(g.x, 0.92) * step(0.42, g.y) * step(g.y, 0.82));
+        e = mix(e, vec3(0.70, 0.08, 0.06), step(g.y, 0.20) * step(0.09, g.y));
+        e = mix(e, vec3(0.92), step(abs(g.y - 0.145), 0.022) * step(0.05, g.x) * step(g.x, 0.75) * step(0.35, tHash(vec2(floor(g.x * 44.0), id + floor(tm / 9.0)))));
+      } else {
+        vec2 p = vec2((g.x - 0.5) / (0.55 + 0.45 * (1.0 - g.y)) + 0.10 * sin(tm * 0.3), g.y);
+        e = mix(vec3(0.12, 0.36, 0.10), vec3(0.15, 0.43, 0.13), step(0.5, fract(p.x * 5.0)));
+        e = mix(e, vec3(0.85), max(step(abs(p.x), 0.006), step(abs(length(vec2(p.x, (p.y - 0.38) * 1.3)) - 0.16), 0.006)));
+        e = mix(e, vec3(0.10, 0.11, 0.16) + 0.5 * step(0.55, tHash(floor(g * vec2(90.0, 60.0)))) * vec3(0.7, 0.5, 0.45), step(0.80, g.y));
+        for (int i = 0; i < 9; i++) {
+          float k = float(i);
+          vec2 c = vec2(0.12 + 0.76 * tHash(vec2(k, 2.0)) + 0.05 * sin(tm * (0.5 + 0.1 * k) + k), 0.12 + 0.55 * tHash(vec2(k, 7.0)) + 0.03 * sin(tm * 0.7 + k * 2.0));
+          vec2 d = (g - c) / vec2(0.011, 0.040);
+          e = mix(e, mod(k, 2.0) < 0.5 ? vec3(0.80, 0.10, 0.08) : vec3(0.88, 0.90, 0.95), step(length(d), 1.0));
+        }
+      }
+      albedo = vec3(0.02);
+      emissive = e * 0.80;
+      glossMask = 0.4;
     } else if (matId == 22) {
       // Leaves with a pale rib
       float n = tNoise(vLocal.xz * 31.0 + vLocal.y * 17.0).x;

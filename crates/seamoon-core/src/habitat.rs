@@ -676,6 +676,13 @@ pub fn furniture(s: &Structure, h: &House, plan: &Interior) -> (Vec<f32>, Vec<u3
     let mut lot = Plot::new(s, &mut g, h.p, h.yaw);
     for (i, q) in plan.bricks.iter().enumerate() {
         let n = i + (h.seed * 977.0) as usize;
+        if let Some(parts) = crate::room_things::parts(q) {
+            for p in parts {
+                let (col, m) = crate::interior::paint(p.mat, n);
+                lot.build(|b| shapes::put(b, &p.solid, [0.0; 3], col, m));
+            }
+            continue;
+        }
         let (col, m) = crate::interior::paint(q.mat, n);
         if let Some(s) = crate::room_shapes::solid(q).filter(|_| !shapes::plain()) {
             // Wares are printed on boxes; what is round has a colour of its own
