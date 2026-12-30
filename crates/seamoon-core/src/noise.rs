@@ -168,7 +168,8 @@ pub fn grad_noise3(x: f64, y: f64, z: f64, seed: i32) -> f64 {
     let v = fade5(y0);
     let w = fade5(z0);
 
-    let all = corners_kept(xi, yi, zi, seed);
+    // What belongs to one thread is slow to get at where threads are emulated, as in the tests on Windows
+    let all = if cfg!(target_arch = "wasm32") { corners_kept(xi, yi, zi, seed) } else { corners(xi, yi, zi, seed) };
     let dot = |k: u32, dx: f64, dy: f64, dz: f64| {
         let g = &GRAD3[((all >> (4 * k)) & 15) as usize];
         g[0] * dx + g[1] * dy + g[2] * dz
@@ -282,6 +283,8 @@ mod tests {
             // A walk of a few steps through the neighbourhood
             for i in 0..6 {
                 let q = i as f64 * 0.21;
+                let at = [x + q, y - q, z + q].map(|v| v.floor() as i32);
+                assert_eq!(corners_kept(at[0], at[1], at[2], seed), corners(at[0], at[1], at[2], seed));
                 assert_eq!(grad_noise3(x + q, y - q, z + q, seed).to_bits(), plain(x + q, y - q, z + q, seed).to_bits());
             }
         }
