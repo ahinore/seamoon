@@ -344,6 +344,8 @@ struct Fit {
     fl: usize,
     /// Nothing but a wall on the left.
     open_left: bool,
+    /// Windows in the walls on the left and on the right, along `z`.
+    panes: [Vec<(f64, f64)>; 2],
 }
 
 impl Planner {
@@ -600,6 +602,15 @@ impl Planner {
             self.spot(&f, u, 0.12, (0.0, 1.0), (u, 0.66), Act::Rest, false);
         }
         true
+    }
+
+    /// Beside a sofa: a lamp on a foot.
+    fn lamp(&mut self, f: Frame) {
+        if self.claim(&f, (-0.17, 0.17), (-0.17, 0.17), 1.7) {
+            self.brick(&f, (-0.14, 0.14), (0.0, 0.03), (-0.14, 0.14), BLACK);
+            self.brick(&f, (-0.012, 0.012), (0.03, 1.32), (-0.012, 0.012), BLACK);
+            self.brick(&f, (-0.17, 0.17), (1.30, 1.55), (-0.17, 0.17), LAMP);
+        }
     }
 
     fn low_table(&mut self, f: Frame) {
@@ -897,6 +908,7 @@ impl Planner {
         if self.claim(&f, (-0.40, 0.40), (-0.40, 0.40), 1.9) {
             self.brick(&f, (-0.36, 0.36), (0.0, 0.85), (-0.36, 0.36), WHITE);
             match kind % 4 {
+                _ if !crate::room_shapes::is_plain() => self.brick(&f, (-0.3, 0.3), (0.85, 1.75), (-0.3, 0.3), code(Thing::Sculpture, f.q)),
                 0 => {
                     self.brick(&f, (-0.10, 0.10), (0.85, 1.35), (-0.10, 0.10), STEEL);
                     self.brick(&f, (-0.24, 0.24), (1.20, 1.60), (-0.12, 0.12), STEEL);
@@ -940,13 +952,61 @@ impl Planner {
         self.brick(&f, (-w * 0.5, w * 0.5), (0.0, 0.012), (-d * 0.5, d * 0.5), CARPET);
     }
 
+    fn picture(&mut self, f: &Frame, u: (f64, f64), y: (f64, f64), v: (f64, f64)) {
+        let set = match self.what() {
+            Facility::Gallery => 2,
+            Facility::Home | Facility::Hotel | Facility::Lobby | Facility::Restaurant | Facility::Cafe | Facility::Clinic | Facility::Bank | Facility::Office => 0,
+            _ => 1,
+        };
+        self.brick(f, u, y, v, if crate::room_shapes::is_plain() { ART } else { crate::room_things::art(set, f.q) });
+    }
+
+    /// Pictures and mirrors on the walls between the windows, where nothing tall stands before them.
+    fn hang(&mut self, r: &Fit, style: usize) {
+        for side in 0..2 {
+            if side == 0 && !r.open_left || side == 1 && (style % 3 == 1 || r.right > 80.0) {
+                continue;
+            }
+            // Middle and width of the places there are
+            let mut at: Vec<(f64, f64)> = Vec::new();
+            if r.panes[side].is_empty() {
+                at.extend((0..((r.front - r.back) / 2.6) as usize).map(|i| (r.back + 1.4 + 2.6 * i as f64, 2.0)));
+            } else {
+                at.extend(r.panes[side].windows(2).map(|w| ((w[0].1 + w[1].0) * 0.5, w[1].0 - w[0].1 - 0.75)));
+            }
+            for (i, (z, room)) in at.into_iter().enumerate() {
+                let (w, h) = [(0.5, 0.35), (0.35, 0.5), (0.8, 0.5)][(i + style) % 3];
+                let k = (room * 0.5 / w).min(1.0);
+                let (w, h) = (w * k, h * k);
+                if w < 0.2 || z - w < r.back + 0.1 || z + w > r.front - 0.1 {
+                    continue;
+                }
+                let f = if side == 0 { Frame { x: r.left - 0.1, z, y: r.y, q: 1 } } else { Frame { x: r.right, z, y: r.y, q: 3 } };
+                let place = Block { x0: f.x - 0.06, x1: f.x + 0.06, z0: z - w, z1: z + w, y0: r.y + 1.65 - h, y1: r.y + 1.65 + h };
+                let floor = self.out.floors[0];
+                if self.keep.iter().chain(&self.out.blocks).any(|b| b.y1 > floor && b.hits(&place, 0.0) && b.x1 - b.x0 < 8.0 && b.z1 - b.z0 < 8.0) {
+                    continue;
+                }
+                if side == 1 && style % 5 == 4 {
+                    self.brick(&f, (-w - 0.03, w + 0.03), (1.62 - h, 1.68 + h), (-0.04, 0.012), OAK);
+                    self.brick(&f, (-w, w), (1.65 - h, 1.65 + h), (0.0, 0.016), MIRROR);
+                } else {
+                    self.picture(&f, (-w, w), (1.65 - h, 1.65 + h), (-0.04, 0.03));
+                }
+            }
+        }
+    }
+
     /// Pictures along the side walls, lamps over the middle, plants: every place looks a little different.
     fn decorate(&mut self, r: &Fit, style: usize) {
         let quiet = matches!(self.what(), Facility::Factory | Facility::Warehouse);
         if quiet {
             return;
         }
-        let n = ((r.front - r.back) / 2.6) as usize;
+        let n = if crate::room_shapes::is_plain() { ((r.front - r.back) / 2.6) as usize } else { 0 };
+        if n == 0 {
+            self.hang(r, style);
+        }
         for i in 0..n {
             let z = r.back + 1.4 + 2.6 * i as f64;
             let (w, h) = [(0.5, 0.35), (0.35, 0.5), (0.8, 0.5)][(i + style) % 3];
@@ -1231,8 +1291,8 @@ impl Planner {
                             let f = q(x, z, 0);
                             if p.claim(&f, (-1.3, 1.3), (-0.09, 0.09), 2.4) {
                                 p.brick(&f, (-1.3, 1.3), (0.0, 2.4), (-0.08, 0.08), WHITE);
-                                p.brick(&f, (-0.9, 0.9), (1.0, 2.0), (0.08, 0.11), ART);
-                                p.brick(&f, (-0.9, 0.9), (1.0, 2.0), (-0.11, -0.08), ART);
+                                p.picture(&f, (-0.9, 0.9), (1.0, 2.0), (0.07, 0.11));
+                                p.picture(&Frame { q: 2, ..f }, (-0.9, 0.9), (1.0, 2.0), (0.07, 0.11));
                                 p.patrons(&f, 1.3, 1.0, Act::Browse, false);
                             }
                         });
@@ -1268,6 +1328,13 @@ impl Planner {
                         self.kitchen(q(left + 0.34, back + w * 0.5 + 0.2, 1), w, false);
                         self.sofa(q(LANE + 1.3, front, 2), 1.9);
                         self.television(q(LANE + 1.3, front - 3.2, 0));
+                        if !crate::room_shapes::is_plain() {
+                            self.low_table(q(LANE + 1.3, front - 1.55, 0));
+                            self.lamp(q(LANE + 2.55, front - 0.25, 0));
+                            self.shelf(q(right - 0.26, front - 2.0, 3), 1.6, 1.9, BOOKS, false);
+                            self.sofa(q(right - 0.5, front - 4.4, 3), 1.1);
+                            self.pot(right - 0.35, front - 5.6, y);
+                        }
                         self.dining(q(left + 2.0, front - 1.0, 0), true);
                         self.dining(q(-LANE - 0.95, front - 1.0, 0), true);
                     }
@@ -1501,7 +1568,8 @@ impl Interior {
         p.lift_doors(wz, y0, !matches!(what, Facility::Home | Facility::Restaurant | Facility::Grocery | Facility::Boutique | Facility::Cafe));
         p.out.spots.push(Spot { p: [0.0, y0, wz + 0.42], face: (0.0, -1.0), gap: wz + 0.42, act: Act::Lift, staff: false });
         let style = (roll(seed, 0, 5.3) * 60.0) as usize;
-        let ground = Fit { left: wx + 0.1, right: x1, back: wz + 0.1, front: zf, y: y0, top, fl: 0, open_left: true };
+        let panes = |outer: bool| if outer { crate::hero_building::window_spans(-spec.half_d + spec.wall_t, spec.half_d - spec.wall_t, spec.bays().1) } else { Vec::new() };
+        let ground = Fit { left: wx + 0.1, right: x1, back: wz + 0.1, front: zf, y: y0, top, fl: 0, open_left: true, panes: [panes(wx == x0), panes(x1 == far)] };
         p.furnish(&ground, style);
         p.decorate(&ground, style / 3);
         if spec.has_mezzanine {
@@ -1536,7 +1604,7 @@ impl Interior {
                     p.shelf(u(xl + 0.26, back + 0.9, 1), 1.4, 2.0, BOOKS, true);
                 }
                 // More of the same
-                _ => p.fit_out(&Fit { left: xl, right: x1, back, front: -0.14, y: y1, top: spec.interior_top, fl: 1, open_left: true }, style + 1),
+                _ => p.fit_out(&Fit { left: xl, right: x1, back, front: -0.14, y: y1, top: spec.interior_top, fl: 1, open_left: true, panes: Default::default() }, style + 1),
             }
         }
         p.out
@@ -1570,7 +1638,7 @@ impl Interior {
         p.lift_doors(wz, s.y, true);
         p.out.spots.push(Spot { p: [0.0, s.y, wz + 0.42], face: (0.0, -1.0), gap: wz + 0.42, act: Act::Lift, staff: false });
         let style = (roll(seed, k, 5.3) * 60.0) as usize;
-        let fit = Fit { left: wx + 0.1, right: x1 - 0.1, back: wz + 0.1, front: zf, y: s.y, top: s.top, fl: 0, open_left: false };
+        let fit = Fit { left: wx + 0.1, right: x1 - 0.1, back: wz + 0.1, front: zf, y: s.y, top: s.top, fl: 0, open_left: false, panes: Default::default() };
         p.furnish(&fit, style);
         // Pictures only where there is no window behind them
         p.decorate(&Fit { right: if x1 < s.hw { x1 } else { 90.0 }, ..fit }, style / 3);

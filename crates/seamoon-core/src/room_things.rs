@@ -18,6 +18,12 @@ const LAMP: f32 = 31.0;
 const WHITE: f32 = 14.0;
 const GAME: f32 = 30.0;
 const SCREEN: f32 = 13.0;
+pub const ART: f32 = 25.0;
+
+/// A picture that looks the way `q` of a frame of `interior.rs`. Set 0 is for homes, 1 posters, 2 paintings.
+pub fn art(set: u8, q: u8) -> f32 {
+    ART + 0.1 * q as f32 + 0.02 + 0.03 * set as f32
+}
 
 /// Of plastic and plush, as the shader has them.
 pub const COLOURS: [[f32; 3]; 12] = [
@@ -36,15 +42,21 @@ pub fn set_light(on: bool) {
     LIGHT.store(on, Ordering::Relaxed);
 }
 
+pub fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Thing {
     Cabinet,
     Crane,
     Fruit,
     Television,
+    /// On a plinth in a gallery.
+    Sculpture,
 }
 
-const ALL: [Thing; 4] = [Thing::Cabinet, Thing::Crane, Thing::Fruit, Thing::Television];
+const ALL: [Thing; 5] = [Thing::Cabinet, Thing::Crane, Thing::Fruit, Thing::Television, Thing::Sculpture];
 
 /// The material of a brick that stands for `t`, turned as a frame of `interior.rs`.
 pub fn code(t: Thing, q: u8) -> f32 {
@@ -163,6 +175,108 @@ fn ball(c: P, r: P, n: usize, low: i32) -> Solid {
         s.tri([l[i], l[j], top]);
     }
     s
+}
+
+/// A smooth skin: `f` gives the point at `u` around and `v` along, and the middle of the body there.
+fn skin(nu: usize, nv: usize, f: impl Fn(f64, f64) -> (P, P)) -> Solid {
+    let mut s = Solid::default();
+    let e = 1e-3;
+    for j in 0..=nv {
+        for i in 0..=nu {
+            let (u, v) = (i as f64 / nu as f64, (j as f64 / nv as f64).clamp(e, 1.0 - e));
+            let (p, mid) = f(u, v);
+            let d = |a: P, b: P| -> P { std::array::from_fn(|k| a[k] - b[k]) };
+            let (a, b) = (d(f(u + e, v).0, f(u - e, v).0), d(f(u, v + e).0, f(u, v - e).0));
+            let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            let l = n.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-15) * if (0..3).map(|k| n[k] * (p[k] - mid[k])).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+            s.vert(p, n.map(|x| x / l));
+        }
+    }
+    let w = nu as u32 + 1;
+    for j in 0..nv as u32 {
+        for i in 0..nu as u32 {
+            s.quad([j * w + i, j * w + i + 1, (j + 1) * w + i + 1, (j + 1) * w + i]);
+        }
+    }
+    s
+}
+
+/// A vase, balanced stones, a ring, a twisted column or a flame, of stone, bronze or glaze.
+fn sculpture(m: &mut Maker, coarse: bool) {
+    use std::f64::consts::{PI, TAU};
+    let (kind, k) = ((m.roll(1) * 4.99) as usize, if coarse { 1 } else { 2 });
+    let (stone, bronze) = (if m.roll(2) < 0.6 { 8.05 } else { tone(LACQUER, 1) }, tone(LACQUER, 11));
+    let mat = if m.roll(3) < 0.5 { stone } else { bronze };
+    let (a, b) = (m.roll(4), m.roll(5));
+    match kind {
+        0 => {
+            // Foot, belly, neck and lip
+            let line = [(0.0, 0.085), (0.03, 0.080), (0.06, 0.055), (0.20, 0.13 + 0.04 * a), (0.38, 0.17 + 0.03 * a), (0.52, 0.13), (0.62, 0.055 + 0.02 * b), (0.72, 0.055), (0.78, 0.085), (0.785, 0.070), (0.74, 0.045)];
+            let at = move |v: f64| {
+                let t = v * (line.len() - 1) as f64;
+                let i = (t as usize).min(line.len() - 2);
+                let (p, q, r, s) = (line[i.max(1) - 1], line[i], line[i + 1], line[(i + 2).min(line.len() - 1)]);
+                let f = t - i as f64;
+                let c = |p: f64, q: f64, r: f64, s: f64| q + 0.5 * f * (r - p + f * (2.0 * p - 5.0 * q + 4.0 * r - s + f * (3.0 * (q - r) + s - p)));
+                (c(p.0, q.0, r.0, s.0), c(p.1, q.1, r.1, s.1))
+            };
+            let glaze = [tone(LACQUER, 8), tone(LACQUER, 11), tone(LACQUER, 1), tone(LACQUER, 6)][(b * 3.99) as usize];
+            m.add(skin(12 * k, 10 * k, |u, v| {
+                let ((y, r), (s, c)) = (at(v), (u * TAU).sin_cos());
+                ([r * c, y.max(0.0), r * s], [0.0, if v > 0.95 { y + 0.1 } else { y }, 0.0])
+            }), glaze);
+            if a > 0.45 && !coarse {
+                for s in [-1.0, 1.0] {
+                    m.add(skin(6, 6 * k, |u, v| {
+                        let (t, (sn, cs)) = (v * PI, (u * TAU).sin_cos());
+                        let c = [s * (0.065 + 0.10 * t.sin()), 0.72 - 0.24 * v, 0.0];
+                        let w = [s * (t.sin() * 0.9 + 0.1), 0.6 * t.cos(), 0.0];
+                        ([c[0] + 0.013 * cs * w[0], c[1] + 0.013 * cs * w[1], 0.013 * sn], c)
+                    }), glaze);
+                }
+            }
+        }
+        1 => {
+            let mut y = 0.0;
+            for (i, r) in [0.20, 0.145, 0.10].into_iter().enumerate() {
+                let (c, flat) = ([0.05 * (a - 0.5) * i as f64, y + r * 0.72, 0.05 * (b - 0.5) * i as f64], 0.72);
+                m.add(skin(10 * k, 6 * k, |u, v| {
+                    let ((su, cu), (sv, cv)) = ((u * TAU).sin_cos(), (v * PI).sin_cos());
+                    let l = r * (1.0 + 0.05 * (3.0 * u * TAU + i as f64).sin() * sv);
+                    ([c[0] + l * sv * cu, c[1] - l * flat * cv, c[2] + l * sv * su], c)
+                }), if i == 1 { bronze } else { stone });
+                y += 2.0 * r * flat - 0.012;
+            }
+        }
+        2 => {
+            m.block([-0.13, 0.0, -0.07], [0.13, 0.05, 0.07], 0.004, tone(LACQUER, 0));
+            m.add(skin(18 * k, 6 * k, |u, v| {
+                // Flat in cross-section, turning once on its way round
+                let ((s, c), (sv, cv), (st, ct)) = ((u * TAU).sin_cos(), (v * TAU).sin_cos(), (u * PI + a * 3.0).sin_cos());
+                let (p, q) = (0.075 * cv, 0.030 * sv);
+                let (out, side) = (p * ct - q * st, p * st + q * ct);
+                let mid = [0.24 * c, 0.335 + 0.24 * s, 0.0];
+                ([(0.24 + out) * c, 0.335 + (0.24 + out) * s, side], mid)
+            }), mat);
+        }
+        3 => {
+            let n = 3.0 + (b * 2.99).floor();
+            m.add(skin(16 * k, 12 * k, |u, v| {
+                let t = u * TAU;
+                let r = (0.155 - 0.075 * v) * (1.0 + 0.22 * (n * (t + (1.6 + a) * v)).cos());
+                ([r * t.cos(), 0.88 * v, r * t.sin()], [0.0, 0.88 * v, 0.0])
+            }), mat);
+        }
+        _ => {
+            m.add(skin(12 * k, 14 * k, |u, v| {
+                let (t, w) = (u * TAU, (PI * v.powf(0.7)).sin().max(0.0));
+                let (cx, cz) = (0.10 * (v * 5.0 + a * 6.0).sin() * v, 0.07 * (v * 4.0 + b * 6.0).cos() * v);
+                let turn = v * 2.4;
+                let (x, z) = ((0.03 + 0.19 * w) * t.cos(), (0.02 + 0.075 * w) * t.sin());
+                ([cx + x * turn.cos() - z * turn.sin(), 0.88 * v, cz + x * turn.sin() + z * turn.cos()], [cx, 0.88 * v, cz])
+            }), mat);
+        }
+    }
 }
 
 fn cabinet(m: &mut Maker) {
@@ -384,7 +498,7 @@ fn from_afar(m: &mut Maker, t: Thing, w: f64) {
                 }
             }
         }
-        Thing::Television => {}
+        Thing::Television | Thing::Sculpture => {}
     }
 }
 
@@ -412,7 +526,42 @@ pub fn far_parts(q: &Brick) -> Option<Vec<Part>> {
     drawn(q, true)
 }
 
+/// In a frame that stands out over it.
+fn hang(q: &Brick) -> Vec<Part> {
+    let told = (q.mat - ART) * 10.0;
+    let (turn, set) = (told as u8, ((told.fract() - 0.2) / 0.3 + 0.5) as usize);
+    let (x, z) = ((q.a[0] + q.b[0]) * 0.5, (q.a[2] + q.b[2]) * 0.5);
+    let mut m = Maker { x, y: q.a[1], z, q: turn, parts: Vec::new(), seed: x * 12.9 + z * 78.2 + q.a[1] * 3.1 };
+    let (dx, h, dz) = (q.b[0] - q.a[0], q.b[1] - q.a[1], q.b[2] - q.a[2]);
+    let (w, t) = if turn % 2 == 0 { (dx * 0.5, dz * 0.5) } else { (dz * 0.5, dx * 0.5) };
+    let edge = [0.030, 0.012, 0.045][set.min(2)];
+    let wood = match (m.roll(4) * 5.0) as usize {
+        _ if set == 1 => tone(LACQUER, 0),
+        0 => tone(LACQUER, 0),
+        1 => tone(LACQUER, 1),
+        2 => tone(LACQUER, 11),
+        _ => OAK,
+    };
+    let (o, i, deep) = ([[-w, 0.0], [w, 0.0], [w, h], [-w, h]], [[edge - w, edge], [w - edge, edge], [w - edge, h - edge], [edge - w, h - edge]], t - 0.014);
+    for k in 0..4 {
+        let j = (k + 1) % 4;
+        let p = |c: [f64; 2], v: f64| [c[0], c[1], v];
+        m.face([p(o[k], -t), p(o[j], -t), p(o[j], t), p(o[k], t)], wood);
+        m.face([p(o[k], t), p(o[j], t), p(i[j], t), p(i[k], t)], wood);
+        m.face([p(i[k], t), p(i[j], t), p(i[j], deep), p(i[k], deep)], wood);
+    }
+    let asp = w * 2.0 / h;
+    let shape = if asp < 1.0 { 1 } else if asp < 1.62 { 0 } else { 2 };
+    let kinds: &[usize] = [&[0, 1, 3, 4, 6, 7, 2][..], &[5, 6, 5, 2, 1], &[0, 1, 2, 4, 6, 7, 0]][set.min(2)];
+    let kind = kinds[(m.roll(5) * kinds.len() as f64) as usize % kinds.len()];
+    m.picture(i.map(|c| [c[0], c[1], deep]), ART, 1 + kind * 3 + shape + 30 * ((m.roll(6) * 7.99) as usize));
+    m.parts
+}
+
 fn drawn(q: &Brick, far: bool) -> Option<Vec<Part>> {
+    if q.mat >= ART + 0.01 && q.mat < ART + 0.5 && !crate::room_shapes::is_plain() {
+        return Some(hang(q));
+    }
     if q.mat < FIRST {
         return None;
     }
@@ -422,10 +571,11 @@ fn drawn(q: &Brick, far: bool) -> Option<Vec<Part>> {
     let mut m = Maker { x, y: q.a[1], z, q: turn, parts: Vec::new(), seed: x * 12.9 + z * 78.2 + q.a[1] * 3.1 };
     let half = 0.5 * if turn % 2 == 0 { q.b[0] - q.a[0] } else { q.b[2] - q.a[2] };
     match thing {
-        t if far && t != Thing::Television => from_afar(&mut m, t, half),
+        t if far && !matches!(t, Thing::Television | Thing::Sculpture) => from_afar(&mut m, t, half),
         Thing::Cabinet => cabinet(&mut m),
         Thing::Crane => crane(&mut m),
         Thing::Fruit => fruit(&mut m, half),
+        Thing::Sculpture => sculpture(&mut m, far || is_light()),
         Thing::Television => {
             let (hw, h) = (half, q.b[1] - q.a[1]);
             let id = (m.roll(1) * 7.99) as usize;
@@ -440,11 +590,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pictures_face_the_room() {
+        for q in 0..4u8 {
+            for set in 0..3 {
+                let d = if q % 2 == 0 { [1.0, 0.7, 0.07] } else { [0.07, 0.7, 1.0] };
+                let b = Brick { a: [2.0, 1.0, -3.0], b: [2.0 + d[0], 1.0 + d[1], -3.0 + d[2]], mat: art(set, q) };
+                let parts = parts(&b).unwrap();
+                let p = parts.iter().find(|p| p.uv.is_some()).unwrap();
+                let way = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0]][q as usize];
+                for (v, n) in &p.solid.verts {
+                    assert!((0..3).all(|k| (n[k] - way[k]).abs() < 1e-9), "{q}: {n:?}");
+                    assert!((0..3).all(|k| v[k] > b.a[k] - 1e-6 && v[k] < b.b[k] + 1e-6));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn things_keep_to_their_place_and_face_outwards() {
-        for (t, d) in [(Thing::Cabinet, [0.76, 1.8, 0.72]), (Thing::Crane, [0.9, 1.95, 0.9]), (Thing::Fruit, [1.9, 1.05, 0.9]), (Thing::Television, [1.26, 0.72, 0.01])] {
-            for q in 0..4u8 {
+        for (t, d) in [(Thing::Cabinet, [0.76, 1.8, 0.72]), (Thing::Crane, [0.9, 1.95, 0.9]), (Thing::Fruit, [1.9, 1.05, 0.9]), (Thing::Television, [1.26, 0.72, 0.01]), (Thing::Sculpture, [0.6, 0.9, 0.6])] {
+            for q in 0..if t == Thing::Sculpture { 40 } else { 4u8 } {
+                let (o, q) = (q as f64 * 0.37, q % 4);
                 let d = if q % 2 == 0 { d } else { [d[2], d[1], d[0]] };
-                let b = Brick { a: [2.0, 1.0, -3.0], b: [2.0 + d[0], 1.0 + d[1], -3.0 + d[2]], mat: code(t, q) };
+                let b = Brick { a: [2.0 + o, 1.0, -3.0], b: [2.0 + o + d[0], 1.0 + d[1], -3.0 + d[2]], mat: code(t, q) };
                 for parts in [parts(&b).unwrap(), far_parts(&b).unwrap()] {
                 let (mut verts, mut tris) = (0, 0);
                 for p in &parts {

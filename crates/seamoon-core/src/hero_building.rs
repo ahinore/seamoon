@@ -67,7 +67,39 @@ pub struct EnterableSpec {
     pub stair_z1: f64,
 }
 
+/// The windows of a wall from `a` to `b` with `n` of them.
+pub(crate) fn window_spans(a: f64, b: f64, n: usize) -> Vec<(f64, f64)> {
+    let bay = (b - a) / n.max(1) as f64;
+    let half = (bay * 0.64).clamp(1.1, 3.2) * 0.5;
+    if n == 0 || b - a < 2.2 { return Vec::new(); }
+    (0..n).map(|i| a + (i as f64 + 0.5) * bay).map(|m| (m - half, m + half)).collect()
+}
+
+/// What hangs at the windows inside.
+#[derive(Clone, Copy, PartialEq)]
+enum Drapes {
+    Bare,
+    Curtains,
+    Blinds,
+}
+
+impl Drapes {
+    fn of(what: Facility) -> Drapes {
+        match what {
+            _ if crate::room_shapes::is_plain() => Drapes::Bare,
+            Facility::Home | Facility::Hotel | Facility::Restaurant => Drapes::Curtains,
+            Facility::Office | Facility::Bank | Facility::Clinic | Facility::School => Drapes::Blinds,
+            _ => Drapes::Bare,
+        }
+    }
+}
+
 impl EnterableSpec {
+    /// Windows along the front and along the sides.
+    pub(crate) fn bays(&self) -> (usize, usize) {
+        (((self.half_w * 2.0 / 3.9).round() as usize).clamp(3, 7), ((self.half_d * 2.0 / 3.9).round() as usize).clamp(2, 6))
+    }
+
     #[inline]
     pub fn from_dims(width: f64, height: f64, zone: u8, arch: u8) -> Self {
         let (wf, df, body_frac) = archetype_envelope(arch);
@@ -347,6 +379,11 @@ struct MeshBuilder {
     furniture: Option<[u32; 3]>,
     door: [f32; 3],
     slide: [f32; 3],
+    drapes: Drapes,
+    /// No window over this stretch of the wall that is being built.
+    shut: Option<(f64, f64)>,
+    /// Furniture that may stand before a window.
+    before: Vec<crate::interior::Block>,
 }
 
 impl MeshBuilder {
@@ -375,6 +412,64 @@ impl MeshBuilder {
             furniture: None,
             door: [0.0; 3],
             slide: [0.0; 3],
+            drapes: Drapes::Bare,
+            shut: None,
+            before: Vec::new(),
+        }
+    }
+
+    /// Hangs something at a window from `a` to `b` in a wall along x or z, whose inner face is at `at`.
+    fn dress(&mut self, along_x: bool, a: f64, b: f64, y: (f64, f64), at: f64, inward: f64) {
+        let put = |u: f64, y: f64, d: f64| if along_x { [u, y, at + inward * d] } else { [at + inward * d, y, u] };
+        let drapes = self.drapes;
+        let mut slab = |u: (f64, f64), y: (f64, f64), d: (f64, f64), mat: f32| {
+            let (p, q) = (put(u.0, y.0, d.0), put(u.1, y.1, d.1));
+            self.add_box(p[0].min(q[0]), y.0, p[2].min(q[2]), p[0].max(q[0]), y.1, p[2].max(q[2]), mat, 0.9, 0.98);
+        };
+        // Every window a little differently, the same each time
+        let h = ((a * 12.7 + at * 7.3 + y.0 * 3.9).sin() * 4375.85).rem_euclid(1.0);
+        match drapes {
+            Drapes::Bare => {}
+            Drapes::Blinds => {
+                let low = y.1 - (y.1 - y.0) * [0.12, 0.30, 0.45, 0.62][(h * 4.0) as usize % 4];
+                slab((a - 0.03, b + 0.03), (y.1 + 0.02, y.1 + 0.10), (0.045, 0.115), 14.0);
+                slab((a, b), (low, y.1 + 0.02), (0.075, 0.080), 17.30);
+                slab((a, b), (low - 0.025, low), (0.066, 0.089), 14.0);
+            }
+            Drapes::Curtains => {
+                let (top, foot) = (y.1 + 0.10, y.0 - 0.14);
+                slab((a - 0.22, b + 0.22), (top, top + 0.022), (0.082, 0.104), 23.0);
+                let wide = (b - a) * (0.14 + 0.14 * h);
+                let n = if crate::room_things::is_light() { 8 } else { 20 };
+                for (from, to) in [(a - 0.16, a + wide), (b - wide, b + 0.16)] {
+                    // It ends on top of a shelf that stands there
+                    let (p, q) = (put(from, 0.0, 0.05), put(to, 0.0, 0.13));
+                    let hit = |k: &&crate::interior::Block| k.y0 < foot && k.y1 > foot && k.x0 < p[0].max(q[0]) && k.x1 > p[0].min(q[0]) && k.z0 < p[2].max(q[2]) && k.z1 > p[2].min(q[2]);
+                    let foot = self.before.iter().filter(hit).map(|k| k.y1 + 0.015).fold(foot, f64::max);
+                    if top - foot < 0.35 {
+                        continue;
+                    }
+                    let mut s = crate::room_shapes::Solid::default();
+                    for face in [1.0, -1.0] {
+                        let mut last: Option<[u32; 2]> = None;
+                        for i in 0..=n {
+                            let t = i as f64 / n as f64;
+                            let (wave, slope) = (t * std::f64::consts::TAU * 5.0 + h * 6.0).sin_cos();
+                            let u = from + (to - from) * t;
+                            let grow = 0.034 * std::f64::consts::TAU * 5.0 / (to - from);
+                            let l = (1.0 + (slope * grow).powi(2)).sqrt();
+                            let nn = [-slope * grow / l * face, face / l];
+                            let nn = if along_x { [nn[0], 0.0, nn[1] * inward] } else { [nn[1] * inward, 0.0, nn[0]] };
+                            let two = [s.vert(put(u, foot, 0.090 + 0.034 * wave), nn), s.vert(put(u, top + 0.012, 0.093 + 0.018 * wave), nn)];
+                            if let Some(l) = last {
+                                s.quad([l[0], two[0], two[1], l[1]]);
+                            }
+                            last = Some(two);
+                        }
+                    }
+                    self.add_solid(&s, 17.20, foot, top - foot);
+                }
+            }
         }
     }
 
@@ -859,8 +954,12 @@ impl MeshBuilder {
         for wi in 0..n_wins {
             let wx0 = x0 + (wi as f64) * bay + pier_h;
             let wx1 = wx0 + win_w;
+            if self.shut.is_some_and(|s| wx0 < s.1 && wx1 > s.0) {
+                continue;
+            }
             // Solid pier before window
             self.add_box_faces(cur_x, wy0, zb0, wx0, wy1, zb1, mats, 0.88, 0.96);
+            self.dress(true, wx0, wx1, (wy0, wy1), z_in, (z_in - z_out).signum());
             // Extruded stone sill & lintel
             let (sz0, sz1) = if front_pos_z { (zb0 - 0.04, zb1 + sill_protrude) } else { (zb0 + sill_protrude, zb1 + 0.04) };
             self.add_box(wx0 - 0.08, wy0 - 0.10, sz0, wx1 + 0.08, wy0 + 0.06, sz1, trim_mat, 0.86, 0.96);
@@ -924,6 +1023,7 @@ impl MeshBuilder {
             let wz0 = z0 + (wi as f64) * bay + pier_h;
             let wz1 = wz0 + win_w;
             self.add_box_faces(xb0, wy0, cur_z, xb1, wy1, wz0, mats, 0.88, 0.96);
+            self.dress(false, wz0, wz1, (wy0, wy1), x_in, (x_in - x_out).signum());
             let (sx0, sx1) = if pos_x { (xb0 - 0.04, xb1 + sill_protrude) } else { (xb0 + sill_protrude, xb1 + 0.04) };
             self.add_box(sx0, wy0 - 0.10, wz0 - 0.08, sx1, wy0 + 0.06, wz1 + 0.08, trim_mat, 0.86, 0.96);
             self.add_box(sx0, wy1 - 0.04, wz0 - 0.06, sx1, wy1 + 0.10, wz1 + 0.06, trim_mat, 0.86, 0.96);
@@ -1199,8 +1299,9 @@ pub fn build_hero_building_mesh(
     let trim_mat = if is_glass_office { 6.0 } else { 2.0 };
 
     // Shared unified bay counts along X and Z from Ground Floor all the way to the Roof -> ZERO misalignment!
-    let n_bays_x = ((hw * 2.0 / 3.9).round() as usize).clamp(3, 7);
-    let n_bays_z = ((hd * 2.0 / 3.9).round() as usize).clamp(2, 6);
+    let (n_bays_x, n_bays_z) = spec.bays();
+    b.drapes = Drapes::of(plan.facility);
+    b.before = plan.blocks.clone();
 
     // =========================================================================
     // 1. FOUNDATION PLINTH (-6.8m skirt), INTERIOR GROUND FLOOR & GROUNDED ENTRANCE RAMP
@@ -1354,7 +1455,12 @@ pub fn build_hero_building_mesh(
     }
 
     // Back (`-Z`), Left (`-X`), and Right (`+X`) ground-floor walls using the EXACT SAME `n_bays_x`/`n_bays_z` as upper stories!
+    // The door to the back rooms stands against this wall, if there is nothing between
+    if !crate::room_shapes::is_plain() && plan.back[2] < -hd + wt + 0.1 {
+        b.shut = Some((-0.74, 0.74));
+    }
     b.add_windowed_wall_z(-hw, hw, fy, gf_top, -hd + wt, -hd, n_bays_x, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
+    b.shut = None;
     b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, -hw + wt, -hw, n_bays_z, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
     b.add_windowed_wall_x(-hd + wt, hd - wt, fy, gf_top, hw - wt, hw, n_bays_z, gf_sill, 0.60, ext_wall_mat, int_wall_mat, trim_mat);
 

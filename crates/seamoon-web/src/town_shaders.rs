@@ -930,6 +930,123 @@ vec3 seatsBehind(vec3 p, vec3 r, float low, float seed, vec3 day, float night, o
 
 /// Pictures on the walls inside, in `building_fs`: hills under a sky, quiet fields of colour, prints on white.
 pub const PICTURE_GLSL: &str = r#"
+      if (toldM > 0.01) {
+        // One picture to a frame. Across: `g.x`, up: `g.y`; `p` has the true proportions
+        float id = floor(vMatAo.y) - 1.0, var_ = floor(id / 30.0), kind = floor((id - var_ * 30.0) / 3.0), shape = id - var_ * 30.0 - kind * 3.0;
+        float asp = shape < 0.5 ? 1.45 : shape < 1.5 ? 0.70 : 1.75, h = tHash(vec2(var_, kind + 3.0)), h2 = tHash(vec2(kind + 7.0, var_));
+        vec2 g = vec2(fract(vMatAo.y), clamp((toldM - 0.02) / 0.40, 0.0, 1.0)), p = vec2((g.x - 0.5) * asp, g.y - 0.5);
+        vec3 dab = tNoise(p * vec2(26.0, 34.0) + var_ * 9.0);
+        vec3 warm_ = mix(vec3(0.55, 0.26, 0.10), vec3(0.62, 0.42, 0.14), h), cool = mix(vec3(0.07, 0.17, 0.24), vec3(0.09, 0.20, 0.15), h2);
+        // Paper with a margin for prints and photographs
+        bool print_ = kind > 2.5 && kind < 3.5 || kind > 5.5;
+        vec2 rim = vec2(asp * 0.5, 0.5) - abs(p);
+        float inside = print_ ? smoothstep(0.075, 0.078, min(rim.x, rim.y)) : 1.0;
+        vec3 paper = vec3(0.70, 0.67, 0.60), c = paper;
+        vec2 pc = vec2(p.x * 0.90 + p.y * 1.1, p.y * 2.3 - p.x * 0.38) + var_ * 5.0;
+        float puff = 0.52 * tNoise(pc * 3.1).x + 0.30 * tNoise(pc.yx * 6.7 + 3.0).x + 0.18 * tNoise(pc * 14.3 + 8.0).x;
+        if (kind < 0.5) {
+          // Hills behind hills, a stream of light on the plain
+          float hz = 0.12 + 0.10 * h;
+          c = mix(mix(vec3(0.68, 0.56, 0.38), vec3(0.58, 0.44, 0.40), h2), vec3(0.24, 0.36, 0.50), smoothstep(hz - 0.05, 0.5, p.y));
+          c = mix(c, vec3(0.72, 0.66, 0.56), 0.75 * smoothstep(0.48, 0.66, puff) * smoothstep(hz, hz + 0.15, p.y));
+          for (float i = 0.0; i < 4.0; i += 1.0) {
+            float ridge = hz - 0.13 * i + (0.20 - 0.03 * i) * (tNoise(vec2(p.x * (1.7 + i) + var_ * 7.0 + i * 13.0, i)).x - 0.35);
+            vec3 land = mix(vec3(0.28, 0.36, 0.42), mix(vec3(0.10, 0.17, 0.06), vec3(0.32, 0.25, 0.08), h), i / 3.0) * (0.66 + 0.30 * dab.x + 0.45 * smoothstep(-0.12, 0.0, p.y - ridge));
+            c = mix(c, land, smoothstep(-0.004, 0.004, ridge - p.y));
+          }
+          // Trees in front
+          float crown = length((p - vec2((h - 0.5) * asp * 0.7, -0.20)) * vec2(1.25, 1.0)) - 0.15 - 0.05 * (tNoise(p * 14.0).x - 0.5);
+          c = mix(c, vec3(0.12, 0.08, 0.05), step(abs(p.x - (h - 0.5) * asp * 0.7), 0.012) * step(p.y, -0.24) * step(-0.44, p.y));
+          c = mix(c, mix(vec3(0.05, 0.10, 0.03), vec3(0.24, 0.28, 0.07), smoothstep(0.35, 0.7, dab.x + p.y + 0.15)), smoothstep(0.006, -0.006, crown));
+        } else if (kind < 1.5) {
+          // A sail on the sea
+          float hz = -0.02 + 0.10 * h;
+          c = mix(vec3(0.72, 0.60, 0.44), vec3(0.20, 0.36, 0.52), smoothstep(hz, 0.5, p.y));
+          c = mix(c, vec3(0.74, 0.70, 0.64), 0.8 * smoothstep(0.47, 0.66, puff) * step(hz, p.y));
+          float swell = tNoise(vec2(p.x * 9.0, (p.y - hz) * 46.0 / (0.25 + hz - min(p.y, hz)))).x;
+          c = mix(c, mix(vec3(0.05, 0.20, 0.27), vec3(0.30, 0.46, 0.48), smoothstep(0.40, 0.85, swell)), step(p.y, hz));
+          vec2 b = p - vec2((h2 - 0.5) * asp * 0.5, hz - 0.06);
+          c = mix(c, vec3(0.13, 0.06, 0.03), step(abs(b.x), 0.10 + b.y * 0.6) * step(-0.025, b.y) * step(b.y, 0.012));
+          c = mix(c, vec3(0.78, 0.74, 0.66), step(0.02, b.y) * step(b.x, -0.004) * step(-0.105 * (1.0 - (b.y - 0.02) / 0.24), b.x) * step(b.y, 0.26));
+          c = mix(c, warm_, step(0.03, b.y) * step(0.004, b.x) * step(b.x, 0.080 * (1.0 - (b.y - 0.03) / 0.19)) * step(b.y, 0.22));
+        } else if (kind < 2.5) {
+          // Fields of colour between dark lines
+          vec2 cut = vec2(asp * (h * 0.36 - 0.18), 0.08 + 0.22 * h2), cut2 = vec2(asp * 0.30, -0.26);
+          vec3 c1 = h < 0.4 ? vec3(0.50, 0.07, 0.04) : h < 0.7 ? vec3(0.16, 0.24, 0.14) : vec3(0.06, 0.16, 0.24), c2 = h < 0.4 ? vec3(0.04, 0.09, 0.28) : h < 0.7 ? vec3(0.52, 0.30, 0.10) : vec3(0.58, 0.24, 0.16);
+          c = mix(vec3(0.70, 0.67, 0.58), vec3(0.58, 0.50, 0.38), step(0.55, h2));
+          c = p.x < cut.x && p.y > cut.y ? mix(c1, warm_, h2 * 0.5) : c;
+          c = p.x > cut2.x && p.y < cut2.y ? mix(vec3(0.62, 0.42, 0.05), cool, h) : c;
+          c = p.x < cut.x && p.y < cut2.y ? c2 : c;
+          float line = min(min(abs(p.x - cut.x), abs(p.y - cut.y)), min(abs(p.x - cut2.x) + step(cut.y, p.y), abs(p.y - cut2.y)));
+          c = mix(vec3(0.03), c, smoothstep(0.008, 0.011, line));
+        } else if (kind < 3.5) {
+          // A twig out of a herbal
+          float bend = 0.10 * sin(p.y * 3.2 + h * 6.0), x = p.x - bend, t = (p.y + 0.36) / 0.70;
+          float stem = step(abs(x), 0.0045) * step(0.0, t) * step(t, 1.0), n = 6.0 + floor(4.0 * h2), row = floor(t * n), lf = fract(t * n);
+          float long_ = (0.16 + 0.08 * h) * (1.0 - 0.55 * row / n), u = abs(x) / long_, mid = 0.25 + 0.50 * u;
+          float blade = step(u, 1.0) * step(0.0, t) * step(t, 1.0) * smoothstep(0.02, -0.02, abs(lf - mid) - 0.30 * sin(3.1416 * clamp(pow(u, 0.75), 0.0, 1.0)));
+          vec3 leaf = mix(mix(vec3(0.10, 0.18, 0.07), vec3(0.26, 0.26, 0.09), h), vec3(0.38, 0.13, 0.07), step(0.72, h2)) * (0.75 + 0.5 * dab.x);
+          leaf = mix(leaf, leaf * 1.7, step(abs(lf - mid), 0.025));
+          c = mix(paper, leaf, max(blade, stem));
+          c = mix(c, vec3(0.25), step(abs(p.y + 0.395), 0.004) * step(abs(p.x), 0.09) * step(0.3, tHash(floor(p.xx * 170.0))));
+        } else if (kind < 4.5) {
+          // Flowers in a jug on a table
+          c = mix(mix(cool, warm_ * 0.6, h) * 0.8, mix(cool, warm_, h) * 1.3, tNoise(p * 2.6 + var_).x);
+          c = mix(c, mix(vec3(0.42, 0.32, 0.20), vec3(0.60, 0.56, 0.48), h2) * (0.8 + 0.3 * dab.y + 0.3 * dab.x), step(p.y, -0.24));
+          float belly = 0.085 + 0.030 * sin((p.y + 0.36) * 14.0);
+          c = mix(c, mix(vec3(0.10, 0.20, 0.32), vec3(0.62, 0.58, 0.50), h) * (1.15 - 5.0 * abs(p.x + 0.03)), step(abs(p.x), belly) * step(-0.36, p.y) * step(p.y, -0.10));
+          for (float i = 0.0; i < 11.0; i += 1.0) {
+            float a = i * 2.4 + h * 6.0, r = 0.058 * sqrt(i + 0.6);
+            vec2 f = p - vec2(cos(a) * r * 1.15, 0.10 + sin(a) * r);
+            float w = atan(f.y, f.x), d = length(f), s = 0.050 + 0.022 * tHash(vec2(i, var_));
+            c = mix(c, vec3(0.07, 0.14, 0.04) * (0.7 + dab.x), step(d, s * 1.35) * step(0.45, tNoise(f * 30.0 + i).x));
+            vec3 petal = i < 4.0 ? vec3(0.70, 0.62, 0.52) : mix(vec3(0.62, 0.10, 0.09), vec3(0.70, 0.36, 0.08), tHash(vec2(i, h)));
+            c = mix(c, petal * (0.55 + 0.6 * d / s) * (0.8 + 0.4 * dab.x), smoothstep(0.0, -0.004, d - s * (0.86 + 0.16 * cos(w * 6.0 + i))));
+            c = mix(c, vec3(0.30, 0.16, 0.03), step(d, s * 0.24));
+          }
+        } else if (kind < 5.5) {
+          // A poster: the sun behind towers, a name below
+          vec3 ink = h < 0.35 ? vec3(0.04, 0.10, 0.20) : h < 0.7 ? vec3(0.20, 0.05, 0.10) : vec3(0.03, 0.15, 0.14), sky = h2 < 0.5 ? vec3(0.72, 0.42, 0.15) : vec3(0.20, 0.46, 0.50);
+          c = mix(sky, sky * 0.45 + ink * 0.4, step(0.5, fract(atan(p.y + 0.06, p.x) * 3.8197)) * 0.45);
+          c = mix(c, vec3(0.80, 0.70, 0.46), step(length(p - vec2(0.0, 0.08)), 0.21));
+          for (float i = 0.0; i < 2.0; i += 1.0) {
+            float n = floor(p.x * (9.0 + 4.0 * i) + 31.0 * i), top = -0.10 - 0.10 * i + 0.30 * tHash(vec2(n, var_ + i)) * (1.0 - 0.8 * abs(p.x) / asp);
+            vec2 w = fract(vec2(p.x * (9.0 + 4.0 * i) * 4.0, p.y * 30.0));
+            vec3 wall = mix(ink * 2.2 + sky * 0.15, ink, i);
+            c = mix(c, mix(wall, vec3(0.80, 0.66, 0.34), step(0.4, w.x) * step(0.5, w.y) * step(0.72, tHash(floor(vec2(p.x * (9.0 + 4.0 * i) * 4.0, p.y * 30.0)) + i))), step(p.y, top));
+          }
+          c = mix(c, ink, step(p.y, -0.26));
+          vec2 l = vec2((p.x / (asp * 0.40) + 1.0) * 0.5 * 7.0, (p.y + 0.385) / 0.075), k = fract(l);
+          float s1 = tHash(vec2(floor(l.x), var_)), s2 = tHash(vec2(var_, floor(l.x) + 5.0));
+          float glyph = max(step(abs(k.x - 0.24), 0.11), step(k.x, 0.82) * step(abs(l.y - (s1 < 0.5 ? 0.88 : 0.48)), 0.12));
+          glyph = max(glyph, max(step(abs(k.x - 0.72), 0.11) * step(s2 < 0.6 ? 0.0 : 0.45, l.y), step(k.x, 0.82) * step(l.y, 0.24) * step(0.4, s2)));
+          c = mix(c, vec3(0.78, 0.72, 0.58), glyph * step(0.0, l.x) * step(l.x, 7.0) * step(0.0, l.y) * step(l.y, 1.0));
+          c = mix(c, vec3(0.60, 0.54, 0.42), step(abs(p.y + 0.435), 0.007) * step(abs(p.x), asp * 0.30) * step(0.35, tHash(floor(p.xx * 90.0))));
+        } else if (kind < 6.5) {
+          // Arches and discs, cut out of coloured paper
+          c = paper;
+          vec2 a = p - vec2(-0.10, -0.24);
+          float r = length(vec2(a.x, max(a.y, 0.0)));
+          float band = floor(r / 0.062);
+          if (r < 0.31 && a.y > -0.12) c = band < 1.0 ? warm_ : band < 2.0 ? vec3(0.66, 0.48, 0.34) : band < 3.0 ? cool * 1.3 : band < 4.0 ? vec3(0.52, 0.16, 0.08) : vec3(0.60, 0.44, 0.14);
+          c = mix(c, h < 0.5 ? vec3(0.58, 0.22, 0.09) : vec3(0.62, 0.42, 0.10), step(length(p - vec2(0.17, 0.24)), 0.105));
+          c = mix(c, vec3(0.08), step(abs(length(p - vec2(-0.12, 0.23)) - 0.07), 0.003));
+          c *= 0.93 + 0.10 * tNoise(p * 90.0).x;
+        } else {
+          // A photograph of mountains above a lake, without colour
+          float lake = -0.16, y = p.y < lake ? 2.0 * lake - p.y : p.y, v = mix(0.62, 0.30, smoothstep(-0.1, 0.5, y));
+          for (float i = 0.0; i < 3.0; i += 1.0) {
+            float ridge = 0.22 - 0.13 * i + (0.34 - 0.08 * i) * (tNoise(vec2(p.x * (2.2 + i) + var_ * 5.0 + i * 9.0, 2.0)).x - 0.5) + 0.05 * tNoise(vec2(p.x * 17.0 + i, 5.0)).x;
+            float rock = tNoise(vec2(p.x * 13.0 + y * 9.0, y * 26.0)).x, snow = smoothstep(0.42, 0.58, rock + (y - ridge) * 1.1 + 0.20 - 0.18 * i);
+            v = mix(v, mix(0.22 - 0.075 * i, 0.70 - 0.22 * i, snow), smoothstep(-0.003, 0.003, ridge - y));
+          }
+          if (p.y < lake) v = v * 0.62 + 0.03 * sin(p.y * 420.0 + 6.0 * dab.x);
+          c = vec3(1.0, 0.97, 0.92) * v;
+        }
+        if (!print_ && kind < 4.6) c *= 0.84 + 0.26 * tNoise(p * vec2(70.0, 110.0)).x + 0.08 * (dab.y);
+        albedo = mix(paper, c, inside) * 0.88;
+        glossMask = 0.3;
+      } else {
       vec2 at = vec2(fract(q.x / 1.3), fract(vLocal.y / 1.1)), id = vec2(floor(q.x / 1.3), floor(vLocal.y / 3.0));
       float h = bHash(id + 2.1), k = bHash(id + 8.4), g = tNoise(q * 60.0).x;
       vec3 a = mix(vec3(0.42, 0.37, 0.30), 0.40 + 0.24 * cos(6.2832 * (h + vec3(0.0, 0.10, 0.26))), 0.7);
@@ -945,6 +1062,7 @@ pub const PICTURE_GLSL: &str = r#"
         albedo = mix(b * 0.8, vec3(0.72, 0.70, 0.64), smoothstep(0.24, 0.26, leaf));
       }
       albedo *= 0.92 + 0.10 * g;
+      }
 "#;
 
 /// Goes into `earth_fs` where towns have lawns: mown grass, clover and worn patches.
@@ -1102,7 +1220,14 @@ pub const GOODS_GLSL: &str = r#"
       glossMask = 0.25;
     } else if (matId == 17 && toldM > 0.02) {
       // A curtain in folds
-      float fold = sin(q.x * 62.0 + 1.5 * sin(q.x * 13.0)), k = fract(vSeed * 15.7);
+      float fold = toldM > 0.15 ? 0.6 * (voxelAo - 0.9) : sin(q.x * 62.0 + 1.5 * sin(q.x * 13.0)), k = fract(vSeed * 15.7);
+      if (toldM > 0.15) {
+        // At the windows: linen, or heavier and darker
+        float kc = fract(vSeed * 91.3);
+        vec3 cc = kc < 0.30 ? vec3(0.60, 0.56, 0.48) : kc < 0.48 ? vec3(0.30, 0.36, 0.38) : kc < 0.64 ? vec3(0.38, 0.17, 0.11) : kc < 0.80 ? vec3(0.17, 0.25, 0.18) : vec3(0.50, 0.38, 0.22);
+        if (toldM > 0.25) cc = kc < 0.5 ? vec3(0.62, 0.61, 0.57) : kc < 0.8 ? vec3(0.42, 0.45, 0.47) : vec3(0.56, 0.50, 0.40);
+        albedo = cc * (0.94 + 0.12 * tNoise(vec2(q.x * 420.0, vLocal.y * 26.0)).x);
+      } else
       albedo = (k < 0.4 ? vec3(0.42, 0.55, 0.50) : k < 0.7 ? vec3(0.44, 0.52, 0.60) : vec3(0.60, 0.55, 0.46)) * (0.82 + 0.20 * fold);
     } else if (matId == 26) {
       // A woven runner with a border
