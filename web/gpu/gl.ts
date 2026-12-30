@@ -3,6 +3,7 @@
 // Pictures are kept as WebGL keeps them, first row at the bottom: drawing into a texture turns y over (FLIP in the shaders).
 
 import { BUFFERS, FEATURE, Forest, ForestTools, SOFT } from './forest';
+import { EARLY, type Recipe } from './early';
 import { translate, type Program as Shaders, type Uniform } from './translate';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -44,6 +45,21 @@ class Prog {
   group0: Any = null; group0Key = -1; group1: Any = null; seen = -1; kinds = ''; groups = new Map<string, Any>();
 }
 /** What comes of a pair of shaders: kept for the next context on the same card. `null` in `pipes` is still being compiled. */
+/** `?pipes=tell` lists what was compiled late, for `early.ts`. */
+const TELL = new URLSearchParams(location.search).get('pipes') === 'tell';
+/** What a program is called there: its textures, what it takes from every corner and its uniforms. */
+const names = new WeakMap<Shaders, string>();
+function nameOf(sh: Shaders): string {
+  let n = names.get(sh);
+  if (n === undefined) {
+    const all = [sh.samplers.map((s) => s.name).join(), ...sh.vs.matchAll(/\ba_\w+(?=:)/g), ...[...(sh.vs + sh.fs).matchAll(/\bu[A-Z]\w*_(?=\s*:)/g)].map(String)].map(String);
+    // Shortened to a number (FNV-1a)
+    let h = 0x811c9dc5;
+    for (const c of [...new Set(all)].join(' ')) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193) >>> 0;
+    names.set(sh, (n = h.toString(36)));
+  }
+  return n;
+}
 interface Made { sh: Shaders; vs: Any; fs: Any; blockLayout: Any; texLayouts: Map<string, Any>; pipes: Map<string, Any> }
 class Store { made = new Map<string, Made>(); waiting = new Set<Promise<unknown>>(); forest: ForestTools | null = null }
 interface Loc { p: Prog; u: Uniform | null; sampler: number; at: number }
@@ -604,6 +620,28 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) @in
     return l;
   }
 
+  /** Starts compiling what no rehearsal asks for, as it shows up only in towns or among animals. Nobody waits for it: whatever is not
+   *  in the list, or no longer fits, is compiled when it is first wanted. */
+  early() {
+    for (const made of this.store.made.values()) for (const e of EARLY) {
+      if (e.of !== nameOf(made.sh) || made.pipes.has(e.key)) continue;
+      const pipes = made.pipes, waiting = this.store.waiting;
+      const job: Promise<unknown> = this.compiler.createRenderPipelineAsync(this.whole({ sh: made.sh, made }, e.recipe)).then((x: Any) => { if (!pipes.get(e.key)) pipes.set(e.key, x); }, (x: Any) => { if (pipes.get(e.key) === null) pipes.delete(e.key); console.warn('WebGPU: early:', x.message); }).then(() => waiting.delete(job));
+      pipes.set(e.key, null);
+      waiting.add(job);
+    }
+  }
+  private whole(p: Pick<Prog, 'sh' | 'made'>, r: Recipe): Any {
+    const constants = { FLIP: r.flip };
+    return {
+      layout: this.compiler.createPipelineLayout({ bindGroupLayouts: [p.made.blockLayout, ...(p.sh.samplers.length ? [this.textureLayout(p as Prog, r.kinds)] : [])] }),
+      vertex: { module: p.made.vs, entryPoint: 'vmain', buffers: r.buffers, constants },
+      fragment: { module: p.made.fs, entryPoint: 'fmain', targets: r.targets, constants },
+      primitive: r.primitive,
+      depthStencil: r.depthStencil,
+    };
+  }
+
   private pipeline(p: Prog, feed: Feed, strip: boolean) {
     if (this.stateDirty) {
       const f = this.frame, c = this.caps;
@@ -615,22 +653,22 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) @in
     const key = this.state + strip + feed.key;
     let pipe = p.made.pipes.get(key);
     if (pipe !== undefined) return pipe;
-    const f = this.frame, c = this.caps, constants = { FLIP: f ? 1 : -1 };
+    const f = this.frame, c = this.caps;
     const blend = c.blend ? { color: { srcFactor: FACTOR[this.blend[0]], dstFactor: FACTOR[this.blend[1]] }, alpha: { srcFactor: FACTOR[this.blend[0]].replace('src', 'src'), dstFactor: FACTOR[this.blend[1]] } } : undefined;
     const target = (format: string, i: number) => ({ format, blend: /32float/.test(format) ? undefined : blend, writeMask: i < p.sh.outs ? this.mask : 0 });
     const targets: Any[] = !f ? [target(this.screenFormat, 0)] : f.draw.flatMap((n, i) => (!n ? [] : [f.colors[i] ? target(f.colors[i]!.tex.format, i) : null]));
     const depth = f?.depth?.tex.format, on = c.depth;
-    const wanted = {
-      layout: this.compiler.createPipelineLayout({ bindGroupLayouts: [p.made.blockLayout, ...(p.sh.samplers.length ? [this.textureLayout(p, p.kinds)] : [])] }),
-      vertex: { module: p.made.vs, entryPoint: 'vmain', buffers: feed.layouts, constants },
-      fragment: { module: p.made.fs, entryPoint: 'fmain', targets, constants },
+    const recipe: Recipe = {
+      flip: f ? 1 : -1, kinds: p.kinds, buffers: feed.layouts, targets,
       primitive: { topology: strip || p.sh.points ? 'triangle-strip' : 'triangle-list', cullMode: c.cull ? (this.cull === 0x404 ? 'front' : 'back') : 'none', frontFace: f ? 'cw' : 'ccw' },
       depthStencil: depth ? {
         format: depth, depthCompare: on ? COMPARE[this.depthFunc_] : 'always', depthWriteEnabled: on && this.depthWrite,
         ...(c.offset ? { depthBias: Math.round(this.bias[1]), depthBiasSlopeScale: this.bias[0] } : {}),
       } : undefined,
     };
+    const wanted = this.whole(p, recipe);
     this.stats.pipelines++;
+    if (!this.rehearsal && depth && TELL) console.info('LATE' + JSON.stringify({ of: nameOf(p.sh), key, recipe }));
     // What is drawn anew in every frame may be missing for a moment while it is compiled; what is drawn once may not
     if (this.rehearsal || (depth && depth !== 'depth16unorm')) {
       const pipes = p.made.pipes, waiting = this.store.waiting;
@@ -788,6 +826,7 @@ export async function useGpu(canvas: HTMLCanvasElement, rehearse: () => void, te
   clearInterval(count);
   now = new GpuGl(canvas, device, store, false);
   now.open(real('webgpu'));
+  now.early();
   console.info(`WebGPU: rehearsal ${Math.round(t1 - t0)} ms, ${n} pipelines in ${Math.round(performance.now() - t1)} ms`);
   return null;
 }

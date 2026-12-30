@@ -3176,6 +3176,8 @@ void main() {
   float diff = mix(ndlSoft, ls, 0.36) * moonVis;
   // Subtle porous regolith multiple-scattering fill on sunlit terrain (Apollo-authentic velvety dust!)
   float regolithBounce = max(ndlMacro, 0.0) * 0.075 * moonVis;
+  // Ground in the sun all round throws a little into the shadows too
+  regolithBounce += 0.026 * max(dot(uPlanetUpTime.xyz, L), 0.0) * (1.0 - moonVis);
   float opp = pow(max(dot(V, L), 0.0), 10.0) * 0.26 * ndlSoft * moonVis;
 
   // Balanced Linear HDR sunlit regolith (preserves full micro-contrast under AgX!) + subtle cool earthshine
