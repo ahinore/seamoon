@@ -183,19 +183,22 @@ async function boot() {
       stopWorkers(err);
     }
   }
+  // Numbers per job, as in `jobs.rs`
+  const WORDS = 20;
   function postJobs() {
     const jobs = engine.take_jobs();
-    for (let i = 0; i < jobs.length && workers.length; i += 6) {
+    for (let i = 0; i < jobs.length && workers.length; i += WORDS) {
       if (jobs[i] === 5) {
-        sky?.postMessage({ job: jobs.slice(i, i + 6), mobile: isPhone });
+        sky?.postMessage({ job: jobs.slice(i, i + WORDS), mobile: isPhone });
         continue;
       }
       // Town plans always go to the same one
-      let n = jobs[i] < 3 ? 0 : ground;
-      const end = jobs[i] < 3 ? ground : jobs[i] === 3 ? workers.length : n + 1;
+      // Towns are surveyed there too, as it needs to know them itself; single buildings go to whoever has time
+      let n = jobs[i] < 3 || jobs[i] === 9 ? 0 : ground;
+      const end = jobs[i] < 3 ? ground : jobs[i] === 3 || jobs[i] === 9 ? workers.length : n + 1;
       for (let k = n + 1; k < end; k++) if (busy[k] < busy[n]) n = k;
       busy[n] += weight(jobs[i]);
-      workers[n].postMessage({ job: jobs.slice(i, i + 6), mobile: isPhone });
+      workers[n].postMessage({ job: jobs.slice(i, i + WORDS), mobile: isPhone });
     }
   }
 
@@ -491,6 +494,10 @@ async function boot() {
       beat,
       step: scaleStep,
       dpr: window.devicePixelRatio,
+      think: +thinking.toFixed(1),
+      draw: +(profBuf.map((x) => x.draw).sort((a, b) => a - b)[profBuf.length >> 1] ?? 0).toFixed(1),
+      simMed: +(profBuf.map((x) => x.sim).sort((a, b) => a - b)[profBuf.length >> 1] ?? 0).toFixed(1),
+      scatMed: +(profBuf.map((x) => x.scat).sort((a, b) => a - b)[profBuf.length >> 1] ?? 0).toFixed(1),
       jsMed: +(profBuf.map((x) => x.jsMs).sort((a, b) => a - b)[profBuf.length >> 1] ?? 0).toFixed(1),
       n: profBuf.length,
       p50Dt: +p50.toFixed(1),
@@ -516,6 +523,8 @@ async function boot() {
   let calmWindows = 0;
   let slowWindows = 0;
   let upgradeWait = 6;
+  // What a frame costs before anything is handed to the graphics chip (ms), smoothed
+  let thinking = 0;
   function tuneResolution(now: number, dtMs: number) {
     if (dtMs > 250) { winDts.length = 0; winStart = now; return; } // tab was hidden
     winDts.push(dtMs);
@@ -530,7 +539,7 @@ async function boot() {
     slowWindows = med > slow ? slowWindows + 1 : 0;
     if (isPhone && !trial && slowWindows >= 2) {
       if (ease < 2 && quality === 0) {
-        if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, 80);
+        if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, isPhone ? 20 : 80);
         engine.set_ease(++ease);
       } else if (!beat && params.get('fps') !== '60') beat = EVEN_MS;
       else slowWindows = 9;
@@ -542,7 +551,8 @@ async function boot() {
     }
     if (isPhone && med > slow && slowWindows < 9) return;
     if (trial) {
-      if (med > trial.before * 0.93) {
+      // Around it other things change too: only what is clearly better was the pixels' doing
+      if (med > trial.before * (isPhone ? 0.85 : 0.93)) {
         scaleStep--;
         applyCanvasSize(engine);
         holdUntil = now + 45_000;
@@ -551,9 +561,11 @@ async function boot() {
       calmWindows = 0;
       return;
     }
+    // Where the processor is the limit, a coarser picture is no faster
+    if (isPhone && thinking > slow * 0.6) return;
     if (med > slow && scaleStep < SCALES.length - 1) {
       // Dropping straight after a raise means the raise was too optimistic: wait longer next time
-      if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, 80);
+      if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, isPhone ? 20 : 80);
       trial = { before: med };
       scaleStep++;
       applyCanvasSize(engine);
@@ -643,6 +655,10 @@ async function boot() {
       reticleEl.classList.toggle('show', mode === MODE.plane && !engine.third_person());
     }
 
+    if (isPhone) {
+      const pf = engine.profile_frame();
+      thinking += (Math.min(performance.now() - tFrame0 - pf[6], 100) - thinking) * 0.05;
+    }
     if (enableLocalProfiler) {
       const jsMs = performance.now() - tFrame0;
       const pf = engine.profile_frame();

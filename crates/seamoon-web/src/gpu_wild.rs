@@ -154,6 +154,8 @@ impl Land for Ground<'_> {
 }
 
 pub struct Wild {
+    /// Where the camera was a frame ago.
+    was: DVec3,
     patches: HashMap<TileKey, (Patch, u64)>,
     pub flora: WildLayer,
     pub beasts: WildLayer,
@@ -203,7 +205,7 @@ impl Wild {
         let creatures = Some(crate::gpu_creatures::Creatures::new(gl, mobile)?);
         let (f, b) = (WildLayer::new(gl, flora())?, WildLayer::new(gl, beasts())?);
         let empty = |n: usize| (0..n).map(|_| [Vec::new(), Vec::new()]).collect::<Vec<_>>();
-        Ok(Self { patches: HashMap::default(), lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
+        Ok(Self { was: DVec3::ZERO, patches: HashMap::default(), lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
     }
 
     pub fn set_detail(&mut self, on: bool) {
@@ -258,7 +260,10 @@ impl Wild {
         self.patches.retain(|k, _| want.contains(k));
         self.dirty |= before != self.patches.len();
         // One a frame, so that nothing stutters; again when roads or houses have become known
-        if calm || self.frame % 3 == 0 {
+        // From a fast plane on a phone nobody looks at the flowers, and there is a lot of new land
+        let here = sim.cam_abs;
+        let fast = scale < 0.7 && here.dist(std::mem::replace(&mut self.was, here)) > 0.8;
+        if if fast { self.frame % 6 == 0 } else { calm || self.frame % 3 == 0 } {
             let mark = |k: &TileKey| {
                 (scatter.ground_known(k.middle()) as u64) << 32 | towns.revision as u64
             };
@@ -267,8 +272,10 @@ impl Wild {
             let next = order.map(|i| want[i]).find(|k| !self.patches.contains_key(k));
             let next = next.or_else(|| want.iter().cycle().skip(self.frame as usize % want.len().max(1)).take(6.min(want.len())).find(|k| self.patches[k].1 != mark(k)).copied());
             if let Some(k) = next {
-                self.patches.insert(k, (patch(k, &land), mark(&k)));
-                self.dirty = true;
+                if seamoon_core::settlement::known_around(k.middle()) {
+                    self.patches.insert(k, (patch(k, &land), mark(&k)));
+                    self.dirty = true;
+                }
             }
         }
         self.gather(gl, sim, view);

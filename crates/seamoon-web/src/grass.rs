@@ -528,6 +528,10 @@ impl GpuGrassField {
         let eco_moved = cam_abs.dist(self.last_eco_cam);
         let need_eco = !self.has_eco || self.eco_towns != towns.revision || self.eco_cells != known || eco_moved > 42.0 || (self.eco_step - grid_step).abs() > 0.1;
 
+        if need_eco && !seamoon_core::settlement::known_around(cam_abs.normalize()) {
+            // In a moment: heights near towns take long to find out here
+            return;
+        }
         if need_eco {
             // Cells that were known before are taken over: only a rim is new when one moves on
             let keep = self.has_eco && self.eco_towns == towns.revision && self.eco_cells == known && (self.eco_step - grid_step).abs() < 1e-9;

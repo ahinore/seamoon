@@ -1855,7 +1855,7 @@ impl FlightSim {
             self.agl_m = (d_moon - mh).max(0.1);
         } else {
             let dir = self.cam_abs.normalize();
-            let eh = terrain_height(dir.x, dir.y, dir.z, 0.0);
+            let eh = crate::settlement::roughly(|| terrain_height(dir.x, dir.y, dir.z, 0.0));
             self.altitude_m = d_earth;
             self.agl_m = if d_earth < 0.0 {
                 (d_earth - eh).max(0.1)

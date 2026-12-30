@@ -395,6 +395,9 @@ type TileId = (u8, i32, i32);
 
 /// Towns of an L11 tile and the ones around it: place, and how far they keep the land as it is.
 fn towns(id: TileId) -> std::rc::Rc<Vec<(DVec3, f64)>> {
+    if (0..9).filter(|i| crate::settlement::can_wait((id.0, id.1 + i % 3 - 1, id.2 + i / 3 - 1))).count() > 0 {
+        return Default::default();
+    }
     cached!(2048, TileId, id, std::rc::Rc<Vec<(DVec3, f64)>>, {
         std::rc::Rc::new((0..9).filter_map(|i| crate::settlement::settlement((id.0, id.1 + i % 3 - 1, id.2 + i / 3 - 1))).map(|s| (s.dir, s.radius * 1.6 + 600.0)).collect())
     })

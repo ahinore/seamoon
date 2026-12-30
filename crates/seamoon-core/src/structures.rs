@@ -145,7 +145,7 @@ impl Form {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Structure {
     pub kind: StructureKind,
     pub form: Form,

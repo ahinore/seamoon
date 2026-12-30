@@ -428,8 +428,8 @@ impl GpuRiver {
 
     /// Works out the water of this moment.
     pub fn update(&mut self, gl: &GL, sim: &FlightSim, sea: Option<&GpuSea>, vao: &WebGlVertexArrayObject, dt: f32) {
-        let near = !sim.on_moon && sim.agl_m < HIGH_M * 1.6 && sim.altitude_m < 6000.0;
         let d = sim.cam_abs.normalize();
+        let near = !sim.on_moon && sim.agl_m < HIGH_M * 1.6 && sim.altitude_m < 6000.0 && seamoon_core::settlement::known_around(d);
         if near && self.stones_at.dist(d) * R_EARTH > 60.0 {
             self.stones_at = d;
             self.stones = rivers::stones(d, 330.0);

@@ -439,6 +439,30 @@ struct HeroJob {
     style_zone: f32,
 }
 
+impl HeroJob {
+    /// The key and the rest, as `jobs` takes them. All cells are of one level, which leaves room for the kind.
+    fn pack(&self) -> (TileKey, crate::jobs::Extra) {
+        let (cell, arch, i) = self.key;
+        let mut like = crate::jobs::Extra::default();
+        for (k, v) in [self.abs.x, self.abs.y, self.abs.z, self.width, self.height, self.rot_y].into_iter().enumerate() {
+            (like[2 * k], like[2 * k + 1]) = (v.to_bits() as u32, (v.to_bits() >> 32) as u32);
+        }
+        (like[12], like[13]) = (self.seed.to_bits(), self.style_zone.to_bits());
+        (TileKey { face: cell.face | arch << 3, level: (i & 0xff) as u8, ix: cell.ix | (i >> 8) << 14, iy: cell.iy }, like)
+    }
+
+    fn key_of(k: TileKey) -> HeroKey {
+        (TileKey { face: k.face & 7, level: SCATTER_LEVEL, ix: k.ix & 0x3fff, iy: k.iy }, k.face >> 3, k.level as u32 | (k.ix >> 14) << 8)
+    }
+}
+
+/// Executed on a worker: see `HeroJob::pack`.
+pub fn hero_mesh(k: TileKey, like: &[u32]) -> Vec<u8> {
+    let f = |i: usize| f64::from_bits(like[2 * i] as u64 | (like[2 * i + 1] as u64) << 32);
+    let m = build_hero_building_mesh(DVec3::new(f(0), f(1), f(2)), f(3), f(4), f(5), f32::from_bits(like[12]), f32::from_bits(like[13]), k.face >> 3);
+    seamoon_core::jobs::encode_hero(&m)
+}
+
 /// How far from the threshold a door notices somebody.
 const DOOR_SENSES_M: f32 = 2.5;
 /// How far outside the walls toys and fruit are still drawn one by one, and furniture still throws shadows.
@@ -484,6 +508,8 @@ pub struct HeroBuildings {
     active: Vec<(HeroKey, [f32; 3])>,
     queue: VecDeque<HeroJob>,
     built_since_pack: usize,
+    /// What a worker is building.
+    asked: HashMap<HeroKey, HeroJob>,
     upstairs: Option<Upstairs>,
 }
 
@@ -506,7 +532,19 @@ impl HeroBuildings {
     }
 
     fn build(&mut self, gl: &GL, j: &HeroJob, frame: u64) {
-        let m = build_hero_building_mesh(j.abs, j.width, j.height, j.rot_y, j.seed, j.style_zone, j.key.1);
+        self.take(gl, j, build_hero_building_mesh(j.abs, j.width, j.height, j.rot_y, j.seed, j.style_zone, j.key.1), frame);
+    }
+
+    /// What a worker has built.
+    pub fn accept(&mut self, gl: &GL, k: TileKey, m: seamoon_core::hero_building::HeroBuildingMesh) {
+        if let Some(j) = self.asked.remove(&HeroJob::key_of(k)) {
+            self.queue.retain(|q| q.key != j.key);
+            self.take(gl, &j, m, u64::MAX);
+            self.built_since_pack += 1;
+        }
+    }
+
+    fn take(&mut self, gl: &GL, j: &HeroJob, m: seamoon_core::hero_building::HeroBuildingMesh, frame: u64) {
         let radius = m.opaque_verts.chunks_exact(HERO_VERTEX_STRIDE)
             .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
             .fold(0.0f32, f32::max)
@@ -581,7 +619,18 @@ impl HeroBuildings {
     }
 
     /// Mesh one queued building; true when enough are ready to be worth a repack.
-    fn build_queued(&mut self, gl: &GL, frame: u64) -> bool {
+    fn build_queued(&mut self, gl: &GL, frame: u64, jobs: &mut JobQueue) -> bool {
+        if jobs.is_async() {
+            for j in self.queue.iter().take(2) {
+                let (k, like) = j.pack();
+                if !self.asked.contains_key(&j.key) && jobs.request_hero(k, like) {
+                    self.asked.insert(j.key, j.clone());
+                }
+            }
+            // Just come from a worker: age counts from now
+            self.meshes.values_mut().filter(|h| h.last_used == u64::MAX).for_each(|h| h.last_used = frame);
+            return self.built_since_pack > 0 && (self.queue.is_empty() || self.built_since_pack >= 4);
+        }
         let Some(j) = self.queue.pop_front() else { return false };
         self.build(gl, &j, frame);
         self.built_since_pack += 1;
@@ -1890,7 +1939,7 @@ impl GpuScatterSystem {
         let moved = cam_abs.dist(self.last_pack_cam) > 22.0;
         let turned = cam_fwd.dot(self.last_pack_fwd) < 0.945;
         // One mesh per frame; the repack that shows them waits for a batch
-        self.hero_pending |= self.hero_buildings.build_queued(gl, f);
+        self.hero_pending |= self.hero_buildings.build_queued(gl, f, jobs);
         let need_repack = !self.has_packed
             || built_this_frame > 0
             || self.hero_pending
@@ -1968,7 +2017,7 @@ impl GpuScatterSystem {
             hero_cands.truncate(max_heroes);
             let mut promoted_heroes: HashSet<(TileKey, u8, u32)> = HashSet::with_capacity_and_hasher(hero_cands.len(), Default::default());
             // Missing meshes are queued nearest first and built one per frame; their voxel tier stands in meanwhile
-            let mut build_now = if self.has_packed { 0 } else { 10 };
+            let mut build_now = if self.has_packed || jobs.is_async() { 0 } else { 10 };
             for &(_, _, ck, a, i, rpos, abs, width, height, rot_y, seed, style_zone) in &hero_cands {
                 let key = (ck, a, i);
                 if !self.hero_buildings.meshes.contains_key(&key) {

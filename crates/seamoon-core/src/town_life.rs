@@ -1853,7 +1853,7 @@ impl TownLife {
         }
         self.settle(if self.mobile { 30 } else { 120 });
         // Planning a way takes a while: on a phone the others leave a few frames later
-        let mut leaving = if self.mobile { 2 } else { 12 };
+        let mut leaving = if self.mobile { 1 } else { 12 };
         for _ in 0..40 {
             if leaving == 0 {
                 break;

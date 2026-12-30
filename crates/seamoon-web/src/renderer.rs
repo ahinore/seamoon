@@ -797,6 +797,21 @@ impl WebGlRenderer {
     fn accept_results(&mut self, cam_abs: DVec3) -> Result<(), String> {
         let gl = &self.gl;
         for (kind, k, bytes) in self.jobs.take_ready() {
+            if kind == JobKind::Survey {
+                // SAFETY: only this binary's `run_job` produces results
+                seamoon_core::settlement::adopt(unsafe { seamoon_core::jobs::decode_survey(&bytes) });
+                continue;
+            }
+            if kind == JobKind::Ruin {
+                // SAFETY: as above
+                seamoon_core::ruins::adopt(crate::jobs::ruin_id(k), unsafe { seamoon_core::jobs::decode_ruin(&bytes) });
+                continue;
+            }
+            if kind == JobKind::Hero {
+                // SAFETY: as above
+                self.scatter.hero_buildings.accept(gl, k, unsafe { seamoon_core::jobs::decode_hero(&bytes) });
+                continue;
+            }
             if kind == JobKind::Air {
                 self.clouds.accept(gl, bytes);
                 continue;
@@ -827,7 +842,7 @@ impl WebGlRenderer {
                 JobKind::Earth => (&mut self.earth_gpu, &mut self.earth_lod),
                 JobKind::Sea => (&mut self.sea_gpu, &mut self.sea_lod),
                 JobKind::Moon => (&mut self.moon_gpu, &mut self.moon_lod),
-                JobKind::Town | JobKind::Air | JobKind::Splats | JobKind::Creature => unreachable!(),
+                JobKind::Town | JobKind::Air | JobKind::Splats | JobKind::Creature | JobKind::Survey | JobKind::Hero | JobKind::Ruin => unreachable!(),
             };
             // SAFETY: as above
             let built = unsafe { decode_tile(&bytes) };
@@ -982,6 +997,25 @@ impl WebGlRenderer {
             }
         }
         let moon_lod_ms = (js_sys::Date::now() - t_m0) as f32;
+
+        // Where the towns around are: heights, animals, ruins and maps all ask, and it takes long to find out
+        if self.jobs.is_async() {
+            use seamoon_core::settlement::{have_surveyed, wishes};
+            let asked = wishes();
+            let goal = sim.outlook().filter(|o| !o.moon);
+            if let Some(o) = &goal {
+                have_surveyed(o.place.normalize(), 2);
+            }
+            if !sim.on_moon && sim.altitude_m < 14_000.0 {
+                have_surveyed(sim.cam_abs.normalize(), if sim.altitude_m < 3_000.0 { 3 } else { 1 });
+            }
+            for k in wishes().into_iter().chain(asked) {
+                self.jobs.request(JobKind::Survey, k, 0);
+            }
+            if let Some(id) = seamoon_core::ruins::wishes().first() {
+                self.jobs.request(JobKind::Ruin, crate::jobs::ruin_key(*id), 0);
+            }
+        }
 
         // The place an automatic flight is heading for is built while still on the way
         let mut goal_ready = true;

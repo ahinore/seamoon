@@ -25,6 +25,8 @@ pub struct BoidBird {
     pub flap_phase: f32,
     pub scale: f32,
     pub tint: [f32; 3],
+    /// Height of the land or sea below, as it was a moment ago.
+    ground: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +44,15 @@ pub struct BirdFlockSim {
     flocks: [FlockAnchor; NUM_FLOCKS],
     initialized: bool,
     rng: u64,
+    /// Who looks down next.
+    turn: usize,
+}
+
+/// So many birds a step look how high they are over the land: everyone comes round within half a second.
+const LOOK_DOWN: usize = 3;
+
+fn land_below(d: DVec3) -> f64 {
+    crate::settlement::roughly(|| terrain_height(d.x, d.y, d.z, 25.0)).max(0.0)
 }
 
 impl Default for BirdFlockSim {
@@ -65,6 +76,7 @@ impl BirdFlockSim {
             flocks: [dummy; NUM_FLOCKS],
             initialized: false,
             rng: 0x517c_c1b7_2722_0a95,
+            turn: 0,
         }
     }
 
@@ -99,7 +111,7 @@ impl BirdFlockSim {
             .scale(spread_ang.cos() * dist_m)
             .add(h_right.scale(spread_ang.sin() * dist_m));
         let f_dir = up.add(off.scale(1.0 / R_EARTH)).normalize();
-        let gh = terrain_height(f_dir.x, f_dir.y, f_dir.z, 25.0);
+        let gh = land_below(f_dir);
         let coastal = gh < 25.0;
         let base_alt = gh.max(0.0) + 34.0 + (fi as f64) * 24.0 + self.rand01() * 35.0;
 
@@ -149,6 +161,7 @@ impl BirdFlockSim {
                 flap_phase: (self.rand01() * std::f64::consts::TAU) as f32,
                 scale: (0.85 + self.rand01() * 0.35) as f32,
                 tint,
+                ground: gh.max(0.0),
             };
             if start + bi < self.birds.len() {
                 self.birds[start + bi] = bird;
@@ -185,6 +198,14 @@ impl BirdFlockSim {
                 (self.flocks[fi].orbit_ang + self.flocks[fi].orbit_speed * dt_c).rem_euclid(std::f64::consts::TAU);
         }
 
+        // To know the land takes long, and it hardly changes on the few metres they fly meanwhile
+        for _ in 0..LOOK_DOWN {
+            let b = &mut self.birds[self.turn];
+            let u = b.pos_abs.normalize();
+            b.ground = land_below(u);
+            self.turn = (self.turn + 1) % TOTAL_BOID_BIRDS;
+        }
+
         // Snapshot positions & velocities for clean simultaneous Reynolds Boids evaluation
         let prev = self.birds.clone();
 
@@ -202,11 +223,11 @@ impl BirdFlockSim {
                 .add(f_east.scale(off_e / R_EARTH))
                 .add(f_north.scale(off_n / R_EARTH))
                 .normalize();
-            let target_gh = terrain_height(target_dir.x, target_dir.y, target_dir.z, 25.0).max(0.0);
+            let start = fi * BIRDS_PER_FLOCK;
+            let target_gh = self.birds[start..start + BIRDS_PER_FLOCK].iter().map(|b| b.ground).fold(0.0, f64::max);
             let target_alt = (target_gh + 38.0 + (fi as f64) * 22.0 + (ang * 1.5).sin() * 14.0).max(f.alt_m * 0.3 + target_gh + 25.0);
             let flock_target = target_dir.scale(R_EARTH + target_alt);
 
-            let start = fi * BIRDS_PER_FLOCK;
             for bi in 0..BIRDS_PER_FLOCK {
                 let idx = start + bi;
                 let me = prev[idx];
@@ -270,7 +291,7 @@ impl BirdFlockSim {
 
                 // Soft terrain / sea floor clearance (`>= gh + 22 m`) + ceiling (`<= gh + 220 m`)
                 let my_alt = me.pos_abs.len() - R_EARTH;
-                let my_gh = terrain_height(up.x, up.y, up.z, 25.0).max(0.0);
+                let my_gh = me.ground;
                 let agl = my_alt - my_gh;
                 if agl < 24.0 {
                     steer = steer.add(up.scale((24.0 - agl) * 3.8));
@@ -324,6 +345,7 @@ impl BirdFlockSim {
                     flap_phase: new_phase,
                     scale: me.scale,
                     tint: me.tint,
+                    ground: me.ground,
                 };
             }
         }

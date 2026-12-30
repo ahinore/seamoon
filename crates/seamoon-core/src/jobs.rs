@@ -182,6 +182,48 @@ pub unsafe fn decode_tile(bytes: &[u8]) -> BuiltTileData {
     BuiltTileData { center, bound_radius, has_sea, vertices: r.vec() }
 }
 
+pub fn encode_hero(m: &crate::hero_building::HeroBuildingMesh) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.one((m.leaves, m.furniture, m.door, m.slide));
+    w.slice(&m.opaque_verts);
+    w.slice(&m.opaque_indices);
+    w.slice(&m.glass_verts);
+    w.slice(&m.glass_indices);
+    w.0
+}
+
+/// # Safety
+/// `bytes` must come from [`encode_hero`] in this same binary.
+pub unsafe fn decode_hero(bytes: &[u8]) -> crate::hero_building::HeroBuildingMesh {
+    let mut r = Reader(bytes);
+    let (leaves, furniture, door, slide) = r.one();
+    crate::hero_building::HeroBuildingMesh { leaves, furniture, door, slide, opaque_verts: r.vec(), opaque_indices: r.vec(), glass_verts: r.vec(), glass_indices: r.vec() }
+}
+
+pub fn encode_ruin(r: Option<crate::ruins::Ruin>) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.one(r);
+    w.0
+}
+
+/// # Safety
+/// `bytes` must come from [`encode_ruin`] in this same binary.
+pub unsafe fn decode_ruin(bytes: &[u8]) -> Option<crate::ruins::Ruin> {
+    Reader(bytes).one()
+}
+
+pub fn encode_survey(s: &[crate::settlement::Survey]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.slice(s);
+    w.0
+}
+
+/// # Safety
+/// `bytes` must come from [`encode_survey`] in this same binary.
+pub unsafe fn decode_survey(bytes: &[u8]) -> Vec<crate::settlement::Survey> {
+    Reader(bytes).vec()
+}
+
 pub fn encode_cell(b: &CellBuild) -> Vec<u8> {
     let mut w = Writer::default();
     let (d, c) = (&b.data, &b.data.collider);

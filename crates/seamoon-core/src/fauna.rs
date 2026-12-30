@@ -613,7 +613,7 @@ impl Fauna {
         let mut want = cells_around(up, SMALL, if agl < 150.0 { SMALL_REACH } else { 0.0 });
         want.extend(cells_around(up, LARGE, BIG_REACH * scale));
         self.cells.retain(|k, _| want.contains(k));
-        if let Some(k) = want.iter().find(|k| !self.cells.contains_key(k)) {
+        if let Some(k) = want.iter().find(|k| !self.cells.contains_key(k)).filter(|k| crate::settlement::known_around(k.middle())) {
             let slots = if k.level == LARGE { 8 } else if terrain_height_of(k) < -1.0 { 4 } else { 3 };
             self.cells.insert(*k, (0..slots).filter_map(|s| Band::new(*k, s, land)).collect());
         }

@@ -134,7 +134,7 @@ impl std::str::FromStr for RuinId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Ruin {
     pub id: RuinId,
     pub relic: Relic,
@@ -162,6 +162,17 @@ pub fn cell_at(moon: bool, d: DVec3) -> RuinId {
 
 thread_local! {
     static KNOWN: RefCell<HashMap<RuinId, Option<Rc<Ruin>>>> = RefCell::new(HashMap::default());
+    static WISHES: RefCell<Vec<RuinId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Cells [`find`] would have looked at since the last call, were it not left to others, see `settlement::leave_to_others`.
+pub fn wishes() -> Vec<RuinId> {
+    WISHES.take()
+}
+
+/// What another thread has found in a cell.
+pub fn adopt(id: RuinId, r: Option<Ruin>) {
+    KNOWN.with_borrow_mut(|k| k.insert(id, r.map(Rc::new)));
 }
 
 fn known(id: RuinId) -> Option<Option<Rc<Ruin>>> {
@@ -277,6 +288,10 @@ pub fn may_look() -> bool {
 pub fn find(id: RuinId, mut effort: u32) -> Option<Option<Rc<Ruin>>> {
     if let Some(r) = known(id) {
         return Some(r);
+    }
+    if crate::settlement::others() {
+        WISHES.with_borrow_mut(|w| if w.len() < 8 && !w.contains(&id) { w.push(id) });
+        return None;
     }
     if !may_look() {
         return None;

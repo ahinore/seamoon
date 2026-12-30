@@ -258,6 +258,99 @@ thread_local! {
     static FOUND: RefCell<HashMap<TileId, Option<CityHubInfo>>> = RefCell::new(HashMap::default());
 }
 
+thread_local! {
+    /// Does somebody else work out what is not known here, see `leave_to_others`?
+    static OTHERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROUGH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WISHES: RefCell<Vec<TileKey>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tiles are surveyed in squares of so many a side: those of this level.
+pub const BLOCK_LEVEL: u8 = 9;
+
+/// From now on the functions that work with a budget only tell what is known, and wish for the rest: another thread is
+/// to [`survey_block`] it, and what it finds goes to [`adopt`].
+pub fn leave_to_others(on: bool) {
+    OTHERS.set(on);
+    WISHES.take();
+}
+
+pub fn others() -> bool {
+    OTHERS.get()
+}
+
+fn wish(k: TileKey) {
+    WISHES.with_borrow_mut(|w| if w.len() < 32 && !w.contains(&k) { w.push(k) });
+}
+
+fn block_of(id: TileId) -> TileKey {
+    TileKey { face: id.0, level: BLOCK_LEVEL, ix: id.1 as u32 >> (11 - BLOCK_LEVEL), iy: id.2 as u32 >> (11 - BLOCK_LEVEL) }
+}
+
+/// What has been wished for since the last call, the most urgent first. Whoever still needs it wishes again.
+pub fn wishes() -> Vec<TileKey> {
+    WISHES.take()
+}
+
+/// The tiles of a wish: a square, or one of level 11 and those around it.
+fn tiles_of(k: TileKey) -> impl Iterator<Item = TileId> {
+    let (first, side) = if k.level == 11 { ((k.ix as i32 - 1, k.iy as i32 - 1), 3) } else { let n = 1i32 << (11 - k.level); ((k.ix as i32 * n, k.iy as i32 * n), n) };
+    (0..side * side).map(move |i| (k.face, first.0 + i % side, first.1 + i / side)).filter(|id| in_grid(11, *id))
+}
+
+pub type Survey = (TileId, Option<CityHubInfo>);
+
+/// All settlements of a wish.
+pub fn survey_block(k: TileKey) -> Vec<Survey> {
+    tiles_of(k).map(|id| (id, settlement(id))).collect()
+}
+
+pub fn adopt(found: Vec<Survey>) {
+    FOUND.with_borrow_mut(|m| {
+        if m.len() > 16384 {
+            m.clear();
+        }
+        m.extend(found);
+    });
+}
+
+/// Have the land around `d` surveyed, up to `rings` tiles away, the nearest first. Is it done?
+pub fn have_surveyed(d: DVec3, rings: i32) -> bool {
+    let k = sphere_dir_to_tile_key(d, 11);
+    let mut done = true;
+    for r in 0..=rings {
+        for id in (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y))).filter(|o| o.0.abs().max(o.1.abs()) == r).map(|(x, y)| (k.face, k.ix as i32 + x, k.iy as i32 + y)) {
+            if !explored(id) {
+                done = false;
+                wish(block_of(id));
+            }
+        }
+    }
+    done
+}
+
+/// May the land around `d` be asked about without much ado?
+pub fn known_around(d: DVec3) -> bool {
+    !others() || have_surveyed(d, 1)
+}
+
+/// The heights asked for in `f` need not be right next to a town nobody knows of yet, if that is being found out.
+pub fn roughly<T>(f: impl FnOnce() -> T) -> T {
+    let was = ROUGH.replace(true);
+    let out = f();
+    ROUGH.set(was);
+    out
+}
+
+/// Is it better to do without the settlement of this tile for now?
+pub(crate) fn can_wait(id: TileId) -> bool {
+    if !(ROUGH.get() && OTHERS.get()) || explored(id) {
+        return false;
+    }
+    wish(block_of(id));
+    true
+}
+
 /// Has [`settlement`] been asked for this tile already? To work it out takes long.
 pub(crate) fn explored(id: TileId) -> bool {
     !in_grid(11, id) || FOUND.with_borrow(|m| m.contains_key(&id))
@@ -599,6 +692,13 @@ fn settlement_budgeted(id: TileId, budget: &mut u32) -> Option<Option<CityHubInf
     if let Some(hit) = KNOWN.with(|c| c.borrow().get(&id).copied()) {
         return Some(hit);
     }
+    if OTHERS.get() {
+        if !explored(id) {
+            wish(block_of(id));
+            return None;
+        }
+        return Some(settlement(id));
+    }
     if *budget == 0 || LOOKS.get() == 0 {
         return None;
     }
@@ -634,6 +734,10 @@ pub fn surveyed(d: DVec3, rings: i32, budget: &mut u32) -> bool {
     for y in -rings..=rings {
         for x in -rings..=rings {
             let id = (k.face, k.ix as i32 + x, k.iy as i32 + y);
+            if OTHERS.get() {
+                done &= settlement_budgeted(id, budget).is_some();
+                continue;
+            }
             new += u32::from(!KNOWN.with(|c| c.borrow().contains_key(&id)));
             done &= new <= 4 && settlement_budgeted(id, budget).is_some();
             // The rest can only be looked at next time
@@ -674,6 +778,12 @@ fn regional_centre(level: u8, id: TileId, budget: &mut u32) -> Option<CityHubInf
             s?
         }
     };
+    if OTHERS.get() && (0..9).any(|i| !explored((spot.0, spot.1 + i % 3 - 1, spot.2 + i / 3 - 1))) {
+        // Only these nine: such places lie far apart
+        let near = in_grid(11, spot).then_some(TileKey { face: spot.0, level: 11, ix: spot.1 as u32, iy: spot.2 as u32 });
+        near.into_iter().for_each(wish);
+        return None;
+    }
     (0..9)
         .filter_map(|i| settlement_budgeted((spot.0, spot.1 + i % 3 - 1, spot.2 + i / 3 - 1), budget).flatten())
         .max_by_key(|h| (h.tier, h.population))
@@ -790,8 +900,9 @@ impl Atlas {
     /// Look at a few more regions. False once the whole globe is known.
     pub fn explore(&mut self, mut budget: u32) -> bool {
         while self.done < self.regions.len() {
+            let before = WISHES.with_borrow(Vec::len);
             let found = regional_centre(ATLAS_LEVEL, self.regions[self.done], &mut budget);
-            if budget == 0 {
+            if budget == 0 || WISHES.with_borrow(Vec::len) > before || OTHERS.get() && before >= 32 {
                 // Perhaps cut short: look at this one again
                 return true;
             }
@@ -886,6 +997,37 @@ pub(crate) fn city_cell_near(lat: f64, lon: f64) -> TileKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What another thread has surveyed is the same as what this one would find, and nothing is worked out meanwhile.
+    #[test]
+    fn surveys_can_be_left_to_others() {
+        let d = city_near(51.8, -128.36).dir;
+        let there = std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let k = block_of({ let k = sphere_dir_to_tile_key(d, 11); (k.face, k.ix as i32, k.iy as i32) });
+            let s = survey_block(k);
+            println!("SURVEY {} tiles in {:.0} ms", s.len(), t.elapsed().as_secs_f64() * 1e3);
+            s
+        });
+        let found = there.join().unwrap();
+        let (n, towns) = (found.len(), found.iter().filter(|f| f.1.is_some()).count());
+        assert!(n == 16 && towns > 0);
+        std::thread::spawn(move || {
+            leave_to_others(true);
+            assert!(known_settlements(d, 0, 9).is_empty() && !surveyed(d, 1, &mut 9) && !explored(found[0].0));
+            let w = wishes();
+            assert!(!w.is_empty() && wishes().is_empty());
+            let rough = roughly(|| crate::terrain::terrain_height(d.x, d.y, d.z, 0.0));
+            assert!(rough.is_finite() && !explored(found[0].0), "a rough height must not survey anything");
+            for k in w {
+                adopt(survey_block(k));
+            }
+            assert!(surveyed(d, 1, &mut 9) && known_settlements(d, 0, 9).len() == 1);
+            for (id, h) in found {
+                assert_eq!(settlement(id).map(|h| h.name()), h.map(|h| h.name()));
+            }
+        }).join().unwrap();
+    }
 
     #[test]
     fn the_atlas_covers_the_globe() {

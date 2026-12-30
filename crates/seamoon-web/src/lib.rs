@@ -80,6 +80,8 @@ pub struct SeamoonEngine {
     ears: sound::Ears,
     /// Ruins known so far, and those the player has been to.
     finds: Finds,
+    /// Frames left to find a ruin the player wants to fly to.
+    ruin_wanted: u16,
 }
 
 /// Up here nobody needs to know yet what is on the ground.
@@ -93,6 +95,7 @@ const TRAIN_REACH_M: f64 = 3.5;
 pub fn plain_towns() {
     town_shaders::keep_old();
     seamoon_core::roofs::keep_stepped();
+    seamoon_core::room_shapes::set_plain(true);
 }
 
 #[wasm_bindgen]
@@ -166,6 +169,7 @@ impl SeamoonEngine {
             atlas: None,
             ears: sound::Ears::default(),
             finds: Finds::default(),
+            ruin_wanted: 0,
         })
     }
 
@@ -247,6 +251,7 @@ impl SeamoonEngine {
 
     /// Go over to another mode: get in or out of a vehicle, call one, change its shape, or let go of everything.
     pub fn go(&mut self, mode: u8) {
+        self.ruin_wanted = 0;
         use FlightMode::*;
         let Some(want) = [Free, Walk, Buggy, Cruise, Ship, Sub, Space].into_iter().find(|m| *m as u8 == mode) else { return };
         self.near_player(|sim, r| {
@@ -488,9 +493,15 @@ impl SeamoonEngine {
         true
     }
 
-    /// To the nearest one not found yet.
+    /// To the nearest one not found yet, as soon as one is known.
     pub fn fly_to_next_ruin(&mut self) -> bool {
+        self.ruin_wanted = 900;
+        self.seek_ruin()
+    }
+
+    fn seek_ruin(&mut self) -> bool {
         let Some(id) = self.finds.nearest_new(&self.sim, &self.renderer.structures.found) else { return false };
+        self.ruin_wanted = 0;
         self.sim.travel(Goal::Ruin(id));
         true
     }
@@ -693,6 +704,11 @@ impl SeamoonEngine {
             static FRAMES: AtomicU32 = AtomicU32::new(0);
             let n = FRAMES.fetch_add(1, Relaxed);
             seamoon_core::ruins::allow_steps(if !self.renderer.mobile { 6 } else { u32::from(n % 5 == 0) });
+        }
+
+        if self.ruin_wanted > 0 {
+            self.ruin_wanted -= 1;
+            self.seek_ruin();
         }
 
         let t_sim = js_sys::Date::now();

@@ -88,7 +88,7 @@ impl Nature {
         let stale = self.site.as_ref().map_or(true, |s| s.0.dist(d) * R_EARTH > 25.0);
         let first = self.site.is_none();
         if stale {
-            let s = site_at(d);
+            let s = seamoon_core::settlement::roughly(|| site_at(d));
             let b = s.biome();
             self.site = Some((d, s, b));
             // Seen from afar, too
