@@ -50,10 +50,13 @@ fn melt(mesh: Mesh, cell: f32) -> Mesh {
 }
 
 /// `mesh` without what cannot be seen when it is `side` pixels large. The parts of each make of car (`carPart` in the shaders) are looked at apart.
-pub fn from_afar(mesh: &Mesh, side: usize) -> Mesh {
+/// With `makes` false there are none, as with ships.
+pub fn from_afar(mesh: &Mesh, side: usize, makes: bool) -> Mesh {
     let (v, idx) = mesh;
     let at = |i: u16| [v[i as usize * STRIDE], v[i as usize * STRIDE + 1], v[i as usize * STRIDE + 2]];
+    let with_makes = makes;
     let make = |i: u16| {
+        if !with_makes { return 0; }
         let flag = v[i as usize * STRIDE + 9];
         let f = flag - (flag + 0.5).floor();
         if !(-1.5..=2.5).contains(&flag) { 0 } else if (f - 0.2).abs() < 0.03 { 1 } else if (f - 0.4).abs() < 0.03 { 2 } else if (f - 0.1).abs() < 0.03 { 3 } else if (f + 0.1).abs() < 0.03 { 4 }
@@ -156,13 +159,17 @@ mod tests {
 
     #[test]
     fn vehicles_get_lighter_from_afar() {
-        for (k, m, side) in build_all_actor_meshes(false).iter().take(5).enumerate().flat_map(|(k, m)| [(k, m, 100), (k, m, 40), (k, m, 20)]) {
-            let t = std::time::Instant::now();
-            let far = super::from_afar(m, side);
-            println!("FAR {k}: {} -> {} in {:?}", m.1.len() / 3, far.1.len() / 3, t.elapsed());
+        let all = build_all_actor_meshes(false);
+        // The road and railway ones, a spacecraft, a liner; each step from the one before,
+        // but for the goods cars, which would lose their thin upper parts
+        for (k, m, side, far) in [0, 1, 2, 3, 4, 16, 17].into_iter().flat_map(|k| {
+            let mut last = all[k].clone();
+            [100, 40, 20].map(|side| { last = super::from_afar(if k == 4 { &all[k] } else { &last }, side, k < 5); (k, &all[k], side, last.clone()) })
+        }) {
+            println!("FAR {k}: {} -> {}", m.1.len() / 3, far.1.len() / 3);
             assert!(far.1.len() <= m.1.len() && far.1.len() > 60);
-            // The thin arms of the pantograph may go
-            let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).filter(|c| (c[9] + 0.2).abs() > 0.01).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
+            // The thin arms of the pantograph may go, and the probes at the nose of the spacecraft, as thick as a finger
+            let reach = |m: &super::Mesh| (0..3).map(|a| m.0.chunks(super::STRIDE).filter(|c| (c[9] + 0.2).abs() > 0.01 && !(k == 16 && c[2] > 7.45)).map(|c| c[a].abs()).fold(0.0, f32::max)).collect::<Vec<_>>();
             assert!(reach(m).iter().zip(reach(&far)).all(|(a, b)| (a - b).abs() < 0.03 + reach(m).into_iter().fold(0.0, f32::max) / side as f32), "vehicle {k} changed its size: {:?} {:?}", reach(m), reach(&far));
         }
     }
@@ -171,7 +178,7 @@ mod tests {
     fn all_goods_cars_are_there_from_afar() {
         let mesh = crate::goods::cars();
         for side in [100, 40, 20] {
-            let far = super::from_afar(&mesh, side);
+            let far = super::from_afar(&mesh, side, true);
             for mark in [0.22f32, 0.42, 0.32, -0.42, 0.12] {
                 let n = far.0.chunks(super::STRIDE).filter(|v| { let f = v[9]; (f - (f + 0.5).floor() - mark).abs() < 0.015 }).count();
                 assert!(n > 20, "only {n} corners left of {mark} at {side}");

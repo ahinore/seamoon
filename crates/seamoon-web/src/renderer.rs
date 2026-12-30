@@ -210,7 +210,7 @@ pub struct WebGlRenderer {
 
     sky_prog: WebGlProgram,
     /// For the ground close by and far away.
-    earth: [EarthLook; 2],
+    earth: [EarthLook; 3],
     pub sea: SeaPass,
     moon_prog: WebGlProgram,
     bldg_prog: WebGlProgram,
@@ -435,7 +435,7 @@ impl WebGlRenderer {
 
         let e_vs = earth_vs();
         let sky_prog = link_program(&gl, FULLSCREEN_TRI_VS, &sky_stars_fs(), "sky_stars")?;
-        let earth_progs = [link_program(&gl, &e_vs, &earth_fs(false), "earth")?, link_program(&gl, &e_vs, &earth_fs(true), "earth_far")?];
+        let earth_progs = [link_program(&gl, &e_vs, &earth_fs(0), "earth")?, link_program(&gl, &e_vs, &earth_fs(1), "earth_far")?, link_program(&gl, &e_vs, &earth_fs(2), "earth_space")?];
         let sea = SeaPass::new(&gl, (caps.rgba16f_renderable).then_some(if mobile { 128 } else { 256 }))?;
         let moon_prog = link_program(&gl, &e_vs, &moon_fs(), "moon")?;
         let bldg_fs_src = building_fs();
@@ -482,16 +482,16 @@ impl WebGlRenderer {
         let present_prog = link_program(&gl, FULLSCREEN_TRI_VS, &present_sharpen_fs(), "present_rcas")?;
 
         for p in [
-            &sky_prog, &earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog,
+            &sky_prog, &earth_progs[0], &earth_progs[1], &earth_progs[2], &moon_prog, &bldg_prog,
             &hero_bldg_prog, &hero_glass_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog, &cloud_prog,
             &composite_prog, &taa_prog, &ap_prog,
         ] {
             bind_ubo_block(&gl, p, "FrameUBO", 0);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &earth_progs[2], &moon_prog, &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, nature.program(), falls.program(), falls.drops_program(), &structure_prog, &actor_prog, &people_prog, &dust_prog, &grass_prog] {
             bind_ubo_block(&gl, p, "ShadowUBO", 1);
         }
-        for p in [&earth_progs[0], &earth_progs[1], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, &actor_prog, &people_prog] {
+        for p in [&earth_progs[0], &earth_progs[1], &earth_progs[2], &bldg_prog, &hero_bldg_prog, &road_prog, &prop_prog, &item_prog, &wild_prog, &creature_prog, &critter_prog, &actor_prog, &people_prog] {
             bind_ubo_block(&gl, p, "CityLightUBO", 2);
         }
 
@@ -1522,8 +1522,10 @@ impl WebGlRenderer {
             1.0
         };
         let mut earth_drawn = 0usize;
-        // Beyond this no pixel is finer than 0.42 m, and what only `earth_fs(false)` draws has faded out
+        // Beyond this no pixel is finer than 0.42 m, and what only `earth_fs(0)` draws has faded out
         let far_ground = 0.44 * h as f64 / (2.0 * (fov_y * 0.5).tan());
+        // The same for all that `earth_fs(2)` leaves out: noise up to 64 m, the water nearby, plans of towns
+        let far_space = if earth_alt_km > 61.0 { 95_100.0 } else { f64::MAX };
         let river_patch = self.river.patch(sim);
         let tread = self.tread.update(gl, sim)?;
         for (far, look) in self.earth.iter().enumerate() {
@@ -1537,7 +1539,8 @@ impl WebGlRenderer {
                     if !tile.drawable { continue; }
                     let rel = tile.center.sub(sim.origin).scale(earth_scale);
                     if !view.sees(rel, tile.radius * earth_scale) || deep && rel.dist(cam_rel) > tile.radius * earth_scale + 900.0 { continue; }
-                    if (rel.dist(cam_rel) - tile.radius * earth_scale > far_ground) != (far == 1) { continue; }
+                    let near = rel.dist(cam_rel) - tile.radius * earth_scale;
+                    if (near > far_ground) as usize + (near > far_ground.max(far_space)) as usize != far { continue; }
                     gl.uniform3f(look.center.as_ref(), rel.x as f32, rel.y as f32, rel.z as f32);
                     let fine = |v: f64| v.rem_euclid(16.0) as f32;
                     gl.uniform3f(look.fine.as_ref(), fine(tile.center.x), fine(tile.center.y), fine(tile.center.z));

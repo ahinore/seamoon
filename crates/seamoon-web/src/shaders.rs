@@ -1021,8 +1021,9 @@ float pressed(vec3 p, int map, float px) {
 
 /// `far`: for tiles so far away that neither stones nor grains of sand nor the bed of a brook can be made out. Without them the
 /// ground takes a third less time: with all of it together the card runs out of registers.
-pub fn earth_fs(far: bool) -> String {
-    let far = if far { "#define FAR_GROUND\n" } else { "" };
+/// `far`: 0 for the ground nearby, 1 for tiles where nothing small is seen, 2 for those looked at from space, a hundred km off.
+pub fn earth_fs(far: usize) -> String {
+    let far = ["", "#define FAR_GROUND\n", "#define FAR_GROUND\n#define FROM_SPACE\n"][far];
     format!(
         "#version 300 es\n{far}precision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          uniform sampler2D uTransmittanceLut;\n\
@@ -1361,7 +1362,12 @@ void main() {
   float riverW  = vFeature.x * featDistW;
   // Close by, the water stands where it has been worked out to stand
   vec2 patchUv;
-  float patchW = (camAltKm < 7.0 && elev > -1.0) ? patchShare(vWorld, patchUv) : 0.0;
+#ifdef FROM_SPACE
+  const float patchW0 = 0.0;
+#else
+  float patchW0 = (camAltKm < 7.0 && elev > -1.0) ? patchShare(vWorld, patchUv) : 0.0;
+#endif
+  float patchW = patchW0;
   float seaSide = 0.0;
   vec4 nearWater = vec4(0.0), current = vFlow;
   if (patchW > 0.0) {
@@ -1380,7 +1386,11 @@ void main() {
   vec3 lava = vec3(0.0);
 
   float planW = 0.0;
+#ifdef FROM_SPACE
+  const vec4 plan = vec4(0.0);
+#else
   vec4 plan = (dist > 450.0 && camAltKm < 60.0 && elev > 0.0) ? townPlan(vWorld, planW) : vec4(0.0);
+#endif
   float farW = smoothstep(500.0, 1400.0, dist);
 
   // Precision-safe 4096m-periodic Earth surface coordinates + anisotropic max-axis grazing anti-aliasing!
@@ -1392,6 +1402,10 @@ void main() {
   float pxM   = max(mix(mix(pxMin * 1.30, pxMax * 0.68, 0.50), pxMax * 1.10, grazeEarth), 1e-4);
 
   // 6 exact-integer 4096m-periodic octaves: 64m -> 16m -> 4m -> 1.0m -> 0.25m -> 0.0625m (6.25 cm!)
+#ifdef FROM_SPACE
+  const float w64 = 0.0, w16 = 0.0, w4 = 0.0, w1 = 0.0, w025 = 0.0, w006 = 0.0;
+  const vec4 n64 = vec4(0.5, 0.0, 0.0, 0.0), n16 = n64, n4 = n64, n1 = n64;
+#else
   float w64  = (1.0 - smoothstep(14000.0, 95000.0, dist)) * smoothstep(42.0, 12.0, pxM);
   float w16  = (1.0 - smoothstep(3200.0, 24000.0, dist))  * smoothstep(12.0,  3.0, pxM);
   float w4   = (1.0 - smoothstep(550.0, 4200.0, dist))    * smoothstep(3.2,   0.7, pxM);
@@ -1403,6 +1417,7 @@ void main() {
   vec4 n16  = (w16  > 0.002) ? pNoise3Grad(detailP * (1.0 / 16.0),   256.0)   : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n4   = (w4   > 0.002) ? askew(ASKEW_A, detailP * (1.0 / 16.0), 256.0)  : vec4(0.5, 0.0, 0.0, 0.0);
   vec4 n1   = (w1   > 0.002) ? askew(ASKEW_B, detailP * (1.0 / 4.0),  1024.0)  : vec4(0.5, 0.0, 0.0, 0.0);
+#endif
 #ifdef FAR_GROUND
   const vec4 n025 = vec4(0.5, 0.0, 0.0, 0.0), n006 = n025;
   const float g002 = 0.0;
