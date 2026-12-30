@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2622 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2628 KB to load)
 
 ✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (what a PC gets without any parameters; leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
@@ -42,7 +42,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2622 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2669 KB` gzipped / ~`8144 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2628 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2675 KB` gzipped / ~`8162 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -100,7 +100,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 ### Runtime Download Size
 
-Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2622 KB`** (the WebGPU version, the default on a PC, loads two more files):
+Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2628 KB`** (the WebGPU version, the default on a PC, loads two more files):
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
@@ -109,8 +109,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `assets/worker-*.js` (background world building) | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
 | `assets/gl-*.js` + `splat-*.js` (loaded by the WebGPU version only) | `49.17 KB` | `136.85 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2564.41 KB` | `7840.83 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~2669 KB` (`2.61 MB`)** | **`~8144 KB` (`7.95 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2570.26 KB` | `7858.31 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~2675 KB` (`2.61 MB`)** | **`~8162 KB` (`7.97 MB`)** |
 
 ---
 

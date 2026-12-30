@@ -190,6 +190,14 @@ fn lamps_round(at: f64) -> i32 {
     (TAU * (at + 23.4) / 38.0).floor() as i32
 }
 
+/// Lamps on the square around the hub. Mirrored in `structure_fs`.
+const PLAZA_LAMPS: i32 = 24;
+const PLAZA_LAMP_R: f64 = 190.0;
+
+fn drop_solid(g: &mut StructureGeo, x: f64, z: f64, rim: f64, a: f64, y: f64, h: f64) {
+    g.add_solid(x, z, rim, rim, -a, y - 1.0, y + h);
+}
+
 /// Level of the ground outside the domes.
 fn plain_y(x: f64, z: f64) -> f64 {
     drop(x, z) + 0.4
@@ -541,6 +549,45 @@ impl Structure {
                 }
             }
         }
+        // On the square around the hub: lamps, trees under glass with benches, what the first ones landed in.
+        // The shader knows where the lamps stand
+        if !plain() {
+            let free = |x: f64, z: f64, m: f64| !(z > 0.0 && x.abs() < 62.0 + m);
+            for i in 0..PLAZA_LAMPS {
+                let a = (i as f64 + 0.5) * TAU / PLAZA_LAMPS as f64;
+                let (x, z) = (PLAZA_LAMP_R * a.sin(), PLAZA_LAMP_R * a.cos());
+                if !free(x, z, 0.0) || g.venue.passes(x, z, 0.6) { continue }
+                let y = plain_y(x, z);
+                let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), if i % 2 == 0 { -a } else { TAU * 0.5 - a });
+                crate::moon_shapes::street_lamp(&mut b, self.neon);
+                g.add_solid(x, z, 0.2, 0.2, 0.0, y, y + 7.0);
+            }
+            let first = TAU * 0.5 + 0.13;
+            let (lx, lz) = (170.0 * first.sin(), 170.0 * first.cos());
+            for (rho, n) in if hub == 2 { vec![(214.0, 24)] } else { vec![(146.0, 14), (214.0, 24)] } {
+                for i in 0..n {
+                    let q = |k: i32| r.at(8200 + rho as i32, i * 8 + k);
+                    let a = i as f64 * TAU / n as f64 + 0.05;
+                    let (x, z) = (rho * a.sin(), rho * a.cos());
+                    if q(0) < 0.16 || !free(x, z, 4.0) || (x - lx).hypot(z - lz) < 19.0 || g.venue.passes(x, z, 6.0) { continue }
+                    let y = plain_y(x, z);
+                    let mut b = self.at(g, &mut lights, DVec3::new(x, y, z), -a);
+                    let h = 4.5 + 3.5 * q(1);
+                    crate::moon_shapes::glass_tree(&mut b, h, q(2) < 0.3, self.neon);
+                    let rim = 2.3 + 0.19 * h;
+                    for s in if q(3) < 0.25 { vec![-1.0, 1.0] } else if q(3) < 0.62 { vec![1.0] } else { vec![-1.0] } {
+                        crate::works::turned(&mut b, [s * (rim + 0.9), 0.0, 0.0], s * TAU * 0.25, 0.0, |b| crate::habitat_shapes::bench(b, 0.0, 1.25, 0.0, 1.0, [0.40, 0.41, 0.43], [0.16, 0.17, 0.19]));
+                    }
+                    drop_solid(g, x, z, rim, a, y, h + 2.0);
+                }
+            }
+            if hub != 2 && !g.venue.passes(lx, lz, 11.0) {
+                let y = plain_y(lx, lz);
+                let mut b = self.at(g, &mut lights, DVec3::new(lx, y, lz), -first);
+                crate::moon_shapes::old_lander(&mut b, self.neon);
+                g.add_solid(lx, lz, 8.6, 8.6, -first, y - 1.0, y + 7.0);
+            }
+        }
         // Lamps along the inner ring roads, rovers left at their sides. The shader knows where the lamps stand
         if !plain() {
             for k in 0..bands.min(6) {
@@ -559,7 +606,7 @@ impl Structure {
                         crate::moon_shapes::street_lamp(&mut b, self.neon);
                         g.add_solid(x, z, 0.2, 0.2, 0.0, plain_y(x, z), plain_y(x, z) + 7.0);
                     }
-                    if k < 3 && r.at(8000 + k, i) < 0.34 {
+                    if k < 3 && r.at(8000 + k, i) < 0.24 {
                         let a = a + 9.0 / rho;
                         let rho = at + CITY_ROAD - 5.6;
                         let (x, z) = (rho * a.sin(), rho * a.cos());

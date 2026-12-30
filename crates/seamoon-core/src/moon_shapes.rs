@@ -691,6 +691,108 @@ pub(crate) fn lift_column(b: &mut LmBuilder, y0: f64, top: f64, r: f64, decks: &
     }
 }
 
+/// Tree in the open, where there is no air: a bell of glass over its tub, with the machine that keeps it alive.
+pub(crate) fn glass_tree(b: &mut LmBuilder, h: f64, fir: bool, neon: Rgb) {
+    let r = 1.7 + 0.19 * h;
+    lathe(b, (0.0, 0.0), &[(0.0, r + 0.5), (0.42, r + 0.5), (0.5, r + 0.42), (0.5, r + 0.1), (0.9, r + 0.05), (0.98, r - 0.05), (0.98, 0.02)], 32, NONE, [0.36, 0.36, 0.37], mat::PAINT);
+    lathe(b, (0.0, 0.0), &[(0.985, r - 0.25), (1.10, 0.02)], 24, NONE, [0.10, 0.075, 0.05], mat::PAINT);
+    lathe(b, (0.0, 0.0), &[(0.60, r + 0.09), (0.66, r + 0.09)], 32, NONE, neon, mat::GLOW);
+    for i in 0..9 {
+        let (s, c) = (i as f64 * 2.4).sin_cos();
+        let q = (r - 0.55) * (0.45 + 0.55 * ((i * 5 % 9) as f64 / 9.0));
+        lathe(b, (q * c, q * s), &[(1.02, 0.10), (1.18, 0.30), (1.34, 0.22), (1.42, 0.03)], 7, NONE, [0.10, 0.26 + 0.02 * (i % 4) as f32, 0.08], mat::PAINT);
+    }
+    crate::habitat_shapes::tree(b, 0.0, 1.0, 0.0, h, (r - 0.4).min(1.0 + 0.2 * h), fir, true, [0.09, 0.32, 0.11], mat::PAINT);
+    let top = 1.0 + h + 1.0;
+    let bell = |t: f64| { let a = t * PI * 0.5; (1.0 + (top - 1.0) * a.sin(), ((r - 0.02) * a.cos().powf(0.62)).max(0.04)) };
+    let line: Vec<_> = (0..=10).map(|i| bell(i as f64 / 10.0)).collect();
+    lathe(b, (0.0, 0.0), &line, 20, NONE, [0.72, 0.88, 0.95], mat::GLASS_PLAIN);
+    let bars: Vec<_> = line.iter().step_by(2).collect();
+    for i in 0..5 {
+        let (s, c) = (i as f64 / 5.0 * TAU).sin_cos();
+        for w in bars.windows(2) { b.add_strut([w[0].1 * c, w[0].0, w[0].1 * s], [w[1].1 * c, w[1].0, w[1].1 * s], 0.035, STEEL, mat::PAINT); }
+    }
+    lathe(b, (0.0, 0.0), &[(top - 0.10, 0.36), (top + 0.05, 0.34), (top + 0.16, 0.12), (top + 0.5, 0.02)], 12, NONE, STEEL, mat::PAINT);
+    // The machine
+    turned(b, [0.0; 3], 0.6, 0.0, |b| {
+        soft(b, (-0.55, 0.55), (0.0, 1.15), (r + 0.35, r + 0.95), 0.06, [0.62, 0.62, 0.60], mat::PAINT);
+        for k in 0..4 { b.add_box(-0.42, 0.42, 0.25 + 0.14 * k as f64, 0.31 + 0.14 * k as f64, r + 0.95, r + 0.97, [0.08, 0.08, 0.09], mat::PAINT); }
+        b.add_box(0.22, 0.42, 0.90, 1.0, r + 0.95, r + 0.97, neon, mat::GLOW);
+        tube(b, [0.3, 1.1, r + 0.6], [0.3, 1.3, r - 0.1], 0.07, 8, STEEL, mat::PAINT);
+    });
+}
+
+/// What the first ones came with, kept on a round stage behind a rope.
+pub(crate) fn old_lander(b: &mut LmBuilder, neon: Rgb) {
+    let stone = [0.33, 0.33, 0.34];
+    lathe(b, (0.0, 0.0), &[(0.0, 10.4), (0.16, 10.4), (0.16, 9.7), (0.32, 9.7), (0.32, 9.0), (0.48, 9.0), (0.48, 0.02)], 48, NONE, stone, mat::PAINT_LIT);
+    lathe(b, (0.0, 0.0), &[(0.06, 10.42), (0.11, 10.42)], 48, NONE, neon, mat::GLOW);
+    // The dust it stands in was left as it was
+    lathe(b, (0.0, 0.0), &[(0.485, 7.6), (0.60, 6.8), (0.62, 0.02)], 40, NONE, [0.24, 0.235, 0.23], mat::PAINT_LIT);
+    for i in 0..20 {
+        let p = |i: usize| { let (s, c) = (i as f64 / 20.0 * TAU).sin_cos(); [8.4 * c, 0.48, 8.4 * s] };
+        let (p, q) = (p(i), p(i + 1));
+        lathe(b, (p[0], p[2]), &[(0.48, 0.16), (0.52, 0.15), (0.54, 0.035), (1.42, 0.035), (1.48, 0.06), (1.54, 0.01)], 8, NONE, [0.60, 0.48, 0.22], mat::PAINT_LIT);
+        if i % 20 != 4 {
+            let at = |t: f64| [p[0] + (q[0] - p[0]) * t, 1.40 - 0.9 * t * (1.0 - t), p[2] + (q[2] - p[2]) * t];
+            for k in 0..5 { tube(b, at(k as f64 / 5.0), at((k + 1) as f64 / 5.0), 0.025, 5, [0.42, 0.06, 0.07], mat::PAINT_LIT); }
+        }
+    }
+    for i in 0..5 {
+        // Floodlights at its feet
+        turned(b, [0.0; 3], (i as f64 + 0.5) / 5.0 * TAU, 0.0, |b| {
+            tube(b, [0.0, 0.48, 7.5], [0.0, 0.78, 7.5], 0.05, 6, STEEL, mat::PAINT);
+            turned(b, [0.0, 0.9, 7.5], TAU * 0.5, 0.95, |b| {
+                lathe(b, (0.0, 0.0), &[(-0.22, 0.02), (-0.20, 0.12), (0.12, 0.22), (0.12, 0.19)], 12, NONE, [0.10, 0.10, 0.11], mat::PAINT);
+                lathe(b, (0.0, 0.0), &[(0.09, 0.19), (0.10, 0.02)], 12, NONE, LAMP, mat::GLOW);
+            });
+        });
+    }
+    let gold = [0.62, 0.44, 0.14];
+    // Lower half: eight-sided box in foil on four legs
+    b.add_frustum(0.0, 0.0, 2.1, 3.75, 2.25, 2.25, 8, gold, mat::FOIL_LIT, true);
+    b.add_frustum(0.0, 0.0, 2.02, 2.1, 2.05, 2.25, 8, [0.12, 0.12, 0.13], mat::PAINT_LIT, false);
+    lathe(b, (0.0, 0.0), &[(1.15, 0.78), (1.5, 0.62), (2.05, 0.28)], 20, NONE, [0.16, 0.15, 0.15], mat::PAINT_LIT);
+    for i in 0..4 {
+        turned(b, [0.0; 3], i as f64 * TAU / 4.0, 0.0, |b| {
+            let foot = [0.0, 0.70, 4.3];
+            tube(b, [0.0, 3.55, 2.1], foot, 0.10, 10, gold, mat::FOIL_LIT);
+            for s in [-1.0, 1.0] {
+                tube(b, [s * 0.85, 2.2, 1.95], [0.0, 1.55, 3.45], 0.055, 8, gold, mat::FOIL_LIT);
+                tube(b, [s * 0.85, 3.5, 1.95], [0.0, 2.1, 3.1], 0.045, 8, STEEL, mat::PAINT_LIT);
+            }
+            lathe(b, (0.0, 4.3), &[(0.60, 0.46), (0.64, 0.50), (0.74, 0.30), (0.80, 0.08)], 16, NONE, gold, mat::FOIL_LIT);
+            if i == 0 {
+                // Ladder
+                for s in [-0.2, 0.2] { tube(b, [s, 3.6, 2.28], [s, 1.25, 3.9], 0.022, 6, STEEL, mat::PAINT_LIT); }
+                for k in 0..9 { let t = k as f64 / 8.0; tube(b, [-0.2, 3.55 - 2.25 * t, 2.31 + 1.55 * t], [0.2, 3.55 - 2.25 * t, 2.31 + 1.55 * t], 0.016, 6, STEEL, mat::PAINT_LIT); }
+                b.add_box(-0.45, 0.45, 3.62, 3.68, 1.9, 2.75, STEEL, mat::PAINT_LIT);
+            }
+        });
+    }
+    // Upper half: the cabin, its two windows, the hatch, tanks on either side
+    let grey = [0.56, 0.56, 0.55];
+    turned(b, [0.0, 4.9, 0.0], 0.0, TAU / 4.0, |b| lathe(b, (0.0, 0.0), &[(-1.45, 0.02), (-1.45, 1.05), (-1.35, 1.18), (1.25, 1.18), (1.62, 0.85), (1.62, 0.02)], 24, NONE, grey, mat::PAINT_LIT));
+    soft(b, (-1.55, 1.55), (3.76, 5.3), (-1.5, 0.7), 0.28, [0.40, 0.40, 0.41], mat::PAINT_LIT);
+    for s in [-1.0, 1.0] {
+        lathe(b, (s * 1.75, -0.4), &[(3.85, 0.05), (4.0, 0.42), (4.4, 0.58), (4.8, 0.42), (4.95, 0.05)], 16, NONE, gold, mat::FOIL_LIT);
+        turned(b, [s * 0.52, 5.25, 1.52], 0.0, 0.0, |b| b.add_box(-0.26, 0.26, -0.20, 0.24, 0.0, 0.05, [0.03, 0.04, 0.06], mat::PAINT_LIT));
+        for z in [-1.4, 0.9] {
+            tube(b, [s * 1.3, 4.7, z], [s * 2.05, 4.85, z], 0.05, 6, STEEL, mat::PAINT_LIT);
+            for d in [[0.0, 0.28, 0.0], [0.0, -0.28, 0.0], [s * 0.28, 0.0, 0.0]] { tube(b, [s * 2.05, 4.85, z], [s * 2.05 + d[0], 4.85 + d[1], z], 0.075, 8, [0.16, 0.15, 0.15], mat::PAINT_LIT); }
+        }
+    }
+    b.add_box(-0.42, 0.42, 3.86, 4.68, 1.60, 1.68, [0.44, 0.44, 0.45], mat::PAINT_LIT);
+    turned(b, [0.55, 6.2, -0.3], 0.5, 0.9, |b| lathe(b, (0.0, 0.0), &[(0.0, 0.04), (0.12, 0.34), (0.26, 0.48)], 18, NONE, [0.72, 0.72, 0.70], mat::PAINT_LIT));
+    tube(b, [0.55, 5.7, -0.3], [0.55, 6.2, -0.3], 0.03, 6, STEEL, mat::PAINT_LIT);
+    tube(b, [-0.7, 5.9, -0.6], [-0.7, 7.6, -0.6], 0.012, 5, STEEL, mat::PAINT_LIT);
+    // A desk to read from
+    turned(b, [0.0; 3], 0.0, 0.0, |b| {
+        tube(b, [0.0, 0.48, 9.2], [0.0, 1.35, 9.2], 0.09, 8, STEEL, mat::PAINT_LIT);
+        turned(b, [0.0, 1.45, 9.2], 0.0, 0.55, |b| { soft(b, (-0.75, 0.75), (-0.04, 0.04), (-0.42, 0.42), 0.02, [0.20, 0.21, 0.23], mat::PAINT_LIT); b.add_box(-0.66, 0.66, 0.045, 0.05, -0.34, 0.34, [0.55, 0.52, 0.42], mat::GLOW); });
+    });
+}
+
 /// Tub with a tree in it.
 pub(crate) fn tub(b: &mut LmBuilder, h: f64, fir: bool) {
     lathe(b, (0.0, 0.0), &[(0.0, 1.25), (0.1, 1.3), (1.1, 1.6), (1.35, 1.72), (1.45, 1.72), (1.45, 1.5), (1.15, 1.45), (1.15, 0.02)], 20, NONE, [0.40, 0.40, 0.41], mat::PAINT);

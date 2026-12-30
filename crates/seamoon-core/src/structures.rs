@@ -43,7 +43,9 @@ pub(crate) mod mat {
     pub const ROCK: f32 = 10.0;
     /// The same two inside the cylinder stations, in the light of the line along their axis.
     pub const ROCK_LIT: f32 = 10.0625;
+    /// In a city: in the beam of floodlights.
     pub const PAINT_LIT: f32 = 11.0625;
+    pub const FOIL_LIT: f32 = 11.375;
     /// Loose soil, dug and tipped: no craters in it.
     pub const SPOIL: f32 = 10.3;
     /// Foliage: the shader cuts leaves, or needles, out of the sheets.

@@ -7366,6 +7366,7 @@ void main() {
   vec3 shine = vec3(uNeon.w * (0.5 - 0.5 * n.y) + 0.004) + uAir.rgb * (0.62 + 0.38 * n.y);
   // Floodlights of the port after dark
   if (lined) shine = vec3(0.86, 0.79, 0.66);
+  if (city && (abs(vMat - 11.0625) < 0.02 || abs(vMat - 11.375) < 0.02)) shine += vec3(0.62, 0.57, 0.48) * (0.62 - 0.30 * n.y + 0.25 * dot(normalize(vec3(n.x, 0.0, n.z) + 1e-4), vec3(0.6, 0.0, 0.8)));
   shine += uAir.w * night * vec3(0.30, 0.27, 0.22) * (0.70 + 0.30 * n.y) * smoothstep(210.0, 60.0, length(p.xz));
   vec3 glow = vec3(0.0);
   float gloss = 0.15;
@@ -7603,6 +7604,30 @@ void main() {
     }
     // Plaza around the hub
     float rings = (r < 240.0) ? gridLine(r / 24.0, 0.03) : 0.0;
+    if (r < 240.0) {
+      float at = (fract(a / 6.2831853 * 24.0) - 0.5) * 6.2831853 * r / 24.0, dn = abs(r - 190.0) - 1.6;
+      pool += vec3(1.0, 0.86, 0.64) * 2.2 * exp(-(at * at + dn * dn) / 90.0) * mix(0.35, 1.0, night) * ((p.z > 0.0 && abs(p.x) < 62.0) ? 0.0 : 1.0);
+      float close = near * smoothstep(60.0, 70.0, r);
+      if (close > 0.0) {
+        // Laid in courses around the middle; darker ones carry the strips of light
+        float d = abs(fract(r / 24.0 + 0.5) - 0.5) * 24.0, wide = d < 1.5 ? 0.75 : 1.5;
+        float course = floor(r / wide), many = floor(6.2831853 * (course + 0.5) * wide / (d < 1.5 ? 0.9 : 2.5));
+        float u = a / 6.2831853 * many + 0.5 * mod(course, 2.0);
+        vec2 e = vec2(0.5 - abs(fract(r / wide) - 0.5), 0.5 - abs(fract(u) - 0.5)) * vec2(wide, 6.2831853 * r / many);
+        float joint = smoothstep(0.018 + px * 0.6, 0.008, min(e.x, e.y)) * (1.0 - smoothstep(0.05, 0.4, px));
+        float id = h21(vec2(floor(u), course) + 3.0), grit = mix(0.5, soft2(p.xz / 0.030), 1.0 - smoothstep(0.01, 0.06, px));
+        float broad = soft2(p.xz / 9.0) * 0.6 + soft2(p.xz / 1.7) * 0.4;
+        vec3 laidC = (d < 1.5 ? vec3(0.085, 0.088, 0.098) : mix(vec3(0.185, 0.185, 0.190), vec3(0.245, 0.238, 0.225), id)) * (0.88 + 0.24 * h21(vec2(course, floor(u)))) * (0.78 + 0.44 * grit) * (0.80 + 0.36 * broad);
+        laidC *= 1.0 - 0.62 * joint;
+        // Dust that boots and wheels carry about, left where nobody walks
+        float dust = smoothstep(0.50, 0.82, soft2(p.xz / 5.3 + 11.0) * 0.55 + broad * 0.45 + joint * 0.10);
+        laidC = mix(laidC, vec3(0.27, 0.265, 0.255) * (0.8 + 0.4 * grit), dust * 0.55);
+        float groove = smoothstep(0.26 + px, 0.26, d);
+        laidC = mix(laidC, vec3(0.34, 0.35, 0.37), groove);
+        albedo = mix(albedo, laidC, close);
+        rings = mix(rings, smoothstep(0.11 + px, 0.11, d) * 1.3, close);
+      }
+    }
     glow += uNeon.rgb * rings * 0.8;
     // Everything here also stands in the light of thousands of windows
     vec3 c = albedo * (sun * 1.44 + shine + vec3(0.17, 0.165, 0.20) * mix(0.42, 1.0, night) * (1.0 - 0.6 * r / uStruct.y) + pool);
