@@ -889,6 +889,11 @@ impl WebGlRenderer {
         Ok(())
     }
 
+    /// How much more a phone leaves out at the fast setting, 0 to 2.
+    pub fn set_ease(&mut self, n: u8) {
+        self.scatter.set_ease(n);
+    }
+
     pub fn set_quality(&mut self, q: u8) {
         self.quality = q.min(2);
         match (self.mobile, self.quality) {
@@ -1216,7 +1221,7 @@ impl WebGlRenderer {
         update_f32_buffer_sub(gl, GL::UNIFORM_BUFFER, &self.city_light_ubo, &self.city_light_ubo_data);
 
         let view = ViewCull::new(cam_rel, right, cam_up, fwd, fov_y, aspect);
-        let item_scale = if self.mobile { 0.65 } else { 1.0 };
+        let item_scale = if self.mobile { if self.quality == 0 { [0.65, 0.55, 0.42][crate::gpu_scatter::ease()] } else { 0.65 } } else { 1.0 };
         self.scatter.gather_items(gl, cam_rel.to_f32(), item_scale, &view);
 
         let under_roof = walking.is_some_and(|p| self.towns.lives.indoors(p)) || sim.ride.is_some();
@@ -1232,6 +1237,7 @@ impl WebGlRenderer {
                 self.sea_gpu.tiles.get(k).is_some_and(|t| t.drawable && view.sees(t.center.sub(sim.origin), t.radius))
             });
             if let Some(waves) = self.sea.waves.as_mut().filter(|_| seen) {
+                waves.light = self.mobile && self.quality == 0;
                 waves.update(gl, sim, &self.empty_vao);
             }
         }
@@ -1409,7 +1415,7 @@ impl WebGlRenderer {
             (CellLayer::Landmarks, 10_500.0, 13_800.0),
             (CellLayer::Neon, 1500.0, 1900.0),
         ] {
-            let s = if self.mobile { 0.65 } else { 1.0 };
+            let s = item_scale;
             gl.uniform2f(self.u_prop_fade.as_ref(), near * s, far * s);
             draw_calls += self.scatter.draw_cells(gl, layer, self.u_prop_offset.as_ref(), if deep { 400.0 } else { far as f64 * s as f64 }, Some(&view));
         }

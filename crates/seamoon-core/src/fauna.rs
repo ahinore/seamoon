@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::biome::{realm, warmth, Biome, Realm, Site};
 use crate::creature::{facts, made, stride};
 use crate::critter;
-use crate::math::DVec3;
+use crate::math::{DVec3, Span};
 use crate::noise::hash3a;
 use crate::road_bed::FINE_M;
 use crate::settlement::hub_frame;
@@ -380,9 +380,9 @@ impl Band {
         for i in 0..self.members.len() {
             let m = &self.members[i];
             let (dx, dz) = (m.p[0] - me[0], m.p[1] - me[1]);
-            let away = dx.hypot(dz);
+            let away = dx.span(dz);
             // They go out of the way at a walk first and only run from what comes very near, each when it has had enough
-            let (threat, bold) = fear.map_or((f64::INFINITY, 1.0), |(f, daunt)| ((m.p[0] - f[0]).hypot(m.p[1] - f[1]) / if f[2] < m.h + 30.0 { 1.0 } else { 0.0 }, daunt));
+            let (threat, bold) = fear.map_or((f64::INFINITY, 1.0), |(f, daunt)| ((m.p[0] - f[0]).span(m.p[1] - f[1]) / if f[2] < m.h + 30.0 { 1.0 } else { 0.0 }, daunt));
             let shy = sp.shy * bold * (0.75 + 0.5 * m.rnd[3]);
             let (uneasy, scared) = (threat < shy, threat < shy * 0.45);
             let (mut goal, mut rest, mut speed) = (m.goal, m.rest - dt, m.speed);
@@ -392,7 +392,7 @@ impl Band {
                 let a = (m.p[1] - f[1]).atan2(m.p[0] - f[0]) + (m.rnd[0] - 0.5) * 1.1;
                 let far = if scared { 25.0 + 30.0 * m.rnd[1] } else { 9.0 + 9.0 * m.rnd[1] };
                 let g = [m.p[0] + a.cos() * far, m.p[1] + a.sin() * far];
-                let home = g[0].hypot(g[1]);
+                let home = g[0].span(g[1]);
                 let lim = self.range * 2.2 + 30.0;
                 goal = if home > lim { [g[0] * lim / home, g[1] * lim / home] } else { g };
                 speed = haste;
@@ -418,7 +418,7 @@ impl Band {
                 }
             }
             let (gx, gz) = (goal[0] - m.p[0], goal[1] - m.p[1]);
-            let left = gx.hypot(gz);
+            let left = gx.span(gz);
             if left < 0.4 + speed * 0.1 && speed > 0.0 {
                 speed = 0.0;
                 rest = 2.0 + 9.0 * dice();
@@ -435,7 +435,7 @@ impl Band {
                 let v = going * (1.0 - 0.75 * (turn.abs() / 2.0).min(1.0)) * dt;
                 let q = [p[0] + yaw.cos() * v, p[1] + yaw.sin() * v];
                 // Neighbours keep apart
-                let near = self.members.iter().enumerate().any(|(j, o)| j != i && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < size * 0.9 && (o.p[0] - q[0]).hypot(o.p[1] - q[1]) < (o.p[0] - p[0]).hypot(o.p[1] - p[1]));
+                let near = self.members.iter().enumerate().any(|(j, o)| j != i && (o.p[0] - q[0]).span(o.p[1] - q[1]) < size * 0.9 && (o.p[0] - q[0]).span(o.p[1] - q[1]) < (o.p[0] - p[0]).span(o.p[1] - p[1]));
                 if !near || scared {
                     p = q;
                     phase += match hip {
@@ -459,7 +459,7 @@ impl Band {
                     rest = 5.0;
                 } else {
                     if !h.is_nan() {
-                        let run = (p[0] - self.members[i].p[0]).hypot(p[1] - self.members[i].p[1]);
+                        let run = (p[0] - self.members[i].p[0]).span(p[1] - self.members[i].p[1]);
                         if run > 1e-4 && away < 160.0 {
                             pitch += (((y - h) / run).atan().clamp(-0.7, 0.7) - pitch) * (dt * 5.0).min(1.0);
                         }
@@ -543,7 +543,7 @@ impl Band {
                 // Ahead of the middle of the shoal
                 let c = self.track(t, floor);
                 let e = self.track(t + 0.5, |_, _| c[2]);
-                let l = (e[0] - c[0]).hypot(e[1] - c[1]).max(1e-6);
+                let l = (e[0] - c[0]).span(e[1] - c[1]).max(1e-6);
                 let f = [(e[0] - c[0]) / l, (e[1] - c[1]) / l];
                 let n = self.members.len() as f64;
                 let w = wide * (0.35 + 0.65 * (n / self.sp.herd[1] as f64).sqrt());
@@ -560,7 +560,7 @@ impl Band {
                 let pos = |t: f64| {
                     let t = t - r0 * if self.sp.life == Life::Leap { 1.6 } else { 7.0 };
                     let mut c = self.track(t, floor);
-                    let k = (c[0].hypot(c[1])).max(1e-6);
+                    let k = (c[0].span(c[1])).max(1e-6);
                     c[0] += c[0] / k * side;
                     c[1] += c[1] / k * side;
                     if self.sp.life == Life::Leap {
@@ -724,7 +724,7 @@ impl Fauna {
                 }
                 b.members[i].seen = Some(pos);
                 let m = &b.members[i];
-                let l = ahead[0].hypot(ahead[1]).max(1e-6);
+                let l = ahead[0].span(ahead[1]).max(1e-6);
                 let (fx, fz) = (ahead[0] / l, ahead[1] / l);
                 let flat = b.east.scale(fx).add(b.north.scale(fz));
                 let steep = (ahead[2] / l).clamp(-3.0, 3.0);

@@ -19,7 +19,7 @@ use crate::city_plan::LotKind;
 use crate::indoors::{uniform, Room};
 use crate::interior::Act;
 use crate::living_city::{push_actor_instance_full, ActorKind, NUM_ACTOR_KINDS};
-use crate::math::DVec3;
+use crate::math::{DVec3, Span};
 use crate::noise::hash3a;
 use crate::person::{dress, Look, INDOORS};
 use crate::wheel::rolling;
@@ -288,7 +288,7 @@ impl CarBody {
         let (dx, dz) = (self.p.0 - car.p.0, self.p.1 - car.p.1);
         let al = (dx * car.dir.0 + dz * car.dir.1).abs() - car.half;
         let ac = (dx * car.dir.1 - dz * car.dir.0).abs() - CAR_HALF_W;
-        al.max(0.0).hypot(ac.max(0.0)) < self.half
+        al.max(0.0).span(ac.max(0.0)) < self.half
     }
 
     /// Distance from `p` to this car if it stands in the lane of somebody going in direction `dir`.
@@ -439,7 +439,7 @@ fn smooth(v: f64) -> f64 {
     c * c * (3.0 - 2.0 * c)
 }
 fn unit(x: f64, z: f64) -> P2 {
-    let l = x.hypot(z).max(1e-6);
+    let l = x.span(z).max(1e-6);
     (x / l, z / l)
 }
 fn bezier(c: &[P2; 4], u: f64) -> (P2, P2) {
@@ -452,7 +452,7 @@ fn bezier(c: &[P2; 4], u: f64) -> (P2, P2) {
 }
 fn curve_len(c: &[P2; 4]) -> f64 {
     let p: Vec<P2> = (0..=8).map(|i| bezier(c, i as f64 / 8.0).0).collect();
-    p.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum::<f64>().max(0.1)
+    p.windows(2).map(|w| (w[1].0 - w[0].0).span(w[1].1 - w[0].1)).sum::<f64>().max(0.1)
 }
 /// Speed from which a car still stops within `d`.
 fn brake_to(d: f64) -> f64 {
@@ -638,7 +638,7 @@ impl TownLife {
                     // Of the jobs on offer people take one close to home; those without a car look harder
                     let l = &self.sheet.lots[home as usize];
                     let (x, z) = (l.x, l.z);
-                    let far = |t: &Self, j: u32| (t.sheet.lots[j as usize].x - x).hypot(t.sheet.lots[j as usize].z - z);
+                    let far = |t: &Self, j: u32| (t.sheet.lots[j as usize].x - x).span(t.sheet.lots[j as usize].z - z);
                     let mut best = NONE;
                     for _ in 0..if has_car { 5 } else { 140 } {
                         let r = self.rnd();
@@ -710,7 +710,7 @@ impl TownLife {
                         continue;
                     }
                     let h = &self.sheet.lots[p.home as usize];
-                    let d = (h.door[0] - l.door[0]).hypot(h.door[1] - l.door[1]);
+                    let d = (h.door[0] - l.door[0]).span(h.door[1] - l.door[1]);
                     if best.is_none_or(|b| d < b.0) {
                         best = Some((d, id));
                     }
@@ -754,7 +754,7 @@ impl TownLife {
                 if self.on_shift(role) {
                     self.people[id as usize].at = work;
                     if let CarAt::Bay(b) = self.people[id as usize].car {
-                        let far = |t: &Self, w: u32| (t.sheet.lots[w as usize].x - t.sheet.lots[home as usize].x).hypot(t.sheet.lots[w as usize].z - t.sheet.lots[home as usize].z);
+                        let far = |t: &Self, w: u32| (t.sheet.lots[w as usize].x - t.sheet.lots[home as usize].x).span(t.sheet.lots[w as usize].z - t.sheet.lots[home as usize].z);
                         match work {
                             Place::Lot(w) if far(self, w) > WALK_MAX_M => if let Some(n) = self.free_bay(w, BAY_REACH) {
                                 self.bay_of[b as usize] = NONE;
@@ -849,7 +849,7 @@ impl TownLife {
                 } else if at == home {
                     // Leave in time
                     let (a, b) = (self.spot(home), self.spot(work));
-                    let d = (a.0 - b.0).hypot(a.1 - b.1) * 1.3;
+                    let d = (a.0 - b.0).span(a.1 - b.1) * 1.3;
                     let lead = if d < WALK_MAX_M * 1.3 || car == CarAt::None { d / 1.35 } else { d / 7.0 + 25.0 } / HOUR_S;
                     let mut early = until(start - lead - 0.4 * r);
                     if early > 23.0 - lead {
@@ -944,7 +944,7 @@ impl TownLife {
             .into_iter()
             .filter(|&s| Place::Lot(s) != p)
             .min_by(|&a, &b| {
-                let d = |l: u32| (self.sheet.lots[l as usize].x - x).hypot(self.sheet.lots[l as usize].z - z);
+                let d = |l: u32| (self.sheet.lots[l as usize].x - x).span(self.sheet.lots[l as usize].z - z);
                 d(a).total_cmp(&d(b))
             });
         Place::Lot(best.unwrap_or(self.shops[0]))
@@ -975,7 +975,7 @@ impl TownLife {
             .copied()
             .chain(0..all)
             .filter(|&b| self.bay_of[b as usize] == NONE)
-            .map(|b| (b, (self.sheet.bays[b as usize].x - l.x).hypot(self.sheet.bays[b as usize].z - l.z)))
+            .map(|b| (b, (self.sheet.bays[b as usize].x - l.x).span(self.sheet.bays[b as usize].z - l.z)))
             .filter(|b| b.1 < reach)
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
             .map(|b| b.0)
@@ -1378,7 +1378,7 @@ impl TownLife {
         };
         let (a, b) = (point(n as i32 - 1), point(n as i32));
         // At an ordinary pace, then they stay there; a little faster where it is far
-        let walk_s = ((b[0] - a[0]).hypot(b[1] - a[1]) / 1.15).clamp(0.01, turn_s * 0.8);
+        let walk_s = ((b[0] - a[0]).span(b[1] - a[1]) / 1.15).clamp(0.01, turn_s * 0.8);
         let u = ((t - n) * turn_s / walk_s).min(1.0);
         let d = unit(b[0] - a[0] + 1e-4, b[1] - a[1]);
         let (x, z) = (lerp(a[0], b[0], u), lerp(a[1], b[1], u));
@@ -1394,7 +1394,7 @@ impl TownLife {
             path.push(Stop { x: p[0], z: p[1], h: p[2], gate: 0 });
             if l.kind == LotKind::Park {
                 // Over the grass, up and down with it
-                let n = ((l.door[0] - p[0]).hypot(l.door[1] - p[1]) / 1.5).ceil() as i32;
+                let n = ((l.door[0] - p[0]).span(l.door[1] - p[1]) / 1.5).ceil() as i32;
                 path.extend((1..n).map(|i| {
                     let u = i as f64 / n as f64;
                     let (x, z) = (lerp(p[0], l.door[0], u), lerp(p[1], l.door[1], u));
@@ -1527,7 +1527,7 @@ impl TownLife {
             return Some(legs);
         }
         let (a, b) = (self.spot(at), self.spot(dest));
-        let far = (a.0 - b.0).hypot(a.1 - b.1);
+        let far = (a.0 - b.0).span(a.1 - b.1);
         let me = &self.people[id as usize];
         let (car, driver) = (me.car, matches!(me.role, Role::Driver(_)));
         let abroad = matches!(at, Place::ByRoad(_)) || matches!(dest, Place::ByRoad(_));
@@ -1540,7 +1540,7 @@ impl TownLife {
             CarAt::None | CarAt::Road => false,
             CarAt::Bay(b) => {
                 let q = &self.sheet.bays[b as usize];
-                (q.x - a.0).hypot(q.z - a.1) < 420.0
+                (q.x - a.0).span(q.z - a.1) < 420.0
             }
         } || matches!(at, Place::ByRoad(_));
         if (far > WALK_MAX_M && car_near) || driver || abroad {
@@ -1563,7 +1563,7 @@ impl TownLife {
         let (a, b) = (self.spot(at), self.spot(dest));
         let near = |s: u32, p: P2| {
             let s = &self.sheet.stations[s as usize];
-            (s.link != NONE).then(|| (s.x - p.0).hypot(s.z - p.1))
+            (s.link != NONE).then(|| (s.x - p.0).span(s.z - p.1))
         };
         let (_, line, end) = (0..self.sheet.lines.len())
             .flat_map(|l| [(l, 0), (l, 1)])
@@ -1602,7 +1602,7 @@ impl TownLife {
     /// length and whether it crosses the other lane.
     fn pull_leg(&self, p: [f64; 3], dir: P2, lane: u32, s: f64, out: bool, bay: u32) -> Leg {
         let (x, z, h, t, _) = self.on_lane(lane, s);
-        let d = (x - p[0]).hypot(z - p[1]) * 0.46;
+        let d = (x - p[0]).span(z - p[1]) * 0.46;
         // Backing out, the tail swings against the direction of the lane; driving in, the nose comes along it
         let mut curve = [(p[0], p[1]), (p[0] + dir.0 * d, p[1] + dir.1 * d), (x + t.0 * d, z + t.1 * d), (x, z)];
         let mut h = (p[2], h);
@@ -1638,7 +1638,7 @@ impl TownLife {
             // A free bay, but not one that is hardly closer than the start
             Place::Lot(l) if !driver => {
                 let (a, b) = (self.spot(at), self.spot(dest));
-                Some(self.free_bay(l, if start.is_some() { ((a.0 - b.0).hypot(a.1 - b.1) * 0.6).min(420.0) } else { 1e9 })?)
+                Some(self.free_bay(l, if start.is_some() { ((a.0 - b.0).span(a.1 - b.1) * 0.6).min(420.0) } else { 1e9 })?)
             }
             _ => None,
         };
@@ -1710,7 +1710,7 @@ impl TownLife {
         let mut trip = self.people[id as usize].trip.take().unwrap();
         // The longest leg
         let size = |l: &Leg| match l {
-            Leg::Walk { path, speed, .. } => path.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].z - w[0].z)).sum::<f64>() / speed,
+            Leg::Walk { path, speed, .. } => path.windows(2).map(|w| (w[1].x - w[0].x).span(w[1].z - w[0].z)).sum::<f64>() / speed,
             Leg::Drive(d) => d.route.iter().map(|&l| self.sheet.links[l as usize / 2].len).sum::<f64>() / 9.0,
             _ => 0.0,
         };
@@ -1719,9 +1719,9 @@ impl TownLife {
         let mut ok = true;
         match &mut trip.legs[0] {
             Leg::Walk { path, i, d, .. } => {
-                let mut rem = f * path.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].z - w[0].z)).sum::<f64>();
+                let mut rem = f * path.windows(2).map(|w| (w[1].x - w[0].x).span(w[1].z - w[0].z)).sum::<f64>();
                 while *i + 2 < path.len() {
-                    let l = (path[*i + 1].x - path[*i].x).hypot(path[*i + 1].z - path[*i].z);
+                    let l = (path[*i + 1].x - path[*i].x).span(path[*i + 1].z - path[*i].z);
                     if rem < l {
                         break;
                     }
@@ -1730,7 +1730,7 @@ impl TownLife {
                 }
                 *d = rem;
                 let (a, b) = (path[*i], path[*i + 1]);
-                let k = (rem / (b.x - a.x).hypot(b.z - a.z).max(1e-3)).min(1.0);
+                let k = (rem / (b.x - a.x).span(b.z - a.z).max(1e-3)).min(1.0);
                 trip.pos = [lerp(a.x, b.x, k), lerp(a.z, b.z, k), lerp(a.h, b.h, k)];
                 trip.dir = unit(b.x - a.x, b.z - a.z);
                 trip.scale = 1.0;
@@ -1831,7 +1831,7 @@ impl TownLife {
                 sweep -= TAU;
             }
             circle = Some(((node.x, node.z), node.circle, a0, sweep));
-            len = (x0 - node.x).hypot(z0 - node.z) - node.circle + (x1 - node.x).hypot(z1 - node.z) - node.circle + sweep.abs() * node.circle;
+            len = (x0 - node.x).span(z0 - node.z) - node.circle + (x1 - node.x).span(z1 - node.z) - node.circle + sweep.abs() * node.circle;
         }
         Turn { node: arm.node, from: lane, to: next, u: 0.0, len, p: [(x0, z0), (x1, z1)], t: [t0, t1], h: between(h0, node.h + 0.05, h1), circle }
     }
@@ -1898,7 +1898,7 @@ impl TownLife {
             let trip = self.people[m as usize].trip.as_ref().unwrap();
             match trip.legs.front() {
                 Some(Leg::Pull { started: true, .. }) => self.pulling.push((m, self.body(m, (trip.pos[0], trip.pos[1]), trip.dir))),
-                Some(Leg::Walk { .. }) if (trip.pos[0] - eye.0).hypot(trip.pos[1] - eye.1) < CROWD_M => {
+                Some(Leg::Walk { .. }) if (trip.pos[0] - eye.0).span(trip.pos[1] - eye.1) < CROWD_M => {
                     self.walkers.push((trip.pos[0] + trip.aside.0, trip.pos[1] + trip.aside.1));
                 }
                 _ => {}
@@ -1908,8 +1908,8 @@ impl TownLife {
         while k < self.movers.len() {
             let id = self.movers[k];
             let trip = self.people[id as usize].trip.as_ref().unwrap();
-            let away = (trip.pos[0] - eye.0).hypot(trip.pos[1] - eye.1);
-            let near = away < 420.0;
+            let away = (trip.pos[0] - eye.0).span(trip.pos[1] - eye.1);
+            let near = away < if self.mobile { 240.0 } else { 420.0 };
             if !near && (id.wrapping_add(self.frame)) % 6 != 0 {
                 k += 1;
                 continue;
@@ -1959,7 +1959,7 @@ impl TownLife {
     /// The buildings one can look into from `eye` at height `h`, with the people in them.
     pub fn look_inside(&mut self, eye: P2, h: f64, dt: f64, player: Option<Player>) {
         let mobile = self.mobile;
-        let far = |l: &crate::town_sheet::SheetLot| ((l.x - eye.0).hypot(l.z - eye.1) - l.width * 0.5).max(0.0) + (h - l.base_h - 9.0).max(0.0);
+        let far = |l: &crate::town_sheet::SheetLot| ((l.x - eye.0).span(l.z - eye.1) - l.width * 0.5).max(0.0) + (h - l.base_h - 9.0).max(0.0);
         // The storey the viewer is on, if they are inside
         let mine = self.sheet.lots.iter().position(|l| {
             let q = l.to_inside([eye.0, eye.1, h - 1.4]);
@@ -2054,7 +2054,7 @@ impl TownLife {
             };
             fits && (!near || {
                 let q = self.spot(p.at);
-                (45.0..240.0).contains(&(q.0 - x).hypot(q.1 - z))
+                (45.0..240.0).contains(&(q.0 - x).span(q.1 - z))
             })
         })
     }
@@ -2164,7 +2164,7 @@ impl TownLife {
                     continue;
                 }
             };
-            if (trip.pos[0] - eye.0).hypot(trip.pos[1] - eye.1) > CROWD_M {
+            if (trip.pos[0] - eye.0).span(trip.pos[1] - eye.1) > CROWD_M {
                 trip.aside = (0.0, 0.0);
                 trip.pace = 1.0;
                 continue;
@@ -2248,7 +2248,7 @@ impl TownLife {
                 let x = (w.0 + w.1).clamp(-0.85, 0.85);
                 let goal = (b.dir.1 * x, -b.dir.0 * x);
                 let (gx, gz) = (goal.0 - b.off.0, goal.1 - b.off.1);
-                let k = (1.0 - (-5.0 * dt).exp()).min(1.3 * dt / gx.hypot(gz).max(1e-6));
+                let k = (1.0 - (-5.0 * dt).exp()).min(1.3 * dt / gx.span(gz).max(1e-6));
                 b.off = (b.off.0 + gx * k, b.off.1 + gz * k);
             }
         }
@@ -2256,7 +2256,7 @@ impl TownLife {
             for &(i, j) in &pairs {
                 let (p, q) = (at(&all[i]), at(&all[j]));
                 let (mut dx, mut dz) = (q.0 - p.0, q.1 - p.1);
-                let d = dx.hypot(dz);
+                let d = dx.span(dz);
                 if d >= ELBOW_M {
                     continue;
                 }
@@ -2284,7 +2284,7 @@ impl TownLife {
             // Out of the way of the player
             if let Some(p) = player.filter(|p| (p[2] - b.base[2]).abs() < 2.0) {
                 let (dx, dz) = (b.base[0] + off.0 - p[0], b.base[1] + off.1 - p[1]);
-                let (d, need) = (dx.hypot(dz), p[3] + 0.34);
+                let (d, need) = (dx.span(dz), p[3] + 0.34);
                 if d < need {
                     let u = unit(dx + 1e-4, dz);
                     let push = (need - d).min(4.0 * dt);
@@ -2292,7 +2292,7 @@ impl TownLife {
                     cap = 2.8;
                 }
             }
-            let l = off.0.hypot(off.1);
+            let l = off.0.span(off.1);
             if l > cap {
                 off = (off.0 * cap / l, off.1 * cap / l);
             }
@@ -2362,7 +2362,7 @@ impl TownLife {
                         && (!*crosses || self.gap_at(lane ^ 1, other, back, front))
                         && self.pulling.iter().all(|o| o.0 == id || (0..=4).all(|i| {
                             let p = way(i as f64 / 4.0);
-                            (p.0 - o.1.p.0).hypot(p.1 - o.1.p.1) > 7.0
+                            (p.0 - o.1.p.0).span(p.1 - o.1.p.1) > 7.0
                         }));
                     // Only for a while, and only if nothing else is in the way: the street must not wait for ever
                     let ready = !*out || self.gap_at(lane, s, back, front);
@@ -2462,7 +2462,7 @@ impl TownLife {
         let mut go = speed * trip.pace * dt;
         // Let the player's vehicle pass
         if let Some(p) = player.filter(|p| p[3] > 1.0) {
-            if (p[0] - trip.pos[0]).hypot(p[1] - trip.pos[1]) < 3.4 && (p[2] - trip.pos[2]).abs() < 3.0 {
+            if (p[0] - trip.pos[0]).span(p[1] - trip.pos[1]) < 3.4 && (p[2] - trip.pos[2]).abs() < 3.0 {
                 go = 0.0;
                 trip.idle = true;
             }
@@ -2472,7 +2472,7 @@ impl TownLife {
                 return true;
             }
             let (a, b) = (path[*i], path[*i + 1]);
-            let l = (b.x - a.x).hypot(b.z - a.z);
+            let l = (b.x - a.x).span(b.z - a.z);
             if a.gate != 0 && *d <= 0.0 {
                 let arm = a.gate - 1;
                 trip.waited += dt;
@@ -2614,7 +2614,7 @@ impl TownLife {
             let clear = inside.len() < 5
                 && inside.iter().all(|&(o, l, _)| {
                     let q = self.car_pos[o as usize];
-                    l == lane || (q[0] as f64 - turn.p[0].0).hypot(q[1] as f64 - turn.p[0].1) > 12.0 + half + self.car_half[o as usize] as f64
+                    l == lane || (q[0] as f64 - turn.p[0].0).span(q[1] as f64 - turn.p[0].1) > 12.0 + half + self.car_half[o as usize] as f64
                 });
             return if clear { Go::Now } else { Go::Yield };
         }
@@ -2639,7 +2639,7 @@ impl TownLife {
         // Whoever touches already would only lock up with me
         let near: Vec<&CarBody> = others
             .iter()
-            .filter(|o| (o.p.0 - p.0).hypot(o.p.1 - p.1) < far + o.half + here.half + 2.0 && !o.touches(&here, 0.0))
+            .filter(|o| (o.p.0 - p.0).span(o.p.1 - p.1) < far + o.half + here.half + 2.0 && !o.touches(&here, 0.0))
             .collect();
         if near.is_empty() {
             return far;
@@ -2667,7 +2667,7 @@ impl TownLife {
         }
         // Cars moving in or out of a bay
         for o in &self.pulling {
-            if o.0 != id && (o.1.p.0 - trip.pos[0]).hypot(o.1.p.1 - trip.pos[1]) < 32.0 {
+            if o.0 != id && (o.1.p.0 - trip.pos[0]).span(o.1.p.1 - trip.pos[1]) < 32.0 {
                 if let Some(gap) = o.1.ahead_of((trip.pos[0], trip.pos[1]), trip.dir) {
                     if gap > half * 0.5 {
                         cap = cap.min(brake_to(gap - half - 1.2));
@@ -2798,7 +2798,7 @@ impl TownLife {
                             let o = o as usize;
                             let (dx, dz) = (self.car_pos[o][0] as f64 - trip.pos[0], self.car_pos[o][1] as f64 - trip.pos[1]);
                             if dx * trip.dir.0 + dz * trip.dir.1 > 0.0 {
-                                tail = tail.min(follow(dx.hypot(dz) - self.car_half[o] as f64 - half - 1.4, self.car_v[o] as f64));
+                                tail = tail.min(follow(dx.span(dz) - self.car_half[o] as f64 - half - 1.4, self.car_v[o] as f64));
                             }
                         }
                     }
@@ -3393,7 +3393,7 @@ impl TownLife {
 }
 
 fn turn_curve(p: [P2; 2], t: [P2; 2]) -> [P2; 4] {
-    let k = (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1) * 0.38;
+    let k = (p[1].0 - p[0].0).span(p[1].1 - p[0].1) * 0.38;
     [p[0], (p[0].0 + t[0].0 * k, p[0].1 + t[0].1 * k), (p[1].0 - t[1].0 * k, p[1].1 - t[1].1 * k), p[1]]
 }
 
@@ -3438,7 +3438,7 @@ fn near_enough(h: &CityHubInfo, sheet: &TownSheet, d: DVec3, slack: f64) -> bool
         let (x, z) = crate::city_plan::dir_to_tangent(h.dir, h.east, h.north, d);
         let r = 650.0 + slack * 0.25;
         sheet.links.iter().filter(|l| l.b == NONE).any(|l| {
-            sheet.pts[l.first as usize..(l.first + l.count) as usize].iter().any(|p| (p[0] - x).hypot(p[1] - z) < r)
+            sheet.pts[l.first as usize..(l.first + l.count) as usize].iter().any(|p| (p[0] - x).span(p[1] - z) < r)
         })
     }
 }
@@ -3485,7 +3485,7 @@ impl TownLives {
             for &m in &t.movers {
                 let Some(trip) = t.people[m as usize].trip.as_ref() else { continue };
                 let q = trip.pos;
-                let d = (q[0] - x).hypot(q[1] - z).hypot(q[2] - y);
+                let d = (q[0] - x).span(q[1] - z).span(q[2] - y);
                 match trip.legs.front() {
                     Some(Leg::Walk { .. }) if d < 28.0 => folk += 1,
                     Some(Leg::Drive(c)) if d < 150.0 && trip.scale > 0.5 => {
@@ -3675,7 +3675,7 @@ mod tests {
         (0..t.links.len()).flat_map(|l| t.link_pts(l as u32).windows(2)).map(|w| {
             let (dx, dz) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
             let u = (((x - w[0][0]) * dx + (z - w[0][1]) * dz) / (dx * dx + dz * dz).max(1e-9)).clamp(0.0, 1.0);
-            (x - w[0][0] - dx * u).hypot(z - w[0][1] - dz * u)
+            (x - w[0][0] - dx * u).span(z - w[0][1] - dz * u)
         }).fold(f64::MAX, f64::min)
     }
 
@@ -3720,7 +3720,7 @@ mod tests {
                                 let (u, v) = (path[*i], path[(*i + 1).min(path.len() - 1)]);
                                 let kind = t.sheet.links.get(t.sheet.lots.get(match trip.dest { Place::Lot(l) => l as usize, _ => 0 }).map_or(0, |l| l.link as usize)).map(|l| l.kind);
                                 let st = p_near(&t.sheet, q[0], q[1]);
-                                bad.push((g - q[2], format!("seg {i}/{} long {:.1} h {:.2}->{:.2} g {g:.2} street {st:.1} {kind:?} {:?}->{:?} at {:.0},{:.0} = {:.6},{:.6}", path.len(), (u.x - v.x).hypot(u.z - v.z), u.h, v.h, t.people[m as usize].at, trip.dest, q[0], q[1], d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees())));
+                                bad.push((g - q[2], format!("seg {i}/{} long {:.1} h {:.2}->{:.2} g {g:.2} street {st:.1} {kind:?} {:?}->{:?} at {:.0},{:.0} = {:.6},{:.6}", path.len(), (u.x - v.x).span(u.z - v.z), u.h, v.h, t.people[m as usize].at, trip.dest, q[0], q[1], d.y.asin().to_degrees(), d.z.atan2(d.x).to_degrees())));
                             }
                         }
                     }
@@ -3752,7 +3752,7 @@ mod tests {
                     // Triangles of the pavement, in the plane of the town, by squares of 8 m
                     let mut grid: HashMap<(i32, i32), Vec<[[f64; 3]; 3]>> = HashMap::new();
                     let mut keys = std::collections::HashSet::new();
-                    let near: Vec<_> = t.sheet.nodes.iter().filter(|n| n.x.hypot(n.z) < 260.0 && n.count >= 2).collect();
+                    let near: Vec<_> = t.sheet.nodes.iter().filter(|n| n.x.span(n.z) < 260.0 && n.count >= 2).collect();
                     for n in &near {
                         for (dx, dz) in [(0.0, 0.0), (45.0, 0.0), (-45.0, 0.0), (0.0, 45.0), (0.0, -45.0)] {
                             keys.insert(crate::tiles::sphere_dir_to_tile_key(tangent_to_dir(hub.dir, hub.east, hub.north, n.x + dx, n.z + dz), 13));
@@ -3859,7 +3859,7 @@ mod tests {
             }
             for &m in &t.movers {
                 let q = t.people[m as usize].trip.as_ref().unwrap();
-                if matches!(q.legs.front(), Some(Leg::Walk { .. })) && (q.pos[0] - l.x).hypot(q.pos[1] - l.z) < 40.0 {
+                if matches!(q.legs.front(), Some(Leg::Walk { .. })) && (q.pos[0] - l.x).span(q.pos[1] - l.z) < 40.0 {
                     now.insert(m, q.pos);
                 }
             }
@@ -3869,9 +3869,9 @@ mod tests {
                     for (id, p) in a.iter().filter(|q| !b.contains_key(q.0)) {
                         in_out += 1;
                         let q = l.to_inside(*p);
-                        let edge = (p[0] - l.x).hypot(p[1] - l.z) > 38.0;
-                        let hidden = |r: &crate::town_sheet::SheetLot| r.hide.iter().any(|h| (h[0] - p[0]).hypot(h[1] - p[1]) < 0.7);
-                        let own_door = t.sheet.lots.iter().any(|r| (r.x - p[0]).hypot(r.z - p[1]) < 40.0 && hidden(r));
+                        let edge = (p[0] - l.x).span(p[1] - l.z) > 38.0;
+                        let hidden = |r: &crate::town_sheet::SheetLot| r.hide.iter().any(|h| (h[0] - p[0]).span(h[1] - p[1]) < 0.7);
+                        let own_door = t.sheet.lots.iter().any(|r| (r.x - p[0]).span(r.z - p[1]) < 40.0 && hidden(r));
                         let car = t.people[*id as usize].trip.as_ref().is_some_and(|t| !matches!(t.legs.front(), Some(Leg::Walk { .. }))) || t.people[*id as usize].car != CarAt::None;
                         if !edge && !own_door && !car && q[2] > crate::interior::back_wall(&crate::hero_building::EnterableSpec::from_dims(l.width, l.height, l.zone as u8, l.arch), false) {
                             popped.push((how, *id, *p, t.people[*id as usize].at, t.people[*id as usize].role));
@@ -3883,7 +3883,7 @@ mod tests {
             // Nobody leaps when they pass from the street to the room or back
             for (id, p) in &now {
                 if let Some(q) = was.get(id) {
-                    jump = jump.max((p[0] - q[0]).hypot(p[1] - q[1])).max((p[2] - q[2]).abs());
+                    jump = jump.max((p[0] - q[0]).span(p[1] - q[1])).max((p[2] - q[2]).abs());
                 }
             }
             was = now;
@@ -3920,7 +3920,7 @@ mod tests {
             let k = &cell.collider;
             let local = |p: DVec3| crate::city_plan::dir_to_tangent(k.up, k.east, k.north, p.normalize());
             let (bx, bz) = local(abs([0.0; 3]));
-            if !k.buildings.iter().any(|b| (b.x as f64 - bx).hypot(b.z as f64 - bz) < 0.5) {
+            if !k.buildings.iter().any(|b| (b.x as f64 - bx).span(b.z as f64 - bz) < 0.5) {
                 continue;
             }
             tried += 1;
@@ -3971,7 +3971,7 @@ mod tests {
             let cell = crate::scatter::build_tile_scatter(crate::tiles::sphere_dir_to_tile_key(d, crate::scatter::SCATTER_LEVEL), false).1;
             let k = &cell.collider;
             let (x, z) = crate::city_plan::dir_to_tangent(k.up, k.east, k.north, d);
-            if let Some(b) = k.buildings.iter().find(|b| (b.x as f64 - x).hypot(b.z as f64 - z) < 0.5) {
+            if let Some(b) = k.buildings.iter().find(|b| (b.x as f64 - x).span(b.z as f64 - z) < 0.5) {
                 n += 1;
                 worst = worst.max((b.base_h as f64 - l.base_h).abs());
                 assert_eq!((b.arch, b.seed), (l.arch, l.seed));
@@ -4032,8 +4032,8 @@ mod tests {
                 let q = t.people[m as usize].trip.as_ref().unwrap();
                 let driving = matches!(q.legs.front(), Some(Leg::Drive(_)));
                 if let (Some(o), true) = (last.get(&m), driving) {
-                    let near = (q.pos[0] - eye.0).hypot(q.pos[1] - eye.1) < 380.0;
-                    jumps += (near && o[0] != 0.0 && q.scale > 0.0 && (q.pos[0] - o[0]).hypot(q.pos[1] - o[1]) > 2.5) as usize;
+                    let near = (q.pos[0] - eye.0).span(q.pos[1] - eye.1) < 380.0;
+                    jumps += (near && o[0] != 0.0 && q.scale > 0.0 && (q.pos[0] - o[0]).span(q.pos[1] - o[1]) > 2.5) as usize;
                 }
                 if driving { last.insert(m, q.pos); } else { last.remove(&m); }
                 if let Some(Leg::Drive(d)) = q.legs.front() {
@@ -4052,7 +4052,7 @@ mod tests {
     fn cars_do_not_collide() {
         for (lat, lon) in [(30.7, -109.9), (35.0, 139.0)] {
             let mut t = town(lat, lon);
-            let n = t.sheet.nodes.iter().min_by(|a, b| a.x.hypot(a.z).total_cmp(&b.x.hypot(b.z))).unwrap();
+            let n = t.sheet.nodes.iter().min_by(|a, b| a.x.span(a.z).total_cmp(&b.x.span(b.z))).unwrap();
             let eye = (n.x, n.z);
             let owners = t.people.iter().filter(|p| matches!(p.car, CarAt::Bay(_))).count();
             println!("CARS bays={} parked={owners} links={} people={}", t.sheet.bays.len(), t.sheet.links.len(), t.people.len());
@@ -4072,7 +4072,7 @@ mod tests {
                         Some(Leg::Pull { out, .. }) => if *out { 'o' } else { 'i' },
                         _ => continue,
                     };
-                    if q.scale > 0.0 && (q.pos[0] - eye.0).hypot(q.pos[1] - eye.1) < 400.0 {
+                    if q.scale > 0.0 && (q.pos[0] - eye.0).span(q.pos[1] - eye.1) < 400.0 {
                         cars.push((m, t.body(m, (q.pos[0], q.pos[1]), q.dir), how));
                         stood = stood.max(q.waited);
                     }
@@ -4080,7 +4080,7 @@ mod tests {
                 for (b, &id) in t.bay_of.iter().enumerate() {
                     if id != NONE && t.people[id as usize].car == CarAt::Bay(b as u32) {
                         let q = &t.sheet.bays[b];
-                        if (q.x - eye.0).hypot(q.z - eye.1) < 400.0 {
+                        if (q.x - eye.0).span(q.z - eye.1) < 400.0 {
                             cars.push((id, CarBody { p: (q.x, q.z), dir: t.parked_dir(b as u32, id), half: 2.3 }, 'p'));
                         }
                     }
@@ -4088,8 +4088,8 @@ mod tests {
                 let now: HashMap<u32, P2> = cars.iter().map(|c| (c.0, c.1.p)).collect();
                 for (id, p) in &last {
                     // Cars that vanish in the middle of the town
-                    lost += (!now.contains_key(id) && (p.0 - eye.0).hypot(p.1 - eye.1) < 380.0) as usize;
-                    lost += now.get(id).is_some_and(|q| (q.0 - p.0).hypot(q.1 - p.1) > 5.0) as usize;
+                    lost += (!now.contains_key(id) && (p.0 - eye.0).span(p.1 - eye.1) < 380.0) as usize;
+                    lost += now.get(id).is_some_and(|q| (q.0 - p.0).span(q.1 - p.1) > 5.0) as usize;
                 }
                 last = now;
                 cars.sort_by(|a, b| a.1.p.0.total_cmp(&b.1.p.0));
@@ -4137,7 +4137,7 @@ mod tests {
                     _ => continue,
                 };
                 if let Some(o) = last.get(&id) {
-                    jumps += ((o[0] - pos[0]).hypot(o[1] - pos[1]) > 2.0) as usize;
+                    jumps += ((o[0] - pos[0]).span(o[1] - pos[1]) > 2.0) as usize;
                 }
                 now.insert(id, pos);
             }
@@ -4190,7 +4190,7 @@ mod tests {
                 let mut next = HashMap::new();
                 for (id, p) in now {
                     let (from, way, s) = legs.get(&id).copied().unwrap_or((p, 0.0, 0.0));
-                    let (mut way, mut s) = (way + (p[0] - from[0]).hypot(p[1] - from[1]), s + DT);
+                    let (mut way, mut s) = (way + (p[0] - from[0]).span(p[1] - from[1]), s + DT);
                     if s >= 2.0 {
                         walks[id.0 as usize] += 1;
                         if way < 0.7 {
@@ -4212,7 +4212,7 @@ mod tests {
     #[test]
     fn people_make_way() {
         let mut t = town(30.7, -109.9);
-        let n = t.sheet.nodes.iter().min_by(|a, b| a.x.hypot(a.z).total_cmp(&b.x.hypot(b.z))).unwrap();
+        let n = t.sheet.nodes.iter().min_by(|a, b| a.x.span(a.z).total_cmp(&b.x.span(b.z))).unwrap();
         let eye = (n.x, n.z);
         let (mut close, mut pairs, mut jumps, mut posts_hit, mut met) = (0, 0, 0, 0, 0);
         let mut last: HashMap<u32, P2> = HashMap::new();
@@ -4238,19 +4238,19 @@ mod tests {
             let who: Vec<(u32, P2, bool)> = t.movers.iter().filter_map(|&m| {
                 let q = t.people[m as usize].trip.as_ref().unwrap();
                 let on = matches!(q.legs.front(), Some(Leg::Walk { .. })) && q.scale > 0.95;
-                (on && (q.pos[0] - eye.0).hypot(q.pos[1] - eye.1) < 150.0).then_some((m, (q.pos[0] + q.aside.0, q.pos[1] + q.aside.1), q.idle))
+                (on && (q.pos[0] - eye.0).span(q.pos[1] - eye.1) < 150.0).then_some((m, (q.pos[0] + q.aside.0, q.pos[1] + q.aside.1), q.idle))
             }).collect();
             for (i, a) in who.iter().enumerate() {
                 if let Some(o) = last.get(&a.0) {
-                    jumps += ((a.1 .0 - o.0).hypot(a.1 .1 - o.1) > 0.35) as usize;
+                    jumps += ((a.1 .0 - o.0).span(a.1 .1 - o.1) > 0.35) as usize;
                 }
                 for b in &who[i + 1..] {
-                    let d = (a.1 .0 - b.1 .0).hypot(a.1 .1 - b.1 .1);
+                    let d = (a.1 .0 - b.1 .0).span(a.1 .1 - b.1 .1);
                     pairs += (d < 3.0) as usize;
                     close += (d < 0.42) as usize;
                 }
                 for p in &posts {
-                    let d = (a.1 .0 - p[0] as f64).hypot(a.1 .1 - p[1] as f64);
+                    let d = (a.1 .0 - p[0] as f64).span(a.1 .1 - p[1] as f64);
                     met += (d < 1.5) as usize;
                     posts_hit += (d < 0.3) as usize;
                 }

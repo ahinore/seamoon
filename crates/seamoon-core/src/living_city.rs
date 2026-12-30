@@ -6,7 +6,7 @@
 //! articulated trains & walking people in just 8 tiny instanced draw calls at <0.25 ms CPU!
 
 use crate::cabin::{Carrier, RideId, SITTING};
-use crate::math::DVec3;
+use crate::math::{DVec3, Span};
 use crate::noise::hash3a;
 use crate::rail_net::RailTrackPath;
 use crate::road_net::{tangent_to_dir, CellRoadCollider};
@@ -631,7 +631,7 @@ fn sample_rail_path(
         let dx = (w[1][0] - w[0][0]) as f64;
         let dz = (w[1][1] - w[0][1]) as f64;
         let dh = (w[1][2] - w[0][2]) as f64;
-        let seg_l = dx.hypot(dz).max(1e-4);
+        let seg_l = dx.span(dz).max(1e-4);
         if rem <= seg_l {
             let t = (rem / seg_l).clamp(0.0, 1.0);
             let x = w[0][0] as f64 + dx * t;
@@ -1036,7 +1036,7 @@ pub fn populate_cell_wildlife_and_boats(
                 tracks.iter().flat_map(|t| t.pts.windows(2)).map(|w| {
                     let (ax, az, vx, vz) = (w[0][0] as f64, w[0][1] as f64, (w[1][0] - w[0][0]) as f64, (w[1][1] - w[0][1]) as f64);
                     let t = (((x - ax) * vx + (z - az) * vz) / (vx * vx + vz * vz).max(1e-6)).clamp(0.0, 1.0);
-                    (ax + vx * t - x).hypot(az + vz * t - z)
+                    (ax + vx * t - x).span(az + vz * t - z)
                 }).fold(f64::MAX, f64::min)
             };
             if from_rails(hx, hz) < 50.0 {

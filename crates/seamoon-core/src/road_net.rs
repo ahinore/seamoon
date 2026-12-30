@@ -6,7 +6,7 @@
 
 use crate::lot_pad::LotPad;
 use crate::hero_building::{EnterableSpec, Tower};
-use crate::math::DVec3;
+use crate::math::{DVec3, Span};
 use crate::city_plan::{dir_to_tangent, gate_trunk, plans_near, trunks_near, ArmTo, CityPlan, MapZone};
 use crate::road_bed::{RoadBed, FINE_M};
 use crate::terrain::{terrain_features, terrain_height, terrain_moisture, R_EARTH};
@@ -88,7 +88,7 @@ pub struct RoadSegment {
 impl RoadSegment {
     #[inline]
     pub fn len(&self) -> f64 {
-        (self.x1 - self.x0).hypot(self.z1 - self.z0)
+        (self.x1 - self.x0).span(self.z1 - self.z0)
     }
 
     #[inline]
@@ -97,12 +97,12 @@ impl RoadSegment {
         let vz = self.z1 - self.z0;
         let l2 = vx * vx + vz * vz;
         if l2 < 1e-6 {
-            return (self.x0, self.z0, (px - self.x0).hypot(pz - self.z0), 0.0);
+            return (self.x0, self.z0, (px - self.x0).span(pz - self.z0), 0.0);
         }
         let t = (((px - self.x0) * vx + (pz - self.z0) * vz) / l2).clamp(0.0, 1.0);
         let cx = self.x0 + vx * t;
         let cz = self.z0 + vz * t;
-        (cx, cz, (px - cx).hypot(pz - cz), t)
+        (cx, cz, (px - cx).span(pz - cz), t)
     }
 
     #[inline]
@@ -303,12 +303,39 @@ impl CellRoadCollider {
                 continue;
             }
             let u = ((dx * vx + dz * vz) / (vx * vx + vz * vz).max(1e-6)).clamp(0.0, 1.0);
-            if (dx - vx * u).hypot(dz - vz * u) <= r.half_w as f64 {
+            if (dx - vx * u).span(dz - vz * u) <= r.half_w as f64 {
                 let h = r.h0 as f64 + (r.h1 - r.h0) as f64 * u;
                 slab(if r.is_elevated { h - 1.35 } else { h }, h);
             }
         }
         ((floor > f64::MIN).then_some(floor), (ceil < f64::MAX).then_some(ceil))
+    }
+
+    /// Only what can matter to somebody within `reach` of `p`: nearly nothing, where the whole cell holds thousands of things.
+    pub fn around(&self, p: DVec3, reach: f64) -> CellRoadCollider {
+        let rel = p.sub(self.center);
+        let (px, pz) = (rel.dot(self.east), rel.dot(self.north));
+        // Vehicles are a few metres wide themselves
+        let r = reach + 8.0;
+        let near = |x: f64, z: f64, size: f64| (x - px).abs().max((z - pz).abs()) < r + size;
+        let along = |x0: f64, z0: f64, x1: f64, z1: f64, size: f64| {
+            let r = r + size;
+            px > x0.min(x1) - r && px < x0.max(x1) + r && pz > z0.min(z1) - r && pz < z0.max(z1) + r
+        };
+        CellRoadCollider {
+            center: self.center,
+            east: self.east,
+            north: self.north,
+            up: self.up,
+            segments: self.segments.iter().filter(|s| along(s.x0, s.z0, s.x1, s.z1, s.half_w)).cloned().collect(),
+            junction_pads: self.junction_pads.iter().filter(|j| near(j[0], j[1], j[2])).copied().collect(),
+            lot_pads: self.lot_pads.clone(),
+            buildings: self.buildings.iter().filter(|b| near(b.x as f64, b.z as f64, (b.width + b.ramp_len) as f64)).copied().collect(),
+            cylinders: self.cylinders.iter().filter(|c| near(c.x as f64, c.z as f64, c.radius as f64)).copied().collect(),
+            oriented_boxes: self.oriented_boxes.iter().filter(|b| near(b.x as f64, b.z as f64, (b.half_w + b.half_d) as f64)).copied().collect(),
+            rail_barriers: self.rail_barriers.iter().filter(|b| along(b.x0 as f64, b.z0 as f64, b.x1 as f64, b.z1 as f64, b.half_w as f64)).copied().collect(),
+            bed: RoadBed::default(),
+        }
     }
 
     #[inline]
@@ -361,7 +388,7 @@ impl CellRoadCollider {
             let t = t_raw.clamp(0.0, 1.0);
             let cx = seg.x0 + vx * t;
             let cz = seg.z0 + vz * t;
-            let dist = (px - cx).hypot(pz - cz);
+            let dist = (px - cx).span(pz - cz);
             if dist <= seg.half_w + 0.35 {
                 let deck_h = seg.h0 + (seg.h1 - seg.h0) * t;
                 let reachable = if seg.is_bridge {
@@ -401,7 +428,7 @@ impl CellRoadCollider {
         // evaluate exact continuous world-space deck height so driving through sloped intersections is 100% glass-smooth!
         if best.is_none() {
             for jp in &self.junction_pads {
-                let d = (px - jp[0]).hypot(pz - jp[1]);
+                let d = (px - jp[0]).span(pz - jp[1]);
                 if d <= jp[2] + 0.5 && ref_alt_m >= jp[3] - 4.5 {
                     let (_, base_h, _) = iso_road_base_h_world(pos_abs.normalize());
                     let j_bias = if jp[2] > 27.0 { RoadKind::Highway.layer_bias_m() } else { 0.015 };
@@ -515,7 +542,7 @@ impl CellRoadCollider {
             } else {
                 0.0
             };
-            let d = (px - (rb.x0 as f64 + vx * t)).hypot(pz - (rb.z0 as f64 + vz * t));
+            let d = (px - (rb.x0 as f64 + vx * t)).span(pz - (rb.z0 as f64 + vz * t));
             if d <= rb.half_w as f64 {
                 let under = (rb.h0 as f64 + (rb.h1 - rb.h0) as f64 * t) - 1.35;
                 if under > ref_alt_m {
@@ -687,7 +714,7 @@ impl CellRoadCollider {
             if b_hit {
                 let wx = loc_px * cs - loc_pz * sn;
                 let wz = -loc_px * sn - loc_pz * cs;
-                let wlen = wx.hypot(wz);
+                let wlen = wx.span(wz);
                 if wlen > 1e-6 {
                     let wp = self.east.scale(wx).add(self.north.scale(wz));
                     total_push = total_push.add(wp);
@@ -733,7 +760,7 @@ impl CellRoadCollider {
             }
             let dx = px - (ob.x as f64);
             let dz = pz - (ob.z as f64);
-            let max_r = (ob.half_w as f64).hypot(ob.half_d as f64) + car_radius + 0.5;
+            let max_r = (ob.half_w as f64).span(ob.half_d as f64) + car_radius + 0.5;
             if dx * dx + dz * dz > max_r * max_r {
                 continue;
             }
@@ -752,7 +779,7 @@ impl CellRoadCollider {
             ) {
                 let wx = px_o * cs - pz_o * sn;
                 let wz = px_o * sn + pz_o * cs;
-                let wlen = wx.hypot(wz);
+                let wlen = wx.span(wz);
                 if wlen > 1e-6 {
                     let wp = self.east.scale(wx).add(self.north.scale(wz));
                     total_push = total_push.add(wp);
@@ -3086,6 +3113,45 @@ pub fn build_cell_road_network(key: TileKey, cell_dir: DVec3, cell_center: DVec3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is kept at hand answers as the whole cell does, for all who are not farther off than they may be.
+    #[test]
+    fn what_is_at_hand_is_enough() {
+        let (mut asked, mut stood, mut pushed) = (0, 0, 0);
+        for (lat, lon) in [(18.9535f64, 138.5211f64), (28.3904, 131.5118), (30.705045, -109.945729)] {
+            let (a, o) = (lat.to_radians(), lon.to_radians());
+            let d = DVec3::new(a.cos() * o.cos(), a.sin(), a.cos() * o.sin());
+            let cell = crate::scatter::build_tile_scatter(crate::tiles::sphere_dir_to_tile_key(d, crate::scatter::SCATTER_LEVEL), true).1;
+            let k = &cell.collider;
+            assert!(!k.is_empty());
+            let mut s = 7u32;
+            let mut rnd = |w: f64| { s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); ((s >> 8) as f64 / 16_777_216.0 - 0.5) * 2.0 * w };
+            for _ in 0..400 {
+                let mid = k.center.add(k.east.scale(rnd(650.0))).add(k.north.scale(rnd(650.0)));
+                let near = k.around(mid, 44.0);
+                for _ in 0..12 {
+                    let p = mid.add(k.east.scale(rnd(16.9))).add(k.north.scale(rnd(16.9)));
+                    let g = p.normalize();
+                    let alt = crate::terrain::terrain_height(g.x, g.y, g.z, 5.45) + 4.0 + rnd(6.0);
+                    let p = g.scale(R_EARTH + alt);
+                    asked += 1;
+                    let deck = k.query_road_deck(p, alt);
+                    stood += deck.0.is_some() as u32;
+                    assert_eq!(deck, near.query_road_deck(p, alt));
+                    assert_eq!(k.foothold(p, alt), near.foothold(p, alt));
+                    for size in [0.3, 2.4, 4.0] {
+                        for bridge in [false, true] {
+                            let q = k.resolve_obstacles(p, alt, size, bridge).map(|q| (q.0.x, q.0.y, q.0.z, q.1.x, q.1.y, q.1.z));
+                            pushed += q.is_some() as u32;
+                            assert_eq!(q, near.resolve_obstacles(p, alt, size, bridge).map(|q| (q.0.x, q.0.y, q.0.z, q.1.x, q.1.y, q.1.z)));
+                        }
+                    }
+                }
+            }
+        }
+        println!("{asked} places, {stood} on something, {pushed} pushed away");
+        assert!(stood > 500 && pushed > 200);
+    }
 
     #[test]
     fn side_roads_join_at_proper_junctions() {

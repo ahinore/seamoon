@@ -395,6 +395,25 @@ const FAR_KINDS: [ActorKind; 7] = [ActorKind::Sedan, ActorKind::Bus, ActorKind::
 const FAR_VEHICLES: usize = FAR_KINDS.len();
 const FAR_VEHICLE_M: [(f32, usize); 3] = [(32.0, 100), (95.0, 40), (240.0, 20)];
 
+/// How much is left out on phones at the fast setting: 0 nothing more than ever, 1 as they start, 2 where that is still slow.
+static EASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn ease() -> usize {
+    EASE.load(std::sync::atomic::Ordering::Relaxed) as usize
+}
+
+/// How far around a point its walls, posts and decks are kept at hand, and how far one may go from there.
+const AT_HAND_M: f64 = 44.0;
+const AT_HAND_STEP_M: f64 = 24.0;
+
+/// What stands close to where somebody drives or walks. The camera behind them asks for it a dozen times in every frame.
+#[derive(Default)]
+struct AtHand {
+    mid: DVec3,
+    changes: u64,
+    cells: Vec<(DVec3, [f64; 2], seamoon_core::road_net::CellRoadCollider)>,
+}
+
 /// Which static layer of a cell to draw.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CellLayer {
@@ -769,6 +788,9 @@ pub struct GpuScatterSystem {
     cache: HashMap<TileKey, CachedCell>,
     mobile: bool,
     frame: u64,
+    /// Goes up with every cell that comes or goes.
+    changes: u64,
+    at_hand: std::cell::RefCell<AtHand>,
     last_pack_cam: DVec3,
     last_pack_fwd: DVec3,
     last_pack_origin: DVec3,
@@ -862,6 +884,8 @@ impl GpuScatterSystem {
             last_cell_count: 0,
             has_packed: false,
             hero_pending: false,
+            changes: 0,
+            at_hand: Default::default(),
         })
     }
 
@@ -869,7 +893,7 @@ impl GpuScatterSystem {
     /// between Tier-1 Voxel Buildings and Tier-0 Enterable Hero Buildings!
     pub fn hero_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
         match (mobile, quality) {
-            (true, 0) => (78.0, 108.0),
+            (true, 0) => [(78.0, 108.0), (56.0, 78.0), (38.0, 54.0)][ease()],
             (true, _) => (90.0, 122.0),
             (false, 0) => (125.0, 162.0),
             (false, 1) => (145.0, 185.0),
@@ -879,7 +903,7 @@ impl GpuScatterSystem {
 
     pub fn max_scatter_dist(mobile: bool, quality: u8) -> f64 {
         match (mobile, quality) {
-            (true, 0) => 7_500.0,
+            (true, 0) => [7_500.0, 6_500.0, 5_000.0][ease()],
             (true, 1) => 10_500.0,
             (true, _) => 13_500.0,
             (false, 0) => 11_000.0,
@@ -914,7 +938,7 @@ impl GpuScatterSystem {
     /// Distance at which 3D trees crossfade into photographs of them.
     pub fn near_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
         match (mobile, quality) {
-            (true, 0) => (130.0, 180.0),
+            (true, 0) => [(130.0, 180.0), (90.0, 125.0), (58.0, 84.0)][ease()],
             (true, _) => (190.0, 250.0),
             (false, 0) => (180.0, 230.0),
             (false, 1) => (220.0, 280.0),
@@ -925,7 +949,7 @@ impl GpuScatterSystem {
     /// Distance at which detailed 12-archetype voxel buildings crossfade into ultra-light 10-tri skyline boxes!
     pub fn near_bldg_lod_dist(mobile: bool, quality: u8) -> (f32, f32) {
         match (mobile, quality) {
-            (true, 0) => (750.0, 950.0),
+            (true, 0) => [(750.0, 950.0), (480.0, 620.0), (320.0, 420.0)][ease()],
             (true, _) => (950.0, 1180.0),
             (false, 0) => (1200.0, 1450.0),
             (false, 1) => (1500.0, 1800.0),
@@ -996,6 +1020,7 @@ impl GpuScatterSystem {
                     jobs.request(JobKind::Cell, k, 0);
                     continue;
                 }
+                self.changes += 1;
                 self.cache.insert(k, CachedCell::new(build_cell(k, self.mobile), f));
             } else if let Some(cell) = self.cache.get_mut(&k) {
                 cell.last_used = f;
@@ -1029,6 +1054,28 @@ impl GpuScatterSystem {
             .fold(0, |m, k| m << 1 | self.cache.contains_key(&k) as u32)
     }
 
+    /// The colliders of the cells around `p`, with only what stands close to it.
+    fn at_hand(&self, p: DVec3) -> std::cell::Ref<'_, AtHand> {
+        let stale = |h: &AtHand| {
+            let d = p.sub(h.mid);
+            let up = p.normalize();
+            h.changes != self.changes || d.sub(up.scale(d.dot(up))).len_sq() > AT_HAND_STEP_M * AT_HAND_STEP_M
+        };
+        if stale(&self.at_hand.borrow()) {
+            // One more step to every side: whether a cell counts at all is asked again each time
+            let near = self.cache.values().filter(|c| !c.data.collider.is_empty() && c.dist(p) <= 1450.0 + AT_HAND_M);
+            let cells = near.map(|c| (c.center, c.high, c.data.collider.around(p, AT_HAND_M))).filter(|c| !c.2.is_empty()).collect();
+            *self.at_hand.borrow_mut() = AtHand { mid: p, changes: self.changes, cells };
+        }
+        self.at_hand.borrow()
+    }
+
+    /// Leave out more or less, on a phone at the fast setting.
+    pub fn set_ease(&mut self, n: u8) {
+        EASE.store(n.min(2), std::sync::atomic::Ordering::Relaxed);
+        self.has_packed = false;
+    }
+
     /// Query exact 3D drivable Earth surface height (terrain + asphalt roads + arched viaduct bridges!)
     /// at `pos_abs`, using `ref_alt_m` (vehicle's current altitude above sea level) to cleanly distinguish
     /// driving ON TOP of a viaduct vs driving UNDERNEATH a viaduct!
@@ -1041,14 +1088,11 @@ impl GpuScatterSystem {
         let mut best_ceil: Option<f64> = None;
 
         // Check nearby cached L13 road/viaduct colliders (typically 1-4 cells within 1450m -> <2 us!)
-        for cell in self.cache.values() {
-            if cell.data.collider.is_empty() {
+        for (center, high, collider) in &self.at_hand(pos_abs).cells {
+            if towards(*center, *high, pos_abs).len() > 1450.0 {
                 continue;
             }
-            if cell.dist(pos_abs) > 1450.0 {
-                continue;
-            }
-            let (deck_opt, ceil_opt) = cell.data.collider.query_road_deck(pos_abs, ref_alt_m);
+            let (deck_opt, ceil_opt) = collider.query_road_deck(pos_abs, ref_alt_m);
             if let Some((dh, is_br, dist_c)) = deck_opt {
                 let replace = match best_deck {
                     None => true,
@@ -1128,8 +1172,7 @@ impl GpuScatterSystem {
     /// The same for somebody on foot, who also stands on platforms, stairs, roofs and tracks.
     pub fn query_earth_foothold(&self, pos_abs: DVec3, alt: f64) -> SurfaceHit {
         let mut hit = self.query_earth_surface(pos_abs, alt);
-        for cell in self.cache.values().filter(|c| c.center.dist(pos_abs) < 9000.0) {
-            let c = &cell.data.collider;
+        for (_, _, c) in &self.at_hand(pos_abs).cells {
             let rel = pos_abs.sub(c.center);
             if rel.dot(c.east).abs().max(rel.dot(c.north).abs()) > 760.0 {
                 continue;
@@ -1366,9 +1409,11 @@ impl GpuScatterSystem {
                     far[tier * FAR_VEHICLES + j].scratch.clear();
                 }
                 let cam = sim.cam_abs.sub(sim.origin).to_f32();
+                // A phone's small picture shows the lighter shapes no worse
+                let nearer = if self.mobile { [1.0, 0.6, 0.4][ease()] } else { 1.0 };
                 for one in self.actor_scratch[i].chunks_exact(ACTOR_INSTANCE_STRIDE) {
                     let d2: f32 = (0..3).map(|k| (one[k] - cam[k]).powi(2)).sum();
-                    let d2 = d2 / (self.far_reach[j] * one[3].max(0.2)).powi(2);
+                    let d2 = d2 / (nearer * self.far_reach[j] * one[3].max(0.2)).powi(2);
                     let to = match FAR_VEHICLE_M.iter().rposition(|m| d2 > m.0 * m.0) {
                         Some(tier) => &mut far[tier * FAR_VEHICLES + j],
                         None => &mut near[i],
@@ -1564,21 +1609,19 @@ impl GpuScatterSystem {
         let mut total_push = DVec3::ZERO;
         let mut total_nrm = DVec3::ZERO;
         let mut hit = false;
-        for cell in self.cache.values() {
-            if cell.data.collider.is_empty() {
+        let at_hand = self.at_hand(pos_abs);
+        for (center, high, collider) in &at_hand.cells {
+            if towards(*center, *high, pos_abs).len() > 1450.0 {
                 continue;
             }
-            if cell.dist(pos_abs) > 1450.0 {
-                continue;
-            }
-            if let Some((p, n)) = cell.data.collider.resolve_obstacles(pos_abs, car_alt_m, car_radius, false) {
+            if let Some((p, n)) = collider.resolve_obstacles(pos_abs, car_alt_m, car_radius, false) {
                 total_push = total_push.add(p);
                 total_nrm = total_nrm.add(n);
                 hit = true;
             }
         }
         if on_bridge {
-            let near = self.cache.values().filter(|c| c.dist(pos_abs) <= 1450.0).map(|c| &c.data.collider);
+            let near = at_hand.cells.iter().filter(|c| towards(c.0, c.1, pos_abs).len() <= 1450.0).map(|c| &c.2);
             if let Some((p, n)) = guardrail_push(near, pos_abs, car_alt_m, car_radius) {
                 total_push = total_push.add(p);
                 total_nrm = total_nrm.add(n);
@@ -1675,6 +1718,7 @@ impl GpuScatterSystem {
         jobs: &mut JobQueue,
     ) -> usize {
         self.frame += 1;
+        let ease = if self.mobile && quality == 0 { ease() } else { 0 };
         let max_dist = Self::max_scatter_dist(self.mobile, quality);
         let (fade_in, fade_out) = Self::near_lod_dist(self.mobile, quality);
         let close_out = self.close_lod_dist(quality).1;
@@ -1684,9 +1728,9 @@ impl GpuScatterSystem {
         let far_min2 = ((fade_in as f64) - 40.0).max(0.0).powi(2);
         let far_max2 = (max_dist + 400.0).powi(2);
 
-        let max_near_each = if self.mobile { 1400 } else if quality == 0 { 2000 } else { 3400 };
+        let max_near_each = if self.mobile { [1400, 900, 500][ease] } else if quality == 0 { 2000 } else { 3400 };
         let max_impostors = if self.mobile {
-            if quality == 0 { 9000 } else { 13_000 }
+            if quality == 0 { [9000, 7500, 5000][ease] } else { 13_000 }
         } else if quality == 0 {
             18_000
         } else if quality == 1 {
@@ -1697,6 +1741,7 @@ impl GpuScatterSystem {
         // Megacity cells hold ~4x more towers: pull the voxel tier in so the near budget is never exhausted
         let (b_in, b_out) = if self.city[0] > 0.05 {
             match (self.mobile, quality) {
+                (true, 0) => [(210.0, 280.0), (170.0, 225.0), (125.0, 170.0)][ease],
                 (true, _) => (210.0, 280.0),
                 (false, 0) => (270.0, 350.0),
                 (false, 1) => (360.0, 460.0),
@@ -1708,8 +1753,8 @@ impl GpuScatterSystem {
         self.bldg_lod = (b_in, b_out);
         let b_near_max2 = ((b_out as f64) + 95.0).powi(2);
         let b_far_min2 = ((b_in as f64) - 95.0).max(0.0).powi(2);
-        let max_near_bldgs = if self.mobile { 800 } else if quality == 0 { 1800 } else { 3600 };
-        let (crown_reach, max_far_shapes) = if self.mobile { (3200.0, 700usize) } else { (6500.0, 3000usize) };
+        let max_near_bldgs = if self.mobile { [800, 600, 380][ease] } else if quality == 0 { 1800 } else { 3600 };
+        let (crown_reach, max_far_shapes) = if self.mobile { ([3200.0, 2600.0, 1800.0][ease], [700usize, 550, 350][ease]) } else { (6500.0, 3000usize) };
         let max_far_bldgs = if self.mobile { 2600 } else if quality == 0 { 7000 } else { 14_000 };
 
         let mut seen: HashSet<TileKey> = HashSet::with_capacity(128);
@@ -1798,6 +1843,7 @@ impl GpuScatterSystem {
                 if built_this_frame >= build_cap || (built_this_frame > 0 && (js_sys::Date::now() - t_build0) > 1.5) {
                     continue;
                 }
+                self.changes += 1;
                 self.cache.insert(ck, CachedCell::new(build_cell(ck, self.mobile), f));
                 built_this_frame += 1;
             }
@@ -1847,7 +1893,7 @@ impl GpuScatterSystem {
             let hero_capture_d = (h_out as f64) + 38.0;
             let hero_capture_d2 = hero_capture_d * hero_capture_d;
             let hero_skip_voxel_d2 = ((h_in as f64) - 32.0).max(0.0).powi(2);
-            let max_heroes = if self.mobile { 12usize } else if quality == 0 { 18usize } else { 28usize };
+            let max_heroes = if self.mobile { [12usize, 9, 6][ease] } else if quality == 0 { 18usize } else { 28usize };
             // `(priority_score, d2, ck, arch, inst_idx, rel_pos3, bldg_abs, width, height, rot_y, seed, style_zone)`
             let mut hero_cands: Vec<(f64, f64, TileKey, u8, u32, [f32; 3], DVec3, f64, f64, f64, f32, f32)> = Vec::new();
             for &(ck, _) in &cells {
@@ -2064,6 +2110,7 @@ impl GpuScatterSystem {
         let cache_cap = if self.mobile { 180 } else { 360 };
         if self.cache.len() > cache_cap {
             let cutoff = f.saturating_sub(90);
+            self.changes += 1;
             self.cache.retain(|_, v| {
                 let keep = v.last_used >= cutoff;
                 if !keep {
@@ -2147,7 +2194,8 @@ impl GpuScatterSystem {
 
     pub fn insert_cell(&mut self, key: TileKey, b: CellBuild) {
         if !self.cache.contains_key(&key) {
-            self.cache.insert(key, CachedCell::new(b, self.frame));
+            self.changes += 1;
+                self.cache.insert(key, CachedCell::new(b, self.frame));
             self.arrived += 1;
         }
     }
@@ -2185,6 +2233,27 @@ impl GpuScatterSystem {
                 gl.bind_vertex_array(Some(&m.vao));
                 gl.draw_elements_with_i32(GL::TRIANGLES, m.index_count, GL::UNSIGNED_INT, 0);
                 calls += 1;
+            }
+        }
+        calls
+    }
+
+    /// The same into a shadow map: only the blocks that can throw a shadow into it.
+    pub fn draw_casters(&self, gl: &GL, layer: CellLayer, u_offset: Option<&WebGlUniformLocation>, max_dist: f64, map: &crate::gpu_structures::ShadowBox) -> usize {
+        let (mid, right, up, half) = (map.mid.to_f32(), map.right.to_f32(), map.up.to_f32(), map.half as f32);
+        let mut calls = 0;
+        for (ck, rel, d) in &self.visible_cells {
+            if *d > max_dist {
+                break;
+            }
+            let mesh = self.cache.get(ck).and_then(|c| c.gpu.as_ref()).and_then(|g| g[layer as usize].as_ref());
+            if let Some(m) = mesh {
+                gl.uniform3f(u_offset, rel[0], rel[1], rel[2]);
+                calls += m.draw_where(gl, |c, r| {
+                    let p: [f32; 3] = std::array::from_fn(|k| c[k] + rel[k] - mid[k]);
+                    let off = |a: &[f32; 3]| (p[0] * a[0] + p[1] * a[1] + p[2] * a[2]).abs();
+                    off(&right).max(off(&up)) < half + r
+                });
             }
         }
         calls

@@ -145,6 +145,8 @@ pub struct GpuSea {
     spectra: [(f64, WebGlTexture, [f64; CASCADES]); 2],
     /// Frames until the next one.
     rest: u32,
+    /// On a phone that shall be fast.
+    pub light: bool,
     turn: usize,
     /// Time worked out last.
     clock: f64,
@@ -231,7 +233,7 @@ impl GpuSea {
         let spectra = [blank()?, blank()?];
         gl.bind_texture(GL::TEXTURE_2D, None);
         gl.bind_texture(GL::TEXTURE_2D_ARRAY, None);
-        Ok(Self { size, evolve, fft, resolve, fields, way, slope, out, spectra, rest: 0, turn: 0, clock: f64::NAN })
+        Ok(Self { size, evolve, fft, resolve, fields, way, slope, out, spectra, rest: 0, light: false, turn: 0, clock: f64::NAN })
     }
 
     /// Waves of `wind` into the texture `which`, side by side.
@@ -272,7 +274,7 @@ impl GpuSea {
         if dt == 0.0 || self.rest > 0 {
             return;
         }
-        self.rest = if sim.altitude_m > 1500.0 { 3 } else if sim.altitude_m > 300.0 { 2 } else { 1 };
+        self.rest = if sim.altitude_m > 1500.0 { 3 } else if sim.altitude_m > if self.light { 40.0 } else { 300.0 } { 2 } else { 1 };
         let dt = if dt.is_nan() { 0.0 } else { dt.clamp(0.0, 1.0) };
         self.clock = sim.sim_time;
         if sea.wind_share < 1.0 {

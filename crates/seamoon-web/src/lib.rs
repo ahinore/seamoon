@@ -320,6 +320,11 @@ impl SeamoonEngine {
         self.renderer.set_quality(q);
     }
 
+    /// How much a phone leaves out at the fast setting: 0 nothing more, 1 as it starts, 2 where that is still slow.
+    pub fn set_ease(&mut self, n: u8) {
+        self.renderer.set_ease(n);
+    }
+
     /// The sea as it was before the waves were worked out from the wind, to compare and for weak cards.
     pub fn simple_sea(&mut self) -> Result<(), JsValue> {
         self.sim.sea.simple = true;

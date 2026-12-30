@@ -67,6 +67,12 @@ async function boot() {
   // Automatic resolution: fraction of the quality preset's pixel size per axis
   const SCALES = [1, 0.86, 0.74, 0.62];
   let scaleStep = isPhone ? 1 : 0;
+  // Phones leave out more at the fast setting (1), and still more where that is not enough (2)
+  let ease = isPhone ? 1 : 0;
+  // Least time between two pictures: 30 a second, evenly, look smoother than 40 that come as they please.
+  // `fps=30` starts that way, `fps=60` never does
+  const EVEN_MS = 30;
+  let beat = params.get('fps') === '30' ? EVEN_MS : 0;
   const applyCanvasSize = (eng?: SeamoonEngine) => {
     const { dprCap, maxPixels } = getPixelBudget(isPhone, quality);
     let dpr = Math.min(window.devicePixelRatio || 1, dprCap);
@@ -113,6 +119,7 @@ async function boot() {
   await loading.before('engine');
   const engine = new SeamoonEngine(canvas, isPhone, forceForwardZ);
   if (level >= 0 || !isPhone) engine.set_quality(quality);
+  engine.set_ease(ease);
   if (params.get('sea') === 'old') engine.simple_sea();
   if (params.get('river') === 'old') engine.simple_rivers();
   if (params.get('stars') === 'old') engine.simple_stars();
@@ -476,6 +483,11 @@ async function boot() {
       w: canvas.width,
       h: canvas.height,
       q: quality,
+      ease,
+      beat,
+      step: scaleStep,
+      dpr: window.devicePixelRatio,
+      jsMed: +(profBuf.map((x) => x.jsMs).sort((a, b) => a - b)[profBuf.length >> 1] ?? 0).toFixed(1),
       n: profBuf.length,
       p50Dt: +p50.toFixed(1),
       p95Dt: +p95.toFixed(1),
@@ -498,6 +510,7 @@ async function boot() {
   let trial: { before: number } | null = null;
   let holdUntil = winStart + 4000;
   let calmWindows = 0;
+  let slowWindows = 0;
   let upgradeWait = 6;
   function tuneResolution(now: number, dtMs: number) {
     if (dtMs > 250) { winDts.length = 0; winStart = now; return; } // tab was hidden
@@ -506,7 +519,24 @@ async function boot() {
     const med = winDts.sort((a, b) => a - b)[winDts.length >> 1];
     winDts.length = 0;
     winStart = now;
+    if (!loading.over) holdUntil = now + 3000;
     if (quality >= 2 || now < holdUntil) return;
+    const slow = beat ? 38 : 21, fine = beat ? 35 : 17.6;
+    // Twice in a row, or it was just something being built
+    slowWindows = med > slow ? slowWindows + 1 : 0;
+    if (isPhone && !trial && slowWindows >= 2) {
+      if (ease < 2 && quality === 0) {
+        if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, 80);
+        engine.set_ease(++ease);
+      } else if (!beat && params.get('fps') !== '60') beat = EVEN_MS;
+      else slowWindows = 9;
+      if (slowWindows < 9) {
+        slowWindows = calmWindows = 0;
+        holdUntil = now + 2500;
+        return;
+      }
+    }
+    if (isPhone && med > slow && slowWindows < 9) return;
     if (trial) {
       if (med > trial.before * 0.93) {
         scaleStep--;
@@ -517,16 +547,18 @@ async function boot() {
       calmWindows = 0;
       return;
     }
-    if (med > 21 && scaleStep < SCALES.length - 1) {
+    if (med > slow && scaleStep < SCALES.length - 1) {
       // Dropping straight after a raise means the raise was too optimistic: wait longer next time
       if (calmWindows === 0) upgradeWait = Math.min(upgradeWait * 2, 80);
       trial = { before: med };
       scaleStep++;
       applyCanvasSize(engine);
-    } else if (med < 17.6 && scaleStep > 0 && ++calmWindows >= upgradeWait) {
+    } else if (med < fine && (scaleStep > 0 || ease > 1) && ++calmWindows >= upgradeWait) {
       calmWindows = 0;
-      scaleStep--;
-      applyCanvasSize(engine);
+      if (scaleStep > 0) {
+        scaleStep--;
+        applyCanvasSize(engine);
+      } else engine.set_ease(--ease);
     }
   }
 
@@ -546,6 +578,10 @@ async function boot() {
   function frame(now: number) {
     if (!loading.over) watchWorld(now);
     const dtMs = now - lastTs;
+    if (dtMs < beat) {
+      requestAnimationFrame(frame);
+      return;
+    }
     tuneResolution(now, dtMs);
     const dt = Math.min(dtMs * 0.001, 0.05);
     lastTs = now;

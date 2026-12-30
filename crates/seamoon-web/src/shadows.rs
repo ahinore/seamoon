@@ -377,7 +377,11 @@ impl ShadowCascades {
             // Motion-aware cascade refresh intervals (~65% fewer shadow draw calls, zero orbital drift!).
             // Keep C0 updated every single frame in 3rd-person Buggy/Cruise so player craft shadows glide at 60 FPS!
             let moving_craft = sim.third_person && sim.mode.followed();
+            // Phones redraw them less often, and leave out what is but a few texels
+            let light = quality == 0 && self.size < 1024 && crate::gpu_scatter::ease() > 0;
             let should_update = match c {
+                0 if light => sun_changed || moved_dist > 6.0 || moved_dist > 0.3 && self.frame % 2 == 0 || self.frame % 4 == 0,
+                1 if light => sun_changed || moved_dist > 90.0 || (self.frame % 15) == 2,
                 0 => moving_craft || sun_changed || moved_dist > 0.35 || (self.frame % 3) == 0,
                 1 => sun_changed || moved_dist > 60.0 || (self.frame % 5) == 2,
                 WOODS => sun_changed || moved_dist > 120.0 || (self.frame % 10) == 4,
@@ -505,7 +509,8 @@ impl ShadowCascades {
                         if c == 0 {
                             draw_calls += scatter.hero_buildings.draw(gl, HeroPart::Opaque, None, self.u_hero_offset.as_ref());
                         }
-                        draw_calls += scatter.draw_cells(gl, CellLayer::Landmarks, self.u_hero_offset.as_ref(), r + 1300.0, None);
+                        let map = crate::gpu_structures::ShadowBox { mid: snap_abs.sub(sim.origin), right: l_right, up: l_up, half: r, coarse: false };
+                        draw_calls += scatter.draw_casters(gl, CellLayer::Landmarks, self.u_hero_offset.as_ref(), r + 1300.0, &map);
                     }
                     if c == 0 && quality >= 1 && scatter.items.count > 0 {
                         gl.use_program(Some(&self.item_prog));
@@ -595,7 +600,7 @@ impl ShadowCascades {
 
                 // 3. Cast crisp real-time shadows from Voxel Actors (Player Buggy, Player Airplane,
                 //    Cars, Buses, Trucks, Multi-Car Trains & Pedestrians) on BOTH Earth & Moon!
-                if c <= 1 && scatter.actors.iter().any(|a| a.inst_count > 0) {
+                if (c == 0 || c == 1 && !light) && scatter.actors.iter().any(|a| a.inst_count > 0) {
                     gl.disable(GL::CULL_FACE);
                     gl.use_program(Some(&self.actor_prog));
                     gl.uniform_matrix4fv_with_f32_array(self.u_actor_vp.as_ref(), false, &l_vp_draw.0);

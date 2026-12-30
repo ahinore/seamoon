@@ -367,3 +367,23 @@ pub fn lerp3(a: [f32; 3], b: [f32; 3], t: f64) -> [f32; 3] {
         a[2] + (b[2] - a[2]) * k,
     ]
 }
+
+/// Length of the hypotenuse, by a plain square root: `hypot` is a slow library function on wasm, and guards against
+/// numbers no distance here comes near.
+pub trait Span: Copy {
+    fn span(self, other: Self) -> Self;
+}
+
+impl Span for f64 {
+    #[inline(always)]
+    fn span(self, other: f64) -> f64 {
+        (self * self + other * other).sqrt()
+    }
+}
+
+impl Span for f32 {
+    #[inline(always)]
+    fn span(self, other: f32) -> f32 {
+        (self * self + other * other).sqrt()
+    }
+}
