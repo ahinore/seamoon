@@ -307,13 +307,14 @@ pub struct Parade {
     pub pose: f32,
     /// Way they look: 0 at the eye, 1 to the side, 2 away.
     pub turn: f64,
+    pub lift: f64,
 }
 
 impl Parade {
     pub fn at(&self, i: u32, n: u32, gap: f64) -> DVec3 {
         let side = self.ahead.cross(self.up);
         let p = self.middle.add(side.scale((i as f64 - (n as f64 - 1.0) * 0.5) * gap)).normalize();
-        p.scale(R_EARTH + seamoon_core::terrain::terrain_height(p.x, p.y, p.z, seamoon_core::road_bed::FINE_M))
+        p.scale(R_EARTH + seamoon_core::terrain::terrain_height(p.x, p.y, p.z, seamoon_core::road_bed::FINE_M) + self.lift)
     }
 
     pub fn face(&self, i: u32) -> DVec3 {

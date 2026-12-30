@@ -193,6 +193,9 @@ fn shirt(p: P, k: usize) -> f32 {
 fn mirror(p: P) -> P { [p[0].abs(), p[1], p[2]] }
 
 fn shirt_whole(p: P, k: usize, long: bool) -> f32 { join(shirt(p, k), sleeve(mirror(p), k, long), 0.035) }
+/// The same for the light on either: below the armpit arm and trunk know nothing of each other, as arms swing.
+fn shirt_from_trunk(p: P, k: usize) -> f32 { join(shirt(p, k), sleeve(mirror(p), k, true) + 0.12 * smooth(1.335, 1.265, p[1]), 0.035) }
+fn shirt_from_arm(p: P, k: usize, long: bool) -> f32 { join(shirt(p, k) + 0.12 * smooth(1.335, 1.265, p[1]), sleeve(mirror(p), k, long), 0.035) }
 
 fn trouser(p: P, k: usize) -> f32 {
     let near = |y: f32, w: f32| (-((p[1] - y) / w).powi(2)).exp();
@@ -380,7 +383,7 @@ pub fn build_figure(q: f32) -> (Vec<f32>, Vec<u16>) {
         let s = -SLANT * smooth(1.28, NECK, y);
         let r = Ring { v: unit([0.0, s, 1.0]), ..Ring::level([0.0, y, -0.02 * smooth(1.0, 1.2, y)], 0.0) };
         r.tilted(if j == 0 { 0.066 } else { 0.0 })
-    }).collect(), segs, 0.0, &shirt, &|p, k| shirt_whole(p, k, true), SHAPES);
+    }).collect(), segs, 0.0, &shirt, &shirt_from_trunk, SHAPES);
     hem(&mut net, segs, |p| [0.0, p[1] + 0.02, 0.0], 0.022);
     m.put(&net, 0.0, ALWAYS, TOP, TRUNK);
     // Collar
@@ -419,7 +422,7 @@ pub fn build_figure(q: f32) -> (Vec<f32>, Vec<u16>) {
     let segs = m.n(20, 6);
     for (long, to, rows) in [(true, 1.93f32, m.n(26, 6)), (false, 0.66, m.n(9, 3))] {
         let f = move |p: P, k: usize| sleeve(p, k, long);
-        let w = move |p: P, k: usize| shirt_whole(p, k, long);
+        let w = move |p: P, k: usize| shirt_from_arm(p, k, long);
         let mut net = press(&|k| m.arm_rings(k, -0.04, to, rows, true), segs, 0.0, &f, &w, SHAPES);
         hem(&mut net, segs, |p| if long { add(wrist(0), [0.0, 0.05, 0.0]) } else { let t = (shoulder(0)[1] - p[1]) / 0.28; add(mix3(shoulder(0), elbow(0), t), [0.0, 0.03, 0.0]) }, 0.011);
         m.both(&net, when(F_SLEEVE, if long { 0b01 } else { 0b10 }), TOP, ARM);

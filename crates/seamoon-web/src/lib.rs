@@ -26,6 +26,7 @@ mod critter_shaders;
 mod figure_shaders;
 mod grass;
 mod grass_far;
+mod materials;
 mod nature;
 mod jobs;
 mod renderer;
@@ -351,12 +352,12 @@ impl SeamoonEngine {
     pub fn simple_plants(&mut self) { self.renderer.wild.plain = true; }
 
     /// Line up people, or animals `beasts..beasts + n`, `dist` metres ahead to judge the models by. `pose` as in `personPose`,
-    /// 7 for one of each; `turn` 0 to see them from the front, 1 from the side, 2 from behind.
-    pub fn parade(&mut self, people: u32, beasts: i32, n: u32, dist: f64, seed: u32, pose: f32, turn: f64) {
+    /// 7 for one of each; `turn` 0 to see them from the front, 1 from the side, 2 from behind; `lift` metres above the ground.
+    pub fn parade(&mut self, people: u32, beasts: i32, n: u32, dist: f64, seed: u32, pose: f32, turn: f64, lift: Option<f64>) {
         let (up, f) = (self.sim.local_up(), self.sim.cam_fwd());
         let ahead = f.sub(up.scale(f.dot(up))).normalize();
         let beasts = if beasts < 0 { 0..0 } else { beasts as usize..beasts as usize + n as usize };
-        self.renderer.scatter.parade = Some(crate::gpu_scatter::Parade { middle: self.sim.cam_abs.add(ahead.scale(dist)), up, ahead, people, beasts, seed, pose, turn });
+        self.renderer.scatter.parade = Some(crate::gpu_scatter::Parade { middle: self.sim.cam_abs.add(ahead.scale(dist)), up, ahead, people, beasts, seed, pose, turn, lift: lift.unwrap_or(0.0) });
     }
 
     /// Stand inside the `k`-th building of those one can enter, counted from the nearest, on storey `floor`: to judge the rooms by.
