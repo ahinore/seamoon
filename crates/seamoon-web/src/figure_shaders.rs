@@ -1,6 +1,6 @@
 //! People made by `seamoon_core::figure`: how they stand, walk and sit, and what skin, hair and cloth look like.
 
-use crate::materials::MATERIAL_GLSL;
+use crate::materials::{MATERIAL_GLSL, ROOM_LIGHT_GLSL};
 use crate::shaders::{ATMO_COMMON_GLSL, CITY_LIGHT_COMMON_GLSL, FRAME_UBO_GLSL, NATURE_COMMON_GLSL, OVER_GROUND_GLSL, PERIODIC_NOISE_GLSL, SHADOW_COMMON_GLSL};
 
 /// `code` as packed by `person::Style`, limbs as in `figure`.
@@ -335,7 +335,7 @@ void main() {
     vAmbSky = mix(vAmbSky, vec3(0.045, 0.048, 0.058) + vec3(0.36, 0.355, 0.35) * high * (0.62 - 0.38 * dot(normalize(vNormal), up0)), space);
   }
   // In a lit room, brighter from above
-  if (figBits(iUpPad.w, 21, 1) == 1) vAmbSky = vAmbSky * 0.45 + vec3(0.36, 0.315, 0.255) * (0.80 + 0.30 * dot(normalize(vNormal), up0));
+  if (figBits(iUpPad.w, 21, 1) == 1) vAmbSky = vAmbSky * 0.40 + vec3(0.120, 0.104, 0.082);
   gl_Position = uViewProj * vec4(overCoarseGround(wPos), 1.0);
 }
 "#
@@ -365,7 +365,7 @@ void main() {
 
 pub fn figure_fs() -> String {
     format!(
-        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{MATERIAL_GLSL}\n\
+        "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n{MATERIAL_GLSL}\n{ROOM_LIGHT_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vRest;\nin float vOpen;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nflat in vec4 vWho;\nflat in vec4 vWear;\nflat in vec4 vFace;\nflat in float vBent;\n\
          out vec4 fragColor;\n{}",
         r#"
@@ -751,6 +751,10 @@ void main() {
     col += (vSunLit * spec * sun + vAmbSky * skyGloss(ndv, rough, f0) * (0.65 + 0.35 * dot(reflect(-V, N), up))) * shut;
     // Fuzz of cloth against the light
     if (fuzz > 0.0) col += mix(vec3(0.5), sqrt(c), 0.8) * fuzz * (vSunLit * fuzzOf(nl, max(ndv, 0.02), ndh, 0.42) * sun + vAmbSky * 0.9 * pow(1.0 - ndv, 3.0)) * shut;
+  }
+  if (bits(21, 1) == 1) {
+    float shine, lamps = lampsOn(vWorld, up, N, V, clamp(rough, 0.25, 1.0), f0, shine);
+    col += (c * lamps * 0.40 + (strands ? 0.0 : shine * 0.42)) * LAMPLIGHT * shut;
   }
   if (night > 0.005 && dist < 320.0) col += evalCityLights(vWorld, N, V, 0.55, c) * shut;
   if (m == 6) col += mix(vAmbSky, vSunLit, 0.12) * vec3(0.9, 0.66, 0.30) * (0.25 + 0.75 * pow(1.0 - ndv, 2.0)) * (0.5 + 0.5 * reflect(-V, N).y);

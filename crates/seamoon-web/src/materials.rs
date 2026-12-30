@@ -35,3 +35,49 @@ vec3 relief(vec3 n, vec3 at, float h) {
   return normalize(abs(det) * n - g * min(1.0, most / max(l, 1e-12)));
 }
 "#;
+
+/// Light in rooms, for whoever has the frame's block of uniforms: lamps hang in rows under the ceiling, and what
+/// is polished shows them, the walls and the windows.
+pub const ROOM_LIGHT_GLSL: &str = r#"
+const float LAMPS = 3.2;
+const vec3 LAMPLIGHT = vec3(1.0, 0.88, 0.72);
+void floorPlan(vec3 up, out vec3 t, out vec3 b) { t = normalize(cross(up, vec3(0.31, 0.90, 0.29))); b = cross(up, t); }
+// Light of the four nearest lamps on a white surface, and in `shine` what glosses of it
+float lampsOn(vec3 world, vec3 up, vec3 N, vec3 V, float rough, float f0, out float shine) {
+  vec3 t, b, dp = world + uOriginModMobile.xyz;
+  floorPlan(up, t, b);
+  vec2 at = vec2(dot(dp, t), dot(dp, b)) / LAMPS, i = floor(at - 0.5);
+  float sum = 0.0, nv = max(dot(N, V), 0.02);
+  shine = 0.0;
+  for (int k = 0; k < 4; k++) {
+    vec2 d = (i + vec2(float(k & 1), float(k >> 1)) + 0.5 - at) * LAMPS;
+    float fade = max(1.0 - dot(d, d) / (LAMPS * LAMPS), 0.0);
+    if (fade <= 0.0) continue;
+    vec3 to = t * d.x + b * d.y + up * 1.9, L = normalize(to), H = normalize(L + V);
+    // A lamp is wide: its light reaches a little round corners
+    float nl = dot(N, L), w = fade * fade * 3.6 / (1.0 + dot(d, d) * 0.6);
+    sum += w * max(nl * 0.88 + 0.12, 0.0);
+    if (nl > 0.0) shine += w * glossOf(nl, nv, max(dot(N, H), 0.0), max(dot(L, H), 0.0), max(rough, 0.22), f0);
+  }
+  shine = min(shine, 4.0);
+  return sum * 0.36;
+}
+// What a polished surface in a room mirrors
+vec3 roomMirrored(vec3 world, vec3 up, vec3 R, float rough, vec3 sky) {
+  vec3 t, b, dp = world + uOriginModMobile.xyz;
+  floorPlan(up, t, b);
+  float e = dot(R, up), soft = 0.04 + rough * 0.8;
+  vec2 h = vec2(dot(R, t), dot(R, b));
+  vec3 wall = LAMPLIGHT * 0.17;
+  // Windows on some sides
+  float side = sin(atan(h.y, h.x) * 5.0 + 1.3);
+  wall = mix(wall, sky * 1.3 + 0.10, smoothstep(-soft, soft, side - 0.45) * smoothstep(-0.25 - soft, -0.25 + soft, e) * 0.75);
+  if (e > 0.02) {
+    vec2 at = (vec2(dot(dp, t), dot(dp, b)) + h / e * 1.9) / LAMPS;
+    float d = length(fract(at) - 0.5) * LAMPS, r = 0.22 + soft * 0.9;
+    vec3 above = LAMPLIGHT * (0.26 + 2.2 * smoothstep(r, r * 0.45, d) * 0.05 / (r * r));
+    wall = mix(wall, above, smoothstep(0.25 - soft * 0.3, 0.45 + soft * 0.3, e));
+  }
+  return mix(wall, LAMPLIGHT * 0.09, smoothstep(0.05, -0.35 - soft * 0.3, e));
+}
+"#;

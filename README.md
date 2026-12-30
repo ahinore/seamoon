@@ -2,7 +2,7 @@
 
 **Walk, drive, dive and fly a true-scale Earth in your browser, and carry on all the way to the Moon.**
 
-🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2632 KB to load)
+🚀 **[Play now → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)** (nothing to install, desktop and mobile, about 2641 KB to load)
 
 ✨ **[Play in high quality → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)** (what a PC gets without any parameters; leaves, grass and flowers close by are drawn with Gaussian splatting, trunks with solid elliptical splats, stones, driftwood and corals with splats that melt into each other; for browsers with WebGPU and a fast PC. Without WebGPU the ordinary renderer is used)
 
@@ -42,7 +42,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 ## In detail
 
 - **True-Scale Continuous Coordinate Space.** Earth radius `6,371 km`, Moon radius `1,737 km`, real `384,400 km` inclined lunar orbit — rendered in a single double-precision floating-origin world (`f64` physics & LOD in Rust, camera-relative `f32` on GPU) with `EXT_clip_control` Reversed-Z (and automatic dynamic Forward-Z fallback for iOS Safari).
-- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2632 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2679 KB` gzipped / ~`8190 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
+- **Ultra-Lightweight Rust + WASM + Raw WebGL2 Engine (~2641 KB Total Transfer).** The entire procedural Earth/Moon/city/road/vehicle/LOD engine (`seamoon-core`), Raw WebGL2 renderer (`seamoon-web`), and thin TypeScript shell load in just **8 files (~`2688 KB` gzipped / ~`8221 KB` uncompressed)** with zero external textures, 3D models, or CDN dependencies.
 - **Modern HDR WebGL2 Pipeline.** `R11F_G11F_B10F` 32-bit HDR FBO, 3-cascade body-anchored Cascaded Shadow Maps and one more for far trees (rolling C0/C1/C2 texel-snapped on Earth and the orbiting Moon), continuous CDLOD vertex morphing with 0.25 s look-ahead and adaptive frame-time governor, Karis-weighted HDR Bloom, 8-phase Halton FSR2-style Temporal Anti-Aliasing (TAA), Filmic AgX tonemapping, and FSR RCAS sharpening.
 - **Towns People Live In: Site → Name & Size → 2D Plan → Buildings → Residents.**
   - **Sites, sizes and names (`settlement.rs`)**: Every town's place follows from the terrain alone and gets a generated name. The more flat, wide and well-watered the land, the larger the town: metropolis, city, town or village, which sets its population, area and building count.
@@ -100,7 +100,7 @@ From a street corner on Earth to a city on the Moon 384,400 km away, SEAMOON is 
 
 ### Runtime Download Size
 
-Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2632 KB`** (the WebGPU version, the default on a PC, loads two more files):
+Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass, 2D/3D procedural cities, road networks, enterable buildings, street props, dynamic night lights, and lunar craters — is generated procedurally at runtime from just **about `2641 KB`** (the WebGPU version, the default on a PC, loads two more files):
 
 | File | Transfer Size (gzip) | Uncompressed |
 |---|---:|---:|
@@ -109,8 +109,8 @@ Everything — planets, atmosphere, clouds, oceans, forests, wind-animated grass
 | `assets/worker-*.js` (background world building) | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js` (synthesis of effects & instruments) | `9.37 KB` | `23.73 KB` |
 | `assets/gl-*.js` + `splat-*.js` (loaded by the WebGPU version only) | `49.17 KB` | `136.85 KB` |
-| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2574.42 KB` | `7885.96 KB` |
-| **Total (zero external textures/models/CDNs)** | **`~2679 KB` (`2.62 MB`)** | **`~8190 KB` (`8.00 MB`)** |
+| `assets/seamoon_web_bg-*.wasm` (Rust procedural engine, physics, LOD, WebGL2 renderer & all GLSL shaders) | `2583.84 KB` | `7916.51 KB` |
+| **Total (zero external textures/models/CDNs)** | **`~2688 KB` (`2.63 MB`)** | **`~8221 KB` (`8.03 MB`)** |
 
 ---
 
@@ -352,6 +352,12 @@ cargo test -p seamoon-core --release
 | [Markosian et al. 1999](https://cs.brown.edu/~jhughes/papers/Markosian-SAC-1999/paper.pdf) | Summary in search results (paper not read) | Idea of laying a net on a smooth surface round a skeleton, for bodies of people and animals (own code) | `skin.rs` |
 | [Lengyel et al. 2001](https://www.hhoppe.com/fur.pdf) | Summary in search results (paper not read) | Idea of drawing hair as thin layers over the body | `creature_shaders.rs` |
 | [Article on van Dongen 2008](https://80.lv/articles/interior-mapping-rendering-real-rooms-without-geometry) | Summary in search results (article not read) | Idea of computing the room behind a window without building it | `town_shaders.rs` |
+| [Material Maker](https://github.com/RodZill4/material-maker) (MIT) | README and some nodes (weave, diagonal weave, scratches, uneven bricks) | The idea of building weaves, scratches and differences between plates as heights (own code) | `figure_shaders.rs`, `town_shaders.rs` |
+| [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX) (Apache-2.0) | Three GLSL files: `mx_microfacet_specular`, `diffuse`, `sheen` | Gloss by roughness (GGX), powdery surfaces (Oren–Nayar), fuzz of cloth (Estevez & Kulla); formulas of the papers in own code | `materials.rs` |
+| [Noisemaker](https://github.com/noisefactorllc/noisemaker) (MIT) | README and list of effects | Looked at for how small effects are layered; nothing was taken | — |
+| [human-muscle-rig](https://github.com/robin38n/human-muscle-rig) (code MIT, model CC BY 4.0) | README and design records 08 and 09 | The idea of muscles swelling with the angle of a joint and shoulders moving as a chain (model not used, own code) | `figure_shaders.rs` |
+| [gait-motion-lab](https://github.com/na-bey/gait-motion-lab) (MIT) | `engine/motion.py`, MECHANICS.md and others | Height of the hips from the angle of the knee, feet rolling from heel to toe, arms lagging, pelvis dropping and swaying (own code) | `figure_shaders.rs` |
+| [Google GNM](https://github.com/google/GNM) (Apache-2.0) | README | The idea of mixing expressions from mouth, jaw, brows and eyes moved separately (model not used, own code) | `figure_shaders.rs` |
 | `lightweightvk_ai` (origin and license not confirmed) | Code comments name `codeGrassFS`, `codeCloudCompute` and `codeBloomCompute` | Grass shader (marked as ported), approximation of multiple scattering in clouds, bloom, wind over meadows | `shaders.rs` |
 
 The plan and measurements are in [docs/graphics-plan.md](docs/graphics-plan.md) and [docs/models-plan.md](docs/models-plan.md) (Japanese).

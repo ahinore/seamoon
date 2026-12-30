@@ -477,10 +477,85 @@ pub const LIGHT_GLSL: &str = r#"
   }
 "#;
 
+/// Goes into `building_fs` last: things in rooms by the light of the lamps there, each as rough as its kind is.
+pub const INDOORS_GLSL: &str = r#"
+  if (!outside && indoorBounce > 0.5 && camDist < 90.0 && matId != 13 && matId != 27 && matId != 30 && matId != 31 && !(matId == 10 && absLn.y > 0.55)) {
+    float pxI = camDist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0), hI = 0.0, rI = 0.80, fI = 0.035, fuzzI = 0.0;
+    float told = vMatAo.x - float(matId);
+    vec3 seenBy = vec3(1.0);
+    if (matId == 7 || matId <= 2) {
+      // Rolled paint
+      hI = (0.0016 * tNoise(surfUv * 46.0).x + 0.0007 * tNoise(surfUv * 130.0).x) * seen(0.020, pxI) + 0.0060 * tNoise(surfUv * 1.7).x;
+      rI = 0.72;
+    } else if (matId == 8) {
+      hI = 0.0016 * glossMask / 0.55 * seen(0.016, pxI);
+      rI = 0.20 + 0.16 * tNoise(surfUv * 3.1).x;
+      fI = 0.045;
+    } else if (matId == 9) {
+      vec2 gI = absLn.y > 0.55 ? surfUv.yx : surfUv;
+      bool made = told > 0.02 || absLn.y < 0.55;
+      float pore = tNoise(made ? vec2(gI.x * 260.0, gI.y * 9.0) : vec2(surfUv.x * 260.0, surfUv.y * 9.0)).x;
+      hI = 0.00050 * pore * seen(0.006, pxI) + (made ? 0.0 : 0.0030 * glossMask / 0.28 * seen(0.03, pxI));
+      rI = (made ? 0.36 : 0.44) + 0.16 * (1.0 - pore) + 0.14 * tNoise(surfUv * 2.3).x;
+      fI = 0.042;
+    } else if (matId == 11 || matId == 15 || matId == 26) {
+      vec2 th = surfUv * (matId == 26 ? 620.0 : 420.0);
+      hI = 0.0011 * sin(th.x) * sin(th.y) * seen(0.015, pxI) + 0.0100 * tNoise(surfUv * 5.5).x;
+      rI = 0.95; fuzzI = matId == 26 ? 0.10 : 0.18;
+    } else if (matId == 12 || matId == 14 || matId == 16 || matId == 17) {
+      hI = 0.0004 * tNoise(surfUv * 60.0).x * seen(0.016, pxI);
+      rI = matId == 14 ? 0.27 : matId == 17 && told > 0.02 ? 0.90 : 0.40;
+      fI = 0.045;
+    } else if (matId == 19) {
+      hI = 0.0008 * sin(surfUv.x * 780.0) * seen(0.008, pxI) + 0.0040 * tNoise(surfUv * 6.0).x;
+      rI = 0.88;
+    } else if (matId == 20) {
+      hI = 0.0010 * tNoise(surfUv * 70.0).x * seen(0.014, pxI);
+      rI = 0.46 + 0.34 * tNoise(surfUv * 1.4).x;
+    } else if (matId == 21) {
+      // Dark laminate: panels with a gap between, fingerprints
+      vec2 pI = surfUv / vec2(0.62, 0.80), eI = abs(fract(pI) - 0.5) * vec2(0.62, 0.80), dI = vec2(0.31, 0.40) - eI;
+      float gap = min(dI.x, dI.y);
+      hI = 0.0035 * smoothstep(0.002, 0.007, gap) * seen(0.02, pxI) + 0.00022 * tNoise(surfUv * 330.0).x * seen(0.004, pxI);
+      albedo = (albedo * 0.85 + 0.012) * mix(1.0, mix(0.35, 1.0, smoothstep(0.002, 0.005 + pxI, gap)), seen(0.02, pxI)) * (0.92 + 0.16 * tHash(floor(pI)));
+      rI = 0.30 + 0.22 * smoothstep(0.35, 0.75, tNoise(surfUv * 4.3).x);
+      fI = 0.045;
+    } else if (matId == 22) {
+      hI = 0.0016 * tNoise(vLocal.xz * 60.0 + vLocal.y * 40.0).x;
+      rI = 0.42; fI = 0.045;
+    } else if (matId == 23 || matId == 18 || matId == 6) {
+      // Brushed, and dull where hands have been
+      hI = 0.00025 * tNoise(vec2(surfUv.x * 6.0, surfUv.y * 700.0)).x * seen(0.004, pxI);
+      rI = 0.30 + 0.24 * tNoise(surfUv * vec2(1.7, 9.0)).x;
+      if (matId != 18) { fI = 0.45; seenBy = vec3(0.92, 0.96, 1.0); albedo *= 0.55; }
+    } else if (matId == 28) {
+      // Coloured plastic, lit from within only a little
+      emissive *= 0.26;
+      albedo = mix(vec3(dot(albedo, vec3(0.33))), albedo, 0.82) * 0.70;
+      rI = 0.22; fI = 0.045;
+      hI = 0.0005 * tNoise(surfUv * 34.0).x;
+    } else if (matId == 29) {
+      rI = glossMask > 0.2 ? 0.28 + 0.24 * tNoise(surfUv * 2.7).x : 0.95;
+      hI = glossMask > 0.2 ? 0.0008 * tNoise(surfUv * 5.0).x : 0.0022 * tNoise(surfUv * 240.0).x * seen(0.008, pxI);
+      fuzzI = glossMask > 0.2 ? 0.0 : 0.10;
+    }
+    vec3 nI = relief(N, vWorld, hI);
+    float shineI, lampI = lampsOn(vWorld, up, nI, V, rI, fI, shineI), nvI = max(dot(nI, V), 0.0), eI = dot(nI, up);
+    // Floor and walls throw some of it back, on the underside of things too
+    vec3 fillI = LAMPLIGHT * (0.150 + 0.035 * eI) + vAmbSky * (0.62 + 0.20 * eI);
+    vec3 onI = vSunLit * max(dot(nI, sunDir), 0.0) * sunVis + (fillI + LAMPLIGHT * lampI * 0.46) * mix(voxelAo, 1.0, 0.25);
+    col = albedo * onI + cityDirect + emissive;
+    float FI = skyGloss(nvI, rI, fI);
+    col += (LAMPLIGHT * shineI * 0.42 + roomMirrored(vWorld, up, reflect(-V, nI), rI, vAmbSky) * FI * smoothstep(0.95, 0.45, rI)) * seenBy * voxelAo;
+    col += albedo * fuzzI * LAMPLIGHT * 1.2 * pow(1.0 - nvI, 3.0);
+    col += vSunLit * gleam(nI, V, sunDir, rI, fI) * sunVis;
+  }
+"#;
+
 /// Asphalt, paving and paint for `road_fs`, in place of its plain colours. Has `dp`, `u`, `vM`, `kind`.
 pub const ROAD_GLSL: &str = r#"
-  float camD = distance(uCamPosAlt.xyz, vWorld);
-  vec3 rN = N;
+  float camD = distance(uCamPosAlt.xyz, vWorld), sleek = 0.60;
+  vec3 rN = N, chipN = vec3(0.0);
   {
     vec3 up = uPlanetUpTime.xyz, e = normalize(cross(abs(up.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), up)), s = cross(e, up);
     vec2 q = vec2(dot(dp, e), dot(dp, s));
@@ -489,7 +564,25 @@ pub const ROAD_GLSL: &str = r#"
     vec3 calm = vec3(0.5, 0.0, 0.0), chip = near_ > 0.0 ? tNoise(q * 62.0) : calm, chip2 = near_ > 0.0 ? tNoise(q * 131.0 + 9.0) : calm;
     vec3 wide = tNoise(q * 0.31), some = mid_ > 0.0 ? tNoise(q * 2.3 + 40.0) : calm;
     float stones = smoothstep(0.50, 0.78, chip.x) * 0.7 + smoothstep(0.66, 0.84, chip2.x) * 0.5;
-    asphalt = vec3(0.118, 0.117, 0.115) * (0.78 + 0.30 * wide.x + 0.16 * some.x) * mix(1.0, 0.72 + 0.95 * stones * (0.5 + chip2.x), near_);
+    // From standing height every chip is one: its own colour, worn flat on top, tar between
+    float pxR = camD * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0) / max(dot(normalize(uCamPosAlt.xyz - vWorld), N), 0.25), each = uOriginModMobile.w > 0.5 ? 0.0 : 1.0 - smoothstep(0.0022, 0.0065, pxR);
+    float tarred = 0.72 + 0.95 * stones * (0.5 + chip2.x);
+    vec3 grey = vec3(tarred);
+    if (each > 0.0) {
+      vec2 g = q / 0.0125 + 0.35 * chip.yz * 0.2, i = floor(g), f = fract(g), way = vec2(0.0);
+      float a = 9.0, b = 9.0, id = 0.0;
+      for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        vec2 o = vec2(float(x), float(y)), c = i + o, d = o + vec2(tHash(c), tHash(c.yx + 17.0)) - f;
+        float l = dot(d, d);
+        if (l < a) { b = a; a = l; way = d; id = tHash(c + 71.0); } else b = min(b, l);
+      }
+      float gap = sqrt(b) - sqrt(a), proud = smoothstep(0.04, 0.22, gap) * smoothstep(0.15, 0.45, id + 0.25 * some.x);
+      vec3 rock = id > 0.93 ? vec3(2.5, 2.4, 2.25) : id > 0.75 ? vec3(1.75, 1.72, 1.66) : id > 0.62 ? vec3(1.50, 1.32, 1.18) : vec3(0.80, 0.82, 0.86) + 0.55 * id;
+      grey = mix(grey, mix(vec3(0.42, 0.42, 0.43), rock, proud) * (0.80 + 0.28 * some.x), each);
+      chipN = -(e * way.x + s * way.y) * smoothstep(0.26, 0.04, gap) * 0.75 * each;
+      sleek = mix(sleek, proud > 0.5 ? 0.46 + 0.2 * fract(id * 9.0) : 0.62, each);
+    }
+    asphalt = vec3(0.118, 0.117, 0.115) * (0.78 + 0.30 * wide.x + 0.16 * some.x) * mix(vec3(1.0), grey, near_);
     concrete = vec3(0.415, 0.400, 0.372) * (0.82 + 0.20 * wide.x + 0.14 * some.x) * mix(1.0, 0.90 + 0.20 * chip.x, near_);
     // Old gum and drips
     vec2 g = q * 1.7, gi = floor(g), gf = fract(g) - 0.5 - 0.35 * (vec2(tHash(gi), tHash(gi.yx + 4.0)) - 0.5);
@@ -537,6 +630,13 @@ pub const PAVING_GLSL: &str = r#"
     albedo = mix(vec3(0.13, 0.12, 0.105), concrete * (0.88 + 0.24 * k.y), k.x);
     rN = normalize(rN + (e * slope.x + s * slope.y) * 0.35 * (1.0 - smoothstep(30.0, 90.0, camDist)));
   }
+  // The relief of the chips belongs to bare asphalt, and shows through paint a little
+  float bare = kind <= 2 || kind >= 4 && kind <= 6 || kind == 9 ? 1.0 : 0.0;
+  if (kind == 1) bare *= 1.0 - smoothstep(0.66, 0.70, au);
+  if (kind == 0) bare *= 1.0 - smoothstep(0.59, 0.63, au);
+  float light_ = smoothstep(0.22, 0.42, dot(albedo, vec3(0.33)));
+  rN = normalize(rN + chipN * bare * (1.0 - 0.6 * light_));
+  rough = mix(rough + 0.12, sleek, bare * (1.0 - light_));
   vec3 flatN = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
   if (abs(dot(flatN, uPlanetUpTime.xyz)) < 0.60 && camDist < 220.0) {
     // What holds the road up on a slope: courses of rough stone, darker and mossy towards the ground
@@ -582,6 +682,43 @@ pub const PAVING_GLSL: &str = r#"
     }
   }
   N = rN;
+"#;
+
+/// Goes into `structure_fs`: every plate of a hull has been rolled, cleaned and struck by dust in its own way.
+pub const HULL_GLSL: &str = r#"
+  float pxH = dist * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0), hullH = 1.0 - smoothstep(0.10, 0.45, pxH), roughH = 0.62 - 0.42 * gloss, f0H = 0.05;
+  if (plated && hullH > 0.0) {
+    vec2 a2 = uv / vec2(5.5, 3.7), id = floor(a2);
+    float own = h21(id + 33.0), smear = soft2(uv * vec2(0.55, 2.6) + own * 9.0), scour = soft2(uv * vec2(1.3, 23.0) + own * 5.0);
+    // Coated plates, and some of bare metal
+    float bare = step(0.72, h21(id + 57.0));
+    roughH = mix(roughH, mix(0.42, 0.26, bare) + 0.26 * smear + 0.12 * scour, hullH);
+    f0H = mix(f0H, bare > 0.5 ? 0.42 : 0.05, hullH);
+    albedo *= mix(1.0, 0.72, bare * hullH);
+    // Sheets are never quite flat between their frames
+    float fineH = 1.0 - smoothstep(0.004, 0.018, pxH);
+    N = relief(N, vWorld, (0.010 * soft2(uv * 0.9 + own * 3.0) + 0.0006 * scour * fineH) * hullH);
+    ndl = max(dot(N, sunDir), 0.0);
+    sun = ndl * seen;
+    // Where dust has struck
+    float pit = smoothstep(0.80, 0.86, soft2(uv * 7.0 + 3.0)) * fineH;
+    albedo = mix(albedo, albedo * 0.45, pit * 0.7);
+    roughH = mix(roughH, 0.85, pit);
+  }
+  float ndvH = max(dot(N, V), 0.03);
+  vec3 halfH = normalize(sunDir + V), upH = uAxes[1], RH = reflect(-V, N);
+  float specH = min(glossOf(ndl, ndvH, max(dot(N, halfH), 0.0), max(dot(sunDir, halfH), 0.0), max(roughH, 0.14), f0H), 6.0);
+  // The globe or the ground below, and what is lit around
+  vec3 seenH = shine * (0.5 + 1.6 * smoothstep(0.25 + roughH * 0.5, -0.25 - roughH * 0.5, dot(RH, upH))) + uNeon.rgb * 0.05 + vec3(0.02, 0.022, 0.028);
+  if (city) seenH += vec3(0.44, 0.43, 0.41) * uStruct.z * max(dot(upH, sunDir), 0.0) * 0.30 * smoothstep(0.15, -0.35, dot(RH, upH));
+  glow += seenH * skyGloss(ndvH, roughH, f0H) * mix(vec3(1.0), albedo * 2.0, step(0.2, f0H));
+"#;
+
+/// Goes into `road_fs`: tar is duller than the stones in it, and long views along a road catch the sky.
+pub const ROAD_GLOSS_GLSL: &str = r#"
+  float ndv = max(dot(N, V), 0.03);
+  float spec = glossOf(ndl, ndv, max(dot(N, H), 0.0), max(dot(sunDir, H), 0.0), max(rough, 0.30), 0.040) * sunVis;
+  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky/*BOUNCE*/) + vSunLit * spec + vAmbSky * skyGloss(ndv, max(rough, 0.45), 0.040) * 0.55;
 "#;
 
 /// Light off the houses and the road for things without materials of their own.
@@ -715,7 +852,8 @@ pub const PROP_GLSL: &str = r#"
       float tinted = smoothstep(0.10, 0.35, max(baseCol.r, max(baseCol.g, baseCol.b)) - min(baseCol.r, min(baseCol.g, baseCol.b)));
       albedo = mix(albedo, mix(albedo * 0.80, vec3(0.20, 0.13, 0.09), 0.75 * tinted), chip * 0.55 * fine);
       face = normalize(N - (t * mid.y + b * mid.z) * 0.010 - (t * tiny.y + b * tiny.z) * 0.012 * fine + (t * slope.x + b * slope.y) * 0.45 * fine);
-      pRough = 0.48;
+      // Rubbed smooth here, chalky there
+      pRough = 0.34 + 0.34 * mid.x + 0.20 * (1.0 - tinted) * big.x;
     }
     if (emisFlag > 0.044 && emisFlag < 0.05 && dot(N, upP) > 0.6) {
       // Water over tiles: the net of light on the floor, ripples on top
@@ -1085,6 +1223,38 @@ pub const PAINT_GLSL: &str = r#"
     bool lacquer = flag < -0.5 && flag > -1.5 || flag < -9.5 && flag > -10.5 || abs(flag + 16.2) < 0.05;
     bool pane = (flag > -0.5 && flag < 0.5 || abs(flag + 11.3) < 0.05 || abs(flag + 12.3) < 0.05 || abs(flag + 16.4) < 0.05 || abs(flag + 17.4) < 0.05) && lum < 0.20 && albedo.b > albedo.r * 1.25;
     float rough = lacquer ? 0.10 : pane ? 0.04 : 0.5, f0 = lacquer || pane ? 0.055 : 0.03;
+    vec2 onA = abs(vNormal.x) > 0.0 ? vec2(vLocal.z + vLocal.x * 0.31, vLocal.y) : vLocal.zy;
+    float pxA = camA * 2.0 * uCamFwdFov.w / max(uProjParams.w, 1.0), softA = 1.0 - smoothstep(20.0, 45.0, camA);
+    float dirtA = 0.0;
+    if (!pane && camA < (uOriginModMobile.w > 0.5 ? 25.0 : 60.0)) {
+      vec3 bigA = tNoise(onA * 1.3 + 3.0), fineA = tNoise(onA * 17.0);
+      bool rubber = flag > 29.5 && lum < 0.12, steel = flag > 29.5 && lum >= 0.12 || !lacquer && flag < 0.5 && lum > 0.42 && max(albedo.r, max(albedo.g, albedo.b)) - min(albedo.r, min(albedo.g, albedo.b)) < 0.05;
+      // Dust and spray off the road, thickest along the sills
+      dirtA = smoothstep(0.95, 0.10, vLocal.y + 0.25 * (bigA.x - 0.5)) * (0.35 + 0.65 * bigA.x) * (0.55 + 0.45 * fineA.x) * softA;
+      if (lacquer) {
+        // Some colours have flakes of metal: bright head on, dark aslant
+        float metal = step(0.5, fract(dot(floor(vColFlag.rgb * 40.0 + 0.5), vec3(0.37, 0.61, 0.23)))), nvA = max(dot(N, V), 0.0);
+        albedo *= mix(1.0, 0.62 + 0.55 * nvA * nvA, metal);
+        if (metal > 0.5) albedo *= 1.0 + 0.45 * (tHash(floor(onA * 900.0)) - 0.5) * (1.0 - smoothstep(0.0008, 0.0025, pxA));
+        N = relief(N, vWorld, (0.0022 * bigA.x + 0.00012 * tNoise(onA * 210.0).x * seen(0.005, pxA)) * softA);
+        rough = 0.09 + 0.38 * dirtA;
+      } else if (rubber) {
+        N = relief(N, vWorld, 0.0006 * tNoise(onA * 160.0).x * seen(0.006, pxA));
+        albedo = albedo * 0.85 + 0.006 + dirtA * vec3(0.016, 0.014, 0.011);
+        rough = 0.72; f0 = 0.035;
+      } else if (steel) {
+        rough = 0.30 + 0.22 * bigA.x + 0.25 * dirtA;
+        f0 = flag > 29.5 ? 0.50 : 0.05;
+        if (flag > 29.5) albedo *= 0.45;
+        N = relief(N, vWorld, 0.0014 * bigA.x + 0.00030 * fineA.x);
+      } else {
+        // Moulded plastic with a grain
+        rough = 0.50 + 0.16 * bigA.x;
+        f0 = 0.040;
+        N = relief(N, vWorld, 0.00040 * tNoise(onA * 230.0).x * seen(0.0045, pxA));
+      }
+      albedo = mix(albedo, vec3(0.155, 0.135, 0.108), dirtA * (rubber ? 0.06 : 0.34));
+    }
     // Lamps along the ceiling of a bus or train
     if (abs(flag - 0.06) < 0.01) {
       pane = false;
@@ -1100,7 +1270,8 @@ pub const PAINT_GLSL: &str = r#"
     }
     vec3 R = reflect(-V, N);
     float F = f0 + (1.0 - rough) * (1.0 - f0) * pow(1.0 - max(dot(N, V), 0.0), 5.0);
-    if (lacquer || pane) mirror = aroundTown(R, upA, sunDir, vAmbSky, vSunLit, rough, 1.0) * F;
-    hotA = gleam(N, V, sunDir, lacquer ? 0.16 : pane ? 0.08 : 0.5, f0);
+    F = f0 + (max(1.0 - rough, f0) - f0) * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    if (lacquer || pane || camA < 60.0) mirror = aroundTown(R, upA, sunDir, vAmbSky, vSunLit, rough, 1.0) * F;
+    hotA = gleam(N, V, sunDir, lacquer ? max(rough, 0.16) : pane ? 0.08 : rough, f0);
   }
 "#;

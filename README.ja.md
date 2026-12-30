@@ -2,7 +2,7 @@
 
 **ブラウザだけで、実物大の地球を歩き、走り、潜り、そのまま月まで飛んでいけるシミュレーター。**
 
-🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 2632 KB）
+🚀 **[今すぐ遊ぶ → https://ahinore.github.io/seamoon/](https://ahinore.github.io/seamoon/)**（インストール不要・PC / スマホ対応・読み込みは約 2641 KB）
 
 ✨ **[高画質モードで遊ぶ → https://ahinore.github.io/seamoon/?gpu=1&quality=high](https://ahinore.github.io/seamoon/?gpu=1&quality=high)**（PCでは何も付けなくてもこの設定です。近くの葉・草・花をガウシアンスプラッティングで、幹を不透明な楕円スプラットで、石・流木・サンゴを縁が互いに溶け合うスプラットで描きます。WebGPU対応のブラウザと、性能の高いPC向け。WebGPUが使えない場合は通常の描画になります）
 
@@ -42,7 +42,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 ## 詳しい特徴
 
 - **実スケールのシームレス座標系。** 地球半径 `6,371 km`、月半径 `1,737 km`、実際の月軌道 `384,400 km` を単一の倍精度フローティング・オリジン（Rust 側 `f64` 物理＆LOD、GPU 側カメラ相対 `f32`）で表現。`EXT_clip_control` 反転Z（iOS Safari では自動ダイナミック Forward-Z フォールバック）により、地表の建物内から宇宙 40 万 km までジッターなしで描画します。
-- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 2632 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか8ファイル（gzip 転送 約 `2679 KB`／展開後 約 `8190 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
+- **超軽量・高速な Rust + WASM + Raw WebGL2 エンジン（実転送合計 約 2641 KB）。** 地球・月面・都市・道路・車両物理・四分木 LOD エンジン（`seamoon-core`）、Raw WebGL2 レンダラー（`seamoon-web`）、軽量 TypeScript シェルを **わずか8ファイル（gzip 転送 約 `2688 KB`／展開後 約 `8221 KB`）** に集約。外部テクスチャ・3Dモデル・CDN 依存は一切ありません。
 - **モダン HDR WebGL2 描画パイプライン。** `R11F_G11F_B10F` 32-bit HDR FBO、天体固定 3 カスケード・シャドウマップと遠くの木専用の影地図（地球・公転中の月双方でテクセルスナップ対応）、0.25 秒先読み付き CDLOD 連続頂点モーフ＆フレーム時間ガバナー、Karis 加重 HDR ブルーム、8 位相 Halton FSR2 風 TAA、Filmic AgX トーンマップ、FSR RCAS シャープニングを搭載しています。
 - **人が暮らす町：立地 → 名前と規模 → 2次元都市計画 → 建物 → 住民。**
   - **立地・規模・名前（`settlement.rs`）**：町の場所は地形だけから先に決まり、自動で名前が付きます。平らで広く水に近い住みやすい土地ほど大きくなり、大都市・中都市・小都市・村の規模から人口・面積・建物数が決まります。
@@ -100,7 +100,7 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 
 ### ブラウザ読み込みサイズ（実測値）
 
-地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **約 `2632 KB`** のみです（PCの既定のWebGPU版では2ファイル増えます）。
+地球〜月系の実物大 3D 空間・大気・雲・海・森・草地・2D/3D 都市・道路網・中に入れる高精細建物・街灯／夜景ライト・月面クレーターまですべて実行時にプロシージャル生成するため、ブラウザがダウンロードするのは **約 `2641 KB`** のみです（PCの既定のWebGPU版では2ファイル増えます）。
 
 | ファイル | 実転送サイズ（gzip） | 展開後サイズ（非圧縮） |
 |---|---:|---:|
@@ -109,8 +109,8 @@ SEAMOON の世界は、地球の街角から 384,400 km 先の月面都市まで
 | `assets/worker-*.js`（バックグラウンド生成） | `6.08 KB` | `19.49 KB` |
 | `assets/bankWorker-*.js`（効果音・楽器の合成） | `9.37 KB` | `23.73 KB` |
 | `assets/gl-*.js` + `splat-*.js`（WebGPU版だけが読み込む） | `49.17 KB` | `136.85 KB` |
-| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `2574.42 KB` | `7885.96 KB` |
-| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `2679 KB`（`2.62 MB`）** | **約 `8190 KB`（`8.00 MB`）** |
+| `assets/seamoon_web_bg-*.wasm`（Rust プロシージャル生成・物理・LOD・WebGL2 エンジン＋全シェーダー） | `2583.84 KB` | `7916.51 KB` |
+| **合計（外部テクスチャ・モデル・CDN なし）** | **約 `2688 KB`（`2.63 MB`）** | **約 `8221 KB`（`8.03 MB`）** |
 
 ---
 
@@ -351,6 +351,12 @@ cargo test -p seamoon-core --release
 | [Markosian ら 1999](https://cs.brown.edu/~jhughes/papers/Markosian-SAC-1999/paper.pdf) | 検索結果の要約（本文は未読） | 骨組みのまわりの滑らかな面に網を沿わせて、人や動物の体を作る考え方（コードは自作） | `skin.rs` |
 | [Lengyel ら 2001](https://www.hhoppe.com/fur.pdf) | 検索結果の要約（本文は未読） | 体の表面に薄い層を重ねて毛を描く考え方 | `creature_shaders.rs` |
 | [van Dongen 2008 の解説記事](https://80.lv/articles/interior-mapping-rendering-real-rooms-without-geometry) | 検索結果の要約（本文は未読） | 部屋の形を置かずに、窓の奥の部屋を計算で描く考え方 | `town_shaders.rs` |
+| [Material Maker](https://github.com/RodZill4/material-maker)（MIT） | READMEと一部のノード（織り、綾織り、傷、不ぞろいなれんが） | 織り目・傷・板ごとの違いを高さで作る考え方（コードは自作） | `figure_shaders.rs`、`town_shaders.rs` |
+| [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX)（Apache-2.0） | `mx_microfacet_specular`・`diffuse`・`sheen` の3つのGLSL | 粗さで決まるつや(GGX)、粉っぽい面(Oren–Nayar)、布の毛羽(Estevez・Kulla)。論文の式を自作のコードで記述 | `materials.rs` |
+| [Noisemaker](https://github.com/noisefactorllc/noisemaker)（MIT） | READMEと効果の一覧 | 小さな効果を重ねて質感を作る構成を参考にしただけで、取り込んだものはない | — |
+| [human-muscle-rig](https://github.com/robin38n/human-muscle-rig)（コードMIT、モデルCC BY 4.0） | READMEと設計記録08・09 | 関節の角度に応じて筋肉をふくらませ、肩を鎖骨からつなげて動かす考え方（モデルは不使用、コードは自作） | `figure_shaders.rs` |
+| [gait-motion-lab](https://github.com/na-bey/gait-motion-lab)（MIT） | `engine/motion.py` と MECHANICS.md ほか | ひざの角度から腰の高さを決め、かかとからつま先へ順に着く歩き方。腕の遅れと骨盤の動き（コードは自作） | `figure_shaders.rs` |
+| [Google GNM](https://github.com/google/GNM)（Apache-2.0） | README | 口・あご・眉・目を別々に動かして表情を混ぜる考え方（モデルは不使用、コードは自作） | `figure_shaders.rs` |
 | `lightweightvk_ai`（入手先とライセンスは未確認） | コード中のコメントに `codeGrassFS`、`codeCloudCompute`、`codeBloomCompute` の名前あり | 草のシェーダー（移植と記載）、雲の多重散乱の近似、ブルーム、草原の風 | `shaders.rs` |
 
 詳しい計画と測定結果は [docs/graphics-plan.md](docs/graphics-plan.md) と [docs/models-plan.md](docs/models-plan.md) にあります。

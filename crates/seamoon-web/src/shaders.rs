@@ -1,6 +1,7 @@
 //! Clean GLSL ES 3.00 (#version 300 es) shaders for Seamoon's Raw WebGL2 engine.
 //! Shared FrameUBO (std140, 52 floats = 208 bytes) eliminates per-mesh uniform uploads!
 
+use crate::materials::{MATERIAL_GLSL, ROOM_LIGHT_GLSL};
 use crate::town_shaders;
 
 pub const FULLSCREEN_TRI_VS: &str = r#"#version 300 es
@@ -4289,7 +4290,7 @@ pub fn building_fs() -> String {
          uniform float uFarMode;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalNorm;\nin vec2 vMatAo;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vSeed;\nin float vStyleZone;\nin vec2 vLodFar;\nflat in vec2 vBay;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{}\n{}\n{}",
+         {ATMO_COMMON_GLSL}\n{}\n{}\n{MATERIAL_GLSL}\n{ROOM_LIGHT_GLSL}\n{}",
         town_shaders::either(town_shaders::PATTERN_GLSL, ""),
         town_shaders::either(town_shaders::ROOM_GLSL, ""),
         r#"
@@ -4931,7 +4932,7 @@ void main() {
         .replace("/*CLOTH*/", town_shaders::either(town_shaders::CLOTH_GLSL, ""))
         .replace("/*GOODS*/", town_shaders::either(town_shaders::GOODS_GLSL, ""))
         .replace("/*WALL*/", town_shaders::either(town_shaders::WALL_GLSL, ""))
-        .replace("/*LIGHT*/", town_shaders::either(town_shaders::LIGHT_GLSL, ""))
+        .replace("/*LIGHT*/", &if town_shaders::real() { format!("{}{}", town_shaders::LIGHT_GLSL, town_shaders::INDOORS_GLSL) } else { String::new() })
     )
 }
 
@@ -4988,7 +4989,7 @@ pub fn road_fs() -> String {
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vUvKind;\nin vec3 vSunLit;\nin vec3 vAmbSky;\nin float vFarAlpha;\n\
          out vec4 fragColor;\n\
-         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{}\n{}\n{}",
+         {ATMO_COMMON_GLSL}\n{PERIODIC_NOISE_GLSL}\n{MATERIAL_GLSL}\n{}\n{}\n{}",
         town_shaders::either(town_shaders::PATTERN_GLSL, ""),
         town_shaders::either(town_shaders::BOUNCE_GLSL, ""),
         r#"
@@ -5209,8 +5210,7 @@ void main() {
   // Skip shadow-map lookup on distant roads (> 1.15 km, outside C0/C1 shadow cascades!)
   float sunVis = (ndl > 0.001 && camDist < 1150.0) ? sampleSunShadow(vWorld, N, sunDir) : 1.0;
   vec3 H = normalize(sunDir + V);
-  float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;
-  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky/*BOUNCE*/) + vSunLit * spec;
+/*GLOSS*/
 
   // Dynamic 3D streetlamp pools + Kabukicho / Hong Kong rain-damp wet asphalt neon mirror reflections at dusk/night!
   float night = smoothstep(0.18, -0.06, dot(uPlanetUpTime.xyz, sunDir));
@@ -5287,6 +5287,7 @@ void main() {
 }
 "#
         .replace("/*ROAD*/", town_shaders::either(town_shaders::ROAD_GLSL, ""))
+        .replace("/*GLOSS*/", town_shaders::either(town_shaders::ROAD_GLOSS_GLSL, "  float spec = pow(max(dot(N, H), 0.0), mix(36.0, 12.0, rough)) * mix(0.24, 0.05, rough) * ndl * sunVis;\n  vec3 col = albedo * (vSunLit * ndl * sunVis + vAmbSky/*BOUNCE*/) + vSunLit * spec;"))
         .replace("/*PAVING*/", town_shaders::either(town_shaders::PAVING_GLSL, ""))
         .replace("/*BOUNCE*/", town_shaders::either(" * vec3(0.96, 0.92, 0.86) + offTheStreet(N, uPlanetUpTime.xyz, sunDir, vSunLit) * 0.7", ""))
     )
@@ -5681,7 +5682,7 @@ pub fn actor_fs() -> String {
     format!(
         "#version 300 es\nprecision highp float;\n{FRAME_UBO_GLSL}\n{SHADOW_COMMON_GLSL}\n{CITY_LIGHT_COMMON_GLSL}\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nflat in vec3 vEye;\nin vec4 vColFlag;\nin float vPhase;\nin float vMorphGlow;\nin vec3 vSunLit;\nin vec3 vAmbSky;\n\
-         out vec4 fragColor;\n{}\n{}\n{}\n{}",
+         out vec4 fragColor;\n{MATERIAL_GLSL}\n{}\n{}\n{}\n{}",
         town_shaders::either(town_shaders::PATTERN_GLSL, ""),
         town_shaders::either(town_shaders::SEATS_GLSL, ""),
         town_shaders::either(town_shaders::BOUNCE_GLSL, ""),
@@ -7184,7 +7185,7 @@ pub fn structure_fs() -> String {
          uniform vec4 uStruct;\n\
          uniform vec4 uNeon;\nuniform vec4 uAir;\n\
          in vec3 vWorld;\nin vec3 vNormal;\nin vec3 vLocal;\nin vec3 vLocalN;\nin vec3 vCol;\nflat in float vMat;\n\
-         out vec4 fragColor;\n{SIGN_GLSL}\n{}",
+         out vec4 fragColor;\n{MATERIAL_GLSL}\n{SIGN_GLSL}\n{}",
         r#"
 // uStruct: x = 1 for a lunar city, y = bay half-length or radius of the city, z = sunlight reaching the site, w = night (0..1)
 // uNeon:   rgb = signature colour, w = planet shine
@@ -7370,6 +7371,7 @@ void main() {
   shine += uAir.w * night * vec3(0.30, 0.27, 0.22) * (0.70 + 0.30 * n.y) * smoothstep(210.0, 60.0, length(p.xz));
   vec3 glow = vec3(0.0);
   float gloss = 0.15;
+  bool plated = false;
   vec2 uv = (abs(n.y) > 0.7) ? p.xz : ((abs(n.x) > abs(n.z)) ? p.zy : p.xy);
 
   if (abs(vMat - 5.5) < 0.2) {
@@ -7956,17 +7958,17 @@ void main() {
       glow = mix(vec3(1.0, 0.70, 0.38), vec3(0.65, 0.88, 1.0), step(0.6, h21(vec2(floor(uv.x / 110.0), 3.0)))) * deck * mix(0.10, port * on * 1.5, v);
     }
     gloss = 0.25;
+    plated = true;
   }
 
-  vec3 H = normalize(sunDir + V);
-  float spec = pow(max(dot(N, H), 0.0), mix(24.0, 180.0, gloss)) * gloss;
-  vec3 spill = city ? vec3(0.135, 0.13, 0.155) * mix(0.38, 1.0, night) * exp(-max(p.y, 0.0) / 60.0) + vec3(0.012, 0.016, 0.030)
+/*HULL*/  vec3 spill = city ? vec3(0.135, 0.13, 0.155) * mix(0.38, 1.0, night) * exp(-max(p.y, 0.0) / 60.0) + vec3(0.012, 0.016, 0.030)
                     : (vec3(0.030, 0.036, 0.050) + uNeon.rgb * 0.035) * (0.35 + 0.65 * night); // work lights on the hull
   vec3 c = albedo * (sun * 1.44 + shine + spill) + vec3(1.2, 1.15, 1.05) * spec * sun + glow;
   fragColor = vec4(max(c, vec3(0.0)), 1.0);
 }
 "#
-    )
+
+        .replace("/*HULL*/", &if town_shaders::real() { format!("{}  float spec = specH;\n", town_shaders::HULL_GLSL) } else { "  vec3 H = normalize(sunDir + V);\n  float spec = pow(max(dot(N, H), 0.0), mix(24.0, 180.0, gloss)) * gloss;\n".to_string() })    )
 }
 
 pub(crate) const CLOUD_VIEW_GLSL: &str = r#"
