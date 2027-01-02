@@ -375,9 +375,9 @@ export class Ui {
       document.querySelector<HTMLButtonElement>('#modes [data-mode="2"]')!.textContent = moon ? '探査車' : '車';
     }
     if (this.open === 'towns') {
-      if (this.exploring && this.world === 'earth') this.exploring = this.host.engine.explore_atlas(2) < 1;
+      if (this.exploring && this.world === 'earth') this.exploring = this.host.engine.explore_atlas(this.host.touch ? 1 : 2) < 1;
       if (this.world === 'ruins') this.host.engine.explore_ruins();
-      if (now - this.listedAt > (this.exploring ? 600 : 1500) && !this.pressed) {
+      if (now - this.listedAt > (this.exploring && !this.host.touch ? 600 : 1500) && !this.pressed) {
         this.listedAt = now;
         this.list();
       }
@@ -517,8 +517,24 @@ export class Ui {
     if (want.length !== box.children.length || want.some((r, i) => box.children[i] !== r)) {
       const top = box.scrollTop;
       const held = document.activeElement;
-      box.replaceChildren(...want);
-      box.scrollTop = top;
+      // Only what is new or has moved is touched: laying out hundreds of rows anew held phones up for 0.1 s
+      let at = box.firstElementChild;
+      const keep = new Set<Element>(want);
+      for (const r of want) {
+        while (at && !keep.has(at)) {
+          const gone = at;
+          at = at.nextElementSibling;
+          gone.remove();
+        }
+        if (at === r) at = at.nextElementSibling;
+        else box.insertBefore(r, at);
+      }
+      while (at) {
+        const gone = at;
+        at = at.nextElementSibling;
+        gone.remove();
+      }
+      if (top) box.scrollTop = top;
       if (held instanceof HTMLElement && box.contains(held)) held.focus({ preventScroll: true });
     }
     $('town-order').hidden = this.world === 'nature' || this.world === 'ruins';
