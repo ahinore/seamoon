@@ -238,6 +238,20 @@ pub struct Storey {
     pub mode: u8,
 }
 
+impl Storey {
+    /// Half the width of the wall between two windows.
+    fn pier(&self) -> f64 {
+        if self.mode == 1 { 0.15 } else { 0.31 }
+    }
+
+    /// Where the windows of the front (0) or of a side (1) begin and end; none unless it is an `outer` wall.
+    pub(crate) fn panes(&self, side: usize, outer: bool) -> Vec<(f64, f64)> {
+        let (half, n) = if side == 0 { (self.hw, self.bays.0) } else { (self.hd, self.bays.1) };
+        let at = |i: usize| -half + 2.0 * half * i as f64 / n as f64;
+        (0..if outer { n } else { 0 }).map(|i| (at(i) + self.pier(), at(i + 1) - self.pier())).collect()
+    }
+}
+
 /// The storeys one can climb to, round a staircase that runs through all of them.
 #[derive(Clone, Debug)]
 pub struct Tower {
@@ -1603,7 +1617,8 @@ pub fn build_hero_building_mesh(
         let mut under = (hw, hd, upper_start);
         for u in &blocks {
             if u.y0 > under.2 + 0.01 {
-                b.add_slab([-under.0 - 0.10, under.2, -under.1 - 0.10], [under.0 + 0.10, u.y0, under.1 + 0.10], [4.0; 6], climbs(u.y0), (0.86, 0.98));
+                // A little lower than the floor of the storey on top of it (`build_storey_mesh`)
+                b.add_slab([-under.0 - 0.10, under.2, -under.1 - 0.10], [under.0 + 0.10, u.y0 - 0.015, under.1 + 0.10], [4.0; 6], climbs(u.y0), (0.86, 0.98));
             }
             let top_trim = if u.podium { trim_mat } else if is_apartment || blocks.len() > 1 && u.y1 >= body_top - 1e-6 || arch == 1 && height > 22.0 { 5.0 } else { trim_mat };
             b.add_upper_facade_block(u.hw, u.hd, u.y0, u.y1, u.story_h, u.bays.0, u.bays.1, if u.podium { 1.0 } else { ext_wall_mat }, trim_mat, top_trim, u.mode, climbs(u.y1 + 0.2));
@@ -1791,7 +1806,7 @@ pub fn build_storey_mesh(bldg_abs: DVec3, width: f64, height: f64, rot_y: f64, s
     b.add_slab([-s.hw, s.top, -s.hd], [s.hw, s.top + 0.02, s.hd], [-1.0, -1.0, -1.0, 7.0, -1.0, -1.0], hole.filter(|_| k < t.storeys.len()), (0.9, 0.98));
     b.add_flight(&t, k);
     // Lining of the outer walls, open at the windows
-    let pier = if s.mode == 1 { 0.30 } else { 0.62 };
+    let pier = s.pier() * 2.0;
     for sg in [-1.0, 1.0] {
         let (a, c) = if sg > 0.0 { (s.hd - 0.02, s.hd + 0.10) } else { (-s.hd - 0.10, -s.hd + 0.02) };
         b.add_box(-s.hw, s.y, a, s.hw, s.sill, c, 7.0, 0.82, 0.94);
@@ -1814,6 +1829,22 @@ pub fn build_storey_mesh(bldg_abs: DVec3, width: f64, height: f64, rot_y: f64, s
     }
     for q in &plan.bricks {
         b.add_brick(q, s.y + 1.2);
+    }
+    // The room ends where the staircase does at the back, and may be narrower than the building
+    b.drapes = Drapes::of(plan.facility);
+    b.before = plan.blocks.clone();
+    let (wx, x1) = ((-s.hw).max(-12.5), s.hw.min(12.5));
+    for (from, to) in s.panes(0, true) {
+        if from > wx + 0.1 && to < x1 - 0.1 {
+            b.dress(true, from, to, (s.sill, s.head), s.hd - 0.02, -1.0);
+        }
+    }
+    for (at, inward, outer) in [(-s.hw + 0.02, 1.0, wx == -s.hw), (s.hw - 0.02, -1.0, x1 == s.hw)] {
+        for (from, to) in s.panes(1, outer) {
+            if from > t.back + 0.1 {
+                b.dress(false, from, to, (s.sill, s.head), at, inward);
+            }
+        }
     }
     Some(b.done())
 }

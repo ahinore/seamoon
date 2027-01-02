@@ -70,6 +70,20 @@ impl NeonLot {
         })
     }
 
+    /// Share of the way from its middle to `(dx, dz)` away that lies inside, `y` above its floor; nothing where its walls
+    /// are not known to be flat.
+    fn way_out(&self, y: f64, dx: f64, dz: f64) -> Option<f64> {
+        let (hx, hz) = match facade_band(self.arch) {
+            Some((hx, hz, low, _)) if y > low * self.height => (hx, hz),
+            Some(_) => (0.5, 0.5),
+            None if self.arch < 12 => (0.5, 0.5),
+            None => return None,
+        };
+        let (ax, az) = self.axes();
+        let (u, v) = ((dx * ax[0] + dz * ax[1]).abs(), (dx * az[0] + dz * az[1]).abs());
+        Some((hx * self.width / u.max(1e-6)).min(hz * self.width / v.max(1e-6)))
+    }
+
     /// Does the square footprint come within `r` metres of a point?
     pub fn hits_circle(&self, x: f64, z: f64, r: f64) -> bool {
         let (ax, az) = self.axes();
@@ -683,10 +697,24 @@ pub fn build_neon_megastructures(
             let to = [-(rx * ax[0] + rz * ax[1]), rx * az[0] + rz * az[1]];
             if rnd(70) < 0.55 {
                 let ha = 8.0 + 9.0 * rnd(71);
-                let hb = ha + (o.base_h - lot.base_h) + 5.0 * (rnd(72) - 0.5);
-                let at = |t: f64| [to[0] * t, ha + (hb - ha) * t - 7.0 * t * (1.0 - t), to[1] * t];
-                for s in 0..5 {
-                    m.add_ribbon(at(s as f64 / 5.0), at((s + 1) as f64 / 5.0), 0.05, [0.02, 0.02, 0.025]);
+                let up_b = 8.0 + 9.0 * rnd(71) + 5.0 * (rnd(72) - 0.5);
+                let hb = up_b + (o.base_h - lot.base_h);
+                // From wall to wall: there are rooms inside
+                if let (Some(a), Some(b)) = (lot.way_out(ha, rx, rz), o.way_out(up_b, -rx, -rz)) {
+                    let gap = (1.0 - a - b) * rx.hypot(rz);
+                    let at = |t: f64| {
+                        let u = a + (1.0 - a - b) * t;
+                        [to[0] * u, ha + (hb - ha) * t - 0.17 * gap * t * (1.0 - t), to[1] * u]
+                    };
+                    let free = gap > 3.0 && (1..12).all(|s| {
+                        let (t, y) = (s as f64 / 12.0, lot.base_h + at(s as f64 / 12.0)[1]);
+                        let u = a + (1.0 - a - b) * t;
+                        let (x, z) = (lot.x + rx * u, lot.z + rz * u);
+                        grid.near(x, z, 40.0).all(|(k, l)| k == i || (l.x, l.z) == (o.x, o.z) || l.base_h + l.height < y || !l.hits_circle(x, z, 0.5))
+                    });
+                    for s in 0..if free { 6 } else { 0 } {
+                        m.add_ribbon(at(s as f64 / 6.0), at((s + 1) as f64 / 6.0), 0.05, [0.02, 0.02, 0.025]);
+                    }
                 }
             }
         }
@@ -737,6 +765,16 @@ mod tests {
 
     fn lot(x: f64, z: f64, width: f64, rot: f64) -> NeonLot {
         NeonLot { x, z, width, height: 80.0, rot, base_h: 40.0, arch: 13, roofed: false, zone: 0, seed: (x * 0.013 + z * 0.0071).fract() as f32, drop: 0.0 }
+    }
+
+    #[test]
+    fn cables_begin_and_end_at_the_walls() {
+        let mut a = lot(0.0, 0.0, 20.0, 0.0);
+        a.arch = 5;
+        assert!((a.way_out(10.0, 40.0, 0.0).unwrap() * 40.0 - 10.0).abs() < 1e-9);
+        // Out at the corner when it stands askew
+        a.rot = std::f64::consts::FRAC_PI_4;
+        assert!((a.way_out(10.0, 40.0, 0.0).unwrap() * 40.0 - 10.0 * std::f64::consts::SQRT_2).abs() < 1e-6);
     }
 
     #[test]

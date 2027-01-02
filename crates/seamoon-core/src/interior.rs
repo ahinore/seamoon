@@ -1638,10 +1638,11 @@ impl Interior {
         p.lift_doors(wz, s.y, true);
         p.out.spots.push(Spot { p: [0.0, s.y, wz + 0.42], face: (0.0, -1.0), gap: wz + 0.42, act: Act::Lift, staff: false });
         let style = (roll(seed, k, 5.3) * 60.0) as usize;
-        let fit = Fit { left: wx + 0.1, right: x1 - 0.1, back: wz + 0.1, front: zf, y: s.y, top: s.top, fl: 0, open_left: false, panes: Default::default() };
+        let fit = Fit { left: wx + 0.1, right: x1 - 0.1, back: wz + 0.1, front: zf, y: s.y, top: s.top, fl: 0, open_left: false, panes: if crate::room_shapes::is_plain() { Default::default() } else { [s.panes(1, wx == -s.hw), s.panes(1, x1 == s.hw)] } };
         p.furnish(&fit, style);
         // Pictures only where there is no window behind them
-        p.decorate(&Fit { right: if x1 < s.hw { x1 } else { 90.0 }, ..fit }, style / 3);
+        let bare = fit.panes[1].is_empty() && x1 == s.hw;
+        p.decorate(&Fit { right: if bare { 90.0 } else { x1 }, ..fit }, style / 3);
         p.out
     }
 
