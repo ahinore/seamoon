@@ -10,7 +10,7 @@ use seamoon_core::moon::R_MOON;
 use seamoon_core::ruins::on_moon_if_known;
 use seamoon_core::terrain::R_EARTH;
 use seamoon_core::tiles::TileKey;
-use seamoon_core::wild::{cells_around, cells_on, moon_patch, patch, reach, tint, Land, NO_TINT, Patch, LARGE, MOON_LARGE, MOON_SMALL, SMALL, WILD_STRIDE};
+use seamoon_core::wild::{cells_around, cells_on, moon_patch, Laying, reach, tint, Land, NO_TINT, Patch, LARGE, MOON_LARGE, MOON_SMALL, SMALL, WILD_STRIDE};
 use seamoon_core::wild_mesh::{beasts, flora, Flora, Shapes};
 use web_sys::{WebGl2RenderingContext as GL, WebGlBuffer, WebGlUniformLocation, WebGlVertexArrayObject};
 
@@ -157,6 +157,8 @@ pub struct Wild {
     /// Where the camera was a frame ago.
     was: DVec3,
     patches: HashMap<TileKey, (Patch, u64)>,
+    /// The next one, a little of it in every frame, and the state of things it is made for.
+    laying: Option<(Laying, u64)>,
     pub flora: WildLayer,
     pub beasts: WildLayer,
     /// Those with four legs, with bones and hair.
@@ -205,7 +207,7 @@ impl Wild {
         let creatures = Some(crate::gpu_creatures::Creatures::new(gl, mobile)?);
         let (f, b) = (WildLayer::new(gl, flora())?, WildLayer::new(gl, beasts())?);
         let empty = |n: usize| (0..n).map(|_| [Vec::new(), Vec::new()]).collect::<Vec<_>>();
-        Ok(Self { was: DVec3::ZERO, patches: HashMap::default(), lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
+        Ok(Self { was: DVec3::ZERO, patches: HashMap::default(), laying: None, lists: vec![Default::default(); f.net.parts.len()], detail: false, plain: false, closest: Vec::new(), split: empty(b.net.parts.len()), flora: f, beasts: b, creatures, fauna: Fauna::default(), seen: None, dirty: true, fine: false, reach: 1.0, dry: false, moon: false, clock: 0.0, frame: 0, near: std::array::from_fn(|_| Vec::new()), changes: 0, vents: Vec::new(), surf: Vec::new() })
     }
 
     pub fn set_detail(&mut self, on: bool) {
@@ -226,6 +228,7 @@ impl Wild {
             self.moon = sim.on_moon;
             if !self.patches.is_empty() || self.beasts.count > 0 {
                 self.patches.clear();
+                self.laying = None;
                 self.flora.count = 0;
                 self.near.iter_mut().for_each(Vec::clear);
                 self.changes += 1;
@@ -259,11 +262,14 @@ impl Wild {
         let before = self.patches.len();
         self.patches.retain(|k, _| want.contains(k));
         self.dirty |= before != self.patches.len();
-        // One a frame, so that nothing stutters; again when roads or houses have become known
+        // A few milliseconds a frame, so that nothing stutters; again when roads or houses have become known
         // From a fast plane on a phone nobody looks at the flowers, and there is a lot of new land
         let here = sim.cam_abs;
         let fast = scale < 0.7 && here.dist(std::mem::replace(&mut self.was, here)) > 0.8;
-        if if fast { self.frame % 6 == 0 } else { calm || self.frame % 3 == 0 } {
+        if self.laying.as_ref().is_some_and(|(l, _)| !want.contains(&l.out.key)) {
+            self.laying = None;
+        }
+        if self.laying.is_none() {
             let mark = |k: &TileKey| {
                 (scatter.ground_known(k.middle()) as u64) << 32 | towns.revision as u64
             };
@@ -273,7 +279,19 @@ impl Wild {
             let next = next.or_else(|| want.iter().cycle().skip(self.frame as usize % want.len().max(1)).take(6.min(want.len())).find(|k| self.patches[k].1 != mark(k)).copied());
             if let Some(k) = next {
                 if seamoon_core::settlement::known_around(k.middle()) {
-                    self.patches.insert(k, (patch(k, &land), mark(&k)));
+                    self.laying = Some((Laying::new(k), mark(&k)));
+                }
+            }
+        }
+        if if fast { self.frame % 2 == 0 } else { calm || self.frame % 3 == 0 } {
+            if let Some((laying, _)) = &mut self.laying {
+                let until = js_sys::Date::now() + if scale < 0.7 { 3.0 } else { 4.0 };
+                let mut done = false;
+                while !done && js_sys::Date::now() < until {
+                    done = (0..4).any(|_| laying.step(&land));
+                }
+                if done {
+                    self.patches.extend(self.laying.take().map(|(l, mark)| (l.out.key, (l.out, mark))));
                     self.dirty = true;
                 }
             }

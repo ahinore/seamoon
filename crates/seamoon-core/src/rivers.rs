@@ -533,38 +533,56 @@ pub struct Stone {
     pub hue: f32,
 }
 
-/// The boulders within `reach` metres.
-pub fn stones(d: DVec3, reach: f64) -> Vec<Stone> {
-    const LEVEL: u8 = 20;
-    let mut out = Vec::new();
-    let mid = crate::tiles::sphere_dir_to_tile_key(d, LEVEL);
-    let n = (reach / 9.0) as i32;
-    let whole = (1i32 << LEVEL) as f64;
-    for (ix, iy) in (-n..=n).flat_map(|a| (-n..=n).map(move |b| (mid.ix as i32 + a, mid.iy as i32 + b))) {
+/// Looks for the boulders within `reach` metres, one spot after the other.
+pub struct StoneSearch {
+    pub around: DVec3,
+    reach: f64,
+    at: i32,
+    pub found: Vec<Stone>,
+}
+
+impl StoneSearch {
+    pub fn new(around: DVec3, reach: f64) -> Self {
+        Self { around, reach, at: 0, found: Vec::new() }
+    }
+
+    /// Looks at the next spot; `true` after the last.
+    pub fn step(&mut self) -> bool {
+        let n = (self.reach / 9.0) as i32;
+        let (a, b) = (self.at / (2 * n + 1) - n, self.at % (2 * n + 1) - n);
+        self.at += 1;
+        self.found.extend(self.look(a, b));
+        self.at >= (2 * n + 1).pow(2)
+    }
+
+    fn look(&self, a: i32, b: i32) -> Option<Stone> {
+        const LEVEL: u8 = 20;
+        let mid = crate::tiles::sphere_dir_to_tile_key(self.around, LEVEL);
+        let whole = (1i32 << LEVEL) as f64;
+        let (ix, iy) = (mid.ix as i32 + a, mid.iy as i32 + b);
         let r = |k: i32| crate::noise::hash3a(ix, iy, mid.face as i32 * 31 + k, SEED + 9101);
         let chance = r(0);
         if chance > 0.36 {
-            continue;
+            return None;
         }
         let at = |i: i32, q: f64| (i as f64 + q) / whole * 2.0 - 1.0;
         let p = cube_to_sphere_dir(mid.face, at(ix, r(1)), at(iy, r(2)));
-        if p.dist(d) * R_EARTH > reach {
-            continue;
+        if p.dist(self.around) * R_EARTH > self.reach {
+            return None;
         }
         let (_, white) = flow(p);
         let wet = water(p);
         if wet < 0.30 || share(p) < 0.6 || chance > 0.035 + 0.33 * white || crate::wonders::near(p).is_some() {
-            continue;
+            return None;
         }
         let h = crate::terrain::terrain_height(p.x, p.y, p.z, 5.45);
         if h < 1.0 {
-            continue;
+            return None;
         }
         let big = r(3);
         let radius = 0.45 + 1.5 * big * big + 0.5 * white * r(4);
-        out.push(Stone { at: p.scale(R_EARTH + h), radius: radius as f32, out: (radius * (0.15 + 0.6 * r(5))) as f32, turn: (r(6) * 6.283) as f32, hue: r(7) as f32 });
+        Some(Stone { at: p.scale(R_EARTH + h), radius: radius as f32, out: (radius * (0.15 + 0.6 * r(5))) as f32, turn: (r(6) * 6.283) as f32, hue: r(7) as f32 })
     }
-    out
 }
 
 #[cfg(test)]

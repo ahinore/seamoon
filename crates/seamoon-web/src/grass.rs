@@ -143,6 +143,160 @@ struct EcoCell {
     known: u8,
 }
 
+/// Lie and growth of the land around a place, on a grid that lies still while the camera moves over it. A new one is made a
+/// few milliseconds at a time, while the old one still serves.
+#[derive(Default)]
+struct Eco {
+    dir: DVec3,
+    east: DVec3,
+    north: DVec3,
+    /// Where the camera was, and that on the plane that touches the globe at `dir`.
+    cam: DVec3,
+    mid: (f64, f64),
+    /// Of the first cell, in cells.
+    first: (i32, i32),
+    dim: usize,
+    step: f64,
+    /// As far as grass is wanted around `mid`, and some more to move.
+    reach: f64,
+    cells: Vec<EcoCell>,
+    /// `Towns::revision`, and roads that were known, when it was made.
+    towns: u32,
+    roads: u32,
+    grassy: bool,
+    /// Steps taken: first the height of all cells, then what grows there.
+    at: usize,
+}
+
+/// So far (m) beyond the last grass the grid is known.
+const ECO_SPARE: f64 = 48.0;
+
+impl Eco {
+    /// For a camera at `cam`; takes over what `old` knows already.
+    fn new(cam: DVec3, reach: f64, step: f64, towns: u32, roads: u32, old: Option<&Eco>) -> Self {
+        let up = cam.normalize();
+        // The plane is kept for 900 m, so that the grid does not shift on the way
+        let (dir, east, north) = match old.filter(|o| up.dist(o.dir) * R_EARTH < 900.0) {
+            Some(o) => (o.dir, o.east, o.north),
+            None => {
+                let r = if up.y.abs() < 0.92 { DVec3::new(0.0, 1.0, 0.0) } else { DVec3::new(1.0, 0.0, 0.0) };
+                let east = r.cross(up).normalize();
+                (up, east, up.cross(east).normalize())
+            }
+        };
+        let mut e = Self { dir, east, north, cam, step, reach: reach + ECO_SPARE, towns, roads, ..Default::default() };
+        e.mid = e.place(cam);
+        let pad = e.reach + step * 2.0;
+        e.first = (((e.mid.0 - pad) / step).floor() as i32, ((e.mid.1 - pad) / step).floor() as i32);
+        e.dim = ((pad * 2.0) / step).ceil() as usize + 2;
+        e.cells.resize(e.dim * e.dim, EcoCell::default());
+        // Cells that were known before are taken over: only a rim is new when one moves on
+        if let Some(o) = old.filter(|o| o.dir == dir && o.towns == towns && o.roads == roads && o.step == step) {
+            for (i, cell) in e.cells.iter_mut().enumerate() {
+                let (x, z) = ((i % e.dim) as i32 + e.first.0 - o.first.0, (i / e.dim) as i32 + e.first.1 - o.first.1);
+                if x >= 0 && z >= 0 && x < o.dim as i32 && z < o.dim as i32 {
+                    *cell = o.cells[z as usize * o.dim + x as usize];
+                }
+            }
+        }
+        e
+    }
+
+    /// Where a point lies on the plane.
+    fn place(&self, p: DVec3) -> (f64, f64) {
+        let rel = p.sub(self.dir.scale(R_EARTH));
+        (rel.dot(self.east), rel.dot(self.north))
+    }
+
+    fn dir_at(&self, x: f64, z: f64) -> DVec3 {
+        self.dir.scale(R_EARTH).add(self.east.scale(x)).add(self.north.scale(z)).normalize()
+    }
+
+    /// The cell with the corners around a point, and how far into it the point lies.
+    fn cell(&self, x: f64, z: f64) -> Option<(usize, f64, f64)> {
+        let (fx, fz) = (x / self.step - self.first.0 as f64, z / self.step - self.first.1 as f64);
+        let most = (self.dim - 2) as f64;
+        if !(1.0..most).contains(&fx) || !(1.0..most).contains(&fz) {
+            return None;
+        }
+        Some((fz as usize * self.dim + fx as usize, fx.fract(), fz.fract()))
+    }
+
+    fn done(&self) -> bool {
+        self.at >= 2 * self.cells.len()
+    }
+
+    /// Looks at the next cell.
+    fn advance(&mut self, patches: bool, towns: &Towns, scatter: &crate::gpu_scatter::GpuScatterSystem) {
+        let (n, i) = (self.cells.len(), self.at % self.cells.len());
+        let heights = self.at < n;
+        self.at += 1;
+        let (gx, gz) = (i % self.dim, i / self.dim);
+        let (wx, wz) = ((self.first.0 + gx as i32) as f64 * self.step, (self.first.1 + gz as i32) as f64 * self.step);
+        let off2 = (wx - self.mid.0).powi(2) + (wz - self.mid.1).powi(2);
+        if heights {
+            if off2 <= (self.reach + self.step * 2.2).powi(2) && self.cells[i].known & 1 == 0 {
+                let d = self.dir_at(wx, wz);
+                let raw = seamoon_core::tiles::drawn_height(d);
+                let (h, kerb) = scatter.ground_by_road(d, raw);
+                let moist = if h >= 3.0 && !seamoon_core::ruins::covered_if_known(d) { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
+                self.cells[i] = EcoCell { h, raw, moist, by_road: kerb < 30.0, known: 1, ..Default::default() };
+            }
+        } else if off2 <= (self.reach + self.step * 1.2).powi(2) && gx > 0 && gz > 0 && gx + 1 < self.dim && gz + 1 < self.dim {
+            self.grow(i, self.dir_at(wx, wz), off2, patches, towns);
+            self.grassy |= self.cells[i].lush >= 0.28;
+        }
+    }
+
+    /// What grows in a cell with known neighbours: only on green meadows is there grass.
+    fn grow(&mut self, i: usize, d: DVec3, off2: f64, patches: bool, towns: &Towns) {
+        let (h, moist) = (self.cells[i].h, self.cells[i].moist as f64);
+        let rise = |a: usize, b: usize| (self.cells[a].h - self.cells[b].h) / (2.0 * self.step);
+        let slope = rise(i + 1, i - 1).hypot(rise(i + self.dim, i - self.dim));
+        let cell = &mut self.cells[i];
+        if patches && cell.known & 4 == 0 && h > 1.2 && moist > -0.99 && off2 < 132.0 * 132.0 && slope < 0.6 && !towns.built(d) && !towns.tended(d) {
+            let s = site(d, h, slope);
+            cell.known |= 4;
+            cell.biome = Some(s.biome());
+            cell.wood = s.forest as f32;
+            cell.river = s.river as f32;
+            cell.cover = cover_of(&s, d, h, slope, moist) as f32;
+        }
+        if cell.known & 2 != 0 {
+            return;
+        }
+        cell.known |= 2;
+        if h < 19.5 || moist < -0.14 || slope > 0.38 {
+            return;
+        }
+        let over_snow = h - seamoon_core::terrain::snow_line(d.y, h, moist);
+        if over_snow > -240.0 {
+            return;
+        }
+        let tf = terrain_features(d.x, d.y, d.z, h, slope, moist);
+        if tf.river > 0.14 || seamoon_core::rivers::gravel(d) > 0.2 || tf.canyon > 0.18 || towns.built(d) {
+            return;
+        }
+        let beach_w = (1.0 - smoothstep(4.0, 22.5, h)) * (1.0 - smoothstep(0.14, 0.30, slope));
+        let desert_w = 1.0 - smoothstep(-0.22, -0.04, moist);
+        let cliff_w = smoothstep(0.28, 0.40, slope).max(tf.canyon);
+        let green_biome = (1.0 - beach_w) * (1.0 - desert_w) * (1.0 - cliff_w);
+        if green_biome < 0.30 {
+            return;
+        }
+        let col = terrain_color(d.x, d.y, d.z, h, slope, moist);
+        // Covers sunny olive-green & lush alpine meadows (`col[1]-col[0] >= -0.04`), while strictly
+        // rejecting sandy beaches (`h < 22.5m`, `col[1]-col[0] = -0.06`) & arid desert (`moist < -0.14`)!
+        let green_chroma = smoothstep(-0.045, 0.035, (col[1] - col[0]) as f64);
+        if green_chroma < 0.15 {
+            return;
+        }
+        let lush = green_biome * (1.0 - smoothstep(-500.0, -240.0, over_snow)) * green_chroma * (0.52 + 0.48 * smoothstep(-0.10, 0.24, moist)) * (1.0 - 0.34 * tf.forest);
+        cell.lush = lush as f32;
+        cell.flower_ok = if tf.forest < 0.55 && lush > 0.45 { 1.0 } else { 0.0 };
+    }
+}
+
 pub struct GpuGrassField {
     pub vao: WebGlVertexArrayObject,
     _vbo: WebGlBuffer,
@@ -152,26 +306,14 @@ pub struct GpuGrassField {
     pub inst_count: i32,
     pub max_dist_m: f32,
     mobile: bool,
-    anchor_dir: DVec3,
-    anchor_east: DVec3,
-    anchor_north: DVec3,
     last_build_cam: DVec3,
-    last_eco_cam: DVec3,
     last_origin: DVec3,
     has_built: bool,
     /// Share of the grass left by the paving of a big city at the last build.
     bare: f64,
-    has_eco: bool,
-    eco_has_grass: bool,
-    eco_origin_x: f64,
-    eco_origin_z: f64,
-    eco_dim: usize,
-    eco_step: f64,
-    eco_grid: Vec<EcoCell>,
-    /// `Towns::revision` the grid was made for.
-    eco_towns: u32,
-    /// Cells whose roads the grid knows.
-    eco_cells: u32,
+    eco: Option<Eco>,
+    /// What will take its place.
+    next: Option<Eco>,
     scratch: Vec<f32>,
     /// How the ground falls at every tuft, packed for `grass_vs`.
     slopes: Vec<f32>,
@@ -232,10 +374,9 @@ pub(crate) fn cover_of(s: &Site, d: DVec3, h: f64, slope: f64, moist: f64) -> f6
 
 impl GpuGrassField {
     /// Round patches of undergrowth that overlap, each of the country it lies in.
-    fn lay_patches(&mut self, cam_x: f64, cam_z: f64, origin: DVec3, scatter: &crate::gpu_scatter::GpuScatterSystem, towns: &Towns) {
+    fn lay_patches(&mut self, eco: &Eco, cam_x: f64, cam_z: f64, origin: DVec3, scatter: &crate::gpu_scatter::GpuScatterSystem, towns: &Towns) {
         let Some(patches) = self.patches.as_mut() else { return };
-        let (g_dim, grid_step, max_g) = (self.eco_dim, self.eco_step, (self.eco_dim - 2) as f64);
-        let anchor_pt = self.anchor_dir.scale(R_EARTH);
+        let (g_dim, grid_step) = (eco.dim, eco.step);
         if self.wet.len() > 60_000 {
             self.wet.clear();
         }
@@ -248,11 +389,8 @@ impl GpuGrassField {
                 if (wx - cam_x).hypot(wz - cam_z) > r_max {
                     continue;
                 }
-                let fx = ((wx - self.eco_origin_x) / grid_step).clamp(1.0, max_g - 0.001);
-                let fz = ((wz - self.eco_origin_z) / grid_step).clamp(1.0, max_g - 0.001);
-                let (ux, uz) = (fx.floor() as usize, fz.floor() as usize);
-                let (tx, tz) = (fx - ux as f64, fz - uz as f64);
-                let c = [uz * g_dim + ux, uz * g_dim + ux + 1, (uz + 1) * g_dim + ux, (uz + 1) * g_dim + ux + 1].map(|i| self.eco_grid[i]);
+                let Some((i, tx, tz)) = eco.cell(wx, wz) else { continue };
+                let c = [i, i + 1, i + g_dim, i + g_dim + 1].map(|i| eco.cells[i]);
                 let w = [(1.0 - tx) * (1.0 - tz), tx * (1.0 - tz), (1.0 - tx) * tz, tx * tz];
                 let mix = |f: &dyn Fn(&EcoCell) -> f64| c.iter().zip(w).map(|(c, w)| f(c) * w).sum::<f64>();
                 // Countries go over into each other patch by patch
@@ -266,7 +404,7 @@ impl GpuGrassField {
                 if mix(&|c| c.river as f64) > 0.22 + 0.12 * rnd(11) {
                     continue;
                 }
-                let d = anchor_pt.add(self.anchor_east.scale(wx)).add(self.anchor_north.scale(wz)).normalize();
+                let d = eco.dir_at(wx, wz);
                 if *self.wet.entry((ix, iz)).or_insert_with(|| seamoon_core::rivers::washed(d) || towns.built(d)) {
                     continue;
                 }
@@ -279,7 +417,7 @@ impl GpuGrassField {
                     h = ground;
                 }
                 let (sx, sz) = ((c[1].h - c[0].h) * (1.0 - tz) + (c[3].h - c[2].h) * tz, (c[2].h - c[0].h) * (1.0 - tx) + (c[3].h - c[1].h) * tx);
-                let n = d.sub(self.anchor_east.scale(sx / grid_step)).sub(self.anchor_north.scale(sz / grid_step)).normalize().to_f32();
+                let n = d.sub(eco.east.scale(sx / grid_step)).sub(eco.north.scale(sz / grid_step)).normalize().to_f32();
                 let p = d.scale(R_EARTH + h).sub(origin).to_f32();
                 // Dense and thin spots in turn
                 let swell = (wx * 0.31 + (wz * 0.17).sin() * 2.0).sin() * (wz * 0.27 + (wx * 0.13).sin() * 2.0).sin();
@@ -335,23 +473,12 @@ impl GpuGrassField {
             inst_count: 0,
             max_dist_m: 185.0,
             mobile,
-            anchor_dir: DVec3::new(0.0, 1.0, 0.0),
-            anchor_east: DVec3::new(1.0, 0.0, 0.0),
-            anchor_north: DVec3::new(0.0, 0.0, 1.0),
             last_build_cam: DVec3::ZERO,
-            last_eco_cam: DVec3::ZERO,
             last_origin: DVec3::ZERO,
             has_built: false,
             bare: 1.0,
-            has_eco: false,
-            eco_has_grass: false,
-            eco_origin_x: 0.0,
-            eco_origin_z: 0.0,
-            eco_dim: 0,
-            eco_step: 9.5,
-            eco_grid: Vec::with_capacity(64 * 64),
-            eco_towns: 0,
-            eco_cells: 0,
+            eco: None,
+            next: None,
             scratch: Vec::with_capacity(14000 * 8),
             slopes: Vec::new(),
             fine: None,
@@ -415,28 +542,10 @@ impl GpuGrassField {
             }
             self.inst_count = 0;
             self.has_built = false;
-            self.has_eco = false;
+            self.next = None;
             return;
         }
 
-        let cam_dir = cam_abs.normalize();
-        let anchor_dist = cam_dir.dist(self.anchor_dir) * R_EARTH;
-        // Tangent-plane re-anchoring every 900m (d is re-normalized to exact sphere!) -> zero grid shifts while driving!
-        if !self.has_built || anchor_dist > 900.0 {
-            self.anchor_dir = cam_dir;
-            self.wet.clear();
-            let ref_a = if cam_dir.y.abs() < 0.92 {
-                DVec3::new(0.0, 1.0, 0.0)
-            } else {
-                DVec3::new(1.0, 0.0, 0.0)
-            };
-            self.anchor_east = ref_a.cross(cam_dir).normalize();
-            self.anchor_north = cam_dir.cross(self.anchor_east).normalize();
-            self.has_built = false;
-            self.has_eco = false;
-        }
-
-        let known = scatter.ground_known(cam_dir);
         let origin_changed = origin.dist(self.last_origin) > 1e-3;
         let moved = cam_abs.dist(self.last_build_cam);
         // The ground of a big city is paved
@@ -444,19 +553,6 @@ impl GpuGrassField {
         // The last few tufts go, too, rather than stay on the pavement for good
         let bare = if bare < 0.12 { 0.0 } else { bare };
         let paved = (bare - self.bare).abs() > 0.08 || (bare == 0.0 && self.bare > 0.0);
-        if self.has_built && !origin_changed && moved < 5.5 && self.eco_cells == known && self.eco_towns == towns.revision && !paved {
-            return;
-        }
-
-        self.bare = bare;
-        self.last_build_cam = cam_abs;
-        self.last_origin = origin;
-        self.has_built = true;
-        self.builds += 1;
-        self.scratch.clear();
-        self.slopes.clear();
-        self.patches.iter_mut().for_each(|p| p.clear());
-
         // 4 NESTED (additive, 0..r_max) density layers with guaranteed >= +6m fade buffer (> 4.0m rebuild stride)!
         // Every tuft enters the GPU buffer while 100% invisible and fades in smoothly across staggered radii
         // -> ZERO sudden mid-distance grass pops when driving in buggy mode!
@@ -514,188 +610,78 @@ impl GpuGrassField {
                 236.0,
             )
         };
-        self.max_dist_m = max_r as f32;
-
-        let anchor_pt = self.anchor_dir.scale(R_EARTH);
-        let rel_cam = cam_abs.sub(anchor_pt);
-        let cam_x = rel_cam.dot(self.anchor_east);
-        let cam_z = rel_cam.dot(self.anchor_north);
-
-        // 1. Sliding-window cached coarse terrain & ecology grid:
-        // Rebuilt ONLY once every 42m of travel (with +48m extra buffer!), so 7 out of 8 grass updates
-        // while driving execute in ~0.3ms with ZERO `terrain_height` / `terrain_features` calls!
-        let grid_step: f64 = if self.mobile { 8.8 } else { 9.6 };
-        let eco_moved = cam_abs.dist(self.last_eco_cam);
-        let need_eco = !self.has_eco || self.eco_towns != towns.revision || self.eco_cells != known || eco_moved > 42.0 || (self.eco_step - grid_step).abs() > 0.1;
-
-        if need_eco && !seamoon_core::settlement::known_around(cam_abs.normalize()) {
-            // In a moment: heights near towns take long to find out here
+        let grown = self.look_ahead(cam_abs, max_r, if self.mobile { 8.8 } else { 9.6 }, towns, scatter);
+        if self.has_built && !origin_changed && moved < 5.5 && !grown && !paved {
             return;
         }
-        if need_eco {
-            // Cells that were known before are taken over: only a rim is new when one moves on
-            let keep = self.has_eco && self.eco_towns == towns.revision && self.eco_cells == known && (self.eco_step - grid_step).abs() < 1e-9;
-            let old = (std::mem::take(&mut self.eco_grid), self.eco_dim as i32, (self.eco_origin_x / grid_step).round() as i32, (self.eco_origin_z / grid_step).round() as i32);
-            self.last_eco_cam = cam_abs;
-            self.has_eco = true;
-            if self.eco_towns != towns.revision {
-                self.wet.clear();
-            }
-            self.eco_towns = towns.revision;
-            self.eco_cells = known;
-            self.eco_step = grid_step;
-            let eco_r = max_r + 48.0;
-            let pad = eco_r + grid_step * 2.0;
-            let gx0 = ((cam_x - pad) / grid_step).floor() as i32;
-            let gz0 = ((cam_z - pad) / grid_step).floor() as i32;
-            let g_dim = (((pad * 2.0) / grid_step).ceil() as usize) + 2;
-            self.eco_origin_x = (gx0 as f64) * grid_step;
-            self.eco_origin_z = (gz0 as f64) * grid_step;
-            self.eco_dim = g_dim;
-            self.eco_grid.clear();
-            self.eco_grid.resize(g_dim * g_dim, EcoCell::default());
-            if keep {
-                for gz in 0..g_dim as i32 {
-                    for gx in 0..g_dim as i32 {
-                        let (x, z) = (gx + gx0 - old.2, gz + gz0 - old.3);
-                        if x >= 0 && z >= 0 && x < old.1 && z < old.1 {
-                            self.eco_grid[gz as usize * g_dim + gx as usize] = old.0[(z * old.1 + x) as usize];
-                        }
-                    }
-                }
-            }
-            let circle_pad2 = (eco_r + grid_step * 2.2) * (eco_r + grid_step * 2.2);
 
-            // Pass 1a: Heights & moisture (only inside the circular footprint!)
-            let mut dirs = Vec::with_capacity(g_dim * g_dim);
-            for gz in 0..g_dim {
-                let wz = ((gz0 + gz as i32) as f64) * grid_step;
-                let dz = wz - cam_z;
-                for gx in 0..g_dim {
-                    let wx = ((gx0 + gx as i32) as f64) * grid_step;
-                    let dx = wx - cam_x;
-                    if dx * dx + dz * dz > circle_pad2 {
-                        dirs.push(self.anchor_dir);
-                        continue;
-                    }
-                    let p_surf = anchor_pt
-                        .add(self.anchor_east.scale(wx))
-                        .add(self.anchor_north.scale(wz));
-                    let d = p_surf.normalize();
-                    if self.eco_grid[gz * g_dim + gx].known & 1 != 0 {
-                        dirs.push(d);
-                        continue;
-                    }
-                    let raw = seamoon_core::tiles::drawn_height(d);
-                    let (h, kerb) = scatter.ground_by_road(d, raw);
-                    let moist = if h >= 3.0 && !seamoon_core::ruins::covered_if_known(d) { terrain_moisture(d.x, d.y, d.z) as f32 } else { -1.0 };
-                    self.eco_grid[gz * g_dim + gx] = EcoCell { h, raw, moist, biome: None, cover: 0.0, river: 0.0, wood: 0.0, lush: 0.0, flower_ok: 0.0, by_road: kerb < 30.0, known: 1 };
-                    dirs.push(d);
-                }
-            }
+        self.bare = bare;
+        self.last_build_cam = cam_abs;
+        self.last_origin = origin;
+        self.has_built = true;
+        self.builds += 1;
+        self.scratch.clear();
+        self.slopes.clear();
+        self.patches.iter_mut().for_each(|p| p.clear());
 
-            // Pass 1b: Slope (free from neighbors!) + STRICT green-meadow biome parity
-            let inner_r2 = (eco_r + grid_step * 1.2) * (eco_r + grid_step * 1.2);
-            let mut any_grass = false;
-            for gz in 1..(g_dim - 1) {
-                let wz = ((gz0 + gz as i32) as f64) * grid_step;
-                let dz = wz - cam_z;
-                for gx in 1..(g_dim - 1) {
-                    let wx = ((gx0 + gx as i32) as f64) * grid_step;
-                    let dx = wx - cam_x;
-                    if dx * dx + dz * dz > inner_r2 {
-                        continue;
-                    }
-                    let idx = gz * g_dim + gx;
-                    let h = self.eco_grid[idx].h;
-                    let moist = self.eco_grid[idx].moist as f64;
-                    if self.patches.is_some() && self.eco_grid[idx].known & 4 == 0 && h > 1.2 && moist > -0.99 && dx * dx + dz * dz < 132.0 * 132.0 {
-                        let slope = ((self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * grid_step)).hypot((self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * grid_step));
-                        let d = dirs[idx];
-                        if slope < 0.6 && !towns.built(d) && !towns.tended(d) {
-                            let s = site(d, h, slope);
-                            let cell = &mut self.eco_grid[idx];
-                            cell.known |= 4;
-                            cell.biome = Some(s.biome());
-                            cell.wood = s.forest as f32;
-                            cell.river = s.river as f32;
-                            cell.cover = cover_of(&s, d, h, slope, moist) as f32;
-                        }
-                    }
-                    if self.eco_grid[idx].known & 2 != 0 {
-                        any_grass |= self.eco_grid[idx].lush >= 0.28;
-                        continue;
-                    }
-                    self.eco_grid[idx].known |= 2;
-                    if h < 19.5 || moist < -0.14 {
-                        continue;
-                    }
-                    let d = dirs[idx];
-                    let over_snow = h - seamoon_core::terrain::snow_line(d.y, h, moist);
-                    if over_snow > -240.0 {
-                        continue;
-                    }
+        self.max_dist_m = max_r as f32;
 
-                    let dhx = (self.eco_grid[idx + 1].h - self.eco_grid[idx - 1].h) / (2.0 * grid_step);
-                    let dhz = (self.eco_grid[idx + g_dim].h - self.eco_grid[idx - g_dim].h) / (2.0 * grid_step);
-                    let slope = dhx.hypot(dhz).min(2.0);
-                    if slope > 0.38 {
-                        continue;
-                    }
+        let Some(eco) = self.eco.take() else {
+            self.inst_count = 0;
+            return;
+        };
+        self.lay(gl, cam_abs, origin, &layers, bare, &eco, towns, scatter);
+        self.eco = Some(eco);
+    }
 
-                    let tf = terrain_features(d.x, d.y, d.z, h, slope, moist);
-                    if tf.river > 0.14 || seamoon_core::rivers::gravel(d) > 0.2 || tf.canyon > 0.18 || towns.built(d) {
-                        continue;
-                    }
-
-                    let beach_w = (1.0 - smoothstep(4.0, 22.5, h)) * (1.0 - smoothstep(0.14, 0.30, slope));
-                    let desert_w = 1.0 - smoothstep(-0.22, -0.04, moist);
-                    let cliff_w = smoothstep(0.28, 0.40, slope).max(tf.canyon);
-                    let green_biome = (1.0 - beach_w) * (1.0 - desert_w) * (1.0 - cliff_w);
-                    if green_biome < 0.30 {
-                        continue;
-                    }
-
-                    let col = terrain_color(d.x, d.y, d.z, h, slope, moist);
-                    // Covers sunny olive-green & lush alpine meadows (`col[1]-col[0] >= -0.04`), while strictly
-                    // rejecting sandy beaches (`h < 22.5m`, `col[1]-col[0] = -0.06`) & arid desert (`moist < -0.14`)!
-                    let green_chroma = smoothstep(-0.045, 0.035, (col[1] - col[0]) as f64);
-                    if green_chroma < 0.15 {
-                        continue;
-                    }
-
-                    let lush = green_biome
-                        * (1.0 - smoothstep(-500.0, -240.0, over_snow))
-                        * green_chroma
-                        * (0.52 + 0.48 * smoothstep(-0.10, 0.24, moist))
-                        * (1.0 - 0.34 * tf.forest);
-                    self.eco_grid[idx].lush = lush as f32;
-                    self.eco_grid[idx].flower_ok = if tf.forest < 0.55 && lush > 0.45 { 1.0 } else { 0.0 };
-                    if lush >= 0.28 {
-                        any_grass = true;
-                    }
-                }
-            }
-            self.eco_has_grass = any_grass;
+    /// Goes on with the next grid, if one is needed, and says whether it has come into use.
+    fn look_ahead(&mut self, cam: DVec3, reach: f64, step: f64, towns: &Towns, scatter: &crate::gpu_scatter::GpuScatterSystem) -> bool {
+        let fresh = |e: &Eco| e.towns == towns.revision && e.step == step && e.reach == reach + ECO_SPARE && e.roads == scatter.ground_known(e.cam.normalize());
+        if self.next.as_ref().is_some_and(|n| !fresh(n) || n.cam.dist(cam) > 400.0) {
+            self.next = None;
         }
+        // In good time: it is needed once the camera has come as far as the spare rim
+        if self.next.is_none() && !self.eco.as_ref().is_some_and(|e| e.cam.dist(cam) < 16.0 && fresh(e)) {
+            let up = cam.normalize();
+            // In a moment: heights near towns take long to find out here
+            if !seamoon_core::settlement::known_around(up) {
+                return false;
+            }
+            self.next = Some(Eco::new(cam, reach, step, towns.revision, scatter.ground_known(up), self.eco.as_ref()));
+        }
+        let Some(next) = self.next.as_mut() else { return false };
+        let until = js_sys::Date::now() + if self.mobile { 3.0 } else { 5.0 };
+        let patches = self.patches.is_some();
+        while !next.done() && js_sys::Date::now() < until {
+            (0..6).for_each(|_| if !next.done() { next.advance(patches, towns, scatter) });
+        }
+        if !next.done() {
+            return false;
+        }
+        if self.eco.as_ref().is_none_or(|e| e.dir != next.dir || e.towns != next.towns) {
+            self.wet.clear();
+        }
+        self.eco = self.next.take();
+        true
+    }
 
+    /// Lays out the grass around the camera.
+    #[allow(clippy::too_many_arguments)]
+    fn lay(&mut self, gl: &GL, cam_abs: DVec3, origin: DVec3, layers: &[(f64, f64, f64, f64, u32)], bare: f64, eco: &Eco, towns: &Towns, scatter: &crate::gpu_scatter::GpuScatterSystem) {
+        let (cam_x, cam_z) = eco.place(cam_abs);
+        let (g_dim, grid_step) = (eco.dim, eco.step);
         // These know from `built` where towns stand, and need not keep out of a whole city
-        self.lay_patches(cam_x, cam_z, origin, scatter, towns);
+        self.lay_patches(eco, cam_x, cam_z, origin, scatter, towns);
 
         // Fast bypass when driving inside a city, desert, snowfield, or over ocean!
-        if !self.eco_has_grass || bare == 0.0 {
+        if !eco.grassy || bare == 0.0 {
             self.inst_count = 0;
             return;
         }
 
-        let g_dim = self.eco_dim;
-        let origin_x = self.eco_origin_x;
-        let origin_z = self.eco_origin_z;
-        let max_g = (g_dim - 2) as f64;
-
         // 2. Scatter world-locked tufts across 4 nested additive layers via O(1) bilinear lookup!
         let mut count = 0usize;
-        for &(r_max, fade_lo, fade_hi, step, salt) in &layers {
+        for &(r_max, fade_lo, fade_hi, step, salt) in layers {
             let r_max2 = r_max * r_max;
             let ix0 = ((cam_x - r_max) / step).floor() as i32;
             let ix1 = ((cam_x + r_max) / step).ceil() as i32;
@@ -716,16 +702,8 @@ impl GpuGrassField {
                     }
 
                     // Fast bilinear interpolation of height, moisture & meadow lushness
-                    let fx = ((wx - origin_x) / grid_step).clamp(1.0, max_g - 0.001);
-                    let fz = ((wz - origin_z) / grid_step).clamp(1.0, max_g - 0.001);
-                    let ux = fx.floor() as usize;
-                    let uz = fz.floor() as usize;
-                    let tx = fx - (ux as f64);
-                    let tz = fz - (uz as f64);
-                    let c00 = self.eco_grid[uz * g_dim + ux];
-                    let c10 = self.eco_grid[uz * g_dim + ux + 1];
-                    let c01 = self.eco_grid[(uz + 1) * g_dim + ux];
-                    let c11 = self.eco_grid[(uz + 1) * g_dim + ux + 1];
+                    let Some((i, tx, tz)) = eco.cell(wx, wz) else { continue };
+                    let [c00, c10, c01, c11] = [i, i + 1, i + g_dim, i + g_dim + 1].map(|i| eco.cells[i]);
                     let w00 = (1.0 - tx) * (1.0 - tz);
                     let w10 = tx * (1.0 - tz);
                     let w01 = (1.0 - tx) * tz;
@@ -746,10 +724,7 @@ impl GpuGrassField {
                     let moist = c00.moist as f64 * w00 + c10.moist as f64 * w10 + c01.moist as f64 * w01 + c11.moist as f64 * w11;
                     let fl_ok = c00.flower_ok as f64 * w00 + c10.flower_ok as f64 * w10 + c01.flower_ok as f64 * w01 + c11.flower_ok as f64 * w11;
 
-                    let p_surf = anchor_pt
-                        .add(self.anchor_east.scale(wx))
-                        .add(self.anchor_north.scale(wz));
-                    let d = p_surf.normalize();
+                    let d = eco.dir_at(wx, wz);
                     if c00.by_road || c11.by_road {
                         let (ground, kerb) = scatter.ground_by_road(d, c00.raw * w00 + c10.raw * w10 + c01.raw * w01 + c11.raw * w11);
                         if kerb < 0.7 {

@@ -1127,14 +1127,15 @@ impl GpuScatterSystem {
         self.cache.contains_key(&sphere_dir_to_tile_key(dir, SCATTER_LEVEL))
     }
 
-    /// Which of the cells around a point can be asked for their ground.
+    /// Which of the cells around a point are known to have a road or railway, that shapes the ground. Whoever has laid out
+    /// something there has to do it again when this changes; the arrival of a cell of open country changes nothing.
     pub fn ground_known(&self, dir: DVec3) -> u32 {
         let (e, n) = seamoon_core::settlement::hub_frame(dir);
         let r = 280.0 / R_EARTH;
         [(0.0, 0.0), (r, r), (r, -r), (-r, r), (-r, -r)]
             .iter()
             .map(|o| sphere_dir_to_tile_key(dir.add(e.scale(o.0)).add(n.scale(o.1)).normalize(), SCATTER_LEVEL))
-            .fold(0, |m, k| m << 1 | self.cache.contains_key(&k) as u32)
+            .fold(0, |m, k| m << 1 | self.cache.get(&k).is_some_and(|c| !c.data.collider.bed.is_empty()) as u32)
     }
 
     /// The colliders of the cells around `p`, with only what stands close to it.

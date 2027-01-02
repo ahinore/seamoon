@@ -357,6 +357,8 @@ pub struct GpuRiver {
     stone_index: i32,
     stones: Vec<Stone>,
     stones_at: DVec3,
+    /// For the next place, a little in every frame.
+    search: Option<rivers::StoneSearch>,
     /// What the boulders are measured from.
     base: DVec3,
     u_base: Option<WebGlUniformLocation>,
@@ -420,7 +422,7 @@ impl GpuRiver {
         gl.bind_vertex_array(None);
         Ok(Self {
             sim, plain: false, on: 0.0, wet: false, mid: (0.0, 0.0), u_base: gl.get_uniform_location(&stone_prog, "uBase"), stone_prog, stone_vao, stone_vbo,
-            stone_count: 0, stone_index: idx.len() as i32, stones: Vec::new(), stones_at: DVec3::ZERO, base: DVec3::ZERO,
+            stone_count: 0, stone_index: idx.len() as i32, stones: Vec::new(), stones_at: DVec3::ZERO, search: None, base: DVec3::ZERO,
         })
     }
 
@@ -430,17 +432,26 @@ impl GpuRiver {
     pub fn update(&mut self, gl: &GL, sim: &FlightSim, sea: Option<&GpuSea>, vao: &WebGlVertexArrayObject, dt: f32) {
         let d = sim.cam_abs.normalize();
         let near = !sim.on_moon && sim.agl_m < HIGH_M * 1.6 && sim.altitude_m < 6000.0 && seamoon_core::settlement::known_around(d);
-        if near && self.stones_at.dist(d) * R_EARTH > 60.0 {
-            self.stones_at = d;
-            self.stones = rivers::stones(d, 330.0);
-            self.lay_stones(gl, d);
-        } else if !near && !self.stones.is_empty() {
+        let mut again = false;
+        if near && (self.search.is_some() || self.stones_at.dist(d) * R_EARTH > 60.0) {
+            let search = self.search.get_or_insert_with(|| rivers::StoneSearch::new(d, 330.0));
+            let until = js_sys::Date::now() + 2.0;
+            let mut done = false;
+            while !done && js_sys::Date::now() < until {
+                done = (0..16).any(|_| search.step());
+            }
+            if let Some(s) = self.search.take_if(|_| done) {
+                (self.stones_at, self.stones, again) = (s.around, s.found, true);
+                self.lay_stones(gl, s.around);
+            }
+        } else if !near && (!self.stones.is_empty() || self.search.is_some()) {
             self.stones.clear();
+            self.search = None;
             self.stone_count = 0;
             self.stones_at = DVec3::ZERO;
         }
         let Some(s) = &mut self.sim else { return };
-        let ready = near && !self.plain && s.look_around(gl, d, &self.stones, vao);
+        let ready = near && !self.plain && s.look_around(gl, d, &self.stones, again, vao);
         self.wet = near && s.wet();
         let want = ready && self.wet && sim.agl_m < HIGH_M && !self.plain;
         self.on = (self.on + if want { dt * 1.5 } else { -dt * 3.0 }).clamp(0.0, 1.0);
@@ -540,7 +551,7 @@ impl Simulation {
     }
 
     /// Asks for the ground of the square, some of it each frame. True once all that is shown is known.
-    fn look_around(&mut self, gl: &GL, d: DVec3, stones: &[Stone], vao: &WebGlVertexArrayObject) -> bool {
+    fn look_around(&mut self, gl: &GL, d: DVec3, stones: &[Stone], again: bool, vao: &WebGlVertexArrayObject) -> bool {
         if self.frame.at.dist(d) * R_EARTH > 12_000.0 {
             self.frame = Frame::new(d);
             self.known.fill(None);
@@ -548,7 +559,7 @@ impl Simulation {
         }
         let n = self.size / COARSE_M;
         let mid = self.mid_cell(d);
-        let (mut budget, mut missing, mut news) = (if self.fresh { 260 } else { 90 }, false, false);
+        let (mut budget, mut missing, mut news) = (if self.fresh { 260 } else { 90 }, false, again);
         for i in 0..self.order.len() {
             let (a, b) = self.order[i];
             let c = (mid.0 + a, mid.1 + b);
