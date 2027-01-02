@@ -1220,7 +1220,7 @@ pub const GOODS_GLSL: &str = r#"
       glossMask = 0.25;
     } else if (matId == 17 && toldM > 0.02) {
       // A curtain in folds
-      float fold = toldM > 0.15 ? 0.6 * (voxelAo - 0.9) : sin(q.x * 62.0 + 1.5 * sin(q.x * 13.0)), k = fract(vSeed * 15.7);
+      float fold = toldM > 0.08 ? 0.6 * (voxelAo - 0.9) : sin(q.x * 62.0 + 1.5 * sin(q.x * 13.0)), k = fract(vSeed * 15.7);
       if (toldM > 0.15) {
         // At the windows: linen, or heavier and darker
         float kc = fract(vSeed * 91.3);

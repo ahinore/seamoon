@@ -636,19 +636,56 @@ impl Planner {
         if !self.claim(&f, (-hw, hw), (-1.05, 1.05), 0.6) {
             return false;
         }
-        self.brick(&f, (-hw, hw), (0.0, 0.32), (-1.05, 1.05), OAK);
-        self.brick(&f, (-hw, hw), (0.32, 1.0), (-1.05, -0.98), OAK);
-        self.brick(&f, (-hw + 0.03, hw - 0.03), (0.32, 0.50), (-0.98, 1.02), LINEN);
-        self.brick(&f, (-hw + 0.01, hw - 0.01), (0.34, 0.53), (0.10, 1.04), CLOTHES);
+        let plain = crate::room_shapes::is_plain();
+        if plain {
+            self.brick(&f, (-hw, hw), (0.0, 0.32), (-1.05, 1.05), OAK);
+            self.brick(&f, (-hw, hw), (0.32, 1.0), (-1.05, -0.98), OAK);
+            self.brick(&f, (-hw + 0.03, hw - 0.03), (0.32, 0.50), (-0.98, 1.02), LINEN);
+            self.brick(&f, (-hw + 0.01, hw - 0.01), (0.34, 0.53), (0.10, 1.04), CLOTHES);
+        } else {
+            self.brick(&f, (-hw, hw), (0.0, 1.0), (-1.05, 1.05), code(Thing::Bed, f.q));
+        }
         for i in 0..if w > 1.2 { 2 } else { 1 } {
             let u = if w > 1.2 { -0.36 + 0.72 * i as f64 } else { 0.0 };
-            self.brick(&f, (u - 0.26, u + 0.26), (0.50, 0.60), (-0.94, -0.58), LINEN);
+            if plain {
+                self.brick(&f, (u - 0.26, u + 0.26), (0.50, 0.60), (-0.94, -0.58), LINEN);
+            }
             // They lie on it, so its own block does not count
             let block = self.out.blocks.pop();
             self.spot(&f, u, 0.80, (0.0, 1.0), (u, 1.38), Act::Sleep, false);
             self.out.blocks.extend(block);
         }
         true
+    }
+
+    /// Beside a bed: a drawer and a small lamp.
+    fn nightstand(&mut self, f: Frame) {
+        if !crate::room_shapes::is_plain() && self.claim(&f, (-0.22, 0.22), (-0.20, 0.20), 1.0) {
+            self.brick(&f, (-0.20, 0.20), (0.12, 0.48), (-0.18, 0.16), OAK);
+            self.brick(&f, (-0.22, 0.22), (0.48, 0.51), (-0.20, 0.20), OAK);
+            self.brick(&f, (-0.185, 0.185), (0.31, 0.46), (0.16, 0.175), OAK);
+            self.brick(&f, (-0.06, 0.06), (0.38, 0.395), (0.175, 0.195), STEEL);
+            for u in [-0.19, 0.16] {
+                for v in [-0.17, 0.13] {
+                    self.brick(&f, (u, u + 0.03), (0.0, 0.12), (v, v + 0.03), OAK);
+                }
+            }
+            self.brick(&f, (-0.06, 0.06), (0.51, 0.53), (-0.10, 0.02), BLACK);
+            self.brick(&f, (-0.01, 0.01), (0.53, 0.78), (-0.05, -0.03), BLACK);
+            self.brick(&f, (-0.12, 0.12), (0.74, 0.92), (-0.16, 0.08), LAMP);
+        }
+    }
+
+    fn wardrobe(&mut self, f: Frame) {
+        if !crate::room_shapes::is_plain() && self.claim(&f, (-0.62, 0.62), (-0.29, 0.31), 2.1) {
+            self.brick(&f, (-0.60, 0.60), (0.0, 0.08), (-0.26, 0.24), BLACK);
+            self.brick(&f, (-0.62, 0.62), (0.08, 2.05), (-0.29, 0.26), OAK);
+            self.brick(&f, (-0.64, 0.64), (2.05, 2.09), (-0.29, 0.30), OAK);
+            for (a, b, h) in [(-0.60, -0.004, -0.05), (0.004, 0.60, 0.05)] {
+                self.brick(&f, (a, b), (0.11, 2.03), (0.26, 0.283), OAK);
+                self.brick(&f, (h - 0.008, h + 0.008), (0.95, 1.22), (0.283, 0.305), STEEL);
+            }
+        }
     }
 
     fn rack(&mut self, f: Frame) {
@@ -869,10 +906,15 @@ impl Planner {
         if !self.claim(&f, (-0.42, 0.42), (-1.0, 1.0), 0.6) {
             return false;
         }
-        self.brick(&f, (-0.40, 0.40), (0.38, 0.50), (-0.98, 0.98), LINEN);
-        self.brick(&f, (-0.36, 0.36), (0.0, 0.38), (-0.85, 0.85), WHITE);
-        self.brick(&f, (-0.26, 0.26), (0.50, 0.60), (-0.94, -0.58), LINEN);
-        self.brick(&f, (-0.72, -0.69), (0.35, 2.05), (-1.0, 0.95), LINEN);
+        if crate::room_shapes::is_plain() {
+            self.brick(&f, (-0.40, 0.40), (0.38, 0.50), (-0.98, 0.98), LINEN);
+            self.brick(&f, (-0.36, 0.36), (0.0, 0.38), (-0.85, 0.85), WHITE);
+            self.brick(&f, (-0.26, 0.26), (0.50, 0.60), (-0.94, -0.58), LINEN);
+            self.brick(&f, (-0.72, -0.69), (0.35, 2.05), (-1.0, 0.95), LINEN);
+        } else {
+            self.brick(&f, (-0.40, 0.40), (0.0, 0.60), (-0.98, 0.98), code(Thing::Couch, f.q));
+            self.brick(&f, (-0.72, -0.69), (0.0, 2.06), (-0.97, 0.97), code(Thing::Screen, f.q));
+        }
         let block = self.out.blocks.pop();
         self.spot(&f, 0.0, 0.80, (0.0, 1.0), (0.0, 1.38), Act::Sleep, false);
         self.out.blocks.extend(block);
@@ -1254,9 +1296,14 @@ impl Planner {
                 self.rows(fl, front - 1.2, back + 1.2, 4.2, |p, i, z| {
                     for (s, wall, face) in [(-1.0, left, 1u8), (1.0, right, 3u8)] {
                         let x = wall - s * 1.1;
-                        p.bed(q(x, z, face), if (i + v) % 2 == 0 { 1.45 } else { 0.95 });
+                        let wide = if (i + v) % 2 == 0 { 1.45 } else { 0.95 };
+                        p.bed(q(x, z, face), wide);
+                        for side in [-1.0, 1.0] {
+                            p.nightstand(q(wall - s * 0.26, z + side * (wide * 0.5 + 0.27), face));
+                        }
                         p.television(q(s * (LANE + 0.35), z - 1.3, if s < 0.0 { 3 } else { 1 }));
                         p.desk(q(wall - s * 0.42, z + 1.6, face));
+                        p.wardrobe(q(wall - s * 1.9, z - 1.78, 0));
                         let (x0, x1) = (wall.min(s * (LANE + 0.35)), wall.max(s * (LANE + 0.35)));
                         let f = q((x0 + x1) * 0.5, z - 2.15, 0);
                         let hw = (x1 - x0) * 0.5;
@@ -1351,6 +1398,7 @@ impl Planner {
                 }
                 if home_bed {
                     self.bed(q(right - 0.75, back + 1.1, 0), 1.45);
+                    self.nightstand(q(right - 1.75, back + 0.26, 0));
                     self.shelf(q(right - 0.26, back + 3.4, 3), 1.2, 1.9, BOOKS, false);
                     if right > 7.0 {
                         // A flat takes the whole floor

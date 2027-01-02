@@ -18,6 +18,11 @@ const LAMP: f32 = 31.0;
 const WHITE: f32 = 14.0;
 const GAME: f32 = 30.0;
 const SCREEN: f32 = 13.0;
+const FABRIC: f32 = 11.0;
+const CLOTHES: f32 = 15.0;
+const LINEN: f32 = 17.0;
+/// Cloth that hangs in folds which are there to be touched.
+const FOLDS: f32 = 17.10;
 pub const ART: f32 = 25.0;
 
 /// A picture that looks the way `q` of a frame of `interior.rs`. Set 0 is for homes, 1 posters, 2 paintings.
@@ -54,9 +59,14 @@ pub enum Thing {
     Television,
     /// On a plinth in a gallery.
     Sculpture,
+    /// For somebody to sleep in.
+    Bed,
+    /// A doctor's, and the curtain on a stand beside it.
+    Couch,
+    Screen,
 }
 
-const ALL: [Thing; 5] = [Thing::Cabinet, Thing::Crane, Thing::Fruit, Thing::Television, Thing::Sculpture];
+const ALL: [Thing; 8] = [Thing::Cabinet, Thing::Crane, Thing::Fruit, Thing::Television, Thing::Sculpture, Thing::Bed, Thing::Couch, Thing::Screen];
 
 /// The material of a brick that stands for `t`, turned as a frame of `interior.rs`.
 pub fn code(t: Thing, q: u8) -> f32 {
@@ -279,6 +289,158 @@ fn sculpture(m: &mut Maker, coarse: bool) {
     }
 }
 
+/// Full in the middle and thin at the seam, with its corners drawn out.
+fn pillow(m: &mut Maker, c: P, half: P) {
+    use std::f64::consts::{PI, TAU};
+    let (nu, nv) = if is_light() { (12, 5) } else { (20, 8) };
+    let p = |x: f64| x.signum() * x.abs().powf(0.55);
+    m.add(skin(nu, nv, |u, v| {
+        let ((su, cu), (sv, cv)) = ((u * TAU).sin_cos(), (v * PI).sin_cos());
+        let r = sv.max(0.0).powf(0.45);
+        ([c[0] + half[0] * r * p(cu), c[1] - half[1] * cv, c[2] + half[2] * r * p(su)], c)
+    }), LINEN);
+}
+
+/// A cover over a mattress as wide as `hw` and as high as `top`, from `z0` to `z1`, hanging down at the sides and, if it is the
+/// end of the bed, at the foot.
+fn cover(m: &mut Maker, hw: f64, top: f64, (z0, z1): (f64, f64), end: bool, mat: f32) {
+    const HANG: f64 = 0.17;
+    const ROUND: f64 = 0.045;
+    // Along the cloth past the edge: how far out, and how far down
+    let over = |s: f64| if s <= -ROUND { (s, 0.0) } else {
+        let t = ((s + ROUND) / (ROUND * std::f64::consts::FRAC_PI_2)).min(1.0) * std::f64::consts::FRAC_PI_2;
+        (-ROUND + ROUND * t.sin(), ROUND * (1.0 - t.cos()) + (s + ROUND - ROUND * std::f64::consts::FRAC_PI_2).max(0.0))
+    };
+    let (a, b) = (m.roll(7) * 6.0, m.roll(8) * 6.0);
+    let n = if is_light() { 1 } else { 2 };
+    let long = (z1 - z0) + if end { HANG } else { 0.0 };
+    m.add(skin(10 * n, if end { 8 * n } else { 2 }, |u, v| {
+        let s = (u * 2.0 - 1.0) * (hw + HANG);
+        let (ox, dx) = over(s.abs() - hw);
+        let (oz, dz) = if end { over(v * long - (z1 - z0)) } else { (v * long - (z1 - z0), 0.0) };
+        // It falls a little outwards, and in one round fold at the corners
+        let (x, z) = (s.signum() * (hw + ox + 0.06 * dx), z1 + oz + 0.06 * dz);
+        let down = (dx.powi(4) + dz.powi(4)).sqrt().sqrt();
+        // Not drawn tight: it swells and lies in creases that run askew
+        let swell = 0.010 * (5.0 * x + a).sin() * (4.0 * z + b).sin() + 0.007 * (17.0 * x + 9.0 * z + a + 1.6 * (6.0 * z + b).sin()).sin();
+        let out = 1.0 + 0.012 * (26.0 * z + a).sin() * (down / HANG).min(1.0);
+        ([x * out, top - down + swell * (1.0 - down / HANG).max(0.0), z], [x * 0.4, top - 0.35, z.min(z1 - 0.3)])
+    }), mat);
+}
+
+/// Its head is at the back.
+fn bed(m: &mut Maker, hw: f64) {
+    let light = is_light();
+    m.block([-hw + 0.02, 0.14, -0.98], [hw - 0.02, 0.31, 1.00], 0.012, OAK);
+    for (x, z) in [(-hw + 0.07, -0.92), (hw - 0.07, -0.92), (-hw + 0.07, 0.94), (hw - 0.07, 0.94)] {
+        m.block([x - 0.03, 0.0, z - 0.03], [x + 0.03, 0.15, z + 0.03], 0.006, OAK);
+    }
+    match (m.roll(1) * 3.0) as usize {
+        0 => {
+            m.block([-hw, 0.20, -1.05], [hw, 1.0, -1.0], 0.012, OAK);
+            let n = if hw > 0.6 { 3 } else { 2 };
+            for i in 0..n {
+                let (x0, x1) = (-hw + 0.05 + (2.0 * hw - 0.06) * i as f64 / n as f64, -hw + 0.01 + (2.0 * hw - 0.06) * (i + 1) as f64 / n as f64);
+                m.block([x0, 0.56, -1.005], [x1, 0.95, -0.985], 0.008, OAK);
+            }
+        }
+        1 => {
+            for x in [-hw + 0.03, hw - 0.03] {
+                m.block([x - 0.03, 0.0, -1.05], [x + 0.03, 1.0, -0.99], 0.008, OAK);
+            }
+            for (y0, y1) in [(0.90, 0.97), (0.48, 0.54)] {
+                m.block([-hw + 0.06, y0, -1.035], [hw - 0.06, y1, -1.005], 0.006, OAK);
+            }
+            let n = (hw * if light { 7.0 } else { 15.0 }) as usize;
+            for i in 0..n {
+                let x = (hw - 0.06) * (2.0 * (i as f64 + 0.5) / n as f64 - 1.0);
+                m.rod([x, 0.53, -1.02], [x, 0.91, -1.02], 0.011, OAK);
+            }
+        }
+        _ => {
+            // Upholstered, in fields
+            let n = if hw > 0.6 { 4 } else { 3 };
+            for i in 0..n {
+                let at = |i: usize| -hw + 2.0 * hw * i as f64 / n as f64;
+                m.block([at(i) + 0.002, 0.18, -1.05], [at(i + 1) - 0.002, 1.0, -0.975], 0.022, FABRIC);
+            }
+        }
+    }
+    m.block([-hw + 0.03, 0.30, -0.97], [hw - 0.03, 0.50, 1.00], 0.045, LINEN);
+    cover(m, hw - 0.02, 0.525, (0.06, 1.01), true, CLOTHES);
+    // The sheet, turned down over it
+    cover(m, hw - 0.015, 0.535, (-0.08, 0.14), false, LINEN);
+    for i in 0..if hw > 0.6 { 2 } else { 1 } {
+        let x = if hw > 0.6 { -0.36 + 0.72 * i as f64 } else { 0.0 };
+        pillow(m, [x, 0.555, -0.74], [0.29, 0.070, 0.20]);
+    }
+}
+
+fn couch(m: &mut Maker) {
+    let pad = tone(LACQUER, [6, 1, 8, 11][(m.roll(1) * 3.99) as usize]);
+    for (x, z) in [(-0.34, -0.88), (0.34, -0.88), (-0.34, 0.88), (0.34, 0.88)] {
+        m.rod([x, 0.03, z], [x, 0.40, z], 0.017, STEEL);
+        m.rod([x, 0.0, z], [x, 0.035, z], 0.024, BLACK);
+    }
+    for x in [-0.34, 0.34] {
+        m.rod([x, 0.385, -0.90], [x, 0.385, 0.90], 0.014, STEEL);
+    }
+    // Drawers, which open to either side
+    m.block([-0.31, 0.12, -0.70], [0.31, 0.39, 0.70], 0.006, WHITE);
+    for s in [-1.0, 1.0] {
+        for i in 0..3 {
+            let z = -0.465 + 0.465 * i as f64;
+            let (a, b): (f64, f64) = (0.305 * s, 0.325 * s);
+            m.block([a.min(b), 0.135, z - 0.222], [a.max(b), 0.375, z + 0.222], 0.005, WHITE);
+            if !is_light() {
+                m.rod([0.340 * s, 0.325, z - 0.07], [0.340 * s, 0.325, z + 0.07], 0.006, STEEL);
+            }
+        }
+    }
+    // Two cushions, a strip of paper over them, and the roll it comes from
+    m.block([-0.39, 0.40, -0.98], [0.39, 0.495, -0.43], 0.030, pad);
+    m.block([-0.39, 0.40, -0.425], [0.39, 0.495, 0.98], 0.030, pad);
+    m.block([-0.27, 0.490, -0.95], [0.27, 0.499, 0.955], 0.002, WHITE);
+    m.block([-0.27, 0.33, 0.976], [0.27, 0.480, 0.984], 0.002, WHITE);
+    m.rod([-0.28, 0.44, -0.982], [0.28, 0.44, -0.982], 0.040, WHITE);
+    pillow(m, [0.0, 0.545, -0.74], [0.27, 0.052, 0.19]);
+}
+
+/// The curtain runs along `v`.
+fn screen(m: &mut Maker) {
+    use std::f64::consts::TAU;
+    for z in [-0.97, 0.95] {
+        m.rod([0.0, 0.05, z], [0.0, 2.06, z], 0.013, STEEL);
+        m.rod([-0.17, 0.05, z], [0.17, 0.05, z], 0.012, STEEL);
+        for x in [-0.16, 0.16] {
+            m.ball([x, 0.022, z], [0.022; 3], BLACK);
+        }
+    }
+    m.rod([0.0, 2.05, -0.97], [0.0, 2.05, 0.95], 0.011, STEEL);
+    let (n, folds, h) = if is_light() { (30, 7.0, m.roll(1) * 6.0) } else { (84, 14.0, m.roll(1) * 6.0) };
+    let mut s = Solid::default();
+    for side in [1.0, -1.0] {
+        let mut last: Option<[u32; 2]> = None;
+        for i in 0..=n {
+            let t = i as f64 / n as f64;
+            // Now close together, now further apart
+            let phase = t * TAU * folds + 1.3 * (t * TAU * 2.0 + h).sin();
+            let rate = TAU * folds + 1.3 * TAU * 2.0 * (t * TAU * 2.0 + h).cos();
+            let (w, c) = phase.sin_cos();
+            let grow = 0.030 * c * rate / 1.86;
+            let l = (1.0 + grow * grow).sqrt() * side;
+            let nn = [1.0 / l, 0.0, -grow / l];
+            let z = -0.94 + 1.86 * t;
+            let two = [s.vert([0.030 * w, 0.34 + 0.006 * (phase * 0.5).sin(), z], nn), s.vert([0.016 * w, 2.03, z], nn)];
+            if let Some(l) = last {
+                s.quad([l[0], two[0], two[1], l[1]]);
+            }
+            last = Some(two);
+        }
+    }
+    m.add(s, FOLDS);
+}
+
 fn cabinet(m: &mut Maker) {
     let (hue, id) = ((m.roll(1) * 9.99) as usize + 2, (m.roll(2) * 9.99) as usize);
     let (skin, edge, dark) = (tone(LACQUER, if m.roll(3) < 0.4 { 0 } else { hue }), tone(LACQUER, hue + 3), tone(LACQUER, 0));
@@ -498,6 +660,17 @@ fn from_afar(m: &mut Maker, t: Thing, w: f64) {
                 }
             }
         }
+        Thing::Bed => {
+            boxed(m, [-w, 0.0, -1.05], [w, 1.0, -0.98], OAK);
+            boxed(m, [-w, 0.14, -0.98], [w, 0.50, 1.02], LINEN);
+            boxed(m, [-w - 0.01, 0.34, 0.0], [w + 0.01, 0.53, 1.03], CLOTHES);
+        }
+        Thing::Couch => {
+            boxed(m, [-0.31, 0.0, -0.70], [0.31, 0.40, 0.70], WHITE);
+            boxed(m, [-0.39, 0.40, -0.98], [0.39, 0.50, 0.98], tone(LACQUER, [6, 1, 8, 11][(m.roll(1) * 3.99) as usize]));
+            boxed(m, [-0.27, 0.49, -0.95], [0.27, 0.51, 0.97], WHITE);
+        }
+        Thing::Screen => boxed(m, [-0.015, 0.34, -0.97], [0.015, 2.05, 0.95], FOLDS),
         Thing::Television | Thing::Sculpture => {}
     }
 }
@@ -576,6 +749,9 @@ fn drawn(q: &Brick, far: bool) -> Option<Vec<Part>> {
         Thing::Crane => crane(&mut m),
         Thing::Fruit => fruit(&mut m, half),
         Thing::Sculpture => sculpture(&mut m, far || is_light()),
+        Thing::Bed => bed(&mut m, half),
+        Thing::Couch => couch(&mut m),
+        Thing::Screen => screen(&mut m),
         Thing::Television => {
             let (hw, h) = (half, q.b[1] - q.a[1]);
             let id = (m.roll(1) * 7.99) as usize;
@@ -608,7 +784,7 @@ mod tests {
 
     #[test]
     fn things_keep_to_their_place_and_face_outwards() {
-        for (t, d) in [(Thing::Cabinet, [0.76, 1.8, 0.72]), (Thing::Crane, [0.9, 1.95, 0.9]), (Thing::Fruit, [1.9, 1.05, 0.9]), (Thing::Television, [1.26, 0.72, 0.01]), (Thing::Sculpture, [0.6, 0.9, 0.6])] {
+        for (t, d) in [(Thing::Cabinet, [0.76, 1.8, 0.72]), (Thing::Crane, [0.9, 1.95, 0.9]), (Thing::Fruit, [1.9, 1.05, 0.9]), (Thing::Television, [1.26, 0.72, 0.01]), (Thing::Sculpture, [0.6, 0.9, 0.6]), (Thing::Bed, [1.45, 1.0, 2.1]), (Thing::Bed, [0.95, 1.0, 2.1]), (Thing::Couch, [0.8, 0.6, 1.96]), (Thing::Screen, [0.30, 2.06, 1.94])] {
             for q in 0..if t == Thing::Sculpture { 40 } else { 4u8 } {
                 let (o, q) = (q as f64 * 0.37, q % 4);
                 let d = if q % 2 == 0 { d } else { [d[2], d[1], d[0]] };
